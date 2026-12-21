@@ -20,7 +20,7 @@ import contextlib
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import cyclopts
 from cisternal.registration.wired import wire
@@ -2618,7 +2618,9 @@ def stepback_run_cmd(
 
     _print_stepback_trigger_result(campaign_id, res, title="Event Trigger Evaluation")
     if res.get("dispatch_ticket_id"):
-        print(f"  Dispatch Ticket: {res['dispatch_ticket_id']} (dispatched_at={res.get('dispatched_at')})")
+        print(
+            f"  Dispatch Ticket: {res['dispatch_ticket_id']} (dispatched_at={res.get('dispatched_at')})"
+        )
 
 
 @stepback_app.command(name="trigger")
@@ -2891,9 +2893,7 @@ def stepback_list_cmd(
     campaign_id: str = "",
     catalog_dir: str = "",
     workspace_root: str = "",
-    json_output: Annotated[
-        bool, cyclopts.Parameter(name=("--json", "--json-output"))
-    ] = False,
+    json_output: Annotated[bool, cyclopts.Parameter(name=("--json", "--json-output"))] = False,
 ) -> None:
     """List step-back reviews and escalations across all campaigns in the catalog."""
     from bathos.stepback.engine import list_stepback
@@ -5654,6 +5654,199 @@ def parity_readiness_cmd(
         w_desc = ", ".join(f"{w['entry_id']} ({w['detail']})" for w in res["waivers"])
         print(f"  waivers ({len(res['waivers'])}): {w_desc}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def _load_cli_json_value(raw: str, *, label: str) -> Any:
+    """Load a JSON object/array from a filesystem path or an inline JSON literal."""
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"{label} is empty")
+    path = Path(text)
+    try:
+        is_file = path.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"Failed to read {label} from {path}: {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} must be a JSON file path or JSON literal: {exc}") from exc
+
+
+def _load_cli_npz_arrays(path_str: str, *, label: str) -> dict[str, Any]:
+    import zipfile
+
+    from bathos.parity.npy_stdlib import decode_npz
+
+    path = Path(path_str)
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found: {path}")
+    try:
+        decoded = decode_npz(path.read_bytes())
+    except (OSError, ValueError, zipfile.BadZipFile, EOFError, KeyError) as exc:
+        raise ValueError(f"Failed to decode {label} at {path}: {exc}") from exc
+    return dict(decoded)
+
+
+parity_nc_app = cyclopts.App(
+    name="nc",
+    help="Negative-control evidence commands for G23.",
+)
+parity_app.command(parity_nc_app)
+
+
+@parity_nc_app.command(name="record")
+def parity_nc_record_cmd(
+    record_id: str,
+    *,
+    use_id: Annotated[str, cyclopts.Parameter(name="--use-id")],
+    run_id: Annotated[str, cyclopts.Parameter(name="--run-id")],
+    actor: Annotated[str, cyclopts.Parameter(name="--actor")],
+    ours_npz: Annotated[str, cyclopts.Parameter(name="--ours-npz")] = "",
+    reference_npz: Annotated[str, cyclopts.Parameter(name="--reference-npz")] = "",
+    per_input: Annotated[str, cyclopts.Parameter(name="--per-input")] = "",
+    compared_calls: Annotated[str, cyclopts.Parameter(name="--compared-calls")] = "",
+    n_crashed: Annotated[int, cyclopts.Parameter(name="--n-crashed")] = 0,
+    defect_location: Annotated[
+        str, cyclopts.Parameter(name="--defect-location")
+    ] = "implementation",
+    nc_id: Annotated[str, cyclopts.Parameter(name="--nc-id")] = "",
+    nc_run_id: Annotated[str, cyclopts.Parameter(name="--nc-run-id")] = "",
+    tested_cell_id: Annotated[tuple[str, ...], cyclopts.Parameter(name="--tested-cell-id")] = (),
+    cell_specs: Annotated[str, cyclopts.Parameter(name="--cell-specs")] = "",
+    parity_store: str = "",
+    project_root: str = "",
+    allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Record standalone G23 negative-control evidence via ``write_negative_control_evidence``."""
+    from collections.abc import Mapping as MappingABC
+    from collections.abc import Sequence as SequenceABC
+
+    from bathos.errors import ParityRecordConfigError, ParityStoreError
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.parity.judgement import JudgementError, parse_actor
+    from bathos.parity.store import (
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        allow_in_repo_parity_store,
+        require_parity_store,
+        resolve_start_dir,
+    )
+
+    try:
+        if not str(record_id).strip():
+            raise ValueError("record_id is required")
+        if not str(use_id).strip():
+            raise ValueError("--use-id is required")
+        if not str(run_id).strip():
+            raise ValueError("--run-id is required")
+        actor_obj = _load_cli_json_value(actor, label="--actor")
+        if not isinstance(actor_obj, MappingABC):
+            raise ValueError("--actor must be a JSON object")
+        try:
+            actor_payload = parse_actor(actor_obj).to_dict()
+        except JudgementError as exc:
+            raise ValueError(f"--actor is invalid: {exc}") from exc
+
+        if not ours_npz and not reference_npz and not per_input:
+            raise ValueError(
+                "discriminating evidence is required: pass --ours-npz/--reference-npz or --per-input"
+            )
+
+        ours_arrays = _load_cli_npz_arrays(ours_npz, label="--ours-npz") if ours_npz else None
+        reference_arrays = (
+            _load_cli_npz_arrays(reference_npz, label="--reference-npz") if reference_npz else None
+        )
+
+        per_input_obj: dict[str, Any] | None = None
+        if per_input:
+            loaded_pi = _load_cli_json_value(per_input, label="--per-input")
+            if not isinstance(loaded_pi, MappingABC):
+                raise ValueError("--per-input must be a JSON object")
+            per_input_obj = dict(loaded_pi)
+
+        compared_calls_obj: list[dict[str, Any]] = []
+        if compared_calls:
+            loaded_cc = _load_cli_json_value(compared_calls, label="--compared-calls")
+            if not isinstance(loaded_cc, SequenceABC) or isinstance(loaded_cc, (str, bytes)):
+                raise ValueError("--compared-calls must be a JSON array")
+            for item in loaded_cc:
+                if not isinstance(item, MappingABC):
+                    raise ValueError("--compared-calls entries must be JSON objects")
+                compared_calls_obj.append(dict(item))
+
+        cell_specs_obj: list[dict[str, Any]] | None = None
+        if cell_specs:
+            loaded_cs = _load_cli_json_value(cell_specs, label="--cell-specs")
+            if not isinstance(loaded_cs, SequenceABC) or isinstance(loaded_cs, (str, bytes)):
+                raise ValueError("--cell-specs must be a JSON array")
+            cell_specs_obj = []
+            for item in loaded_cs:
+                if not isinstance(item, MappingABC):
+                    raise ValueError("--cell-specs entries must be JSON objects")
+                cell_specs_obj.append(dict(item))
+
+        resolved = _resolve_parity_record_for_cli(
+            record_id,
+            parity_store=parity_store,
+            project_root=project_root,
+            json_out=json_out,
+        )
+        with allow_in_repo_parity_store(allow_in_repo_store):
+            store, _store_res = require_parity_store(
+                explicit=resolved.store,
+                start_dir=resolve_start_dir(project_root) if project_root else None,
+                allow_in_repo=allow_in_repo_store,
+            )
+            out_path = write_negative_control_evidence(
+                store=store,
+                record_id=str(record_id).strip(),
+                use_id=str(use_id).strip(),
+                run_id=str(run_id).strip(),
+                actor=actor_payload,
+                ours_arrays=ours_arrays,
+                reference_arrays=reference_arrays,
+                per_input=per_input_obj,
+                compared_calls=compared_calls_obj,
+                n_crashed=int(n_crashed),
+                defect_location=str(defect_location),
+                nc_id=nc_id.strip() or None,
+                nc_run_id=nc_run_id.strip() or None,
+                tested_cell_ids=list(tested_cell_id) if tested_cell_id else None,
+                cell_specs=cell_specs_obj,
+            )
+    except (
+        ParityRecordConfigError,
+        ParityStoreError,
+        ParityStoreConfigError,
+        ParityStoreUnavailableError,
+        JudgementError,
+        FileNotFoundError,
+        OSError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    payload = {
+        "ok": True,
+        "record_id": str(record_id).strip(),
+        "use_id": str(use_id).strip(),
+        "run_id": str(run_id).strip(),
+        "path": str(out_path),
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    print(
+        f"recorded negative control {payload['record_id']}/{payload['use_id']}: {payload['path']}"
+    )
 
 
 parity_history_app = cyclopts.App(

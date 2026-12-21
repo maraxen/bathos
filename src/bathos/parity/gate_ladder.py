@@ -82,12 +82,77 @@ MANDATORY_PROMOTION_KEYS: tuple[str, ...] = (
     "threshold_basis",
 )
 
+# Spec 261123 §7.7 / #4153: gates promote along this ladder. ``off`` is a
+# cisternal disable token and is not a promotion step.
+STAGE_PROGRESSION: tuple[str, ...] = ("shadow", "advisory", "enforce")
+STAGE_RANK: dict[str, int] = {stage: idx for idx, stage in enumerate(STAGE_PROGRESSION)}
+
+# Core integrity gates that ``readiness --bar submission`` requires at ``enforce``.
+CORE_INTEGRITY_GATES: tuple[str, ...] = ("G01", "G03", "G06", "G07", "G23")
+
 _G_CODE_FEATURE_RE = re.compile(r"^parity\.(g\d{2}[a-z]?)$", re.IGNORECASE)
 _ALL_KNOWN_GATES: dict[str, str] = {
-    gate.lower(): gate
-    for gates in GATE_FAMILIES.values()
-    for gate in gates
+    gate.lower(): gate for gates in GATE_FAMILIES.values() for gate in gates
 }
+
+
+def next_ladder_stage(current_stage: str) -> str | None:
+    """Return the next ``shadow -> advisory -> enforce`` stage, or ``None`` at ``enforce``."""
+    stage = str(current_stage).strip().lower()
+    if stage not in STAGE_RANK:
+        raise GateLadderConfigError(
+            f"Invalid ladder stage {current_stage!r}; expected one of {STAGE_PROGRESSION}"
+        )
+    idx = STAGE_RANK[stage]
+    if idx + 1 >= len(STAGE_PROGRESSION):
+        return None
+    return STAGE_PROGRESSION[idx + 1]
+
+
+def validate_ladder_transition(current_stage: str, target_stage: str) -> str:
+    """Validate a ``shadow -> advisory -> enforce`` step.
+
+    Allows remaining at the current stage or advancing by exactly one step.
+    Rejects skips (``shadow`` -> ``enforce``) and downgrades (``enforce`` -> ``advisory``).
+    """
+    current = str(current_stage).strip().lower()
+    target = str(target_stage).strip().lower()
+    if current not in STAGE_RANK:
+        raise GateLadderConfigError(
+            f"Invalid ladder stage {current_stage!r}; expected one of {STAGE_PROGRESSION}"
+        )
+    if target not in STAGE_RANK:
+        raise GateLadderConfigError(
+            f"Invalid ladder stage {target_stage!r}; expected one of {STAGE_PROGRESSION}"
+        )
+    current_rank = STAGE_RANK[current]
+    target_rank = STAGE_RANK[target]
+    if target_rank < current_rank:
+        raise GateLadderConfigError(
+            f"Invalid ladder downgrade {current!r} -> {target!r}; "
+            f"expected one of {STAGE_PROGRESSION}"
+        )
+    if target_rank > current_rank + 1:
+        raise GateLadderConfigError(
+            f"Invalid ladder skip {current!r} -> {target!r}; advance one stage at a time "
+            f"along {STAGE_PROGRESSION}"
+        )
+    return target
+
+
+def min_readiness_stage(gate_id: str, bar: str) -> str:
+    """Minimum mode-state stage required for *gate_id* at readiness *bar*."""
+    bar_s = str(bar).strip().lower()
+    if bar_s == "preprint":
+        return "shadow"
+    if bar_s == "submission":
+        canonical = _ALL_KNOWN_GATES.get(str(gate_id).strip().lower(), str(gate_id).strip().upper())
+        if canonical in CORE_INTEGRITY_GATES:
+            return "enforce"
+        return "advisory"
+    raise GateLadderConfigError(
+        f"Unknown readiness bar {bar!r}; expected 'preprint' or 'submission'"
+    )
 
 
 def gate_feature_name(gate_id: str) -> str:
@@ -104,7 +169,9 @@ class GateLadderConfigError(ValueError):
     """Raised when a WP17 gate mode-state TOML or family corpus configuration is invalid."""
 
 
-def validate_gate_mode_state(data: Mapping[str, Any], *, where: str = "<mode_state>") -> dict[str, Any]:
+def validate_gate_mode_state(
+    data: Mapping[str, Any], *, where: str = "<mode_state>"
+) -> dict[str, Any]:
     """Validate a gate mode-state mapping against cisternal.shadow + WP17 mandatory keys."""
     if not isinstance(data, Mapping):
         raise GateLadderConfigError(f"Gate mode-state at {where} must be a mapping")
@@ -207,7 +274,9 @@ def corpus_dirs(root: Path | str, family: str) -> tuple[Path, Path]:
     """Return ``(positive_dir, negative_dir)`` for *family* under ``tests/gates/<family>/corpus``."""
     fam = family.strip().upper()
     if fam not in GATE_FAMILIES:
-        raise GateLadderConfigError(f"Unknown gate family {family!r}; expected one of {sorted(GATE_FAMILIES)}")
+        raise GateLadderConfigError(
+            f"Unknown gate family {family!r}; expected one of {sorted(GATE_FAMILIES)}"
+        )
     base = Path(root) / "tests" / "gates" / fam / "corpus"
     return base / "positive", base / "negative"
 
@@ -431,6 +500,40 @@ def load_all_parity_gate_stages(
     return stages
 
 
+def inspect_mode_state_progression(
+    mode_state_dir: Path | str | None = None,
+    *,
+    start_dir: Path | None = None,
+) -> dict[str, dict[str, str | None]]:
+    """Inspect loaded mode-state files against the ``shadow -> advisory -> enforce`` ladder.
+
+    Returns a mapping of canonical gate id to ``current_stage``, ``target_stage``,
+    and ``next_stage`` (``None`` when already at ``enforce``).
+    """
+    mdir = _resolve_mdir(mode_state_dir, start_dir=start_dir)
+    if mdir is None:
+        return {}
+
+    inspected: dict[str, dict[str, str | None]] = {}
+    for toml_path in sorted(mdir.glob("parity.*.toml")):
+        data = load_gate_mode_state(toml_path)
+        feat_name = str(data["feature"]["name"]).strip()
+        if not feat_name.lower().startswith("parity."):
+            continue
+        suffix = feat_name.split(".", 1)[1].strip().lower()
+        canonical = _ALL_KNOWN_GATES.get(suffix)
+        if canonical is None:
+            continue
+        current = str(data["ladder"]["current_stage"])
+        target = str(data.get("promotion", {}).get("target_stage") or "")
+        inspected[canonical] = {
+            "current_stage": current,
+            "target_stage": target,
+            "next_stage": next_ladder_stage(current),
+        }
+    return inspected
+
+
 def load_cleanroom_gate_stages(
     mode_state_dir: Path | str | None = None,
     *,
@@ -483,7 +586,9 @@ def label_legacy_grade(grade_record: Mapping[str, Any], *, label: str = "legacy"
     return out
 
 
-def label_legacy_attestation(attestation_record: Mapping[str, Any], *, label: str = "legacy") -> dict[str, Any]:
+def label_legacy_attestation(
+    attestation_record: Mapping[str, Any], *, label: str = "legacy"
+) -> dict[str, Any]:
     """Return a non-mutating legacy label view of an existing ``oracle_match`` attestation."""
     out = dict(attestation_record)
     out["label"] = label
