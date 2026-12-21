@@ -1146,7 +1146,7 @@ Device mismatches and silent CPU fallbacks invalidate benchmarks and cause hard-
 - **bathos-cluster** — SLURM submission (`bth submit`), catalog sync (`bth sync`), remote profiles
 - **bathos-campaigns** — campaigns, figure manifests, lineage/citation, postmortems, claim-tier pre-registration, signal discrimination and probe design
 - **bathos-literature-parity** — validating a reimplemented baseline against a published method
-- **parity-report** — standalone third-party parity declaration, `parity-run`, `ingest`, `grade`, `report`, and `audit` workflow
+- **parity-report** — standalone third-party parity declaration, `parity-run`, `ingest`, `grade`, `report`, and `audit` workflow; run that skill's independent subagent review before citing a confirmatory, claim-backing, or amended parity record
 - **bathos-blast-radius** — trace which past runs a bug fix/commit implicates
 - **bathos-mcp** — MCP tool error envelope and integration contract
 - **Writing a `bth run` / `bth submit` command line, an `[outcomes]` condition, or choosing `--output-paths`** → `references/run-invocation-rules.md` (`--` placement, `uv run python`, DuckDB-valid conditions, `bth sync` ownership, campaigns, `--no-sidecar`)

@@ -32,3 +32,46 @@ The metric-choice ledger is a hash-chained append-only record under `<store>/met
   - `bth parity metrics verify` — verify hash chain and detect orphan entries
   - `bth parity metrics graduation-report` — emit OD16 proposals (proposes only; never writes corpus cards)
 - **OD16 graduation bar:** A precedent can be proposed for a design corpus card (`agent_assets/corpus/design/`, info severity) only when **3+ independent records** from **>= 2 distinct tools** (distinct sessions and datasets) used the metric for the same judged purpose, every one caught a planted defect (`discriminated`), and none was `amended` or `judged_wrong`.
+
+## Independent Subagent Review Protocol (#4142)
+
+Before citing, publishing, or accepting a parity record as clean evidence (confirmatory records, pre-publication / paper records, claim-backing records, amended records, or any record with custom metrics, tolerated discrepancies, or clean-room claims), run an **independent read-only subagent review** separate from the session or worker that implemented the port, authored the declaration, or ran the grader.
+
+### 1. When Independent Subagent Review Is Required
+
+- **Required:** Confirmatory records intended for claims or publication; amended records (`amended` / `amend` judgement); records introducing `[[use]].metric` custom metric callables, `[[discrepancy]]` entries, `[[attribution]]` arms, or clean-room `L1`–`L3` claims.
+- **Recommended:** Non-trivial exploratory records before locking declarations or sharing interim summaries.
+- **Not a substitute for deterministic gates:** Subagent review complements `bth parity validate`, `bth parity grade --verify`, and `bth parity audit`; it never overrides a failing automated G-code or P-code check.
+
+### 2. Strict Independence Criteria
+
+A review counts as **independent** only when ALL of the following hold:
+
+1. **Separate dispatch & context:** Invoke a fresh read-only subagent (`research` / audit role), never reusing the conversation or worker that wrote the port, built the declaration, or prepared the advocacy summary. (Where `dispatch_id` and `session_id` are recorded on judgements/clean-room events, verify distinct `session_id` and distinct author attribution. PF5 `_same_session_distinct_dispatch` catches same-session distinct-dispatch triggers on alias-map review.)
+2. **Read-only sandbox:** The reviewer inspects files and runs read-only verification commands (`ruff`, `ty`, `pytest`, `bth parity audit`, `bth parity grade --verify`) without modifying declarations, metrics, or evidence.
+3. **Model tier:** Use an equal-or-stronger model tier than the authoring agent (never downgrade a complex parity/clean-room audit to a minimal/lite tier).
+4. **Fresh audit on final SHA:** Every commit pushed after an initial review requires a delta-audit on the new final `HEAD` before acceptance.
+
+### 3. Primary Artifacts Provided vs. Context Withheld (Blindness to Advocacy)
+
+To prevent anchoring on the implementer's narrative:
+
+- **Provide ONLY primary artifacts:**
+  - The registered declaration (`decl.parity.bth.toml` and baseline declaration if amended).
+  - The graded result JSON (`*.parity.result.json`) and built report (`*.parity.report.json` / `.md`), plus audit output (`bth parity audit --json`).
+  - The underlying source diff / port files under review and raw test/witness outputs (graded `cells` in `*.parity.result.json`, catalog runs via `bth show`).
+- **Withhold advocacy:** Do **not** pass the authoring agent's summary prose, justification narrative, desired verdict, or chat history persuading the reviewer that a failing/inconclusive signal is benign.
+
+### 4. Reviewer Verification Checklist & Fail-Closed Verdict
+
+The reviewer inspects the primary artifacts against these checks and emits **`VERDICT: CLEAR`** or **`VERDICT: BLOCKED`** with exact `file:line`, `cell_id`, and command citations:
+
+1. **Badge & tier alignment:** Badge tokens (`T0`–`T3`, `clean`, `provisional`, `amended`) match the verified result and ledger chain (`bth parity audit` passes with `ok: true`; `bth parity grade --verify` replay succeeds).
+2. **Scope & input honesty:** Declared `[parity.regime]`, `data_tier`, `input_class`, tolerances, and exclusions match what was actually executed; no silent clamping, cherry-picked exemplars, or unverified `owner_stated` loosening.
+3. **Controls & metric integrity:** Negative controls discriminate expected failures; custom metrics/discrepancies match pre-registered expectations rather than post-hoc excuses.
+4. **Dissent & unresolved items:** Any disagreement between reviewer findings and the report narrative is recorded verbatim (`BLOCKED` findings or dissenting notes are never averaged away or omitted).
+
+### 5. Recording the Review Against the Record
+
+- **Judgement-backed steps:** For alias-map review (`review_alias_map`), discrepancy resolution (`resolve_discrepancy`), or post-results amendment (`amend`), record the independent reviewer's `actor` (`kind = "agent"`, `name`, `session_id`, `dispatch_id`) via `bth judgement add` before `bth parity declare` / `bth parity amend` / `bth parity regrade`.
+- **Audit & provenance retention:** Persist the reviewer's `CLEAR` / `BLOCKED` report and exact reviewed commit SHA alongside the record's verification artifacts, and re-run `bth parity audit` on the final report before citing any metric or badge.

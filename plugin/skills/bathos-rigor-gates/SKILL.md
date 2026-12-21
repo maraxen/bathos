@@ -177,7 +177,9 @@ If `true`, `bth claim validate` errors unless at least one clause carries `posit
 
 ```bash
 bth gate stamp my_invariant_test pass                # or --gate-name ... --result pass, at current git HEAD
-bth gate status my_invariant_test --guards src/model/loss.py src/model/train.py
+bth gate status my_invariant_test --guards src/model/loss.py --guards src/model/train.py
+# positional guard paths also work:
+# bth gate status my_invariant_test src/model/loss.py src/model/train.py
 ```
 
 `status` reports `UNKNOWN` (never stamped) / `RED` (last result `fail`) / `STALE` (last result
@@ -199,7 +201,7 @@ Controlled at conclude iff `gate_state == "GREEN"` — anything else fails close
 
 **Multi-file cross-path equivalence guards:** when a gate protects cross-path equivalence (e.g.
 two feature extractors and their equivalence test suite), list every implementation file and the
-test file together in `guards` (and pass `--guards` on `bth gate status`, or `guards=[...]` on MCP `gate_status`):
+test file together in `guards` (and pass repeated `--guards` flags on `bth gate status`, or positional guard paths, or `guards=[...]` on MCP `gate_status`):
 
 ```toml
 [confounds.synthetic_recovery]
@@ -372,5 +374,6 @@ Reviewers are prompted with targeted domain diagnostic inquiries that written ru
   confounds/discriminability, probe design. Read first.
 - **bathos-step-back** — dedicated skill for step-back review orchestration, rubric dimensions, cognitive modes, and blind reviewer protocol.
 - **bathos-literature-parity** — the C2/`parity` review tier and `[confounds.reference_parity]`.
+- **parity-report** — record-level independent subagent review before citing a parity record (distinct from the campaign-level Blind Reviewer Protocol above).
 - **bathos-mcp** — error envelope shape for `capability_probe` and other MCP tools named above.
 
