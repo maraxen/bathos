@@ -340,6 +340,8 @@ def run_standalone_bundle(
             judgements_by_id=judgements_by_id,
         )
     validate_stochastic_uses(decl_dict, adapter_manifest=ours_adapter.raw)
+    if ref_adapter is not None:
+        validate_stochastic_uses(decl_dict, adapter_manifest=ref_adapter.raw)
 
     ours_git_hash = str(
         ours_adapter.target.get("commit") or ours_adapter.target.get("git_hash") or ""
@@ -461,6 +463,21 @@ def run_standalone_bundle(
         else ours_adapter.target.get("seed_knob")
     )
     has_seed_knob = isinstance(seed_knob, str) and bool(seed_knob.strip())
+    if ref_adapter is not None:
+        ref_det = ref_adapter.raw.get("determinism")
+        ref_det_map = ref_det if isinstance(ref_det, Mapping) else {}
+        ref_stochastic = bool(
+            ref_det_map.get("stochastic", ref_adapter.target.get("stochastic", False))
+        )
+        ref_seed = (
+            ref_det_map.get("seed_knob")
+            if ref_det_map.get("seed_knob") is not None
+            else ref_adapter.target.get("seed_knob")
+        )
+        ref_has_seed = isinstance(ref_seed, str) and bool(ref_seed.strip())
+        if ref_stochastic:
+            stochastic = True
+            has_seed_knob = has_seed_knob and ref_has_seed
     exposed_knobs = list(ours_adapter.knobs.keys()) if ours_adapter.knobs is not None else None
 
     plan = decl_dict.get("cell_plan")

@@ -162,7 +162,9 @@ def _validate_node(
     if isinstance(schema, bool):
         if not schema:
             errors.append(
-                ValidationErrorItem(_format_path(path), "false_schema", "value disallowed by false schema")
+                ValidationErrorItem(
+                    _format_path(path), "false_schema", "value disallowed by false schema"
+                )
             )
         return
 

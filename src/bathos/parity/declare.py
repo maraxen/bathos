@@ -42,6 +42,7 @@ from bathos.parity.schema import (
     compute_cell_id,
     load_verifier_only_toml,
     parse_base_record_ref,
+    parse_decision_function_spec,
     parse_use_metric_spec,
     validate_declaration,
 )
@@ -117,7 +118,9 @@ def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
                 sv_res = None
             if sv_res is not None:
                 if not sv_res.can_read:
-                    raise ParityDeclareError(sv_res.warning or f"Unsupported newer major schema_version {sv!r}")
+                    raise ParityDeclareError(
+                        sv_res.warning or f"Unsupported newer major schema_version {sv!r}"
+                    )
                 if sv_res.warning:
                     warnings.warn(sv_res.warning, UserWarning, stacklevel=2)
     return raw_bytes, data
@@ -327,9 +330,7 @@ def _check_cleanroom_verifier_toml(
         for c in (data.get("component") or [])
         if isinstance(c, Mapping) and isinstance(c.get("id"), str) and c["id"].strip()
     }
-    impl_sessions = [
-        str(s) for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)
-    ]
+    impl_sessions = [str(s) for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)]
     spec_author = prov.get("spec_author")
     load_verifier_only_toml(
         target_vpath,
@@ -363,7 +364,11 @@ def _check_spec_sha256_chain(
             continue
         priors.append((f"ledger entry {entry.entry_id}", prior_data))
 
-    sup = data.get("parity", {}).get("supersedes") if isinstance(data.get("parity"), Mapping) else None
+    sup = (
+        data.get("parity", {}).get("supersedes")
+        if isinstance(data.get("parity"), Mapping)
+        else None
+    )
     if isinstance(sup, str) and "@" in sup:
         prev_rid, prev_sha12 = sup.split("@", 1)
         prev_data = _load_declaration_blob_by_prefix(store, prev_rid, prev_sha12)
@@ -392,7 +397,9 @@ def _has_nonempty_precedent(prec: Any) -> bool:
     if not isinstance(prec, Mapping):
         return False
     followed = prec.get("followed")
-    has_followed = isinstance(followed, list) and any(isinstance(x, str) and x.strip() for x in followed)
+    has_followed = isinstance(followed, list) and any(
+        isinstance(x, str) and x.strip() for x in followed
+    )
     dep = prec.get("departure_reason")
     has_dep = isinstance(dep, str) and bool(dep.strip())
     return has_followed or has_dep
@@ -449,16 +456,28 @@ def _anchor_declared_file_pinned_metrics(
 ) -> None:
     """Verify and CAS-anchor any ``file_pinned`` metric artifacts referenced by *data*."""
     parity_sec = data.get("parity")
-    parity_mode = str(parity_sec.get("mode", "confirmatory")).strip() if isinstance(parity_sec, Mapping) else "confirmatory"
+    parity_mode = (
+        str(parity_sec.get("mode", "confirmatory")).strip()
+        if isinstance(parity_sec, Mapping)
+        else "confirmatory"
+    )
     impl_sec = data.get("implementation")
     target_roots: list[str] = []
-    if isinstance(impl_sec, Mapping) and isinstance(impl_sec.get("repo"), str) and impl_sec["repo"].strip():
+    if (
+        isinstance(impl_sec, Mapping)
+        and isinstance(impl_sec.get("repo"), str)
+        and impl_sec["repo"].strip()
+    ):
         target_roots.append(impl_sec["repo"].strip())
     ref_roots: list[str] = []
     for ref in data.get("reference", ()) or ():
         if isinstance(ref, Mapping):
             ident = ref.get("identity")
-            if isinstance(ident, Mapping) and isinstance(ident.get("repo"), str) and ident["repo"].strip():
+            if (
+                isinstance(ident, Mapping)
+                and isinstance(ident.get("repo"), str)
+                and ident["repo"].strip()
+            ):
                 ref_roots.append(ident["repo"].strip())
 
     candidate_uses: list[Mapping[str, Any]] = []
@@ -475,28 +494,42 @@ def _anchor_declared_file_pinned_metrics(
                 candidate_uses.append(inc["fallback_use"])
 
     anchored: set[str] = set()
-    for u in candidate_uses:
-        m = u.get("metric")
-        if not isinstance(m, Mapping):
-            continue
-        parsed = parse_use_metric_spec(m, parity_mode=parity_mode)
-        if parsed["source"] != "file_pinned":
-            continue
-        sha = str(parsed["sha256"]).lower()
+
+    def _anchor_file(rel_file: str, sha: str, *, requires_scipy: bool) -> None:
         if sha in anchored:
-            continue
-        metric_bytes = resolve_file_pinned_metric_bytes(
-            rel_file=str(parsed["file"]),
+            return
+        blob = resolve_file_pinned_metric_bytes(
+            rel_file=rel_file,
             expected_sha256=sha,
-            requires_scipy=bool(parsed["requires_scipy"]),
+            requires_scipy=requires_scipy,
             record_root=record_root,
             store=store,
             prefer_cas_metrics=False,
             target_repo_roots=target_roots,
             reference_repo_roots=ref_roots,
         )
-        store.put_bytes(metric_bytes)
+        store.put_bytes(blob)
         anchored.add(sha)
+
+    for u in candidate_uses:
+        m = u.get("metric")
+        if isinstance(m, Mapping):
+            parsed = parse_use_metric_spec(m, parity_mode=parity_mode)
+            if parsed["source"] == "file_pinned":
+                _anchor_file(
+                    str(parsed["file"]),
+                    str(parsed["sha256"]).lower(),
+                    requires_scipy=bool(parsed["requires_scipy"]),
+                )
+        df = u.get("decision_function")
+        if isinstance(df, str) and df.strip():
+            parsed_df, df_issues = parse_decision_function_spec(df)
+            if not df_issues and parsed_df.get("source") == "file_pinned":
+                _anchor_file(
+                    str(parsed_df["file"]),
+                    str(parsed_df["sha256"]).lower(),
+                    requires_scipy=False,
+                )
 
 
 def declare_parity_record(
@@ -580,13 +613,19 @@ def declare_parity_record(
     )
 
 
-def _session_report(store: ParityStore, record_id: str, data: Mapping[str, Any]) -> tuple[bool, bool]:
+def _session_report(
+    store: ParityStore, record_id: str, data: Mapping[str, Any]
+) -> tuple[bool, bool]:
     """(registered, bound) for ``provenance.implementer_sessions``: a string equal to a ``session_key`` of
     the record is looked up with ``key_status``; any other string is legacy and gives (False, False)."""
     from bathos.parity.cleanroom_session import key_status
 
     prov = data.get("provenance")
-    listed = [s for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)] if isinstance(prov, Mapping) else []
+    listed = (
+        [s for s in (prov.get("implementer_sessions") or ()) if isinstance(s, str)]
+        if isinstance(prov, Mapping)
+        else []
+    )
     if not listed:
         return False, False
     try:

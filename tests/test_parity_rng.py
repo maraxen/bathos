@@ -30,6 +30,7 @@ _PREBUILT_MODULE_PY_RNG = random.Random(5678)
 def _torch_installed() -> bool:
     try:
         import torch  # noqa: F401
+
         return True
     except ImportError:
         return False
@@ -49,7 +50,9 @@ class TestImportIsolation:
             "import sys, bathos.parity.rng as r\n"
             "print(sorted(k for k in ('torch', 'jax') if k in sys.modules))\n"
         )
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        )
         assert out.stdout.strip() == "[]", out.stdout
 
 
@@ -63,10 +66,19 @@ class TestDrawSiteSchemaAndReferenceCRng0:
                         "strategy": "injected_stream",
                         "stream_bundle_sha256": "a" * 64,
                         "draw_sites": [
-                            {"id": "dropout_0", "distribution": "bernoulli", "shape": [2, 4], "dtype": "float32"}
+                            {
+                                "id": "dropout_0",
+                                "distribution": "bernoulli",
+                                "shape": [2, 4],
+                                "dtype": "float32",
+                            }
                         ],
                         "scheme_mapping": [
-                            {"reference_site": "ref_drop", "our_site": "dropout_0", "transform": "identity"}
+                            {
+                                "reference_site": "ref_drop",
+                                "our_site": "dropout_0",
+                                "transform": "identity",
+                            }
                         ],
                     }
                 },
@@ -104,7 +116,9 @@ class TestDrawSiteSchemaAndReferenceCRng0:
         tracker_unused.consume_draw("noise_0")
         res_unused = tracker_unused.verify_reference_recording()
         assert res_unused.passed is False
-        assert any(v.code == "STREAM_UNUSED" and v.site_id == "drop_0" for v in res_unused.violations)
+        assert any(
+            v.code == "STREAM_UNUSED" and v.site_id == "drop_0" for v in res_unused.violations
+        )
 
         tracker_exhausted = DrawSiteTracker(sites)
         tracker_exhausted.record_draw("noise_0")
@@ -112,7 +126,9 @@ class TestDrawSiteSchemaAndReferenceCRng0:
         tracker_exhausted.consume_draw("noise_0")
         res_exh = tracker_exhausted.verify_reference_recording()
         assert res_exh.passed is False
-        assert any(v.code == "STREAM_EXHAUSTED" and v.site_id == "noise_0" for v in res_exh.violations)
+        assert any(
+            v.code == "STREAM_EXHAUSTED" and v.site_id == "noise_0" for v in res_exh.violations
+        )
 
         with pytest.raises(RngCheckError, match="undeclared"):
             tracker.record_draw("undeclared_site")
@@ -187,7 +203,9 @@ class TestDeterministicCRng0AndInterception:
         assert r.passed is False
         assert any("Random" in v.detail or "Random" in v.code for v in r.violations)
 
-    def test_nc_prebuilt_module_level_generator_drawn_inside_call_caught_by_state_diff(self) -> None:
+    def test_nc_prebuilt_module_level_generator_drawn_inside_call_caught_by_state_diff(
+        self,
+    ) -> None:
         def draws_from_module_np_rng() -> float:
             return float(_PREBUILT_MODULE_NP_RNG.random())
 
@@ -343,7 +361,9 @@ class TestTorchRngInterceptionWithStubAndRealTorch:
         assert r_norm.passed is False and r_norm.c_rng0_passed is False
 
         x = torch.ones(8)
-        _, r_drop = monitor_rng_call(lambda: F.dropout(x, p=0.5, training=True), strategy="deterministic")
+        _, r_drop = monitor_rng_call(
+            lambda: F.dropout(x, p=0.5, training=True), strategy="deterministic"
+        )
         assert r_drop.passed is False and r_drop.c_rng0_passed is False
 
         _, r_gen = monitor_rng_call(lambda: torch.Generator(), strategy="deterministic")
@@ -385,3 +405,131 @@ class TestComparedCallIntegration:
         assert recs[0]["rng_check"]["passed"] is True
         assert recs[1]["rng_check"]["passed"] is False
         assert recs[1]["rng_check"]["violations"]
+
+
+_INJECTED_DECL = {
+    "rng": {
+        "strategy": "injected_stream",
+        "stream_bundle_sha256": "ab" * 32,
+        "draw_sites": [
+            {"id": "dropout_0", "distribution": "bernoulli", "shape": [2, 4], "dtype": "float32"}
+        ],
+    }
+}
+_USE_SAMPLE = {"id": "sample"}
+_PASSING_RNG_STREAMS = {
+    "passed": True,
+    "status": "pass",
+    "reason": None,
+    "stream_bundle_sha256": "AB" * 32,
+    "sites": [
+        {"site_id": "dropout_0", "cursor": 8, "length": 8, "overflow": False, "status": "ok"}
+    ],
+    "c_rng0": {
+        "passed": True,
+        "reason": None,
+        "random_primitives": [],
+        "generator_constructions": [],
+    },
+}
+
+
+class TestG14InjectedStreamFailClosed:
+    def test_injected_stream_missing_witnesses_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        ok, flags, detail = evaluate_rng_witnesses(
+            {},
+            use_obj=_USE_SAMPLE,
+            declaration=_INJECTED_DECL,
+        )
+        assert ok is False
+        assert flags == ["rng_check_failed"]
+        assert detail["present"] is False
+
+    def test_injected_stream_missing_rng_streams_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        ok, flags, _ = evaluate_rng_witnesses(
+            {"witnesses": {"c_np": {"passed": True, "status": "passed"}}},
+            use_obj=_USE_SAMPLE,
+            declaration=_INJECTED_DECL,
+        )
+        assert ok is False
+        assert "rng_check_failed" in flags
+
+    def test_injected_stream_omitted_required_site_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        streams = dict(_PASSING_RNG_STREAMS)
+        streams["sites"] = []
+        ok, flags, detail = evaluate_rng_witnesses(
+            {"witnesses": {"rng_streams": streams}},
+            use_obj=_USE_SAMPLE,
+            declaration=_INJECTED_DECL,
+        )
+        assert ok is False
+        assert "rng_check_failed" in flags
+        assert any("dropout_0" in str(r) for r in detail.get("reasons", []))
+
+    def test_injected_stream_missing_bundle_sha_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        streams = dict(_PASSING_RNG_STREAMS)
+        streams.pop("stream_bundle_sha256")
+        ok, flags, _ = evaluate_rng_witnesses(
+            {"witnesses": {"rng_streams": streams}},
+            use_obj=_USE_SAMPLE,
+            declaration=_INJECTED_DECL,
+        )
+        assert ok is False
+        assert "rng_check_failed" in flags
+
+    def test_injected_stream_mismatched_bundle_sha_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        streams = dict(_PASSING_RNG_STREAMS)
+        streams["stream_bundle_sha256"] = "cd" * 32
+        ok, flags, _ = evaluate_rng_witnesses(
+            {"witnesses": {"rng_streams": streams}},
+            use_obj=_USE_SAMPLE,
+            declaration=_INJECTED_DECL,
+        )
+        assert ok is False
+        assert "rng_check_failed" in flags
+
+    def test_injected_stream_matching_bundle_sha_passes(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        ok, flags, detail = evaluate_rng_witnesses(
+            {"witnesses": {"rng_streams": dict(_PASSING_RNG_STREAMS)}},
+            use_obj=_USE_SAMPLE,
+            declaration=_INJECTED_DECL,
+        )
+        assert ok is True
+        assert flags == []
+        assert detail["present"] is True
+
+    def test_deterministic_missing_witnesses_still_passes(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        ok, flags, detail = evaluate_rng_witnesses(
+            {},
+            use_obj=_USE_SAMPLE,
+            declaration={"rng": {"strategy": "deterministic"}},
+        )
+        assert ok is True
+        assert flags == []
+        assert detail["present"] is False
+
+    def test_malformed_rng_config_fails_closed(self) -> None:
+        from bathos.parity.grader_checks import evaluate_rng_witnesses
+
+        ok, flags, detail = evaluate_rng_witnesses(
+            {"witnesses": {"c_rng0": {"passed": True, "status": "pass"}}},
+            use_obj=_USE_SAMPLE,
+            declaration={"rng": {"strategy": "not_a_real_strategy"}},
+        )
+        assert ok is False
+        assert flags == ["rng_check_failed"]
+        assert detail["present"] is False

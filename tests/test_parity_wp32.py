@@ -74,7 +74,10 @@ def _make_judgement(
     alternatives: list[dict[str, str]] | None = None,
     actor_kind: str = "person",
 ) -> dict[str, Any]:
-    actor: dict[str, Any] = {"kind": actor_kind, "name": "Marielle Test" if actor_kind == "person" else "RunnerBot"}
+    actor: dict[str, Any] = {
+        "kind": actor_kind,
+        "name": "Marielle Test" if actor_kind == "person" else "RunnerBot",
+    }
     if actor_kind == "agent":
         actor["session_id"] = "sess_wp32_agent"
         actor["model"] = "test-model"
@@ -108,7 +111,9 @@ def _make_judgement(
 
 
 def _write_judgements_jsonl(path: Path, records: list[dict[str, Any]]) -> Path:
-    path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in records), encoding="utf-8")
+    path.write_text(
+        "".join(json.dumps(r, sort_keys=True) + "\n" for r in records), encoding="utf-8"
+    )
     return path
 
 
@@ -495,10 +500,27 @@ def test_nc_core_import_graph_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     pyproject = tomllib.loads((RUNNER_PKG_DIR / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject["project"]["dependencies"]
     assert deps == ["cisternal-core>=0.1.1"]
-    assert pyproject["project"]["optional-dependencies"]["compare"] == ["cisternal-core[numpy]>=0.1.1"]
+    assert pyproject["project"]["optional-dependencies"]["compare"] == [
+        "cisternal-core[numpy]>=0.1.1"
+    ]
 
-    forbidden = {"numpy", "bathos", "jax", "torch", "xtrax", "pyarrow", "duckdb", "scipy", "jsonschema", "pydantic"}
-    allowed_top = set(sys.stdlib_module_names) | {"cisternal_core", "bathos_parity_runner", "__future__"}
+    forbidden = {
+        "numpy",
+        "bathos",
+        "jax",
+        "torch",
+        "xtrax",
+        "pyarrow",
+        "duckdb",
+        "scipy",
+        "jsonschema",
+        "pydantic",
+    }
+    allowed_top = set(sys.stdlib_module_names) | {
+        "cisternal_core",
+        "bathos_parity_runner",
+        "__future__",
+    }
 
     for py_file in sorted(RUNNER_SRC_DIR.rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -508,13 +530,19 @@ def test_nc_core_import_graph_isolation(monkeypatch: pytest.MonkeyPatch) -> None
                     top = alias.name.split(".")[0]
                     if py_file.name == "preview.py" and top == "numpy":
                         continue
-                    assert top not in forbidden, f"{py_file.name} imports forbidden module {alias.name}"
-                    assert top in allowed_top, f"{py_file.name} imports non-core module {alias.name}"
+                    assert top not in forbidden, (
+                        f"{py_file.name} imports forbidden module {alias.name}"
+                    )
+                    assert top in allowed_top, (
+                        f"{py_file.name} imports non-core module {alias.name}"
+                    )
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".")[0]
                 if py_file.name == "preview.py" and top == "numpy":
                     continue
-                assert top not in forbidden, f"{py_file.name} imports forbidden module {node.module}"
+                assert top not in forbidden, (
+                    f"{py_file.name} imports forbidden module {node.module}"
+                )
                 assert top in allowed_top, f"{py_file.name} imports non-core module {node.module}"
                 if py_file.name != "preview.py":
                     assert not node.module.startswith("cisternal_core.compare.numpy_backend")
@@ -523,7 +551,9 @@ def test_nc_core_import_graph_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     blocked_prefixes = ("numpy", "bathos.", "jax", "torch", "cisternal_core.compare.numpy_backend")
     orig_import = builtins.__import__
 
-    def _guarded_import(name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+    def _guarded_import(
+        name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0
+    ) -> Any:
         if name == "bathos" or any(name.startswith(p) for p in blocked_prefixes):
             raise ImportError(f"Blocked optional/heavy dependency in core isolation test: {name}")
         return orig_import(name, globals, locals, fromlist, level)
@@ -611,9 +641,7 @@ def test_nc_two_validator_full_block_agreement() -> None:
     ]
     base["rng"] = {
         "strategy": "deterministic",
-        "draw_sites": [
-            {"id": "init", "distribution": "uniform", "shape": [4], "dtype": "float32"}
-        ],
+        "draw_sites": [{"id": "init", "distribution": "uniform", "shape": [4], "dtype": "float32"}],
     }
     base["check"] = [
         {
@@ -623,7 +651,11 @@ def test_nc_two_validator_full_block_agreement() -> None:
             "impl": "pkg.checks:chk@builtin",
             "targets": ["model"],
             "positive_control": {"kind": "unit", "impl": "pkg.checks:pos@builtin"},
-            "negative_control": {"kind": "mutant", "impl": "pkg.checks:neg@builtin", "expect": "fail"},
+            "negative_control": {
+                "kind": "mutant",
+                "impl": "pkg.checks:neg@builtin",
+                "expect": "fail",
+            },
         }
     ]
     base["shared_stage"] = [
@@ -670,18 +702,38 @@ def test_nc_two_validator_full_block_agreement() -> None:
     _case("rng_bad_strategy", lambda d: d["rng"].__setitem__("strategy", "bogus"))
     _case("check_bad_kind", lambda d: d["check"][0].__setitem__("kind", "bogus"))
     _case("shared_stage_missing_lib", lambda d: d["shared_stage"][0].pop("library"))
-    _case("provenance_forbidden_live_ref", lambda d: d["provenance"].__setitem__("live_reference", True))
+    _case(
+        "provenance_forbidden_live_ref",
+        lambda d: d["provenance"].__setitem__("live_reference", True),
+    )
     _case("use_missing_judgement", lambda d: d["use"][0].pop("judgement_id"))
     _case("tolerance_negative_atol", lambda d: d["tolerance"][0].__setitem__("atol", -0.1))
-    _case("cell_plan_dump_keys_forbidden", lambda d: d["cell_plan"][0].__setitem__("dump_keys", ["k"]))
+    _case(
+        "cell_plan_dump_keys_forbidden", lambda d: d["cell_plan"][0].__setitem__("dump_keys", ["k"])
+    )
     _case("waiver_missing_reason", lambda d: d["waiver"][0].pop("reason_text"))
     _case("assumption_missing_status", lambda d: d["assumption"][0].pop("status"))
     _case("environment_bad_frameworks", lambda d: d["environment"]["frameworks"].pop("ours"))
-    _case("amendment_post_missing_jdg", lambda d: d.__setitem__("amendment", {"phase": "post_results", "reason": "x"}))
-    _case("amendment_post_valid", lambda d: d.__setitem__("amendment", {"phase": "post_results", "reason": "x", "judgement_id": "jdg_8a1b2c3d4e5f6789"}))
-    _case("amendment_results_seen_forbidden", lambda d: d["amendment"].__setitem__("results_seen", True))
+    _case(
+        "amendment_post_missing_jdg",
+        lambda d: d.__setitem__("amendment", {"phase": "post_results", "reason": "x"}),
+    )
+    _case(
+        "amendment_post_valid",
+        lambda d: d.__setitem__(
+            "amendment",
+            {"phase": "post_results", "reason": "x", "judgement_id": "jdg_8a1b2c3d4e5f6789"},
+        ),
+    )
+    _case(
+        "amendment_results_seen_forbidden",
+        lambda d: d["amendment"].__setitem__("results_seen", True),
+    )
     _case("holdout_missing_floor", lambda d: d["holdout"].pop("floor"))
-    _case("record_id_trailing_newline_pattern", lambda d: d["parity"].__setitem__("record_id", "valid-id\n"))
+    _case(
+        "record_id_trailing_newline_pattern",
+        lambda d: d["parity"].__setitem__("record_id", "valid-id\n"),
+    )
 
     for name, doc in cases:
         runner_res = validate_declaration_schema(doc)
@@ -693,11 +745,17 @@ def test_nc_two_validator_full_block_agreement() -> None:
 
     # Also verify agreement across cell_evidence, parity_result, parity_report schemas.
     bad_ev = {"schema_version": "cell_evidence.v1", "record_id": "r1"}
-    assert validate_cell_evidence_schema(bad_ev).valid == (len(validate_cell_evidence_schema_layer(bad_ev)) == 0)
+    assert validate_cell_evidence_schema(bad_ev).valid == (
+        len(validate_cell_evidence_schema_layer(bad_ev)) == 0
+    )
     bad_res = {"schema_version": "parity_result.v1"}
-    assert validate_result_schema(bad_res).valid == (len(validate_result_schema_layer(bad_res)) == 0)
+    assert validate_result_schema(bad_res).valid == (
+        len(validate_result_schema_layer(bad_res)) == 0
+    )
     bad_rep = {"schema_version": "parity_report.v1"}
-    assert validate_report_schema(bad_rep).valid == (len(validate_report_schema_layer(bad_rep)) == 0)
+    assert validate_report_schema(bad_rep).valid == (
+        len(validate_report_schema_layer(bad_rep)) == 0
+    )
 
 
 def test_nc_ingest_refuses_schema_validator_disagreement_naming_both_verdicts(
@@ -723,7 +781,9 @@ def test_nc_ingest_refuses_schema_validator_disagreement_naming_both_verdicts(
 
     monkeypatch.setattr(
         "bathos.parity.ingest.validate_declaration_schema_layer",
-        lambda _d: [ValidationIssue("$.parity.mode", "SCHEMA_ENUM", "simulated bathos disagreement")],
+        lambda _d: [
+            ValidationIssue("$.parity.mode", "SCHEMA_ENUM", "simulated bathos disagreement")
+        ],
     )
     with pytest.raises(ParitySchemaDisagreementError) as exc_info:
         ingest_parity_bundle(run_res.bundle_dir, parity_store=store.root)
@@ -772,8 +832,12 @@ def test_nc_canonical_npy_writer_matches_numpy_digests() -> None:
     import zipfile
 
     with zipfile.ZipFile(io.BytesIO(npz_bytes), "r") as zf:
-        assert decode_npy_canonical_digest(zf.read("a.npy")) == canonical_digest_for_value([1.0, 2.0])
-        assert decode_npy_canonical_digest(zf.read("b.npy")) == canonical_digest_for_value([[1, 2], [3, 4]])
+        assert decode_npy_canonical_digest(zf.read("a.npy")) == canonical_digest_for_value(
+            [1.0, 2.0]
+        )
+        assert decode_npy_canonical_digest(zf.read("b.npy")) == canonical_digest_for_value(
+            [[1, 2], [3, 4]]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -957,20 +1021,28 @@ def test_nc_http_adapter_and_io_parsers(tmp_path: Path) -> None:
     from bathos_parity_runner.npy_writer import encode_npy
 
     # Exercise all [io] output_format variants.
-    assert parse_adapter_output(b'{"a": {"b": [1.0, 2.0]}}', {"output_format": "json", "fields": {"vec": "a.b"}}) == {
-        "vec": [1.0, 2.0]
+    assert parse_adapter_output(
+        b'{"a": {"b": [1.0, 2.0]}}', {"output_format": "json", "fields": {"vec": "a.b"}}
+    ) == {"vec": [1.0, 2.0]}
+    assert parse_adapter_output(b"col1,col2\n1.5,true\n", {"output_format": "csv"}) == {
+        "col1": 1.5,
+        "col2": True,
     }
-    assert parse_adapter_output(b"col1,col2\n1.5,true\n", {"output_format": "csv"}) == {"col1": 1.5, "col2": True}
-    assert parse_adapter_output(b"col1\tcol2\n2\t3.25\n", {"output_format": "tsv"}) == {"col1": 2, "col2": 3.25}
+    assert parse_adapter_output(b"col1\tcol2\n2\t3.25\n", {"output_format": "tsv"}) == {
+        "col1": 2,
+        "col2": 3.25,
+    }
     assert parse_adapter_output(
         b"INFO loss=0.125 done",
         {"output_format": "regex", "pattern": r"loss=(?P<loss>[0-9.]+)"},
     ) == {"loss": 0.125}
-    npy_parsed = parse_adapter_output(encode_npy([1.0, 2.0]), {"output_format": "npy", "output_name": "vec"})
-    v_arr = npy_parsed["vec"]
-    assert canonical_array_digest(v_arr.dtype, v_arr.shape, v_arr.raw_bytes) == canonical_array_digest(
-        "<f8", (2,), np.array([1.0, 2.0], dtype=np.float64).tobytes()
+    npy_parsed = parse_adapter_output(
+        encode_npy([1.0, 2.0]), {"output_format": "npy", "output_name": "vec"}
     )
+    v_arr = npy_parsed["vec"]
+    assert canonical_array_digest(
+        v_arr.dtype, v_arr.shape, v_arr.raw_bytes
+    ) == canonical_array_digest("<f8", (2,), np.array([1.0, 2.0], dtype=np.float64).tobytes())
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
@@ -1168,7 +1240,9 @@ def test_nc_bundle_contents_no_metrics_and_tamper_recomputation(tmp_path: Path) 
     assert "judgements.jsonl" in members
     assert "adapter_manifest.json" in members
     assert "reference_adapter_manifest.json" in members
-    manifest = json.loads(read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    manifest = json.loads(
+        read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8")
+    )
     assert manifest["runner"]["adapter_manifest_sha256"]
     assert manifest["runner"]["ref_adapter_manifest_sha256"]
     assert manifest["unit_facts"][0]["equal_output_shas"] is True
@@ -1186,7 +1260,9 @@ def test_nc_bundle_contents_no_metrics_and_tamper_recomputation(tmp_path: Path) 
 
     for rel in members:
         if rel.endswith(".json"):
-            _assert_no_forbidden(json.loads(read_unit_member(run_res.bundle_dir, rel).decode("utf-8")))
+            _assert_no_forbidden(
+                json.loads(read_unit_member(run_res.bundle_dir, rel).decode("utf-8"))
+            )
 
     # Re-pack a bundle where raw array bytes were replaced cleanly at pack level without updating
     # cell_evidence canonical_digest -> ingest MUST recompute digest and refuse tampering!
@@ -1208,8 +1284,12 @@ def test_nc_bundle_contents_no_metrics_and_tamper_recomputation(tmp_path: Path) 
     )
     unit_id = manifest["cells"][main_cid]
     # Corrupt .npy while leaving outputs.npz intact -> .npy vs .npz mismatch caught by ingest!
-    (tampered_dir / "cells" / unit_id / "ours" / "scores.npy").write_bytes(encode_npy([999.0, 999.0, 999.0]))
-    write_unit_record(tampered_dir, input_digest=run_res.declaration_sha256, run_id=run_res.ours_run_id)
+    (tampered_dir / "cells" / unit_id / "ours" / "scores.npy").write_bytes(
+        encode_npy([999.0, 999.0, 999.0])
+    )
+    write_unit_record(
+        tampered_dir, input_digest=run_res.declaration_sha256, run_id=run_res.ours_run_id
+    )
     pack_unit(tampered_dir)
 
     with pytest.raises(ParityIngestError, match="Canonical digest mismatch"):
@@ -1366,7 +1446,9 @@ determinism_reruns = 2
         judgements_path=jdg_path,
         base_dir=tmp_path,
     )
-    nd_manifest = json.loads(read_unit_member(nd_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    nd_manifest = json.loads(
+        read_unit_member(nd_res.bundle_dir, "bundle_manifest.json").decode("utf-8")
+    )
     assert nd_manifest["unit_facts"][0]["determinism_check"]["k"] == 2
     assert nd_manifest["unit_facts"][0]["determinism_check"]["deterministic"] is False
 
@@ -1495,7 +1577,7 @@ determinism_reruns = 1
     agent_jdg = _make_judgement(
         "jdg_7a1b2c3d4e5f6789",
         step="select_authoritative_source",
-        subject="prop-target",
+        subject="ref_impl",
         actor_kind="agent",
     )
     decl["reference"][0]["permitted_use_basis"] = "jdg_7a1b2c3d4e5f6789"
@@ -1512,14 +1594,28 @@ determinism_reruns = 1
     assert not invoked.exists()
 
     # 3. Owner-confirmed judgement (actor.kind == "person") -> allowed and executes!
-    owner_jdg = _make_judgement(
+    owner_ref_jdg = _make_judgement(
         "jdg_7a1b2c3d4e5f6789",
+        step="select_authoritative_source",
+        subject="ref_impl",
+        actor_kind="person",
+    )
+    owner_tgt_jdg = _make_judgement(
+        "jdg_6a1b2c3d4e5f6789",
         step="select_authoritative_source",
         subject="prop-target",
         actor_kind="person",
     )
+    adapter_toml.write_text(
+        adapter_toml.read_text(encoding="utf-8").replace(
+            'permitted_use_basis = "jdg_7a1b2c3d4e5f6789"',
+            'permitted_use_basis = "jdg_6a1b2c3d4e5f6789"',
+        ),
+        encoding="utf-8",
+    )
     jdg_owner_path = _write_judgements_jsonl(
-        tmp_path / "judgements_owner.jsonl", [*_default_judgements(), owner_jdg]
+        tmp_path / "judgements_owner.jsonl",
+        [*_default_judgements(), owner_ref_jdg, owner_tgt_jdg],
     )
     res = run_standalone_bundle(
         declaration=decl,
@@ -1536,7 +1632,9 @@ determinism_reruns = 1
 # ---------------------------------------------------------------------------
 
 
-def test_nc_unix_only_guard_and_cli_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nc_unix_only_guard_and_cli_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from bathos_parity_runner.bundle import PlatformUnsupportedError, require_unix_platform
     from bathos_parity_runner.cli import main as parity_run_main
 
@@ -1713,7 +1811,9 @@ output_format = "csv"
     )
     assert verify_unit_pack(run_res.bundle_dir)
 
-    manifest = json.loads(read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    manifest = json.loads(
+        read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8")
+    )
     unit_id = next(iter(manifest["cells"].values()))
     cell_ev = json.loads(
         read_unit_member(run_res.bundle_dir, f"cells/{unit_id}/cell_evidence.json").decode("utf-8")
@@ -1759,7 +1859,10 @@ def test_nc_p2_determinism_section_table_basis_compared_call_tamper_and_cli_prev
     decl = _make_control_declaration(record_id="wp32-det-sec")
     validate_stochastic_uses(
         decl,
-        adapter_manifest={"target": {"name": "t"}, "determinism": {"stochastic": True, "seed_knob": "seed"}},
+        adapter_manifest={
+            "target": {"name": "t"},
+            "determinism": {"stochastic": True, "seed_knob": "seed"},
+        },
     )
 
     # 2. Table-shaped permitted_use_basis with actor_kind='person' STILL requires a real person judgement in judgements.jsonl.
@@ -1785,7 +1888,9 @@ def test_nc_p2_determinism_section_table_basis_compared_call_tamper_and_cli_prev
         judgements_path=jdg_path,
         base_dir=tmp_path,
     )
-    manifest = json.loads(read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8"))
+    manifest = json.loads(
+        read_unit_member(run_res.bundle_dir, "bundle_manifest.json").decode("utf-8")
+    )
     uid = next(iter(manifest["cells"].values()))
     tampered = tmp_path / "cc_tampered"
     tampered.mkdir()
@@ -1835,3 +1940,112 @@ def test_nc_p2_determinism_section_table_basis_compared_call_tamper_and_cli_prev
         ]
     )
     assert rc == 1
+
+
+def test_use_restriction_denied_revoked_expired_superseded_and_mismatched_subject() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-jdg-status")
+    decl["reference"][0]["use_restriction"] = "non-commercial"
+    jid = "jdg_7a1b2c3d4e5f6789"
+    decl["reference"][0]["permitted_use_basis"] = jid
+
+    for choice in ("denied", "revoked", "expired"):
+        rec = _make_judgement(
+            jid, step="select_authoritative_source", subject="ref_impl", choice=choice
+        )
+        with pytest.raises(UseRestrictionRefusedError, match="not an allowing judgement"):
+            enforce_use_restriction(decl, judgements_by_id={jid: rec})
+
+    allowing = _make_judgement(
+        jid, step="select_authoritative_source", subject="ref_impl", choice="allowed"
+    )
+    successor = _make_judgement(
+        "jdg_8b2c3d4e5f678901",
+        step="select_authoritative_source",
+        subject="ref_impl",
+        choice="allowed",
+    )
+    successor["supersedes"] = jid
+    with pytest.raises(UseRestrictionRefusedError, match="superseded"):
+        enforce_use_restriction(decl, judgements_by_id={jid: allowing, successor["id"]: successor})
+
+    mismatched = _make_judgement(
+        jid,
+        step="select_authoritative_source",
+        subject="some-other-reference",
+        choice="allowed",
+    )
+    with pytest.raises(UseRestrictionRefusedError, match="does not match"):
+        enforce_use_restriction(decl, judgements_by_id={jid: mismatched})
+
+
+def test_use_restriction_rejects_empty_subject() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-empty-subject")
+    decl["reference"][0]["use_restriction"] = "non-commercial"
+    jid = "jdg_7a1b2c3d4e5f6789"
+    decl["reference"][0]["permitted_use_basis"] = jid
+
+    empty = _make_judgement(
+        jid, step="select_authoritative_source", subject="ref_impl", choice="allowed"
+    )
+    empty["subject"] = ""
+    with pytest.raises(UseRestrictionRefusedError):
+        enforce_use_restriction(decl, judgements_by_id={jid: empty})
+
+    missing = _make_judgement(
+        jid, step="select_authoritative_source", subject="ref_impl", choice="allowed"
+    )
+    missing.pop("subject")
+    with pytest.raises(UseRestrictionRefusedError):
+        enforce_use_restriction(decl, judgements_by_id={jid: missing})
+
+
+def test_use_restriction_rejects_substring_subject() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-substring-subject")
+    decl["reference"][0]["use_restriction"] = "non-commercial"
+    jid = "jdg_7a1b2c3d4e5f6789"
+    decl["reference"][0]["permitted_use_basis"] = jid
+    rec = _make_judgement(jid, step="select_authoritative_source", subject="ref", choice="allowed")
+    with pytest.raises(UseRestrictionRefusedError, match="does not match"):
+        enforce_use_restriction(decl, judgements_by_id={jid: rec})
+
+
+def test_use_restriction_refuses_nameless_idless_restricted_target() -> None:
+    from bathos_parity_runner.degradation import (
+        UseRestrictionRefusedError,
+        enforce_use_restriction,
+    )
+
+    decl = _make_control_declaration(record_id="wp32-nameless-target")
+    jid = "jdg_7a1b2c3d4e5f6789"
+    allowing = _make_judgement(
+        jid, step="select_authoritative_source", subject="prop-target", choice="allowed"
+    )
+    with pytest.raises(
+        UseRestrictionRefusedError,
+        match="restricted entry has no name or id to match judgement subject",
+    ):
+        enforce_use_restriction(
+            decl,
+            adapter_manifest={
+                "target": {
+                    "use_restriction": "non-commercial",
+                    "permitted_use_basis": jid,
+                }
+            },
+            judgements_by_id={jid: allowing},
+        )
