@@ -325,25 +325,21 @@ def test_reap_same_host_live_process_skipped(temp_catalog):
     write_run(run, temp_catalog)
 
     # Spawn a sleep process that matches
-    import os
-    pid = os.fork()
-    if pid == 0:
-        # Child: exec sleep
-        os.execvp("sleep", ["sleep", "100"])
-    else:
-        # Parent: test
+    proc = subprocess.Popen(["sleep", "100"])
+    try:
+        candidates, skipped = reap_runs(
+            temp_catalog, older_than_h=24, dry_run=True, apply=False
+        )
+        assert len(candidates) == 0
+        assert len(skipped) == 1
+        assert "same_host_live_process" in skipped[0][1]
+    finally:
+        proc.terminate()
         try:
-            candidates, skipped = reap_runs(
-                temp_catalog, older_than_h=24, dry_run=True, apply=False
-            )
-            assert len(candidates) == 0
-            assert len(skipped) == 1
-            assert "same_host_live_process" in skipped[0][1]
-        finally:
-            # Kill child
-            import signal
-            os.kill(pid, signal.SIGTERM)
-            os.waitpid(pid, 0)
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_reap_warm_tier_update_list_runs(temp_catalog):
