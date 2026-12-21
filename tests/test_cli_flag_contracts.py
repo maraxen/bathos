@@ -377,3 +377,43 @@ def test_bth_run_binds_output_paths_before_separator_and_forwards_out_after():
     assert bound.arguments["output_paths"] == ["x.json"]
     assert bound.arguments["script_path"] == "python"
     assert bound.arguments["args"] == ("script.py", "--out", "a.json")
+
+
+def test_parity_report_show_flags_are_wired():
+    """`bth parity report show` advertises the #4253 progressive-read flags."""
+    _, bound, _ = app.parse_args(
+        [
+            "parity",
+            "report",
+            "show",
+            "report.json",
+            "--layer",
+            "L2",
+            "--section",
+            "cells",
+            "--cell",
+            "abc",
+            "--only-problems",
+            "--include-t3",
+            "--portable-manifest",
+            "portable_manifest.json",
+            "--verify",
+            "--result-path",
+            "result.json",
+            "--decl-path",
+            "decl.toml",
+            "--catalog-dir",
+            "catalog",
+            "--parity-store",
+            "store",
+            "--json",
+        ]
+    )
+    args = bound.arguments
+    assert args["layer"] == "L2"
+    assert args["section"] == "cells"
+    assert args["cell"] == "abc"
+    assert args["only_problems"] is True
+    assert args["include_t3"] is True
+    assert args["verify"] is True
+    assert args["json_out"] is True

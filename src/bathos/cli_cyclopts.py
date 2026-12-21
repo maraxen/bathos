@@ -208,6 +208,7 @@ wire(
         # parity ledger audit & backfill (#6832, #3693, #3695)
         "parity_audit",
         "parity_ledger_backfill",
+        "parity_report_show",
     ],
 )
 
@@ -4816,6 +4817,70 @@ def parity_report_render_cmd(
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
+
+
+@parity_report_app.command(name="show")
+def parity_report_show_cmd(
+    report_path: str = "",
+    *,
+    record: str = "",
+    decl_path: str = "",
+    layer: str = "L1",
+    disclosure: str = "",
+    section: str = "",
+    cell: str = "",
+    only_problems: Annotated[bool, cyclopts.Parameter(name="--only-problems")] = False,
+    with_links: Annotated[bool, cyclopts.Parameter(name="--with-links")] = True,
+    parity_store: str = "",
+    include_t3: Annotated[bool, cyclopts.Parameter(name="--include-t3")] = False,
+    portable_manifest: str = "",
+    verify: Annotated[bool, cyclopts.Parameter(name="--verify")] = False,
+    result_path: str = "",
+    catalog_dir: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Progressive L0-L3 read of a ``parity_report.v1`` JSON file."""
+    from bathos.errors import ParityRecordConfigError
+    from bathos.parity.badge import ReportLintError
+    from bathos.parity.report import ParityReportVerifyError, show_parity_report
+
+    try:
+        payload = show_parity_report(
+            report_path,
+            record=record,
+            decl_path=decl_path,
+            layer=disclosure or layer,
+            section=section,
+            cell_id=cell,
+            only_problems=only_problems,
+            with_links=with_links,
+            include_t3=include_t3,
+            portable_manifest=portable_manifest,
+            parity_store=parity_store,
+            verify=verify,
+            result_path=result_path,
+            catalog_dir=catalog_dir,
+            project_root=str(Path.cwd()),
+        )
+    except (
+        ParityRecordConfigError,
+        ParityReportVerifyError,
+        ReportLintError,
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+
+    if json_out:
+        out = {k: v for k, v in payload.items() if k != "markdown"}
+        print(json.dumps(out, indent=2, sort_keys=True, default=str))
+    else:
+        print(payload.get("markdown") or "", end="")
 
 
 @parity_report_app.command(name="diff")

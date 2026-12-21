@@ -12694,6 +12694,178 @@ def parity_report_diff_tool(
     }
 
 
+def parity_report_show_tool(
+    report_path: str = "",
+    record: str = "",
+    decl_path: str = "",
+    layer: str = "L1",
+    section: str = "",
+    cell_id: str = "",
+    only_problems: bool = False,
+    with_links: bool = True,
+    include_t3: bool = False,
+    portable_manifest: str = "",
+    parity_store: str = "",
+    verify: bool = False,
+    result_path: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+) -> dict:
+    """Progressive L0-L3 read of a ``parity_report.v1`` JSON report."""
+    from bathos.errors import EXCEPTION_TO_CODE, ParityRecordConfigError
+    from bathos.parity.badge import ReportLintError
+    from bathos.parity.report import ParityReportVerifyError, show_parity_report
+
+    ws = _require_project_root(project_root)
+    try:
+        payload = show_parity_report(
+            report_path,
+            record=record,
+            decl_path=decl_path,
+            layer=layer,
+            section=section,
+            cell_id=cell_id,
+            only_problems=only_problems,
+            with_links=with_links,
+            include_t3=include_t3,
+            portable_manifest=portable_manifest,
+            parity_store=parity_store,
+            verify=verify,
+            result_path=result_path,
+            catalog_dir=catalog_dir,
+            project_root=str(ws),
+        )
+    except (
+        ParityRecordConfigError,
+        ParityReportVerifyError,
+        ReportLintError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_REPORT_DIFF_ERROR)
+        return {
+            "ok": False,
+            "error": str(exc),
+            "error_code": code.value,
+            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+        }
+    flat = {k: v for k, v in payload.items() if k != "markdown"}
+    return {"ok": True, **flat}
+
+
+@cisternal.tool(
+    registry="bathos-cli",
+    name="parity_report_show",
+    cli_name="parity-report-show",
+)
+def parity_report_show_cli_tool(
+    report_path: str = "",
+    record: str = "",
+    decl_path: str = "",
+    layer: str = "L1",
+    section: str = "",
+    cell_id: str = "",
+    only_problems: bool = False,
+    with_links: bool = True,
+    include_t3: bool = False,
+    portable_manifest: str = "",
+    parity_store: str = "",
+    verify: bool = False,
+    result_path: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+    json_output: bool = False,
+) -> dict:
+    """Progressive L0-L3 read of a ``parity_report.v1`` JSON report."""
+    from bathos.parity.report import show_parity_report
+
+    out = parity_report_show_tool(
+        report_path=report_path,
+        record=record,
+        decl_path=decl_path,
+        layer=layer,
+        section=section,
+        cell_id=cell_id,
+        only_problems=only_problems,
+        with_links=with_links,
+        include_t3=include_t3,
+        portable_manifest=portable_manifest,
+        parity_store=parity_store,
+        verify=verify,
+        result_path=result_path,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+    )
+    if json_output:
+        return out
+    if out.get("ok"):
+        md = show_parity_report(
+            report_path,
+            record=record,
+            decl_path=decl_path,
+            layer=layer,
+            section=section,
+            cell_id=cell_id,
+            only_problems=only_problems,
+            with_links=with_links,
+            include_t3=include_t3,
+            portable_manifest=portable_manifest,
+            parity_store=parity_store,
+            verify=verify,
+            result_path=result_path,
+            catalog_dir=catalog_dir,
+            project_root=project_root or str(_require_project_root(project_root)),
+        ).get("markdown")
+        return {**out, "message": md}
+    return out
+
+
+parity_report_show_cli_tool.__annotations__["json_output"] = Annotated[
+    bool, cyclopts.Parameter(name="--json")
+]
+
+
+@cisternal.tool(registry="bathos", name="parity_report_show")
+@traced_tool
+async def mcp_parity_report_show_tool(
+    report_path: str = "",
+    record: str = "",
+    decl_path: str = "",
+    layer: str = "L1",
+    section: str = "",
+    cell_id: str = "",
+    only_problems: bool = False,
+    with_links: bool = True,
+    include_t3: bool = False,
+    portable_manifest: str = "",
+    parity_store: str = "",
+    verify: bool = False,
+    result_path: str = "",
+    catalog_dir: str = "",
+    project_root: str = "",
+) -> dict:
+    """Progressive L0-L3 read of a ``parity_report.v1`` JSON report."""
+    return parity_report_show_tool(
+        report_path=report_path,
+        record=record,
+        decl_path=decl_path,
+        layer=layer,
+        section=section,
+        cell_id=cell_id,
+        only_problems=only_problems,
+        with_links=with_links,
+        include_t3=include_t3,
+        portable_manifest=portable_manifest,
+        parity_store=parity_store,
+        verify=verify,
+        result_path=result_path,
+        catalog_dir=catalog_dir,
+        project_root=project_root,
+    )
+
+
 @cisternal.tool(registry="bathos", name="parity_report_diff")
 @traced_tool
 async def mcp_parity_report_diff_tool(
@@ -15398,6 +15570,7 @@ _WIRED = wire(
         "parity_stale",
         "parity_readiness",
         "parity_report_diff",
+        "parity_report_show",
         "parity_history",
         "parity_regrade",
         "parity_supersede",

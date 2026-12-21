@@ -5,14 +5,17 @@ Implements Spec 261123 §9.1, §9.2, §9.3.3, §9.3.4, and §12.2 WP30a.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
+import re
 import tomllib
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from bathos.parity.axes import extract_chained_base_axes
 from bathos.parity.badge import (
@@ -2032,11 +2035,35 @@ def _worst_cells(cells: list[Mapping[str, Any]], limit: int = 5) -> list[Mapping
     return sorted(cells, key=_score)[:limit]
 
 
-def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Compact T3 member verification summary for Stage 5 report rendering."""
+def _normalize_withheld_reasons(
+    withheld_reasons: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(withheld_reasons, Mapping):
+        return out
+    for key, value in withheld_reasons.items():
+        sha = str(key).strip().lower()
+        if not sha:
+            continue
+        reason = str(value).strip() if value is not None else ""
+        out[sha] = reason
+    return out
+
+
+def _summarize_t3_members(
+    manifest: Mapping[str, Any] | None,
+    *,
+    withheld_reasons: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compact T3 member verification summary for Stage 5 report rendering.
+
+    ``withheld_reasons`` is overlaid in memory onto ``status == "present"`` items.
+    T2 report bytes and T3 CAS blobs are never mutated.
+    """
     members: list[dict[str, Any]] = []
     if not isinstance(manifest, Mapping):
         return {"present": 0, "absent": 0, "withheld": 0, "metadata_only": 0, "members": members}
+    overlay = _normalize_withheld_reasons(withheld_reasons)
     sections = (
         "declarations",
         "inputs",
@@ -2057,8 +2084,6 @@ def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
             status = str(item.get("status") or "absent")
             if status not in counts:
                 status = "absent" if status in ("", "unknown") else status
-            if status in counts:
-                counts[status] += 1
             ident = (
                 item.get("sha256")
                 or item.get("run_id")
@@ -2068,12 +2093,22 @@ def _summarize_t3_members(manifest: Mapping[str, Any] | None) -> dict[str, Any]:
                 or item.get("use_id")
                 or ""
             )
+            ident_s = str(ident)
+            sha_key = str(item.get("sha256") or ident_s).strip().lower()
+            reason = str(item["reason"]) if item.get("reason") else ""
+            if overlay and status == "present" and sha_key in overlay:
+                status = "withheld"
+                if overlay[sha_key]:
+                    reason = overlay[sha_key]
+            if status in counts:
+                counts[status] += 1
             members.append(
                 {
                     "section": section,
-                    "id": str(ident)[:16],
+                    "id": ident_s[:16],
+                    "full_id": ident_s,
                     "status": status,
-                    **({"reason": str(item["reason"])} if item.get("reason") else {}),
+                    **({"reason": reason} if reason else {}),
                 }
             )
     return {**counts, "members": members}
@@ -2150,7 +2185,37 @@ def _cell_waiver_id(
     return ", ".join(matched) if matched else "—"
 
 
-def _generated_report_lint_issues(report: Mapping[str, Any], *, checks_pending: bool) -> list[str]:
+_GENERATED_CHROME_STRINGS: tuple[str, ...] = (
+    "Comparison Report",
+    "What this run can and cannot establish",
+    "Cell Spotlight",
+    "Cell Verdict Matrix",
+    "Full T0/T1 badge",
+    "Risk / Caveat Flags",
+    "Verdict & Clauses",
+    "Provenance & Contract Metadata",
+    "Tolerances & Thresholds",
+    "Discrepancies",
+    "Waivers & Not-Covered Cells",
+    "Amendments & Dual-Display Lineage",
+    "References, Uses & Chained Ancestor Floor",
+    "Components & Input Classes",
+    "Shared Stages, Metric Ledger & Provenance",
+    "Environment, Evidence Runs & Staleness",
+    "Audit & T3 Bundle Member Verification",
+    "Badge & T2 Body Chain: VERIFIED IN-MEMORY · T3 Store & Bundle Members: NOT CHECKED (JSON-only render)",
+    "Badge & T2 Verified In-Memory · T3 Manifest Shown (unverified against companion inputs)",
+    "Store + WP58 Verified",
+    "T3 member verification: not computed",
+)
+
+
+def _generated_report_lint_issues(
+    report: Mapping[str, Any],
+    *,
+    checks_pending: bool,
+    chrome: Sequence[str] | None = None,
+) -> list[str]:
     """Lint generated badge / verdict surfaces only; author prose is out of scope."""
     raw_badge = report.get("badge")
     badge: Mapping[str, Any] = raw_badge if isinstance(raw_badge, Mapping) else {}
@@ -2158,6 +2223,9 @@ def _generated_report_lint_issues(report: Mapping[str, Any], *, checks_pending: 
     for key in ("t0", "t1"):
         text = badge.get(key)
         if isinstance(text, str) and text:
+            issues.extend(lint_rendered_text(text, checks_pending=checks_pending))
+    for text in chrome if chrome is not None else _GENERATED_CHROME_STRINGS:
+        if text:
             issues.extend(lint_rendered_text(text, checks_pending=checks_pending))
     return issues
 
@@ -2207,20 +2275,213 @@ def _md_mapping_lines(obj: Mapping[str, Any], keys: Sequence[str]) -> list[str]:
 def _t3_members_for_render(
     report: Mapping[str, Any],
     t3_manifest: Mapping[str, Any] | None,
+    *,
+    withheld_reasons: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any] | None:
     """Resolve a T3 member summary for rendering without reading disk."""
     if t3_manifest is not None:
-        return _summarize_t3_members(t3_manifest)
+        return _summarize_t3_members(t3_manifest, withheld_reasons=withheld_reasons)
     t3 = report.get("t3_members")
     if isinstance(t3, Mapping):
         return t3
     return None
 
 
+_BTH_ANCHOR_PREFIXES = frozenset(
+    {
+        "cell",
+        "spot-cell",
+        "tol",
+        "disc",
+        "waiver",
+        "amend",
+        "run",
+        "ref",
+        "chain",
+        "jdg",
+        "t3m",
+    }
+)
+_BTH_RESERVED_IDS = frozenset(
+    {"bth-sec-top", "bth-sec-triage", "bth-sec-matrix", "bth-sec-t3-bundle", "bth-report-nav"}
+)
+_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_BLOCKING_VERDICTS = frozenset({"fail", "contested", "inconclusive", "not_covered", "not_run"})
+_EXCEPTION_VERDICTS = frozenset({"waived", "declared_deviation"})
+_PROBLEM_VERDICTS = _BLOCKING_VERDICTS | _EXCEPTION_VERDICTS
+
+L3_BANNER_JSON_ONLY = (
+    "Badge & T2 Body Chain: VERIFIED IN-MEMORY · T3 Store & Bundle Members: "
+    "NOT CHECKED (JSON-only render)"
+)
+L3_BANNER_T3_UNVERIFIED = (
+    "Badge & T2 Verified In-Memory · T3 Manifest Shown (unverified against companion inputs)"
+)
+L3_BANNER_STORE_VERIFIED = "Store + WP58 Verified"
+
+_VERDICT_PILLS: dict[str, dict[str, str]] = {
+    "pass": {"fg": "#009E73", "bg": "#dff5e1", "glyph": "✓", "label": "pass"},
+    "fail": {"fg": "#D55E00", "bg": "#fde0e0", "glyph": "✗", "label": "fail"},
+    "inconclusive": {"fg": "#E69F00", "bg": "#ffe5cc", "glyph": "?", "label": "inconclusive"},
+    "contested": {"fg": "#CC79A7", "bg": "#f3d9fa", "glyph": "⚡", "label": "contested"},
+    "not_covered": {"fg": "#F0E442", "bg": "#fff3cd", "glyph": "○", "label": "not_covered"},
+    "not_run": {"fg": "#7F7F7F", "bg": "#f0f0f0", "glyph": "–", "label": "not_run"},
+    "waived": {"fg": "#56B4E9", "bg": "#e6ecf5", "glyph": "⊘", "label": "waived"},
+    "declared_deviation": {
+        "fg": "#0072B2",
+        "bg": "#e0f2fe",
+        "glyph": "Δ",
+        "label": "declared_deviation",
+    },
+}
+
+_REPORT_INLINE_JS = (
+    "(function(){"
+    "function openAncestors(el){while(el){if(el.tagName==='DETAILS'){el.open=true;}el=el.parentElement;}}"
+    "function openHash(){var id=(location.hash||'').replace(/^#/,'');if(!id){return;}"
+    "var t=document.getElementById(id);if(t){openAncestors(t);}}"
+    "window.addEventListener('hashchange',openHash);openHash();"
+    "document.querySelectorAll('[data-bth-sha-toggle]').forEach(function(btn){"
+    "btn.addEventListener('click',function(){"
+    "var box=btn.parentElement&&btn.parentElement.querySelector('[data-bth-full-sha-box]');"
+    "if(!box){return;}box.hidden=!box.hidden;box.textContent=btn.getAttribute('data-bth-full-sha')||'';"
+    "});});"
+    "var filt=document.getElementById('bth-verdict-filter');"
+    "if(filt){filt.addEventListener('change',function(){"
+    "var v=filt.value;document.querySelectorAll('[data-bth-entity=\"cell\"]').forEach(function(row){"
+    "row.hidden=!!(v&&row.getAttribute('data-bth-verdict')!==v);});});}"
+    "var opened=[];"
+    "window.addEventListener('beforeprint',function(){opened=[];"
+    "document.querySelectorAll('details').forEach(function(d){opened.push(d.open);d.open=true;});});"
+    "window.addEventListener('afterprint',function(){"
+    "document.querySelectorAll('details').forEach(function(d,i){d.open=!!opened[i];});});"
+    "})();"
+)
+
+
+def _bth_anchor(prefix: str, raw_id: str) -> str:
+    """Collision-resistant CSS-safe anchor: ``bth-<prefix>-<slug>-<sha256[:8]>``."""
+    pref = str(prefix).strip() or "cell"
+    if pref not in _BTH_ANCHOR_PREFIXES:
+        pref = "cell"
+    raw = str(raw_id)
+    slug = _SAFE_SLUG_RE.sub("-", raw).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)[:24].strip("-") or "id"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    anchor = f"bth-{pref}-{slug}-{digest}"
+    if anchor in _BTH_RESERVED_IDS:
+        anchor = f"{anchor}-x"
+    return anchor
+
+
+def _https_href(value: Any) -> str | None:
+    """Return the original string only when urlparse reports https + netloc."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    parsed = urlparse(text)
+    if parsed.scheme == "https" and parsed.netloc:
+        return text
+    return None
+
+
+def _escape_nav_json(payload: Mapping[str, Any]) -> str:
+    return (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _csp_script_hash(script: str) -> str:
+    digest = hashlib.sha256(script.encode("utf-8")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _l3_verification_banner(
+    *,
+    t3_manifest: Mapping[str, Any] | None,
+    store_verified: bool,
+) -> str:
+    if store_verified:
+        return L3_BANNER_STORE_VERIFIED
+    if t3_manifest is not None:
+        return L3_BANNER_T3_UNVERIFIED
+    return L3_BANNER_JSON_ONLY
+
+
+def _verdict_pill_html(verdict: str, esc: Callable[[Any], str]) -> str:
+    spec = _VERDICT_PILLS.get(str(verdict), {"fg": "#111", "bg": "#fff", "glyph": "·", "label": str(verdict)})
+    return (
+        f'<span class="bth-pill" data-bth-verdict="{esc(verdict)}" '
+        f'style="color:{spec["fg"]};background:{spec["bg"]};border:1px solid {spec["fg"]}">'
+        f'{esc(spec["glyph"])} {esc(spec["label"])}</span>'
+    )
+
+
+def _short_hash_pill_html(full: str, esc: Callable[[Any], str], *, label: str) -> str:
+    short = str(full)[:12]
+    return (
+        f'<span class="bth-hash-pill" title="{esc(full)}">'
+        f'<button type="button" data-bth-sha-toggle="1" data-bth-full-sha="{esc(full)}">'
+        f"{esc(label)} {esc(short)}</button>"
+        f'<code data-bth-full-sha-box hidden>{esc(full)}</code></span>'
+    )
+
+
+def _risk_box_needed(report: Mapping[str, Any], t1: str) -> bool:
+    groups = split_t1_groups(t1)
+    if groups["risk"]:
+        return True
+    pmeta = report.get("parity_metadata")
+    if isinstance(pmeta, Mapping):
+        if pmeta.get("has_dirty_evidence_run") or pmeta.get("registry_unverified"):
+            return True
+        dirty_ids = pmeta.get("dirty_evidence_run_ids") or ()
+        if dirty_ids:
+            return True
+    disc = report.get("discrepancies")
+    if isinstance(disc, Mapping):
+        for entry in disc.get("entries") or ():
+            if isinstance(entry, Mapping) and entry.get("measured") is False:
+                return True
+    return False
+
+
+def _problem_cells(cells: Sequence[Any]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    blocking: list[Mapping[str, Any]] = []
+    exceptions: list[Mapping[str, Any]] = []
+    for cell in cells:
+        if not isinstance(cell, Mapping):
+            continue
+        verdict = str(cell.get("verdict") or "")
+        if verdict in _BLOCKING_VERDICTS:
+            blocking.append(cell)
+        elif verdict in _EXCEPTION_VERDICTS:
+            exceptions.append(cell)
+    return blocking, exceptions
+
+
+def _overall_verdict_label(report: Mapping[str, Any]) -> str:
+    raw_counts = report.get("cell_counts")
+    counts = raw_counts if isinstance(raw_counts, Mapping) else {}
+    passing = int(counts.get("passing") or 0)
+    required = int(counts.get("required") or 0)
+    if required and passing == required:
+        return f"{passing}/{required} passing"
+    return f"{passing}/{required} passing"
+
+
 def _render_t2_traceability_markdown(
     report: Mapping[str, Any],
     *,
     t3_manifest: Mapping[str, Any] | None = None,
+    withheld_reasons: Mapping[str, Any] | None = None,
 ) -> list[str]:
     lines: list[str] = []
 
@@ -2377,7 +2638,7 @@ def _render_t2_traceability_markdown(
             f"absent_members={audit.get('absent_member_count', 0)}"
         )
         lines.append(f"- **audited_at:** {audit.get('audited_at') or '—'}")
-    t3 = _t3_members_for_render(report, t3_manifest)
+    t3 = _t3_members_for_render(report, t3_manifest, withheld_reasons=withheld_reasons)
     if isinstance(t3, Mapping):
         lines.append(
             f"- **T3 members:** present={t3.get('present', 0)}, "
@@ -2401,6 +2662,8 @@ def render_report_markdown(
     report: Mapping[str, Any],
     *,
     t3_manifest: Mapping[str, Any] | None = None,
+    withheld_reasons: Mapping[str, Any] | None = None,
+    store_verified: bool = False,
 ) -> str:
     """Render deterministic Markdown summary + matrix strictly from report JSON (§9.2)."""
     verify_report_tier_chain_in_memory(report)
@@ -2432,9 +2695,16 @@ def render_report_markdown(
         ic_var_label = "variants (settings, inputs)"
         ic_rep_cells = []
 
+    banner = _l3_verification_banner(t3_manifest=t3_manifest, store_verified=store_verified)
+    t1_sha = str(badge.get("t1_sha256") or "")
     lines: list[str] = [
         f"# Comparison Report: `{report['record_id']}`",
         "",
+        f"- **L0 verdict:** {_overall_verdict_label(report)}",
+        f"- **L0 evidence level:** {report.get('evidence_level', 'self_reported')}",
+        f"- **L0 integrity:** {banner}",
+        f"- **L0 versions:** standard `{report.get('standard_version', '1.0.0')}`, probe contract `{report.get('probe_contract_version', get_probe_contract_version())}`",
+        f"- **L0 T1 hash:** `{t1_sha[:12]}`",
         f"- **T0 Badge:** `{badge['t0']}`",
         f"- **T1 Badge:** `{badge['t1']}`",
         *_format_t1_group_lines_md(str(badge["t1"])),
@@ -2623,7 +2893,24 @@ def render_report_markdown(
                     f"({hop.get('repo_commit_agreement', 'unknown')}: {hop.get('note', '')})"
                 )
 
-    lines.extend(_render_t2_traceability_markdown(report, t3_manifest=t3_manifest))
+    blocking, exceptions = _problem_cells(cells)
+    lines.extend(["", "## Cell Spotlight", ""])
+    if not blocking and not exceptions:
+        lines.append("- All cells pass.")
+    else:
+        if blocking:
+            lines.append("- **Blocking problems:**")
+            for cell in blocking:
+                lines.append(f"  - `{cell.get('cell_id')}` verdict={cell.get('verdict')}")
+        if exceptions:
+            lines.append("- **Non-passing exceptions:**")
+            for cell in exceptions:
+                lines.append(f"  - `{cell.get('cell_id')}` verdict={cell.get('verdict')}")
+
+    lines.extend(_render_t2_traceability_markdown(
+        report, t3_manifest=t3_manifest, withheld_reasons=withheld_reasons
+    ))
+    lines.extend(["", "## L3 Verification", "", f"- {banner}"])
 
     est_block = report.get("what_this_run_can_and_cannot_establish")
     if isinstance(est_block, Mapping):
@@ -2677,8 +2964,11 @@ def _html_t2_traceability(
     esc: Callable[[Any], str],
     *,
     t3_manifest: Mapping[str, Any] | None = None,
+    withheld_reasons: Mapping[str, Any] | None = None,
 ) -> str:
-    md_lines = _render_t2_traceability_markdown(report, t3_manifest=t3_manifest)
+    md_lines = _render_t2_traceability_markdown(
+        report, t3_manifest=t3_manifest, withheld_reasons=withheld_reasons
+    )
     sections: list[tuple[str, list[str]]] = []
     current_title = ""
     current_body: list[str] = []
@@ -2703,6 +2993,9 @@ def render_report_html(
     report: Mapping[str, Any],
     *,
     t3_manifest: Mapping[str, Any] | None = None,
+    withheld_reasons: Mapping[str, Any] | None = None,
+    store_verified: bool = False,
+    collapse_passing_after: int = 25,
 ) -> str:
     """Render deterministic self-contained HTML summary + verdict matrix strictly from report JSON (§9.2)."""
     verify_report_tier_chain_in_memory(report)
@@ -2718,6 +3011,12 @@ def render_report_html(
 
     def _e(v: Any) -> str:
         return html.escape(str(v), quote=True)
+
+    def _link(prefix: str, raw: Any, label: Any | None = None) -> str:
+        raw_s = str(raw)
+        href = _bth_anchor(prefix, raw_s)
+        text = raw_s if label is None else str(label)
+        return f'<a href="#{_e(href)}">{_e(text)}</a>'
 
     weights_prov = _weights_provenance_text(report)
     weights_prov_html = (
@@ -2763,11 +3062,16 @@ def render_report_html(
     else:
         ic_rep_section_html = ""
 
-    rows_html: list[str] = []
     waivers = report.get("waivers") or ()
     instrumentation = _report_instrumentation(report)
-    for c in cells:
-        bg = _VERDICT_COLORS.get(str(c["verdict"]), "#ffffff")
+    banner = _l3_verification_banner(t3_manifest=t3_manifest, store_verified=store_verified)
+    t1_sha = str(badge.get("t1_sha256") or "")
+    t2_sha = str(badge.get("t2_sha256") or "")
+    t3_sha = str(report.get("bundle_sha256") or "")
+
+    def _cell_row(c: Mapping[str, Any]) -> str:
+        verdict = str(c["verdict"])
+        bg = _VERDICT_PILLS.get(verdict, {}).get("bg") or _VERDICT_COLORS.get(verdict, "#ffffff")
         ktxt = format_kind_set(
             [c["declared_kind"]],
             fallback_from=c.get("fallback_from"),
@@ -2776,23 +3080,93 @@ def render_report_html(
         max_abs = c.get("metric_values", {}).get("max_abs_diff")
         abs_s = f"{max_abs:.3e}" if isinstance(max_abs, (int, float)) else "—"
         flags_s = ", ".join(c.get("flags", [])) or "—"
-        rows_html.append(
-            f'<tr style="background:{bg}">'
-            f"<td><code>{_e(c['cell_id'])}</code></td>"
+        cell_id = str(c["cell_id"])
+        anchor = _bth_anchor("cell", cell_id)
+        tol = c.get("tolerance_ref")
+        tol_html = _link("tol", tol) if tol else "—"
+        run_ids = c.get("evidence_run_ids") or ()
+        if isinstance(run_ids, Sequence) and not isinstance(run_ids, (str, bytes)):
+            runs_html = ", ".join(_link("run", rid) for rid in run_ids if str(rid)) or "—"
+        else:
+            runs_html = _e(_fmt_seq(run_ids))
+        disc_ids = c.get("discrepancy_ids") or ()
+        if isinstance(disc_ids, Sequence) and not isinstance(disc_ids, (str, bytes)):
+            discs_html = ", ".join(_link("disc", did) for did in disc_ids if str(did)) or "—"
+        else:
+            discs_html = _e(_fmt_seq(disc_ids))
+        waiver_id = _cell_waiver_id(c, waivers, instrumentation=instrumentation)
+        waiver_html = _link("waiver", waiver_id) if waiver_id not in ("", "—") else "—"
+        return (
+            f'<tr id="{_e(anchor)}" data-bth-entity="cell" data-bth-id="{_e(cell_id)}" '
+            f'data-bth-verdict="{_e(verdict)}" style="background:{bg}">'
+            f"<td><code>{_e(cell_id)}</code></td>"
             f"<td><code>{_e(c['component_id'])}</code></td>"
             f"<td><code>{_e(c['use_id'])}</code></td>"
             f"<td>{_e(c['data_tier'])}</td>"
             f"<td>{_e(c['pairing'])}</td>"
             f"<td>{_e(ktxt)}</td>"
-            f"<td><strong>{_e(c['verdict'])}</strong></td>"
+            f"<td>{_verdict_pill_html(verdict, _e)}</td>"
             f"<td>{_e(abs_s)}</td>"
             f"<td>{_e(flags_s)}</td>"
-            f"<td>{_e(c.get('tolerance_ref') or '—')}</td>"
-            f"<td>{_e(_fmt_seq(c.get('evidence_run_ids')))}</td>"
-            f"<td>{_e(_fmt_seq(c.get('discrepancy_ids')))}</td>"
-            f"<td>{_e(_cell_waiver_id(c, waivers, instrumentation=instrumentation))}</td>"
+            f"<td>{tol_html}</td>"
+            f"<td>{runs_html}</td>"
+            f"<td>{discs_html}</td>"
+            f"<td>{waiver_html}</td>"
             f"</tr>"
         )
+
+    problem_rows: list[str] = []
+    passing_rows: list[str] = []
+    for c in cells:
+        if not isinstance(c, Mapping):
+            continue
+        row = _cell_row(c)
+        if str(c.get("verdict")) == "pass":
+            passing_rows.append(row)
+        else:
+            problem_rows.append(row)
+    collapse_n = max(0, int(collapse_passing_after))
+    if passing_rows and len(passing_rows) > collapse_n:
+        matrix_body = (
+            "".join(problem_rows)
+            + f'<tr><td colspan="13"><details><summary>Passing cells ({len(passing_rows)})</summary>'
+            + '<table><tbody>'
+            + "".join(passing_rows)
+            + "</tbody></table></details></td></tr>"
+        )
+    else:
+        matrix_body = "".join(problem_rows) + "".join(passing_rows)
+
+    blocking, exceptions = _problem_cells(cells)
+    if not blocking and not exceptions:
+        spotlight_html = "<p>All cells pass.</p>"
+    else:
+        spot_items: list[str] = []
+        for group_name, group in (("Blocking problems", blocking), ("Non-passing exceptions", exceptions)):
+            if not group:
+                continue
+            spot_items.append(f"<li><strong>{_e(group_name)}</strong><ul>")
+            for cell in group:
+                cid = str(cell.get("cell_id") or "")
+                spot_id = _bth_anchor("spot-cell", cid)
+                cell_href = _bth_anchor("cell", cid)
+                extras: list[str] = []
+                if cell.get("tolerance_ref"):
+                    extras.append(_link("tol", cell.get("tolerance_ref")))
+                for did in cell.get("discrepancy_ids") or ():
+                    extras.append(_link("disc", did))
+                wid = _cell_waiver_id(cell, waivers, instrumentation=instrumentation)
+                if wid not in ("", "—"):
+                    extras.append(_link("waiver", wid))
+                extra_s = (" · " + " · ".join(extras)) if extras else ""
+                spot_items.append(
+                    f'<li id="{_e(spot_id)}" data-bth-entity="cell" data-bth-id="{_e(cid)}" '
+                    f'data-bth-verdict="{_e(cell.get("verdict"))}">'
+                    f'<a href="#{_e(cell_href)}"><code>{_e(cid)}</code></a> '
+                    f"{_verdict_pill_html(str(cell.get('verdict')), _e)}{extra_s}</li>"
+                )
+            spot_items.append("</ul></li>")
+        spotlight_html = f"<ul>{''.join(spot_items)}</ul>"
 
     worst_items: list[str] = []
     for c in _worst_cells(cells):
@@ -2800,7 +3174,7 @@ def render_report_html(
         abs_s = f"{max_abs:.3e}" if isinstance(max_abs, (int, float)) else "n/a"
         worst_items.append(
             f"<li><code>{_e(c['cell_id'])}</code> ({_e(c['use_id'])}): "
-            f"<strong>{_e(c['verdict'])}</strong> (max_abs_diff={_e(abs_s)})</li>"
+            f"{_verdict_pill_html(str(c['verdict']), _e)} (max_abs_diff={_e(abs_s)})</li>"
         )
     worst_html = "".join(worst_items)
     comp_items: list[str] = []
@@ -2869,10 +3243,206 @@ def render_report_html(
     else:
         prov_html = f"<p>{_e(prov_obj)}</p>"
 
+    tols = [t for t in (report.get("tolerances") or ()) if isinstance(t, Mapping)]
+    tol_items = "".join(
+        f'<li id="{_e(_bth_anchor("tol", str(t.get("id") or idx)))}" data-bth-entity="tolerance" '
+        f'data-bth-id="{_e(t.get("id") or idx)}"><code>{_e(t.get("id"))}</code> '
+        f"basis={_e(t.get('basis'))} atol={_e(t.get('atol'))} rtol={_e(t.get('rtol'))}</li>"
+        for idx, t in enumerate(tols)
+    ) or "<li>No tolerances declared.</li>"
+
+    disc = report.get("discrepancies")
+    disc_entries = []
+    if isinstance(disc, Mapping):
+        disc_entries = [e for e in (disc.get("entries") or ()) if isinstance(e, Mapping)]
+    disc_items = "".join(
+        f'<li id="{_e(_bth_anchor("disc", str(e.get("id") or idx)))}" data-bth-entity="discrepancy" '
+        f'data-bth-id="{_e(e.get("id") or idx)}"><code>{_e(e.get("id"))}</code> '
+        f"kind={_e(e.get('kind'))} reason={_e(e.get('reason') or '—')}</li>"
+        for idx, e in enumerate(disc_entries)
+    ) or "<li>No discrepancy entries.</li>"
+
+    waiver_maps = [w for w in waivers if isinstance(w, Mapping)]
+    waiver_items = "".join(
+        f'<li id="{_e(_bth_anchor("waiver", str(w.get("id") or w.get("judgement_id") or idx)))}" '
+        f'data-bth-entity="waiver" data-bth-id="{_e(w.get("id") or w.get("judgement_id") or idx)}">'
+        f"waiver <code>{_e(w.get('id') or w.get('judgement_id') or 'waiver')}</code> "
+        f"reason_code={_e(_waiver_reason_fields(w)[0])} reason_text={_e(_waiver_reason_fields(w)[1])}</li>"
+        for idx, w in enumerate(waiver_maps)
+    ) or "<li>No waivers declared.</li>"
+
+    raw_amendments = report.get("amendments")
+    amendments = raw_amendments if isinstance(raw_amendments, list) else []
+    amend_items = "".join(
+        f'<li id="{_e(_bth_anchor("amend", str(item.get("amendment_id") or item.get("id") or idx)))}" '
+        f'data-bth-entity="amendment" data-bth-id="{_e(item.get("amendment_id") or item.get("id") or idx)}">'
+        f"<code>{_e(item.get('amendment_id') or item.get('id') or idx)}</code></li>"
+        for idx, item in enumerate(amendments)
+        if isinstance(item, Mapping)
+    ) or "<li>0 amendments</li>"
+
+    ref_items: list[str] = []
+    for idx, ref in enumerate(report.get("references") or ()):
+        if not isinstance(ref, Mapping):
+            continue
+        rid = str(ref.get("id") or idx)
+        ident = ref.get("identity") if isinstance(ref.get("identity"), Mapping) else {}
+        href_src = None
+        if isinstance(ident, Mapping):
+            for key in ("repo", "url", "homepage"):
+                href_src = _https_href(ident.get(key))
+                if href_src:
+                    break
+        if href_src is None:
+            href_src = _https_href(ref.get("url") or ref.get("repo"))
+        label = _e(rid)
+        if href_src:
+            label = f'<a href="{_e(href_src)}" rel="noopener noreferrer">{_e(rid)}</a>'
+        entity = "chained-record" if str(ref.get("kind")) == "chained_record" else "reference"
+        prefix = "chain" if entity == "chained-record" else "ref"
+        ref_items.append(
+            f'<li id="{_e(_bth_anchor(prefix, rid))}" data-bth-entity="{entity}" data-bth-id="{_e(rid)}">'
+            f"{label} kind={_e(ref.get('kind'))}</li>"
+        )
+    tool_repo_href = _https_href(tool.get("repo"))
+    tool_repo_html = (
+        f'<a href="{_e(tool_repo_href)}" rel="noopener noreferrer">{_e(tool.get("repo"))}</a>'
+        if tool_repo_href
+        else _e(tool.get("repo"))
+    )
+    uses_items = "".join(
+        f"<li><code>{_e(u.get('id'))}</code> ({_e(u.get('parity_kind'))}): {_e(u.get('purpose'))}</li>"
+        for u in (report.get("uses") or ())
+        if isinstance(u, Mapping)
+    )
+    raw_env = report.get("environment")
+    env = raw_env if isinstance(raw_env, Mapping) else {}
+    run_items = "".join(
+        f'<li id="{_e(_bth_anchor("run", str(run.get("run_id") or idx)))}" data-bth-entity="evidence-run" '
+        f'data-bth-id="{_e(run.get("run_id") or idx)}"><code>{_e(run.get("run_id"))}</code> '
+        f"status={_e(run.get('status'))} outcome={_e(run.get('outcome'))} "
+        f"validity={_e(run.get('validity_state'))} dirty={_e(run.get('git_dirty'))}</li>"
+        for idx, run in enumerate(env.get("evidence_runs") or ())
+        if isinstance(run, Mapping)
+    ) or "<li>No evidence runs.</li>"
+
+    t3_summary = _t3_members_for_render(report, t3_manifest, withheld_reasons=withheld_reasons)
+    if isinstance(t3_summary, Mapping):
+        t3_member_html = (
+            f"<p>T3 members: present={_e(t3_summary.get('present', 0))}, "
+            f"absent={_e(t3_summary.get('absent', 0))}, withheld={_e(t3_summary.get('withheld', 0))}, "
+            f"metadata_only={_e(t3_summary.get('metadata_only', 0))}</p><ul>"
+            + "".join(
+                f'<li data-bth-entity="t3-member" data-bth-id="{_e(m.get("full_id") or m.get("id"))}" '
+                f'data-bth-status="{_e(m.get("status"))}">'
+                f"{_e(m.get('section'))} <code>{_e(m.get('id') or '—')}</code> "
+                f"status={_e(m.get('status'))}"
+                + (f" reason={_e(m.get('reason'))}" if m.get("reason") else "")
+                + "</li>"
+                for m in (t3_summary.get("members") or ())
+                if isinstance(m, Mapping)
+            )
+            + "</ul>"
+        )
+    else:
+        t3_member_html = (
+            f"<p>**T3 bundle:** `{_e(report.get('bundle_sha256'))}`</p>"
+            "<p>T3 member verification: not computed</p>"
+        )
+
+    est_block = report.get("what_this_run_can_and_cannot_establish")
+    if isinstance(est_block, Mapping) and (
+        est_block.get("can_establish") or est_block.get("cannot_establish")
+    ):
+        est_html = (
+            "<h2>What this run can and cannot establish</h2><ul>"
+            + "".join(
+                f"<li><strong>Can establish:</strong> {_e(it)}</li>"
+                for it in (est_block.get("can_establish") or ())
+            )
+            + "".join(
+                f"<li><strong>Cannot establish:</strong> {_e(it)}</li>"
+                for it in (est_block.get("cannot_establish") or ())
+            )
+            + "</ul>"
+        )
+    else:
+        est_html = ""
+
+    t1_groups = split_t1_groups(str(badge["t1"]))
+    if _risk_box_needed(report, str(badge["t1"])):
+        risk_bits = list(t1_groups["risk"])
+        raw_pmeta = report.get("parity_metadata")
+        pmeta = raw_pmeta if isinstance(raw_pmeta, Mapping) else {}
+        if pmeta.get("has_dirty_evidence_run"):
+            risk_bits.append("dirty evidence runs")
+        if pmeta.get("registry_unverified"):
+            risk_bits.append("registry unverified")
+        risk_html = (
+            '<div class="badge" data-bth-risk="1"><strong>Risk / Caveat Flags:</strong> '
+            + _e(" · ".join(risk_bits) or "see T1")
+            + "</div>"
+        )
+    else:
+        risk_html = ""
+
+    verdict_counts: dict[str, int] = {}
+    for c in cells:
+        if isinstance(c, Mapping):
+            v = str(c.get("verdict") or "")
+            verdict_counts[v] = verdict_counts.get(v, 0) + 1
+    anchors = {
+        "cells": {str(c.get("cell_id")): _bth_anchor("cell", str(c.get("cell_id"))) for c in cells if isinstance(c, Mapping)},
+        "tolerances": {
+            str(t.get("id") or idx): _bth_anchor("tol", str(t.get("id") or idx))
+            for idx, t in enumerate(tols)
+        },
+        "discrepancies": {
+            str(e.get("id") or idx): _bth_anchor("disc", str(e.get("id") or idx))
+            for idx, e in enumerate(disc_entries)
+        },
+        "waivers": {
+            str(w.get("id") or w.get("judgement_id") or idx): _bth_anchor(
+                "waiver", str(w.get("id") or w.get("judgement_id") or idx)
+            )
+            for idx, w in enumerate(waiver_maps)
+        },
+    }
+    nav_payload = {
+        "report_meta": {
+            "record_id": report.get("record_id"),
+            "t1_sha256": t1_sha,
+            "t2_sha256": t2_sha,
+            "t3_sha256": t3_sha,
+            "schema_version": report.get("schema_version"),
+        },
+        "verdict_counts": verdict_counts,
+        "anchors": anchors,
+        "problem_cells": [str(c.get("cell_id")) for c in blocking + exceptions],
+    }
+    nav_json = _escape_nav_json(nav_payload)
+    script_hash = _csp_script_hash(_REPORT_INLINE_JS)
+    csp = (
+        "default-src 'none'; style-src 'unsafe-inline'; "
+        f"script-src 'sha256-{script_hash}'; object-src 'none'; base-uri 'none'"
+    )
+
+    l0_pills = (
+        f'<span class="bth-pill">{_e(_overall_verdict_label(report))}</span>'
+        f'<span class="bth-pill">{_e(report.get("evidence_level", "self_reported"))}</span>'
+        f'<span class="bth-pill">{_e("in-memory T0-T2" if not store_verified and t3_manifest is None else ("store verified" if store_verified else "T3 shown unverified"))}</span>'
+        f'<span class="bth-pill">std {_e(report.get("standard_version", "1.0.0"))} / probe {_e(report.get("probe_contract_version", get_probe_contract_version()))}</span>'
+    )
+
+    verdict_options = "".join(
+        f'<option value="{_e(v)}">{_e(v)}</option>' for v in sorted(_VERDICT_PILLS)
+    )
+
     doc = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{_e(csp)}">
 <title>Comparison Report: {_e(report["record_id"])}</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #111; }}
@@ -2882,46 +3452,87 @@ th, td {{ border: 1px solid #d0d7de; padding: 0.4rem 0.6rem; text-align: left; f
 th {{ background: #f6f8fa; }}
 .badge {{ background: #f6f8fa; border: 1px solid #d0d7de; padding: 0.75rem; border-radius: 6px; margin: 0.5rem 0; font-family: monospace; }}
 details {{ margin: 0.75rem 0; }}
+.bth-pill {{ display: inline-block; margin: 0.15rem; padding: 0.15rem 0.45rem; border-radius: 999px; font-size: 0.85rem; }}
+.bth-hash-pill button {{ font-family: monospace; }}
+@media print {{ .bth-filters {{ display: none; }} details {{ display: block; }} }}
 </style>
 </head>
-<body>
+<body data-bth-record-id="{_e(report["record_id"])}" data-bth-t1-sha256="{_e(t1_sha)}" data-bth-t2-sha256="{_e(t2_sha)}" data-bth-t3-sha256="{_e(t3_sha)}">
+<section id="bth-sec-top" data-bth-layer="L0">
 <h1>Comparison Report: <code>{_e(report["record_id"])}</code></h1>
+<div class="bth-l0-pills">{l0_pills} {_short_hash_pill_html(t1_sha, _e, label="T1")}</div>
+<details><summary>Full T0/T1 badge</summary>
 <div class="badge"><strong>T0:</strong> {_e(badge["t0"])}</div>
 <div class="badge"><strong>T1:</strong> {_e(badge["t1"])}</div>
 {_html_t1_groups(str(badge["t1"]), _e)}
+</details>
 <ul>
-  <li><strong>T2 Body SHA-256:</strong> <code>{_e(badge["t2_sha256"])}</code></li>
-  <li><strong>T3 Bundle SHA-256:</strong> <code>{_e(report["bundle_sha256"])}</code></li>
   <li><strong>Versions:</strong> standard <code>{_e(report.get("standard_version", "1.0.0"))}</code>, probe contract <code>{_e(report.get("probe_contract_version", get_probe_contract_version()))}</code></li>
   <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
-  <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code></li>
+  <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code> repo {tool_repo_html}</li>
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
   <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
   <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>
   {weights_prov_html}
 </ul>
+</section>
+<section id="bth-sec-triage" data-bth-layer="L1">
+{est_html}
+{risk_html}
+<h2>Cell Spotlight</h2>
+{spotlight_html}
+</section>
+<section id="bth-sec-matrix" data-bth-layer="L2">
 {ic_rep_section_html}
 <h2>Cell Verdict Matrix</h2>
+<div class="bth-filters"><label>Verdict filter <select id="bth-verdict-filter"><option value="">all</option>{verdict_options}</select></label></div>
 <table>
 <thead><tr><th>cell_id</th><th>component</th><th>use</th><th>tier</th><th>pairing</th><th>kind</th><th>verdict</th><th>max_abs_diff</th><th>flags</th><th>tolerance_ref</th><th>evidence_run_ids</th><th>discrepancy_ids</th><th>waiver_id</th></tr></thead>
 <tbody>
-{"".join(rows_html)}
+{matrix_body}
 </tbody>
 </table>
 <h2>Five Worst Cells</h2>
 <ul>{worst_html}</ul>
-<h2>Per-Component Detail</h2>
+<details><summary>Tolerances &amp; Thresholds ({len(tols)})</summary><ul>{tol_items}</ul></details>
+<details><summary>Discrepancies ({len(disc_entries)})</summary><ul>{disc_items}</ul></details>
+<details><summary>Waivers &amp; Not-Covered Cells ({len(waiver_maps)})</summary><ul>{waiver_items}</ul></details>
+<details><summary>Amendments &amp; Dual-Display Lineage ({len(amendments) if isinstance(amendments, list) else 0})</summary><ul>{amend_items}</ul></details>
+<details><summary>References, Uses &amp; Chained Ancestor Floor ({len(ref_items)})</summary><ul>{"".join(ref_items) or "<li>No references.</li>"}{uses_items}</ul></details>
+<details><summary>Components &amp; Input Classes ({len(comp_items)})</summary>
 <p><strong>First divergence:</strong> {_e(_format_first_divergence_summary(report.get("first_divergence", "not computed")))} | <strong>Consistency flags:</strong> {_e(len(report.get("consistency_flags") or ()))}</p>
 <ul>{comp_details_html}</ul>
+</details>
+<details><summary>Shared Stages, Metric Ledger &amp; Provenance</summary>
 <h2>Shared Stages</h2>
 {ss_html}
 <h2>Metric Ledger</h2>
 {ml_html}
 <h2>Provenance</h2>
 {prov_html}
+</details>
+<details><summary>Environment, Evidence Runs &amp; Staleness ({len([r for r in (env.get("evidence_runs") or ()) if isinstance(r, Mapping)])})</summary>
+<ul>{run_items}</ul>
+</details>
 {"".join(["<h2>Chained Lineage</h2><ul>", *[f"<li><code>{_e(h.get('base_record', 'unknown'))}</code> status={_e(h.get('status', 'unknown'))} ({_e(h.get('repo_commit_agreement', 'unknown'))}: {_e(h.get('note', ''))})</li>" for h in report.get("chained_lineage", []) if isinstance(h, Mapping)], "</ul>"]) if isinstance(report.get("chained_lineage"), list) and report.get("chained_lineage") else ""}
-{_html_t2_traceability(report, _e, t3_manifest=t3_manifest)}
-{"".join(["<h2>What this run can and cannot establish</h2><ul>", *[f"<li><strong>Can establish:</strong> {_e(it)}</li>" for it in ((report.get("what_this_run_can_and_cannot_establish") or {}).get("can_establish") or ())], *[f"<li><strong>Cannot establish:</strong> {_e(it)}</li>" for it in ((report.get("what_this_run_can_and_cannot_establish") or {}).get("cannot_establish") or ())], "</ul>"]) if isinstance(report.get("what_this_run_can_and_cannot_establish"), Mapping) else ""}
+{_html_t2_traceability(report, _e, t3_manifest=t3_manifest, withheld_reasons=withheld_reasons)}
+</section>
+<section id="bth-sec-t3-bundle" data-bth-layer="L3">
+<details open><summary>L3 cryptographic verification</summary>
+<p>{_e(banner)}</p>
+<ul id="l3-hashes">
+  <li><strong>T1 SHA-256:</strong> <code>{_e(t1_sha)}</code></li>
+  <li><strong>T2 Body SHA-256:</strong> <code>{_e(t2_sha)}</code></li>
+  <li><strong>T3 Bundle SHA-256:</strong> <code>{_e(t3_sha)}</code></li>
+</ul>
+<div class="badge"><strong>T0:</strong> {_e(badge["t0"])}</div>
+<div class="badge"><strong>T1:</strong> {_e(badge["t1"])}</div>
+{t3_member_html}
+<p><code>bth parity report verify {_e(report.get("record_id"))}</code></p>
+</details>
+</section>
+<script type="application/json" id="bth-report-nav">{nav_json}</script>
+<script type="text/javascript">{_REPORT_INLINE_JS}</script>
 </body>
 </html>
 """
@@ -3133,3 +3744,250 @@ def validate_report_structure(report: Mapping[str, Any]) -> list[ValidationIssue
                 )
             )
     return issues
+
+
+_SHOW_LAYERS = frozenset({"L0", "L1", "L2", "L3", "all"})
+_SHOW_SECTIONS = frozenset(
+    {
+        "triage",
+        "cells",
+        "tolerances",
+        "discrepancies",
+        "waivers",
+        "amendments",
+        "lineage",
+        "uses",
+        "shared_stages",
+        "metric_ledger",
+        "provenance",
+        "components",
+        "environment",
+        "hashes",
+    }
+)
+
+
+def _contain_under_root(path: Path, root: Path, *, label: str) -> Path:
+    resolved = path.resolve()
+    root_res = root.resolve()
+    try:
+        resolved.relative_to(root_res)
+    except ValueError as exc:
+        raise ParityReportVerifyError(
+            f"{label} {resolved} is outside project_root {root_res}"
+        ) from exc
+    return resolved
+
+
+def _load_withheld_reasons_from_portable(path: Path) -> dict[str, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    reasons: dict[str, str] = {}
+    if not isinstance(data, Mapping):
+        return reasons
+    for item in data.get("withheld") or ():
+        if not isinstance(item, Mapping):
+            continue
+        sha = str(item.get("sha256") or "").strip().lower()
+        reason = str(item.get("reason") or "").strip()
+        if sha:
+            reasons[sha] = reason
+    return reasons
+
+
+def show_parity_report(
+    report_path: str | Path = "",
+    *,
+    record: str = "",
+    decl_path: str | Path = "",
+    layer: str = "L1",
+    section: str = "",
+    cell_id: str = "",
+    only_problems: bool = False,
+    with_links: bool = True,
+    include_t3: bool = False,
+    portable_manifest: str | Path = "",
+    parity_store: str | Path = "",
+    verify: bool = False,
+    result_path: str | Path = "",
+    catalog_dir: str | Path = "",
+    project_root: str | Path = "",
+) -> dict[str, Any]:
+    """Progressive read of a ``parity_report.v1`` JSON file (L0–L3 disclosure)."""
+    from bathos.parity.record_config import discover_record_reports, resolve_record_options
+
+    root = Path(project_root).resolve() if str(project_root).strip() else Path.cwd().resolve()
+    layer_key = str(layer or "L1").strip() or "L1"
+    if layer_key not in _SHOW_LAYERS:
+        raise ParityReportVerifyError(
+            f"layer must be one of {sorted(_SHOW_LAYERS)}; got {layer_key!r}"
+        )
+    section_key = str(section or "").strip()
+    if section_key and section_key not in _SHOW_SECTIONS:
+        raise ParityReportVerifyError(
+            f"section must be one of {sorted(_SHOW_SECTIONS)}; got {section_key!r}"
+        )
+
+    resolved = resolve_record_options(
+        record or None,
+        decl_path=str(decl_path) if decl_path else None,
+        project_root=str(root),
+        start_dir=root,
+    )
+    eff_report = str(report_path).strip()
+    if not eff_report and resolved.declaration:
+        found = discover_record_reports(Path(resolved.declaration), resolved.record_id)
+        if found:
+            eff_report = str(found[-1][1])
+    if not eff_report:
+        raise ParityReportVerifyError(
+            "report_path or record (with an existing report JSON) is required"
+        )
+    rpath = Path(eff_report)
+    if not rpath.is_absolute():
+        rpath = root / rpath
+    rpath = _contain_under_root(rpath, root, label="report_path")
+    if not rpath.is_file():
+        raise ParityReportVerifyError(f"Report file not found: {rpath}")
+    report = json.loads(rpath.read_text(encoding="utf-8"))
+    if not isinstance(report, Mapping):
+        raise ParityReportVerifyError(f"Report JSON at {rpath} must be an object")
+    verify_report_tier_chain_in_memory(report)
+
+    t3_manifest: Mapping[str, Any] | None = None
+    withheld_reasons: dict[str, str] = {}
+    store_verified = False
+    if include_t3:
+        store, _res = require_parity_store(
+            explicit=str(parity_store) if parity_store else None,
+            start_dir=root,
+        )
+        bundle_sha = str(report["bundle_sha256"])
+        bundle_bytes = store.get_bytes(bundle_sha)
+        loaded = json.loads(bundle_bytes.decode("utf-8"))
+        if not isinstance(loaded, Mapping):
+            raise ParityReportVerifyError("T3 bundle manifest must be a JSON object")
+        t3_manifest = loaded
+        pm_path_s = str(portable_manifest).strip()
+        sibling = rpath.with_name("portable_manifest.json")
+        pm_candidate: Path | None = None
+        if pm_path_s:
+            pm_candidate = Path(pm_path_s)
+            if not pm_candidate.is_absolute():
+                pm_candidate = root / pm_candidate
+            pm_candidate = _contain_under_root(pm_candidate, root, label="portable_manifest")
+        elif sibling.is_file():
+            pm_candidate = _contain_under_root(sibling, root, label="portable_manifest")
+        if pm_candidate is not None and pm_candidate.is_file():
+            withheld_reasons = _load_withheld_reasons_from_portable(pm_candidate)
+
+    if verify:
+        if not include_t3:
+            raise ParityReportVerifyError("--verify requires --include-t3 / include_t3")
+        res_p = str(result_path).strip()
+        dec_p = str(decl_path).strip() or (str(resolved.declaration) if resolved.declaration else "")
+        if res_p:
+            rp = Path(res_p)
+            if not rp.is_absolute():
+                rp = root / rp
+            _contain_under_root(rp, root, label="result_path")
+        if dec_p:
+            dp = Path(dec_p)
+            if not dp.is_absolute():
+                dp = root / dp
+            _contain_under_root(dp, root, label="decl_path")
+        info = verify_parity_report(
+            rpath,
+            result_path=res_p or None,
+            decl_path=dec_p or None,
+            parity_store=str(parity_store) if parity_store else None,
+            catalog_dir=str(catalog_dir) if catalog_dir else None,
+        )
+        store_verified = bool(info.get("verified"))
+
+    cells = [c for c in (report.get("cells") or ()) if isinstance(c, Mapping)]
+    if cell_id:
+        cells = [c for c in cells if str(c.get("cell_id")) == str(cell_id)]
+    if only_problems:
+        cells = [c for c in cells if str(c.get("verdict")) in _PROBLEM_VERDICTS]
+    blocking, exceptions = _problem_cells(cells if (cell_id or only_problems) else report.get("cells") or ())
+
+    badge = report.get("badge") if isinstance(report.get("badge"), Mapping) else {}
+    banner = _l3_verification_banner(t3_manifest=t3_manifest, store_verified=store_verified)
+    slice_out: dict[str, Any] = {
+        "record_id": report.get("record_id"),
+        "layer": layer_key,
+        "section": section_key,
+        "cell_id": cell_id,
+        "only_problems": only_problems,
+        "with_links": with_links,
+        "verification_banner": banner,
+        "store_verified": store_verified,
+        "t3_checked": t3_manifest is not None,
+    }
+    if layer_key in {"L0", "L1", "L2", "L3", "all"}:
+        slice_out["l0"] = {
+            "overall_verdict": _overall_verdict_label(report),
+            "evidence_level": report.get("evidence_level"),
+            "integrity": banner,
+            "standard_version": report.get("standard_version"),
+            "probe_contract_version": report.get("probe_contract_version"),
+            "t1_sha256_short": str(badge.get("t1_sha256") or "")[:12],
+        }
+    if layer_key in {"L1", "L2", "L3", "all"}:
+        slice_out["what_this_run_can_and_cannot_establish"] = report.get(
+            "what_this_run_can_and_cannot_establish"
+        )
+        slice_out["problem_cells"] = [
+            {"cell_id": c.get("cell_id"), "verdict": c.get("verdict")}
+            for c in (blocking + exceptions)
+        ]
+    if layer_key in {"L2", "all"} or section_key:
+        slice_out["cells"] = cells
+        if section_key in {"", "tolerances"}:
+            slice_out["tolerances"] = report.get("tolerances")
+        if section_key in {"", "discrepancies"}:
+            slice_out["discrepancies"] = report.get("discrepancies")
+        if section_key in {"", "waivers"}:
+            slice_out["waivers"] = report.get("waivers")
+        if section_key in {"", "amendments"}:
+            slice_out["amendments"] = report.get("amendments")
+        if section_key in {"", "uses"}:
+            slice_out["uses"] = report.get("uses")
+        if section_key in {"", "components"}:
+            slice_out["components"] = report.get("components")
+        if section_key in {"", "environment"}:
+            slice_out["environment"] = report.get("environment")
+        if section_key in {"", "shared_stages"}:
+            slice_out["shared_stages"] = report.get("shared_stages")
+        if section_key in {"", "metric_ledger"}:
+            slice_out["metric_ledger"] = report.get("metric_ledger")
+        if section_key in {"", "provenance"}:
+            slice_out["provenance"] = report.get("provenance")
+        if section_key in {"", "lineage"}:
+            slice_out["chained_lineage"] = report.get("chained_lineage")
+            slice_out["references"] = report.get("references")
+    if layer_key in {"L3", "all"} or section_key == "hashes":
+        slice_out["hashes"] = {
+            "t1_sha256": badge.get("t1_sha256"),
+            "t2_sha256": badge.get("t2_sha256"),
+            "bundle_sha256": report.get("bundle_sha256"),
+            "t0": badge.get("t0"),
+            "t1": badge.get("t1"),
+        }
+        if t3_manifest is not None:
+            slice_out["t3_members"] = _summarize_t3_members(
+                t3_manifest, withheld_reasons=withheld_reasons
+            )
+    if with_links:
+        slice_out["anchors"] = {
+            str(c.get("cell_id")): _bth_anchor("cell", str(c.get("cell_id")))
+            for c in (report.get("cells") or ())
+            if isinstance(c, Mapping)
+        }
+    slice_out["markdown"] = render_report_markdown(
+        report,
+        t3_manifest=t3_manifest,
+        withheld_reasons=withheld_reasons or None,
+        store_verified=store_verified,
+    )
+    return slice_out
