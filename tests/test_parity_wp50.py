@@ -590,6 +590,53 @@ def test_nc1b_core_integrity_gate_advisory_preprint_met_submission_unmet(
     assert sub["ready"] is False
 
 
+@pytest.mark.parametrize("gate", ("G01", "G03", "G06", "G07", "G23"))
+def test_core_integrity_gates_advisory_preprint_met_submission_unmet(
+    gate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each core integrity gate held at advisory meets preprint and fails submission."""
+    install_code_key_seed(monkeypatch)
+    fx = _build_ready_fixture(
+        tmp_path / f"core-{gate.lower()}",
+        record_id=f"wp50-core-{gate.lower()}-v1",
+        stage_default="advisory",
+        stage_overrides={gate: "advisory"},
+    )
+    pre = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert pre["criteria"]["C1"]["met"] is True
+    assert pre["ready"] is True
+    assert pre["criteria"]["C1"]["details"]["required_by_gate"][gate] == "shadow"
+
+    sub = evaluate_readiness(
+        fx["record_id"],
+        bar="submission",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert sub["criteria"]["C1"]["met"] is False
+    assert "C1" in sub["unmet_criteria"]
+    assert gate in sub["criteria"]["C1"]["summary"]
+    assert "enforce" in sub["criteria"]["C1"]["summary"]
+    assert sub["criteria"]["C1"]["details"]["required_by_gate"][gate] == "enforce"
+    assert sub["criteria"]["C1"]["details"]["min_stage"] == "enforce"
+    assert sub["ready"] is False
+
+
 def test_nc2_provisional_badge_c1_unmet_at_both_bars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

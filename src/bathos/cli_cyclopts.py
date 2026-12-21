@@ -5678,6 +5678,8 @@ def _load_cli_json_value(raw: str, *, label: str) -> Any:
 
 
 def _load_cli_npz_arrays(path_str: str, *, label: str) -> dict[str, Any]:
+    import zipfile
+
     from bathos.parity.npy_stdlib import decode_npz
 
     path = Path(path_str)
@@ -5685,7 +5687,7 @@ def _load_cli_npz_arrays(path_str: str, *, label: str) -> dict[str, Any]:
         raise FileNotFoundError(f"{label} not found: {path}")
     try:
         decoded = decode_npz(path.read_bytes())
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, zipfile.BadZipFile, EOFError, KeyError) as exc:
         raise ValueError(f"Failed to decode {label} at {path}: {exc}") from exc
     return dict(decoded)
 
@@ -5727,6 +5729,7 @@ def parity_nc_record_cmd(
 
     from bathos.errors import ParityRecordConfigError, ParityStoreError
     from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.parity.judgement import JudgementError, parse_actor
     from bathos.parity.store import (
         ParityStoreConfigError,
         ParityStoreUnavailableError,
@@ -5745,6 +5748,15 @@ def parity_nc_record_cmd(
         actor_obj = _load_cli_json_value(actor, label="--actor")
         if not isinstance(actor_obj, MappingABC):
             raise ValueError("--actor must be a JSON object")
+        try:
+            actor_payload = parse_actor(actor_obj).to_dict()
+        except JudgementError as exc:
+            raise ValueError(f"--actor is invalid: {exc}") from exc
+
+        if not ours_npz and not reference_npz and not per_input:
+            raise ValueError(
+                "discriminating evidence is required: pass --ours-npz/--reference-npz or --per-input"
+            )
 
         ours_arrays = _load_cli_npz_arrays(ours_npz, label="--ours-npz") if ours_npz else None
         reference_arrays = (
@@ -5796,7 +5808,7 @@ def parity_nc_record_cmd(
                 record_id=str(record_id).strip(),
                 use_id=str(use_id).strip(),
                 run_id=str(run_id).strip(),
-                actor=dict(actor_obj),
+                actor=actor_payload,
                 ours_arrays=ours_arrays,
                 reference_arrays=reference_arrays,
                 per_input=per_input_obj,
@@ -5813,6 +5825,7 @@ def parity_nc_record_cmd(
         ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
+        JudgementError,
         FileNotFoundError,
         OSError,
         TypeError,

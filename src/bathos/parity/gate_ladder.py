@@ -109,6 +109,37 @@ def next_ladder_stage(current_stage: str) -> str | None:
     return STAGE_PROGRESSION[idx + 1]
 
 
+def validate_ladder_transition(current_stage: str, target_stage: str) -> str:
+    """Validate a ``shadow -> advisory -> enforce`` step.
+
+    Allows remaining at the current stage or advancing by exactly one step.
+    Rejects skips (``shadow`` -> ``enforce``) and downgrades (``enforce`` -> ``advisory``).
+    """
+    current = str(current_stage).strip().lower()
+    target = str(target_stage).strip().lower()
+    if current not in STAGE_RANK:
+        raise GateLadderConfigError(
+            f"Invalid ladder stage {current_stage!r}; expected one of {STAGE_PROGRESSION}"
+        )
+    if target not in STAGE_RANK:
+        raise GateLadderConfigError(
+            f"Invalid ladder stage {target_stage!r}; expected one of {STAGE_PROGRESSION}"
+        )
+    current_rank = STAGE_RANK[current]
+    target_rank = STAGE_RANK[target]
+    if target_rank < current_rank:
+        raise GateLadderConfigError(
+            f"Invalid ladder downgrade {current!r} -> {target!r}; "
+            f"expected one of {STAGE_PROGRESSION}"
+        )
+    if target_rank > current_rank + 1:
+        raise GateLadderConfigError(
+            f"Invalid ladder skip {current!r} -> {target!r}; advance one stage at a time "
+            f"along {STAGE_PROGRESSION}"
+        )
+    return target
+
+
 def min_readiness_stage(gate_id: str, bar: str) -> str:
     """Minimum mode-state stage required for *gate_id* at readiness *bar*."""
     bar_s = str(bar).strip().lower()
@@ -498,7 +529,7 @@ def inspect_mode_state_progression(
         inspected[canonical] = {
             "current_stage": current,
             "target_stage": target,
-            "next_stage": next_ladder_stage(current) if current in STAGE_RANK else None,
+            "next_stage": next_ladder_stage(current),
         }
     return inspected
 

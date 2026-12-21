@@ -521,8 +521,22 @@ def _evaluate_c1(
     result_obj: Mapping[str, Any],
     report_obj: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    min_stage = _BAR_MIN_STAGE[bar]
-    min_rank = _STAGE_RANK[min_stage]
+    required_by_gate: dict[str, str] = {
+        code: min_readiness_stage(code, bar) for code in sorted(APPLICABLE_G_CODES)
+    }
+    # Floor that every applicable gate must meet (shadow at preprint, advisory at submission).
+    floor_stage = min(
+        required_by_gate.values(),
+        key=lambda stage: _STAGE_RANK.get(stage, -1),
+        default=_BAR_MIN_STAGE[bar],
+    )
+    # Strictest required stage at this bar (enforce at submission because of core gates).
+    min_stage = max(
+        required_by_gate.values(),
+        key=lambda stage: _STAGE_RANK.get(stage, -1),
+        default=_BAR_MIN_STAGE[bar],
+    )
+    floor_rank = _STAGE_RANK[floor_stage]
     clauses = [c for c in (result_obj.get("clauses") or ()) if isinstance(c, Mapping)]
     issues: list[str] = []
 
@@ -538,9 +552,9 @@ def _evaluate_c1(
             )
             break
         low = str(assur.get("lowest_stage") or "shadow")
-        if _STAGE_RANK.get(low, -1) < min_rank:
+        if _STAGE_RANK.get(low, -1) < floor_rank:
             issues.append(
-                f"effective clause lowest gate stage {low!r} < {min_stage!r} required for {bar}"
+                f"effective clause lowest gate stage {low!r} < {floor_stage!r} required for {bar}"
             )
             break
 
@@ -563,10 +577,8 @@ def _evaluate_c1(
         if t1_txt and "gates:" not in t1_txt:
             issues.append("T1 badge missing 'gates:' level summary")
 
-    required_by_gate: dict[str, str] = {}
     for code in sorted(APPLICABLE_G_CODES):
-        required = min_readiness_stage(code, bar)
-        required_by_gate[code] = required
+        required = required_by_gate[code]
         required_rank = _STAGE_RANK.get(required, -1)
         if code not in ACTIVE_G_CODES:
             issues.append(f"applicable gate {code} is not built in ACTIVE_G_CODES")
@@ -587,12 +599,12 @@ def _evaluate_c1(
         if bar == "submission":
             core = ", ".join(CORE_INTEGRITY_GATES)
             summary = (
-                f"all {len(APPLICABLE_G_CODES)} applicable gates >= {min_stage}, "
+                f"all {len(APPLICABLE_G_CODES)} applicable gates >= {floor_stage}, "
                 f"core integrity gates ({core}) at enforce, not PROVISIONAL"
             )
         else:
             summary = (
-                f"all {len(APPLICABLE_G_CODES)} applicable gates >= {min_stage}, not PROVISIONAL"
+                f"all {len(APPLICABLE_G_CODES)} applicable gates >= {floor_stage}, not PROVISIONAL"
             )
     else:
         summary = "; ".join(issues)
@@ -603,6 +615,7 @@ def _evaluate_c1(
         summary=summary,
         details={
             "min_stage": min_stage,
+            "floor_stage": floor_stage,
             "required_by_gate": required_by_gate,
             "core_integrity_gates": list(CORE_INTEGRITY_GATES),
             "gate_stages": dict(gate_stages),

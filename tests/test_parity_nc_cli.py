@@ -18,7 +18,7 @@ _ACTOR: dict[str, Any] = {
     "name": "nc-runner-independent",
     "model": "claude-model-x",
     "session_id": "sess-nc-cli",
-    "dispatch_id": "dsp_00000000000000nc",
+    "dispatch_id": "dsp_000000000000000c",
     "agent_id": "agt-nc-cli",
 }
 
@@ -193,3 +193,81 @@ def test_parity_nc_help_lists_record_command(capsys: pytest.CaptureFixture[str])
     app(["parity", "nc", "--help"])
     out = capsys.readouterr().out
     assert "record" in out
+
+
+def test_parity_nc_record_corrupt_npz_emits_json_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir()
+    actor_p = _write_json(tmp_path / "actor.json", _ACTOR)
+    corrupt = tmp_path / "ours.npz"
+    corrupt.write_bytes(b"this is not a zip archive")
+    with pytest.raises(SystemExit) as excinfo:
+        app(
+            _nc_record_args(
+                record_id="nc-cli-corrupt-v1",
+                store=store,
+                use_id="score-main",
+                run_id="run-nc-cli-corrupt",
+                actor=actor_p,
+                extra=["--ours-npz", str(corrupt)],
+                json_out=True,
+            )
+        )
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload.get("error")
+    assert list(store.rglob("*")) == []
+
+
+def test_parity_nc_record_malformed_actor_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir()
+    per_input_p = _write_json(
+        tmp_path / "per_input.json",
+        {"in-a": {"ours": 1.0, "reference": 0.0}},
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        app(
+            _nc_record_args(
+                record_id="nc-cli-actor-v1",
+                store=store,
+                use_id="score-main",
+                run_id="run-nc-cli-actor",
+                actor=json.dumps({"kind": "agent"}),
+                extra=["--per-input", str(per_input_p)],
+                json_out=True,
+            )
+        )
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "actor" in payload["error"].lower()
+    assert list(store.rglob("*")) == []
+
+
+def test_parity_nc_record_missing_evidence_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir()
+    actor_p = _write_json(tmp_path / "actor.json", _ACTOR)
+    with pytest.raises(SystemExit) as excinfo:
+        app(
+            _nc_record_args(
+                record_id="nc-cli-empty-v1",
+                store=store,
+                use_id="score-main",
+                run_id="run-nc-cli-empty",
+                actor=actor_p,
+                json_out=True,
+            )
+        )
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert list(store.rglob("*")) == []

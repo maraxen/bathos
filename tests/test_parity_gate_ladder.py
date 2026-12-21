@@ -39,6 +39,7 @@ from bathos.parity.gate_ladder import (
     next_ladder_stage,
     render_gate_mode_state_template,
     validate_gate_mode_state,
+    validate_ladder_transition,
     verdict_column_hash,
 )
 from bathos.parity.grader import grade_parity_record
@@ -214,6 +215,42 @@ def test_mode_state_stage_progression_shadow_advisory_enforce(tmp_path: Path) ->
         inspected = inspect_mode_state_progression(ms_dir)
         assert inspected["G01"]["current_stage"] == stage
         assert inspected["G01"]["next_stage"] == next_ladder_stage(stage)
+
+
+def test_inspect_mode_state_progression_rejects_off_and_unknown_stage(tmp_path: Path) -> None:
+    """inspect_mode_state_progression fails closed when current_stage is off or unknown."""
+    ms_dir = tmp_path / "mode_state"
+    ms_dir.mkdir()
+    off_text = render_gate_mode_state_template(
+        "parity.g01",
+        description="G01 off stage",
+        enforcer_symbol="tests/test_parity_gate_ladder.py::test_parity_gate_shadow_writes_isolated",
+        threshold_basis="WP17 fail-closed inspect test",
+        current_stage="off",
+        target_stage="advisory",
+    )
+    (ms_dir / "parity.g01.toml").write_text(off_text, encoding="utf-8")
+    with pytest.raises(GateLadderConfigError, match="Invalid ladder stage"):
+        inspect_mode_state_progression(ms_dir)
+
+    unknown_text = off_text.replace('current_stage = "off"', 'current_stage = "bogus"')
+    (ms_dir / "parity.g01.toml").write_text(unknown_text, encoding="utf-8")
+    with pytest.raises(GateLadderConfigError):
+        inspect_mode_state_progression(ms_dir)
+
+
+def test_validate_ladder_transition_rejects_skips_and_downgrades() -> None:
+    """Ladder transitions may stay put or advance one step; skips and downgrades fail closed."""
+    assert validate_ladder_transition("shadow", "shadow") == "shadow"
+    assert validate_ladder_transition("shadow", "advisory") == "advisory"
+    assert validate_ladder_transition("advisory", "enforce") == "enforce"
+    assert validate_ladder_transition("enforce", "enforce") == "enforce"
+    with pytest.raises(GateLadderConfigError, match="skip"):
+        validate_ladder_transition("shadow", "enforce")
+    with pytest.raises(GateLadderConfigError, match="downgrade"):
+        validate_ladder_transition("enforce", "advisory")
+    with pytest.raises(GateLadderConfigError, match="Invalid ladder stage"):
+        validate_ladder_transition("off", "shadow")
 
 
 def test_nc_template_and_missing_mandatory_keys_rejected(tmp_path: Path) -> None:
