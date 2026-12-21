@@ -15,7 +15,7 @@
           "record_id": "rec-g14-s"
         },
         "rng": {
-          "strategy": "seeded",
+          "strategy": "injected_stream",
           "scheme": "philox",
           "draws": [
             "noise_0"
