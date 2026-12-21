@@ -1200,14 +1200,12 @@ def _load_non_hidden_project_runs(
         else:
             from bathos.catalog import read_runs
 
-            with contextlib.suppress(Exception):
-                pool = read_runs(cat_path)
+            pool = read_runs(cat_path)
     if pool:
-        with contextlib.suppress(Exception):
-            for r in pool:
-                if project_slug and r.project_slug != project_slug:
-                    continue
-                by_id.setdefault(r.id, r)
+        for r in pool:
+            if project_slug and r.project_slug != project_slug:
+                continue
+            by_id.setdefault(r.id, r)
 
     runs = list(by_id.values())
     if not runs:

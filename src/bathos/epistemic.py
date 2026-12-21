@@ -1107,34 +1107,32 @@ def _iter_catalog_runs(
                 pool = []
                 scan_cool = False
         if scan_cool:
-            with contextlib.suppress(Exception):
-                from bathos.catalog import read_runs
+            from bathos.catalog import read_runs
 
-                pool = read_runs(cat_dir)
+            pool = read_runs(cat_dir)
         if pool:
-            with contextlib.suppress(Exception):
-                for r in pool:
-                    if r.id in by_id:
-                        continue
-                    by_id[r.id] = {
-                        "id": r.id,
-                        "project_slug": str(r.project_slug or ""),
-                        "command": str(r.command or ""),
-                        "argv": r.argv,
-                        "sidecar_path": str(r.sidecar_path or ""),
-                        "sidecar_sha256": str(r.sidecar_sha256 or ""),
-                        "script_sha256": str(r.script_sha256 or ""),
-                        "status": str(r.status or ""),
-                        "exit_code": r.exit_code,
-                        "outcome": str(r.outcome or ""),
-                        "campaign_id": str(r.campaign_id or ""),
-                        "parent_run_id": str(r.parent_run_id or ""),
-                        "timestamp": r.timestamp,
-                        "metadata": _parse_metadata_dict(r.metadata),
-                        "claim_discriminates": _parse_str_list_field(getattr(r, "claim_discriminates", None)),
-                        "claim_isolates": _parse_str_list_field(getattr(r, "claim_isolates", None)),
-                        "epistemic_class": str(getattr(r, "epistemic_class", "") or ""),
-                    }
+            for r in pool:
+                if r.id in by_id:
+                    continue
+                by_id[r.id] = {
+                    "id": r.id,
+                    "project_slug": str(r.project_slug or ""),
+                    "command": str(r.command or ""),
+                    "argv": r.argv,
+                    "sidecar_path": str(r.sidecar_path or ""),
+                    "sidecar_sha256": str(r.sidecar_sha256 or ""),
+                    "script_sha256": str(r.script_sha256 or ""),
+                    "status": str(r.status or ""),
+                    "exit_code": r.exit_code,
+                    "outcome": str(r.outcome or ""),
+                    "campaign_id": str(r.campaign_id or ""),
+                    "parent_run_id": str(r.parent_run_id or ""),
+                    "timestamp": r.timestamp,
+                    "metadata": _parse_metadata_dict(r.metadata),
+                    "claim_discriminates": _parse_str_list_field(getattr(r, "claim_discriminates", None)),
+                    "claim_isolates": _parse_str_list_field(getattr(r, "claim_isolates", None)),
+                    "epistemic_class": str(getattr(r, "epistemic_class", "") or ""),
+                }
 
     runs = list(by_id.values())
     if runs and cat_dir is not None:

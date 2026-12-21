@@ -49,15 +49,52 @@ def test_transition_matrix_direct_paths():
     assert can_transition(2, 3)[0] is True
 
 
-def test_transition_escalation_dead_l3_agent_branch_removed():
-    import inspect
+def test_transition_escalation_l3_agent_deescalation_refused(monkeypatch: pytest.MonkeyPatch):
+    import cisternal
 
-    from bathos.stepback import escalation as escalation_mod
+    for var in ("BTH_AGENT_MODE", "CLAUDE_AGENT", "CLAUDE_AGENT_ID", "AGENT_NAME", "SUBAGENT_ID", "ANTIGRAVITY_AGENT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("CLAUDE_AGENT", "1")
 
-    source = inspect.getsource(escalation_mod.transition_escalation)
-    assert "if agent_detected and from_level == 3:" not in source
-    permitted_block = source.split("if not permitted:", 1)[1]
-    assert "StepBackAgentOverrideRefusedError" not in permitted_block.split("status_map", 1)[0]
+    emitted: list[tuple[str, dict]] = []
+
+    def fake_codepath(codepath_id: str, **kw):
+        emitted.append((codepath_id, kw))
+        return True
+
+    monkeypatch.setattr(cisternal, "codepath", fake_codepath, raising=False)
+
+    state = EscalationState(campaign_id="camp_01", current_level=3, status="escalated")
+    with pytest.raises(StepBackAgentOverrideRefusedError, match="Autonomous agents are strictly forbidden"):
+        transition_escalation(
+            state,
+            target_level=0,
+            reason="Agent resolved deadlock",
+            as_human_chair=True,
+            interactive_tty=True,
+        )
+
+    assert (
+        "stepback.escalation.l3_agent_refused",
+        {"regime": "l3_agent_refused", "guard_class": "invariant"},
+    ) in emitted
+    assert state.current_level == 3
+
+
+def test_transition_escalation_l3_unauthorized_non_agent_refused(monkeypatch: pytest.MonkeyPatch):
+    for var in ("BTH_AGENT_MODE", "CLAUDE_AGENT", "CLAUDE_AGENT_ID", "AGENT_NAME", "SUBAGENT_ID", "ANTIGRAVITY_AGENT"):
+        monkeypatch.delenv(var, raising=False)
+
+    state = EscalationState(campaign_id="camp_01", current_level=3, status="escalated")
+    with pytest.raises(StepBackUnauthorizedChairError, match="requires interactive TTY CLI or valid chair token"):
+        transition_escalation(
+            state,
+            target_level=0,
+            reason="Automated script resolution",
+            as_human_chair=False,
+            interactive_tty=False,
+        )
+    assert state.current_level == 3
 
 
 def test_level_3_human_chair_invariance_agent_refusal(monkeypatch: pytest.MonkeyPatch):
