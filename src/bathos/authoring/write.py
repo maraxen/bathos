@@ -39,11 +39,12 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
-from bathos.authoring.models import ClaimPayload, unknown_keys
-from bathos.authoring.render import render_claim
+from bathos.authoring.models import ClaimPayload, ParityDeclarationPayload, unknown_keys
+from bathos.authoring.render import render_claim, render_parity_declaration
 from bathos.errors import RESOLUTION_HINTS, BathosErrorCode
 
 
@@ -318,6 +319,243 @@ def author_claim(
         sha256=sha256,
         warnings=list(result.warnings),
         infos=list(result.infos),
+        ledger_recorded=ledger.recorded,
+        ledger_note=ledger.reason,
+    )
+
+
+def payload_from_declaration_dict(data: dict[str, Any]) -> ParityDeclarationPayload:
+    """Build a :class:`ParityDeclarationPayload` from a parsed declaration mapping."""
+    raw_parity = data.get("parity")
+    parity: dict[str, Any] = raw_parity if isinstance(raw_parity, dict) else {}
+    raw_impl = data.get("implementation")
+    impl: dict[str, Any] = raw_impl if isinstance(raw_impl, dict) else {}
+    raw_registry = data.get("registry")
+    registry: dict[str, Any] = raw_registry if isinstance(raw_registry, dict) else {}
+    raw_env = data.get("environment")
+    env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
+    raw_frameworks = env.get("frameworks")
+    frameworks: dict[str, Any] = raw_frameworks if isinstance(raw_frameworks, dict) else {}
+    raw_rng = data.get("rng")
+    rng: dict[str, Any] = raw_rng if isinstance(raw_rng, dict) else {}
+    raw_prov = data.get("provenance")
+    prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
+
+    references = []
+    for ref in data.get("reference") or []:
+        if not isinstance(ref, dict):
+            continue
+        raw_ident = ref.get("identity")
+        ident: dict[str, Any] = raw_ident if isinstance(raw_ident, dict) else {}
+        references.append(
+            {
+                "id": ref.get("id", ""),
+                "role": ref.get("role", "comparator"),
+                "kind": ref.get("kind", "sealed_dump"),
+                "identity": ident,
+                "licence": ref.get("licence", ""),
+                "in_house": ref.get("in_house"),
+            }
+        )
+
+    uses = []
+    for use in data.get("use") or []:
+        if not isinstance(use, dict):
+            continue
+        metric = use.get("metric") if isinstance(use.get("metric"), dict) else {}
+        nc = use.get("negative_control") if isinstance(use.get("negative_control"), dict) else {}
+        ncs = use.get("negative_controls") if isinstance(use.get("negative_controls"), list) else []
+        precedent = use.get("precedent") if isinstance(use.get("precedent"), dict) else {}
+        uses.append(
+            {
+                "id": use.get("id", ""),
+                "purpose": use.get("purpose", ""),
+                "output_type": use.get("output_type", ""),
+                "quantity": use.get("quantity", ""),
+                "parity_kind": use.get("parity_kind", "within_tolerance"),
+                "metric_id": metric.get("id", ""),
+                "metric_impl": metric.get("impl", ""),
+                "metric_sha256": metric.get("sha256"),
+                "judgement_id": use.get("judgement_id", ""),
+                "precedent_followed": list(precedent.get("followed") or []),
+                "precedent_departure_reason": precedent.get("departure_reason", ""),
+                "negative_control_kind": nc.get("kind"),
+                "negative_control_impl": nc.get("impl"),
+                "negative_control_expect": nc.get("expect"),
+                "negative_controls": ncs,
+                "tolerance_id": use.get("tolerance_id"),
+            }
+        )
+
+    tolerances = []
+    for tol in data.get("tolerance") or []:
+        if isinstance(tol, dict):
+            tolerances.append(tol)
+
+    cells = []
+    for cell in data.get("cell_plan") or []:
+        if isinstance(cell, dict):
+            cells.append(cell)
+
+    components = [c for c in (data.get("component") or []) if isinstance(c, dict)]
+    assumptions = [a for a in (data.get("assumption") or []) if isinstance(a, dict)]
+    waivers = [w for w in (data.get("waiver") or []) if isinstance(w, dict)]
+
+    return ParityDeclarationPayload.model_validate(
+        {
+            "parity_schema_version": parity.get("schema_version", "1.0.0"),
+            "parity_record_id": parity.get("record_id", ""),
+            "parity_prong": parity.get("prong", "reimplementation"),
+            "parity_layer_under_test": parity.get("layer_under_test", "model"),
+            "parity_instrumentation": parity.get("instrumentation", "instrumented"),
+            "parity_mode": parity.get("mode", "confirmatory"),
+            "parity_strictness": parity.get("strictness", "inconclusive_blocks"),
+            "parity_prior_runs": list(parity.get("prior_runs") or []),
+            "parity_control": bool(parity.get("control", False)),
+            "parity_badge_min_tier": parity.get("badge_min_tier", "toy"),
+            "parity_supersedes": parity.get("supersedes"),
+            "parity_store": parity.get("parity_store"),
+            "implementation_name": impl.get("name", ""),
+            "implementation_repo": impl.get("repo", ""),
+            "implementation_licence": impl.get("licence", ""),
+            "implementation_paths": list(impl.get("paths") or []),
+            "implementation_third_party": bool(impl.get("third_party", False)),
+            "implementation_loads_trained_parameters": impl.get("loads_trained_parameters"),
+            "registry_id": registry.get("registry_id", ""),
+            "registry_drift_status_max_age_days": int(
+                registry.get("drift_status_max_age_days", 30)
+            ),
+            "environment_pool_critical": list(env.get("pool_critical") or []),
+            "environment_frameworks_ours": list(frameworks.get("ours") or []),
+            "environment_frameworks_reference": list(frameworks.get("reference") or []),
+            "references": references,
+            "uses": uses,
+            "tolerances": tolerances,
+            "cell_plan": cells,
+            "components": components,
+            "assumptions": assumptions,
+            "waivers": waivers,
+            "rng_strategy": rng.get("strategy"),
+            "rng_transform": rng.get("transform"),
+            "rng_uses": list(rng.get("uses") or []),
+            "provenance_level_claimed": prov.get("level_claimed"),
+            "provenance_spec_sha256": prov.get("spec_sha256"),
+            "provenance_spec_author": prov.get("spec_author"),
+            "provenance_implementer_sessions": list(prov.get("implementer_sessions") or []),
+            "provenance_deny_policy_sha256": prov.get("deny_policy_sha256"),
+            "provenance_verifier_only_toml_path": prov.get("verifier_only_toml_path"),
+            "provenance_verifier_only_toml_sha256": prov.get("verifier_only_toml_sha256"),
+        }
+    )
+
+
+def author_parity_declaration(
+    payload: ParityDeclarationPayload | dict,
+    target: Path,
+    *,
+    force: bool = False,
+    actor: str = "cli",
+    reason: str = "",
+    workspace_root: Path | None = None,
+    draft: bool = False,
+) -> AuthorResult:
+    """Author a parity declaration from a structured payload.
+
+    Follows the claim authoring invariant: unknown-key refusal, render, re-parse via
+    ``load_parsed_declaration``, ``validate_declaration``, atomic write, ledger append
+    with rollback on :class:`LedgerAppendError`.
+    """
+    from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
+    from bathos.parity.schema import validate_declaration
+
+    if isinstance(payload, dict) and "parity" in payload and "parity_record_id" not in payload:
+        try:
+            payload = payload_from_declaration_dict(payload)
+        except Exception as e:
+            return _refusal(
+                BathosErrorCode.DOCUMENT_INVALID, [f"payload does not validate: {e}"]
+            )
+
+    if not isinstance(payload, ParityDeclarationPayload):
+        try:
+            payload = ParityDeclarationPayload.model_validate(payload)
+        except Exception as e:
+            return _refusal(
+                BathosErrorCode.DOCUMENT_INVALID, [f"payload does not validate: {e}"]
+            )
+
+    stray = unknown_keys(payload)
+    if stray:
+        return _refusal(
+            BathosErrorCode.DOCUMENT_INVALID,
+            [f"unrecognised field(s): {', '.join(stray)}"],
+            unknown_keys=stray,
+        )
+
+    target = Path(target)
+    before_sha256: str | None = None
+    before_content: bytes | None = None
+    if target.exists():
+        if not force:
+            return _refusal(
+                BathosErrorCode.DOCUMENT_CONFLICT,
+                [f"a document already exists at {target}"],
+            )
+        before_content = target.read_bytes()
+        before_sha256 = hashlib.sha256(before_content).hexdigest()
+
+    rendered = render_parity_declaration(payload, guidance=False)
+    root = Path(workspace_root) if workspace_root else _default_workspace_root(target)
+
+    with tempfile.TemporaryDirectory() as scratch:
+        probe = Path(scratch) / (target.name or "declaration.parity.bth.toml")
+        probe.write_text(rendered, encoding="utf-8")
+        try:
+            _raw, parsed = load_parsed_declaration(probe)
+        except (ParityDeclareError, ValueError, FileNotFoundError) as e:
+            return _refusal(
+                BathosErrorCode.DOCUMENT_INVALID,
+                [f"rendered document did not parse: {e}"],
+            )
+        issues = validate_declaration(parsed, allow_draft=draft)
+
+    if issues:
+        return AuthorResult(
+            ok=False,
+            error_code=BathosErrorCode.DOCUMENT_INVALID.value,
+            errors=[str(i) for i in issues],
+        )
+
+    before_blob_sha = None
+    if before_content is not None:
+        from bathos.authoring.ledger import stash_blob
+
+        before_blob_sha = stash_blob(before_content, root)
+
+    sha256 = _atomic_write(target, rendered)
+
+    from bathos.authoring.ledger import LedgerAppendError
+
+    try:
+        ledger = _record_mutation(
+            doc_kind="parity_declaration",
+            path=target,
+            workspace_root=root,
+            before_sha256=before_sha256,
+            after_sha256=sha256,
+            before_blob_sha=before_blob_sha,
+            op="amend" if before_sha256 else "create",
+            actor=actor,
+            reason=reason,
+        )
+    except LedgerAppendError as e:
+        _rollback(target, before_content)
+        return _refusal(BathosErrorCode.DOCUMENT_INVALID, [str(e)])
+
+    return AuthorResult(
+        ok=True,
+        path=target,
+        sha256=sha256,
         ledger_recorded=ledger.recorded,
         ledger_note=ledger.reason,
     )

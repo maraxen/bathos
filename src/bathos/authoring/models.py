@@ -388,3 +388,217 @@ class EscalationPacketPayload(_Payload):
         default_factory=list, description="Blocked script/file paths or globs"
     )
     created_by: str = Field(default="", description="Author or agent identifier")
+
+
+# ---------------------------------------------------------------------------
+# Parity declaration payload (#4147). Vocabularies are COPIED literals so this
+# module stays free of bathos.parity.schema (tests/test_authoring_isolation.py).
+# ---------------------------------------------------------------------------
+
+ParityProng = Literal["reimplementation", "optimisation", "approximation"]
+ParityLayerUnderTest = Literal["kernel", "module", "model", "pipeline", "api", "cli"]
+ParityInstrumentation = Literal["instrumented", "black_box"]
+ParityMode = Literal["confirmatory", "exploratory"]
+ParityStrictness = Literal["inconclusive_blocks", "inconclusive_allowed"]
+ParityDataTier = Literal["smoke", "toy", "production_shape"]
+ParityPairing = Literal["fixture", "live"]
+ParityPoolingRule = Literal["all_runs", "per_input"]
+ParityKind = Literal[
+    "bitwise",
+    "within_tolerance",
+    "distributional",
+    "behavioural",
+    "association",
+    "approximate",
+]
+ParityToleranceBasis = Literal[
+    "decomposition_floor",
+    "published_precision",
+    "analytic_bound",
+    "owner_stated",
+    "static_error_bound",
+]
+ParityReferenceRole = Literal["comparator", "specification"]
+ParityReferenceKind = Literal[
+    "upstream_live",
+    "sealed_dump",
+    "published_values",
+    "experimental_data",
+    "own_prior_version",
+    "reference_implementation",
+    "chained_record",
+]
+ParityComponentKind = Literal[
+    "system", "model", "module", "layer", "kernel", "stage", "function"
+]
+ParityRngStrategy = Literal[
+    "deterministic", "injected_stream", "teacher_forced", "distributional_fallback"
+]
+ParityAssumptionStatus = Literal["unprobed", "probed", "held", "waived"]
+
+
+class ParityNegativeControlPayload(_Payload):
+    """One negative-control row on a ``[[use]]`` (WP59 list form)."""
+
+    id: str | None = Field(default=None, description="Optional control id")
+    kind: str = Field(default="", description="Control kind, e.g. mutant")
+    impl: str = Field(default="", description="Control implementation locator")
+    expect: str = Field(default="", description="Expected outcome, e.g. fail")
+
+
+class ParityReferencePayload(_Payload):
+    """One ``[[reference]]`` row. ``identity`` stays a flat mapping of pin fields."""
+
+    id: str = Field(default="", description="Reference id")
+    role: ParityReferenceRole | str = Field(default="comparator")
+    kind: ParityReferenceKind | str = Field(default="sealed_dump")
+    identity: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    licence: str = Field(default="")
+    in_house: bool | None = Field(default=None)
+
+
+class ParityUsePayload(_Payload):
+    """One ``[[use]]`` row with metric and negative-control fields flattened."""
+
+    id: str = Field(default="")
+    purpose: str = Field(default="")
+    output_type: str = Field(default="")
+    quantity: str = Field(default="")
+    parity_kind: ParityKind | str = Field(default="within_tolerance")
+    metric_id: str = Field(default="")
+    metric_impl: str = Field(default="")
+    metric_sha256: str | None = Field(default=None)
+    judgement_id: str = Field(default="")
+    precedent_followed: list[str] = Field(default_factory=list)
+    precedent_departure_reason: str = Field(default="")
+    negative_control_kind: str | None = Field(default=None)
+    negative_control_impl: str | None = Field(default=None)
+    negative_control_expect: str | None = Field(default=None)
+    negative_controls: list[ParityNegativeControlPayload] = Field(default_factory=list)
+    tolerance_id: str | None = Field(default=None)
+
+
+class ParityTolerancePayload(_Payload):
+    """One ``[[tolerance]]`` row."""
+
+    id: str = Field(default="")
+    dtype: str = Field(default="float32")
+    applies_to: list[str] = Field(default_factory=list)
+    atol: float | None = Field(default=None)
+    rtol: float | None = Field(default=None)
+    basis: ParityToleranceBasis | str = Field(default="owner_stated")
+    judgement_id: str | None = Field(default=None)
+    floor_multiple: float | None = Field(default=None)
+
+
+class ParityIncompatibilityPayload(_Payload):
+    """Flattened ``[[cell_plan]].incompatibility`` block."""
+
+    class_: str = Field(default="", alias="class")
+    evidence: str = Field(default="")
+    fallback_use: str = Field(default="")
+
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True, populate_by_name=True)
+
+
+class ParityCellPlanPayload(_Payload):
+    """One ``[[cell_plan]]`` row."""
+
+    use_id: str = Field(default="")
+    component_id: str = Field(default="")
+    knob_setting: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    axis_value: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    data_tier: ParityDataTier | str = Field(default="toy")
+    pairing: ParityPairing | str = Field(default="fixture")
+    pooling_rule: ParityPoolingRule | str = Field(default="all_runs")
+    tolerance_id: str | None = Field(default=None)
+    corpus_sha256: str | None = Field(default=None)
+    exploratory: bool | None = Field(default=None)
+    incompatibility: ParityIncompatibilityPayload | None = Field(default=None)
+
+
+class ParityComponentPayload(_Payload):
+    """One ``[[component]]`` row."""
+
+    id: str = Field(default="")
+    parent: str = Field(default="")
+    kind: ParityComponentKind | str = Field(default="model")
+    order: int = Field(default=0)
+    seam: str = Field(default="")
+    reference_seam: str | None = Field(default=None)
+
+
+class ParityAssumptionPayload(_Payload):
+    """One ``[[assumption]]`` row."""
+
+    id: str = Field(default="")
+    text: str = Field(default="")
+    load_bearing: bool = Field(default=False)
+    status: ParityAssumptionStatus | str = Field(default="unprobed")
+    probe: str | None = Field(default=None)
+    evidence: str | None = Field(default=None)
+
+
+class ParityWaiverPayload(_Payload):
+    """One ``[[waiver]]`` row."""
+
+    cell_selector: str = Field(default="")
+    reason_code: str = Field(default="")
+    reason_text: str = Field(default="")
+    judgement_id: str = Field(default="")
+
+
+class ParityDeclarationPayload(_Payload):
+    """A complete parity declaration as an agent supplies it.
+
+    Top-level tables are flattened with ``parity_``, ``implementation_``,
+    ``registry_``, ``environment_``, ``rng_``, and ``provenance_`` prefixes so the
+    published schema stays at depth <= 2. Nested list rows stay one level deep.
+    """
+
+    parity_schema_version: str = Field(default="1.0.0")
+    parity_record_id: str = Field(default="")
+    parity_prong: ParityProng | str = Field(default="reimplementation")
+    parity_layer_under_test: ParityLayerUnderTest | str = Field(default="model")
+    parity_instrumentation: ParityInstrumentation | str = Field(default="instrumented")
+    parity_mode: ParityMode | str = Field(default="confirmatory")
+    parity_strictness: ParityStrictness | str = Field(default="inconclusive_blocks")
+    parity_prior_runs: list[str] = Field(default_factory=list)
+    parity_control: bool = Field(default=False)
+    parity_badge_min_tier: ParityDataTier | str = Field(default="toy")
+    parity_supersedes: str | None = Field(default=None)
+    parity_store: str | None = Field(default=None)
+
+    implementation_name: str = Field(default="")
+    implementation_repo: str = Field(default="")
+    implementation_licence: str = Field(default="")
+    implementation_paths: list[str] = Field(default_factory=list)
+    implementation_third_party: bool = Field(default=False)
+    implementation_loads_trained_parameters: bool | None = Field(default=None)
+
+    registry_id: str = Field(default="")
+    registry_drift_status_max_age_days: int = Field(default=30)
+
+    environment_pool_critical: list[str] = Field(default_factory=list)
+    environment_frameworks_ours: list[str] = Field(default_factory=list)
+    environment_frameworks_reference: list[str] = Field(default_factory=list)
+
+    references: list[ParityReferencePayload] = Field(default_factory=list)
+    uses: list[ParityUsePayload] = Field(default_factory=list)
+    tolerances: list[ParityTolerancePayload] = Field(default_factory=list)
+    cell_plan: list[ParityCellPlanPayload] = Field(default_factory=list)
+    components: list[ParityComponentPayload] = Field(default_factory=list)
+    assumptions: list[ParityAssumptionPayload] = Field(default_factory=list)
+    waivers: list[ParityWaiverPayload] = Field(default_factory=list)
+
+    rng_strategy: ParityRngStrategy | str | None = Field(default=None)
+    rng_transform: str | None = Field(default=None)
+    rng_uses: list[str] = Field(default_factory=list)
+
+    provenance_level_claimed: str | None = Field(default=None)
+    provenance_spec_sha256: str | None = Field(default=None)
+    provenance_spec_author: str | None = Field(default=None)
+    provenance_implementer_sessions: list[str] = Field(default_factory=list)
+    provenance_deny_policy_sha256: str | None = Field(default=None)
+    provenance_verifier_only_toml_path: str | None = Field(default=None)
+    provenance_verifier_only_toml_sha256: str | None = Field(default=None)

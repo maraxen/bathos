@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -209,6 +210,8 @@ wire(
         "parity_audit",
         "parity_ledger_backfill",
         "parity_report_show",
+        "parity_dialogue_plan",
+        "parity_author_declaration",
     ],
 )
 
@@ -3452,9 +3455,13 @@ def _emit_parity_cli_error(exc: Exception, *, json_out: bool) -> None:
     exit_code = 2 if isinstance(exc, AuditUsageError) else 1
     if json_out:
         payload: dict[str, object] = {"ok": False, "error": str(exc)}
-        code = EXCEPTION_TO_CODE.get(type(exc).__name__)
-        if code is not None:
-            payload["error_code"] = code.value
+        instance_code = getattr(exc, "error_code", None)
+        if isinstance(instance_code, str) and instance_code:
+            payload["error_code"] = instance_code
+        else:
+            code = EXCEPTION_TO_CODE.get(type(exc).__name__)
+            if code is not None:
+                payload["error_code"] = code.value
         if isinstance(exc, ParityBackendVersionMismatchError):
             payload["error_code"] = BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH.value
             payload["recorded_backend"] = exc.recorded_backend
@@ -3788,10 +3795,17 @@ def parity_declare_cmd(
     require_verifier_toml: bool = False,
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+    dialogue: Annotated[bool, cyclopts.Parameter(name="--dialogue")] = False,
+    skip_dialogue: Annotated[bool, cyclopts.Parameter(name="--skip-dialogue")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
-    from bathos.errors import ParityRecordConfigError, ParityStoreError
-    from bathos.parity.declare import ParityDeclareError, declare_parity_record
+    from bathos.errors import ParityDialogueError, ParityRecordConfigError, ParityStoreError
+    from bathos.parity.declare import (
+        ParityDeclareError,
+        declare_parity_record,
+        load_parsed_declaration,
+    )
+    from bathos.parity.dialogue import run_parity_dialogue, skip_dialogue_allowed
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.store import (
@@ -3811,6 +3825,41 @@ def parity_declare_cmd(
             raise ParityRecordConfigError(
                 "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
             )
+        if dialogue and skip_dialogue:
+            raise ParityRecordConfigError("pass only one of --dialogue or --skip-dialogue")
+        if skip_dialogue:
+            _raw, data = load_parsed_declaration(Path(resolved.declaration))
+            store_path = Path(resolved.store) if resolved.store else None
+            allowed, reason = skip_dialogue_allowed(data, parity_store=store_path)
+            if not allowed:
+                raise ParityDialogueError(reason)
+        if dialogue:
+            with allow_in_repo_parity_store(allow_in_repo_store):
+                dlg = run_parity_dialogue(
+                    resolved.declaration,
+                    record_id=record,
+                    declare=True,
+                    parity_store=resolved.store or None,
+                    non_interactive=not sys.stdin.isatty(),
+                    owner_confirmed=False,
+                    owner_name=os.environ.get("BTH_OWNER_NAME", ""),
+                )
+            if not dlg.ok:
+                if json_out:
+                    print(json.dumps(dlg.as_envelope(), indent=2, sort_keys=True))
+                else:
+                    print(f"Error: {dlg.error}", file=sys.stderr)
+                raise SystemExit(1)
+            res_payload = dlg.declare_result or {}
+            if json_out:
+                print(json.dumps({**dlg.as_envelope(), **res_payload}, indent=2, sort_keys=True))
+            else:
+                print(
+                    f"declared {res_payload.get('record_id', dlg.record_id)}: "
+                    f"sha256={str(res_payload.get('declaration_sha256', ''))[:12]} "
+                    f"head={str(res_payload.get('head_commit', ''))[:12]}"
+                )
+            return
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = declare_parity_record(
                 resolved.declaration,
@@ -3826,6 +3875,7 @@ def parity_declare_cmd(
         ParityStoreError,
         ParityStoreConfigError,
         ParityStoreUnavailableError,
+        ParityDialogueError,
         ValueError,
         OSError,  # flock or os.link failing on the store's filesystem
     ) as exc:
@@ -3853,6 +3903,68 @@ def parity_declare_cmd(
             f"implementer sessions: registered={str(res.sessions_registered).lower()} "
             f"bound={str(res.sessions_bound).lower()}"
         )
+
+
+@parity_app.command(name="dialogue")
+def parity_dialogue_cmd(
+    declaration_path: str = "",
+    *,
+    record: str = "",
+    tier: str = "auto",
+    answers: str = "",
+    draft: bool = False,
+    non_interactive: Annotated[bool, cyclopts.Parameter(name="--non-interactive")] = False,
+    declare: bool = False,
+    parity_store: str = "",
+    json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
+) -> None:
+    """Run the declare-time HiTL dialogue (F0/F1/F2) for a parity declaration."""
+    from bathos.errors import ParityDialogueError, ParityRecordConfigError
+    from bathos.parity.dialogue import run_parity_dialogue
+
+    try:
+        resolved = _resolve_parity_record_for_cli(
+            record,
+            parity_store=parity_store,
+            decl_path=declaration_path,
+            json_out=json_out,
+        )
+        decl = resolved.declaration or declaration_path
+        if not decl:
+            raise ParityRecordConfigError(
+                "declaration_path or --record <id> (with [parity.records.<id>].declaration) is required"
+            )
+        result = run_parity_dialogue(
+            decl,
+            record_id=record,
+            tier=tier,
+            answers_path=answers or None,
+            draft=draft,
+            non_interactive=non_interactive or not sys.stdin.isatty(),
+            declare=declare,
+            parity_store=resolved.store or parity_store or None,
+            owner_confirmed=False,
+            owner_name=os.environ.get("BTH_OWNER_NAME", ""),
+        )
+    except (ParityRecordConfigError, ParityDialogueError) as exc:
+        _emit_parity_cli_error(exc, json_out=json_out)
+        return
+
+    if json_out:
+        print(json.dumps(result.as_envelope(), indent=2, sort_keys=True))
+    elif result.ok:
+        print(
+            f"dialogue {result.tier} {result.record_id}: "
+            f"{'draft ' if result.draft else ''}"
+            f"{'declared' if result.declared else 'authored'} {result.declaration_path}"
+        )
+        for warning in result.warnings:
+            print(f"WARNING: {warning}", file=sys.stderr)
+    else:
+        print(f"Error [{result.error_code}]: {result.error}", file=sys.stderr)
+        raise SystemExit(1)
+    if not result.ok:
+        raise SystemExit(1)
 
 
 @parity_app.command(name="scaffold")
