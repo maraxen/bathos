@@ -7,8 +7,8 @@ Eight-state pipeline:
   [4] 8-facet elicitation (TTY / --answers / --draft / --non-interactive)
   [5] judgement synthesis
   [6] fail-closed anti-rubber-stamping gate (zero disk mutation on refusal)
-  [7] author_parity_declaration
-  [8] pre-anchored judgement append, then declare_parity_record when requested
+  [7] pre-anchored judgement append and validation
+  [8] author_parity_declaration, then declare_parity_record when requested
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from bathos.parity.dialogue_checks import (
     ExceptionItem,
     classify_elicitation,
     raise_if_blocked,
+    resolve_requested_tier,
     run_anti_rubber_stamp_gate,
 )
 from bathos.parity.judgement import (
@@ -44,7 +45,7 @@ from bathos.parity.judgement import (
     validate_recorded_judgement,
     validate_recorded_judgement_without_actor_check,
 )
-from bathos.parity.provenance import project_implementer_view
+from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
 from bathos.parity.schema import validate_declaration
 
 FACETS: tuple[tuple[int, str], ...] = (
@@ -184,11 +185,25 @@ def _facet_checklist(decl: Mapping[str, Any]) -> list[dict[str, Any]]:
     refs: list[Any] = raw_refs if isinstance(raw_refs, list) else []
     raw_tols = decl.get("tolerance")
     tols: list[Any] = raw_tols if isinstance(raw_tols, list) else []
+    raw_comps = decl.get("component")
+    comps: list[Any] = raw_comps if isinstance(raw_comps, list) else []
+    raw_assumptions = decl.get("assumption")
+    assumptions: list[Any] = raw_assumptions if isinstance(raw_assumptions, list) else []
+    raw_waivers = decl.get("waiver")
+    waivers: list[Any] = raw_waivers if isinstance(raw_waivers, list) else []
+    raw_discrepancies = decl.get("discrepancy")
+    raw_alt_disc = decl.get("discrepancies")
+    discrepancies: list[Any] = (
+        raw_discrepancies
+        if isinstance(raw_discrepancies, list)
+        else (raw_alt_disc if isinstance(raw_alt_disc, list) else [])
+    )
     present = {
         1: bool(parity) and isinstance(decl.get("implementation"), Mapping),
         2: bool(cells),
         3: bool(uses) and isinstance(decl.get("registry"), Mapping),
-        4: True,
+        4: bool(comps)
+        and all(isinstance(c, Mapping) and c.get("seam") not in (None, "") for c in comps),
         5: bool(refs) and isinstance(decl.get("environment"), Mapping),
         6: bool(tols) or not any(
             isinstance(u, Mapping) and u.get("parity_kind") == "within_tolerance" for u in uses
@@ -199,7 +214,7 @@ def _facet_checklist(decl: Mapping[str, Any]) -> list[dict[str, Any]]:
         )
         if uses
         else False,
-        8: True,
+        8: bool(assumptions or waivers or discrepancies),
     }
     return [
         {
@@ -225,18 +240,85 @@ def _exception_dicts(items: list[ExceptionItem]) -> list[dict[str, Any]]:
     ]
 
 
+def _append_jid(found: list[tuple[str, str]], raw: object, step: str) -> None:
+    jid = str(raw or "").strip()
+    if jid:
+        found.append((jid, step))
+
+
+def _collect_use_judgement_ids(use: Mapping[str, Any], found: list[tuple[str, str]]) -> None:
+    _append_jid(found, use.get("judgement_id"), "choose_metric")
+    raw_pa = use.get("precision_amplification")
+    if isinstance(raw_pa, Mapping):
+        fallback = raw_pa.get("fallback_use")
+        if isinstance(fallback, Mapping):
+            _collect_use_judgement_ids(fallback, found)
+
+
 def _collect_judgement_ids(decl: Mapping[str, Any]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
-    for use in decl.get("use") or []:
-        if isinstance(use, Mapping) and use.get("judgement_id"):
-            found.append((str(use["judgement_id"]), "choose_metric"))
-    for tol in decl.get("tolerance") or []:
-        if isinstance(tol, Mapping) and tol.get("judgement_id"):
-            found.append((str(tol["judgement_id"]), "set_tolerance"))
-    for waiver in decl.get("waiver") or []:
-        if isinstance(waiver, Mapping) and waiver.get("judgement_id"):
-            found.append((str(waiver["judgement_id"]), "waive_cell"))
-    return found
+    raw_uses = decl.get("use")
+    for use in raw_uses if isinstance(raw_uses, list) else []:
+        if isinstance(use, Mapping):
+            _collect_use_judgement_ids(use, found)
+    raw_tols = decl.get("tolerance")
+    for tol in raw_tols if isinstance(raw_tols, list) else []:
+        if isinstance(tol, Mapping):
+            _append_jid(found, tol.get("judgement_id"), "set_tolerance")
+    raw_waivers = decl.get("waiver")
+    for waiver in raw_waivers if isinstance(raw_waivers, list) else []:
+        if isinstance(waiver, Mapping):
+            _append_jid(found, waiver.get("judgement_id"), "waive_cell")
+    raw_ref_set = decl.get("reference_set")
+    if isinstance(raw_ref_set, Mapping):
+        _append_jid(found, raw_ref_set.get("authority_judgement"), "select_authoritative_source")
+    raw_rng = decl.get("rng")
+    if isinstance(raw_rng, Mapping):
+        _append_jid(found, raw_rng.get("judgement_id"), "choose_rng")
+        raw_rng_uses = raw_rng.get("uses")
+        if isinstance(raw_rng_uses, Mapping):
+            for entry in raw_rng_uses.values():
+                if isinstance(entry, Mapping):
+                    _append_jid(found, entry.get("judgement_id"), "choose_rng")
+        rng_reserved = {
+            "strategy",
+            "transform",
+            "uses",
+            "draw_sites",
+            "scheme_mapping",
+            "stream_bundle_sha256",
+            "judgement_id",
+        }
+        for key, entry in raw_rng.items():
+            if key not in rng_reserved and isinstance(entry, Mapping):
+                _append_jid(found, entry.get("judgement_id"), "choose_rng")
+    raw_prov = decl.get("provenance")
+    if isinstance(raw_prov, Mapping):
+        _append_jid(found, raw_prov.get("judgement_id"), "issue_clean_room")
+    raw_amend = decl.get("amendment")
+    if isinstance(raw_amend, Mapping):
+        _append_jid(found, raw_amend.get("judgement_id"), "amend")
+    for key in ("discrepancy", "discrepancies"):
+        raw_discs = decl.get(key)
+        for disc in raw_discs if isinstance(raw_discs, list) else []:
+            if isinstance(disc, Mapping):
+                _append_jid(found, disc.get("judgement_id"), "resolve_discrepancy")
+    raw_cells = decl.get("cell_plan")
+    for cell in raw_cells if isinstance(raw_cells, list) else []:
+        if not isinstance(cell, Mapping):
+            continue
+        raw_inc = cell.get("incompatibility")
+        if isinstance(raw_inc, Mapping):
+            fallback = raw_inc.get("fallback_use")
+            if isinstance(fallback, Mapping):
+                _collect_use_judgement_ids(fallback, found)
+    seen: set[tuple[str, str]] = set()
+    unique: list[tuple[str, str]] = []
+    for item in found:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
 
 
 def _mint_judgement_id() -> str:
@@ -271,7 +353,17 @@ def plan_parity_dialogue(
         )
 
     classified = classify_elicitation(data)
-    resolved_tier = classified.tier if tier in ("", "auto") else tier
+    try:
+        resolved_tier = resolve_requested_tier(classified.tier, tier)
+    except ParityDialogueError as exc:
+        return DialoguePlan(
+            ok=False,
+            tier=classified.tier,
+            declaration_path=str(path),
+            record_id=record_id,
+            error=str(exc),
+            error_code=exc.error_code,
+        )
     # State [2] facilitation prefill is a Phase 1 no-op.
     facilitation = {"enabled": False, "reason": "phase1_noop"}
     view = project_implementer_view(data)
@@ -287,7 +379,7 @@ def plan_parity_dialogue(
         tier=str(resolved_tier),
         declaration_path=str(path),
         record_id=rec or record_id,
-        facets=_facet_checklist(data),
+        facets=_facet_checklist(view if view else data),
         exceptions=_exception_dicts(exceptions),
         warnings=list(classified.warnings),
         implementer_view=view,
@@ -425,15 +517,19 @@ def skip_dialogue_allowed(
     decl: Mapping[str, Any],
     *,
     parity_store: Path | None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str]:
     """``--skip-dialogue`` is valid on F0, or when stored judgements already pass checks."""
     classified = classify_elicitation(decl)
     if classified.tier == "F0":
-        return True, ""
+        return True, "", ""
     stored = _stored_judgements(parity_store, decl)
     needed = _collect_judgement_ids(decl)
     if needed and len(stored) < len(needed):
-        return False, "F1/F2 --skip-dialogue requires stored judgements for every judgement-bearing block"
+        return (
+            False,
+            "F1/F2 --skip-dialogue requires stored judgements for every judgement-bearing block",
+            BathosErrorCode.OWNER_ATTESTATION_REQUIRED.value,
+        )
     report = run_anti_rubber_stamp_gate(
         decl,
         stored,
@@ -443,8 +539,50 @@ def skip_dialogue_allowed(
         answers_supplied=False,
     )
     if not report.ok:
-        return False, report.blocking[0].message
-    return True, ""
+        first = report.blocking[0]
+        return False, first.message, first.code
+    return True, "", ""
+
+
+def _draft_paths(path: Path) -> tuple[Path, str]:
+    if path.name.endswith(".parity.bth.toml"):
+        draft_path = path.with_name(path.name.replace(".parity.bth.toml", ".parity.draft.toml"))
+    else:
+        draft_path = path.with_name(path.stem + ".draft.toml")
+    packet_id = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+    return draft_path, packet_id
+
+
+def _inputs_sha256(path: Path, answers_path: str | Path | None) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    if answers_path:
+        digest.update(Path(answers_path).read_bytes())
+    return digest.hexdigest()
+
+
+def _apply_minted_judgement_ids(
+    data: dict[str, Any], judgements: list[dict[str, Any]]
+) -> None:
+    by_subject = {
+        str(j.get("subject") or ""): str(j.get("id") or "")
+        for j in judgements
+        if isinstance(j, dict)
+    }
+    raw_uses = data.get("use")
+    if isinstance(raw_uses, list):
+        for use in raw_uses:
+            if isinstance(use, dict) and not str(use.get("judgement_id") or "").strip():
+                minted = by_subject.get(f"use:{use.get('id') or 'use'}")
+                if minted:
+                    use["judgement_id"] = minted
+    raw_tols = data.get("tolerance")
+    if isinstance(raw_tols, list):
+        for tol in raw_tols:
+            if isinstance(tol, dict) and not str(tol.get("judgement_id") or "").strip():
+                minted = by_subject.get(f"tolerance:{tol.get('id') or 'tolerance'}")
+                if minted:
+                    tol["judgement_id"] = minted
 
 
 def run_parity_dialogue(
@@ -460,7 +598,7 @@ def run_parity_dialogue(
     target_path: str | Path | None = None,
     owner_name: str = "",
     owner_confirmed: bool = False,
-    force: bool = True,
+    force: bool = False,
 ) -> DialogueResult:
     """Run the 8-state declare-time dialogue. Fail-closed: refusal writes nothing."""
     t0 = time.monotonic()
@@ -472,7 +610,16 @@ def run_parity_dialogue(
         return DialogueResult(ok=False, error=str(exc), error_code=str(code))
 
     classified = classify_elicitation(data)
-    resolved_tier = classified.tier if tier in ("", "auto") else str(tier)
+    try:
+        resolved_tier = resolve_requested_tier(classified.tier, str(tier))
+    except ParityDialogueError as exc:
+        return DialogueResult(
+            ok=False,
+            tier=classified.tier,
+            declaration_path=str(path),
+            error=str(exc),
+            error_code=exc.error_code,
+        )
     rec = ""
     parity = data.get("parity")
     if isinstance(parity, Mapping):
@@ -483,25 +630,95 @@ def run_parity_dialogue(
 
     # State [3] clean-room partition before any prompt rendering.
     _implementer_view = project_implementer_view(data)
+    prompt_record = rec
+    raw_view_parity = _implementer_view.get("parity")
+    if isinstance(raw_view_parity, Mapping) and raw_view_parity.get("record_id"):
+        prompt_record = str(raw_view_parity.get("record_id"))
 
     answers = _load_answers(answers_path) if answers_path else {}
     stdin_isatty = bool(sys.stdin.isatty()) and not non_interactive
     answers_supplied = bool(answers_path)
     store_path = Path(parity_store) if parity_store else None
 
+    draft_path, packet_id = _draft_paths(path)
+    inputs_sha = _inputs_sha256(path, answers_path)
+    if draft and store_path is not None:
+        state_file = store_path / "dialogues" / f"{packet_id}.state.json"
+        if state_file.is_file() and draft_path.is_file():
+            try:
+                raw_state = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return DialogueResult(
+                    ok=False,
+                    tier=resolved_tier,
+                    declaration_path=str(path),
+                    record_id=rec,
+                    error=f"draft state is unreadable: {exc}",
+                    error_code=BathosErrorCode.DOCUMENT_INVALID.value,
+                )
+            state = raw_state if isinstance(raw_state, dict) else {}
+            stored_inputs = str(state.get("inputs_sha256") or "")
+            if stored_inputs and stored_inputs != inputs_sha:
+                return DialogueResult(
+                    ok=False,
+                    tier=resolved_tier,
+                    declaration_path=str(path),
+                    record_id=rec,
+                    error=(
+                        "draft resume refused: inputs_sha256 does not match "
+                        "the current declaration"
+                    ),
+                    error_code=BathosErrorCode.DOCUMENT_INVALID.value,
+                )
+            stored_partition = state.get("clean_room_partition")
+            current_partition = {
+                "clean_room": _is_clean_room_decl(data),
+                "implementer_keys": sorted(_implementer_view),
+            }
+            if isinstance(stored_partition, dict) and stored_partition != current_partition:
+                return DialogueResult(
+                    ok=False,
+                    tier=resolved_tier,
+                    declaration_path=str(path),
+                    record_id=rec,
+                    error="draft resume refused: clean-room partition metadata changed",
+                    error_code=BathosErrorCode.DOCUMENT_INVALID.value,
+                )
+            _raw_draft, data = _load_decl(draft_path)
+            _implementer_view = project_implementer_view(data)
+            classified = classify_elicitation(data)
+            try:
+                resolved_tier = resolve_requested_tier(classified.tier, str(tier))
+            except ParityDialogueError as exc:
+                return DialogueResult(
+                    ok=False,
+                    tier=classified.tier,
+                    declaration_path=str(path),
+                    record_id=rec,
+                    error=str(exc),
+                    error_code=exc.error_code,
+                )
+            parity = data.get("parity")
+            if isinstance(parity, Mapping):
+                rec = str(parity.get("record_id") or rec)
+            raw_view_parity = _implementer_view.get("parity")
+            if isinstance(raw_view_parity, Mapping) and raw_view_parity.get("record_id"):
+                prompt_record = str(raw_view_parity.get("record_id"))
+
     # State [4] elicitation happens before judgement synthesis so a TTY
     # confirmation can mint actor.kind='person' on newly synthesized records.
+    # --answers may supply rationale text without disabling TTY confirmation.
     intervals: list[float] = []
-    if stdin_isatty and not answers_supplied and resolved_tier != "F0":
+    if stdin_isatty and resolved_tier != "F0":
         answers = dict(answers)
         prompts: list[str]
         if resolved_tier == "F2":
             prompts = [
-                f"Confirm F2 facet {n} {name} for {rec} [y/N]: "
+                f"Confirm F2 facet {n} {name} for {prompt_record} [y/N]: "
                 for n, name in FACETS
             ]
         else:
-            prompts = [f"Confirm {resolved_tier} declaration {rec} facets [y/N/a]: "]
+            prompts = [f"Confirm {resolved_tier} declaration {prompt_record} facets [y/N/a]: "]
         confirmed = True
         for prompt in prompts:
             prompt_started = time.monotonic()
@@ -578,6 +795,29 @@ def run_parity_dialogue(
         intervals_s=intervals,
         edits=int(answers.get("edits") or 0),
     )
+    if (
+        report.ok
+        and resolved_tier == "F2"
+        and stdin_isatty
+        and "rubber_stamp_velocity_warning" in report.warnings
+    ):
+        try:
+            velocity_reply = input(
+                f"Velocity anomaly on F2 {prompt_record}: re-confirm rulings [y/N]: "
+            ).strip()
+        except EOFError:
+            velocity_reply = ""
+        if velocity_reply.casefold() not in {"y", "yes"}:
+            return DialogueResult(
+                ok=False,
+                tier=resolved_tier,
+                declaration_path=str(path),
+                record_id=rec,
+                error="F2 velocity anomaly requires a second TTY owner confirmation",
+                error_code=BathosErrorCode.OWNER_ATTESTATION_REQUIRED.value,
+                warnings=list(classified.warnings) + list(report.warnings),
+            )
+
     if not report.ok:
         first = report.blocking[0]
         return DialogueResult(
@@ -591,10 +831,41 @@ def run_parity_dialogue(
             error_code=first.code,
         )
 
+    if newly_synthesized:
+        _apply_minted_judgement_ids(data, judgements)
+
+    appended_ids: list[str] = []
+    if newly_synthesized and store_path is not None:
+        try:
+            for raw_j in judgements:
+                append_judgement(store_path, raw_j, mirror=None)
+                appended_ids.append(str(raw_j.get("id") or ""))
+            for jid, step in _collect_judgement_ids(data):
+                _validate_pre_anchor(store_path, jid, step, not_actor=None)
+        except (JudgementError, OSError, ValueError) as exc:
+            return DialogueResult(
+                ok=False,
+                tier=resolved_tier,
+                declaration_path=str(path),
+                record_id=rec,
+                error=str(exc),
+                error_code=BathosErrorCode.DOCUMENT_INVALID.value,
+            )
+    elif store_path is not None:
+        for jid, step in needed:
+            try:
+                _validate_pre_anchor(store_path, jid, step, not_actor=None)
+            except (JudgementError, OSError, ValueError) as exc:
+                return DialogueResult(
+                    ok=False,
+                    tier=resolved_tier,
+                    declaration_path=str(path),
+                    record_id=rec,
+                    error=str(exc),
+                    error_code=BathosErrorCode.DOCUMENT_INVALID.value,
+                )
+
     if draft:
-        draft_path = path.with_name(path.stem + ".draft.toml")
-        if path.name.endswith(".parity.bth.toml"):
-            draft_path = path.with_name(path.name.replace(".parity.bth.toml", ".parity.draft.toml"))
         payload = payload_from_declaration_dict(data)
         authored = author_parity_declaration(
             payload,
@@ -616,12 +887,17 @@ def run_parity_dialogue(
         if store_path is not None:
             state_dir = store_path / "dialogues"
             state_dir.mkdir(parents=True, exist_ok=True)
-            packet_id = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+            partition = {
+                "clean_room": _is_clean_room_decl(data),
+                "implementer_keys": sorted(_implementer_view),
+            }
             state = {
                 "packet_id": packet_id,
                 "tier": resolved_tier,
                 "declaration_path": str(path),
                 "draft_sha256": authored.sha256,
+                "inputs_sha256": inputs_sha,
+                "clean_room_partition": partition,
                 "facilitation_sha256": hashlib.sha256(
                     json.dumps(_facilitation_bundle, sort_keys=True).encode()
                 ).hexdigest(),
@@ -640,11 +916,12 @@ def run_parity_dialogue(
         )
 
     out_path = Path(target_path) if target_path else path
+    same_target = out_path.resolve() == path.resolve()
     payload = payload_from_declaration_dict(data)
     authored = author_parity_declaration(
         payload,
         out_path,
-        force=force or out_path.exists(),
+        force=force or same_target,
         actor="cli",
         reason="parity dialogue",
         draft=False,
@@ -658,38 +935,8 @@ def run_parity_dialogue(
             error=authored.errors[0] if authored.errors else "authoring failed",
             error_code=authored.error_code,
             warnings=list(classified.warnings),
+            judgement_ids=appended_ids,
         )
-
-    appended_ids: list[str] = []
-    if newly_synthesized and store_path is not None:
-        try:
-            for raw_j in judgements:
-                append_judgement(store_path, raw_j, mirror=None)
-                appended_ids.append(str(raw_j.get("id") or ""))
-            for jid, step in _collect_judgement_ids(data):
-                _validate_pre_anchor(store_path, jid, step, not_actor=None)
-        except (JudgementError, OSError, ValueError) as exc:
-            return DialogueResult(
-                ok=False,
-                tier=resolved_tier,
-                declaration_path=str(out_path),
-                record_id=rec,
-                error=str(exc),
-                error_code=BathosErrorCode.DOCUMENT_INVALID.value,
-            )
-    elif store_path is not None:
-        for jid, step in needed:
-            try:
-                _validate_pre_anchor(store_path, jid, step, not_actor=None)
-            except (JudgementError, OSError, ValueError) as exc:
-                return DialogueResult(
-                    ok=False,
-                    tier=resolved_tier,
-                    declaration_path=str(out_path),
-                    record_id=rec,
-                    error=str(exc),
-                    error_code=BathosErrorCode.DOCUMENT_INVALID.value,
-                )
 
     declare_payload = None
     declared = False

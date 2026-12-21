@@ -3799,7 +3799,12 @@ def parity_declare_cmd(
     skip_dialogue: Annotated[bool, cyclopts.Parameter(name="--skip-dialogue")] = False,
 ) -> None:
     """Validate a declaration and store its content-addressed blob + HEAD commit."""
-    from bathos.errors import ParityDialogueError, ParityRecordConfigError, ParityStoreError
+    from bathos.errors import (
+        BathosErrorCode,
+        ParityDialogueError,
+        ParityRecordConfigError,
+        ParityStoreError,
+    )
     from bathos.parity.declare import (
         ParityDeclareError,
         declare_parity_record,
@@ -3830,9 +3835,13 @@ def parity_declare_cmd(
         if skip_dialogue:
             _raw, data = load_parsed_declaration(Path(resolved.declaration))
             store_path = Path(resolved.store) if resolved.store else None
-            allowed, reason = skip_dialogue_allowed(data, parity_store=store_path)
+            allowed, reason, code = skip_dialogue_allowed(data, parity_store=store_path)
             if not allowed:
-                raise ParityDialogueError(reason)
+                try:
+                    err_code = BathosErrorCode(code) if code else BathosErrorCode.DOCUMENT_INVALID
+                except ValueError:
+                    err_code = BathosErrorCode.DOCUMENT_INVALID
+                raise ParityDialogueError(reason, code=err_code)
         if dialogue:
             with allow_in_repo_parity_store(allow_in_repo_store):
                 dlg = run_parity_dialogue(

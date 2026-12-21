@@ -3,20 +3,45 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import inspect
 import json
+import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import get_args
 
 import pytest
 
+from bathos.authoring.ledger import LedgerAppendError, read_authoring_entries
 from bathos.authoring.models import (
+    ParityAmendmentPhase,
+    ParityAssumptionStatus,
+    ParityCheckKind,
+    ParityCheckStatus,
+    ParityComponentKind,
     ParityDataTier,
     ParityDeclarationPayload,
+    ParityDistributionalProcedure,
+    ParityInputClass,
+    ParityInstrumentation,
     ParityKind,
+    ParityLayerUnderTest,
+    ParityMetricPoolingLayout,
+    ParityMetricSource,
     ParityMode,
+    ParityMultiplicity,
+    ParityNcDomainScope,
+    ParityNcExpectCellsMode,
+    ParityPairing,
+    ParityPoolingRule,
     ParityProng,
     ParityReferenceKind,
+    ParityReferenceRole,
+    ParityRngStrategy,
+    ParityStrictness,
     ParityToleranceBasis,
 )
 from bathos.authoring.render import render_parity_declaration
@@ -33,14 +58,36 @@ from bathos.parity.dialogue_checks import (
     classify_elicitation,
     classify_elicitation_tier,
     headroom_threshold,
+    resolve_requested_tier,
+    run_anti_rubber_stamp_gate,
 )
-from bathos.parity.judgement import validate_recorded_judgement_without_actor_check
+from bathos.parity.judgement import (
+    load_judgement,
+    validate_recorded_judgement_without_actor_check,
+)
 from bathos.parity.schema import (
+    AMENDMENT_PHASES,
+    CHECK_KINDS,
+    CHECK_STATUSES,
+    COMPONENT_KINDS,
     DATA_TIER_RANK,
+    DISTRIBUTIONAL_PROCEDURES,
+    INPUT_CLASSES,
+    INSTRUMENTATIONS,
+    LAYERS_UNDER_TEST,
+    METRIC_POOLING_LAYOUTS,
+    METRIC_SOURCES,
     MODES,
+    MULTIPLICITY_VALUES,
+    PAIRINGS,
     PARITY_KINDS,
+    POOLING_RULES,
     PRONGS,
     REFERENCE_KINDS,
+    REFERENCE_ROLES,
+    RNG_STRATEGIES,
+    SPECIFICATION_KINDS,
+    STRICTNESS_VALUES,
     TOLERANCE_BASES,
     validate_declaration,
 )
@@ -52,13 +99,16 @@ from tests._parity_judgements import (
 )
 
 AUTHORING = Path(__file__).resolve().parents[1] / "src" / "bathos" / "authoring"
+_SNAKE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 def _decl_dict(record_id: str = "dialogue-record-v1") -> dict:
     return tomllib.loads(render_test_declaration(record_id))
 
 
-def _write_decl(tmp_path: Path, data: dict | None = None, name: str = "demo.parity.bth.toml") -> Path:
+def _write_decl(
+    tmp_path: Path, data: dict | None = None, name: str = "demo.parity.bth.toml"
+) -> Path:
     payload = payload_from_declaration_dict(data or _decl_dict())
     path = tmp_path / name
     path.write_text(render_parity_declaration(payload), encoding="utf-8")
@@ -87,6 +137,126 @@ def _good_judgement(**overrides: object) -> dict:
     return rec
 
 
+def _init_git_repo(path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "."], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=path, check=True)
+    (path / "README").write_text("parity dialogue fixture\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README"], cwd=path, check=True)
+    subprocess.run(["git", "commit", "--no-verify", "-q", "-m", "init"], cwd=path, check=True)
+
+
+def _full_schema_decl() -> dict:
+    data = _decl_dict()
+    data["implementation"]["paths"] = ["src/pkg/model.py"]
+    data["implementation"]["third_party"] = False
+    data["implementation"]["loads_trained_parameters"] = True
+    data["implementation"]["weights"] = {
+        "source_checkpoint_status": "attested_only",
+        "artifact_path": "weights/model.bin",
+        "artifact_sha256": "b7c1e4a90d2f6853c1a0e9b8d7c6a594837261504f3e2d1c0b9a887766554431",
+    }
+    data["reference"].append(
+        {
+            "id": "paper-spec",
+            "role": "specification",
+            "kind": "paper",
+            "identity": {
+                "sha256": "c8d2f5b01e3a7964d2b1f0c9e8d7b6a594837261504f3e2d1c0b9a8877665544"
+            },
+            "licence": "MIT",
+        }
+    )
+    data["reference_set"] = {
+        "authoritative": "upstream-ref",
+        "authority_judgement": "jdg_cccccccccccccccc",
+    }
+    data["shared_stage"] = [
+        {
+            "id": "tokenize",
+            "name": "tokenize",
+            "library": "hf-tokenizers",
+            "version": "0.20.0",
+            "produces": "token_ids",
+        }
+    ]
+    data["amendment"] = {
+        "phase": "pre_results",
+        "reason": "Clarify the owner-stated float32 floor before any results.",
+        "judgement_id": "jdg_dddddddddddddddd",
+    }
+    data["use"][0]["pairing_unit"] = "residue"
+    data["use"][0]["min_n"] = 8
+    data["use"][0]["interval"] = "bootstrap"
+    data["use"][0]["threshold"] = 0.5
+    data["use"][0]["multiplicity"] = "holm"
+    data["use"][0]["delta"] = 0.01
+    data["use"][0]["independent_unit"] = "sequence"
+    data["use"][0]["procedure"] = "tost"
+    data["use"][0]["alpha"] = 0.05
+    data["use"][0]["decision_function"] = "bathos.parity.decisions:always@builtin"
+    data["use"][0]["quality_metric"] = "agreement_rate"
+    data["use"][0]["quality_budget"] = 0.99
+    data["use"][0]["gained_quantity"] = "wall_time"
+    data["use"][0]["gained_measurement"] = "seconds"
+    data["use"][0]["floor_multiple"] = 4.0
+    data["use"][0]["rejects_with"] = ["ValueError", 2]
+    data["use"][0]["report_in_scope_refused"] = True
+    data["use"][0]["compare_refusal_codes"] = False
+    data["use"][0]["stochastic"] = False
+    data["use"][0]["tensor_dtypes"] = {"score": "float32"}
+    data["use"][0]["allow_higher_precision_cast"] = False
+    data["use"][0]["strict_tensor_keys"] = True
+    data["use"][0]["metric"]["source"] = "builtin"
+    data["use"][0]["metric"]["requires_scipy"] = False
+    data["use"][0]["metric"]["pooling_layout"] = "concat_axis0"
+    data["use"][0]["metric"]["kwargs"] = {"axis": 0}
+    data["use"][0]["negative_control"]["expect_cells_mode"] = "exact"
+    data["use"][0]["negative_control"]["domain_scope"] = "all_planned"
+    data["tolerance"][0]["floor_multiple"] = 4.0
+    data["tolerance"][0]["basis_evidence"] = {
+        "run_id": "run_prod_71c2",
+        "data_tier": "toy",
+        "shapes": {"n": 8},
+        "dtypes": {"score": "float32"},
+        "dump_sha256": "d4e6a8c02f1b3957e6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a291807a",
+    }
+    data["check"] = [
+        {
+            "id": "score-probe",
+            "status": "required",
+            "kind": "probe",
+            "impl": "tests/parity/probes.py::score_probe@c4e8a1b93f27",
+            "targets": ["score-main"],
+            "positive_control": {
+                "kind": "identity",
+                "impl": "tests/parity/probes.py::score_probe@c4e8a1b93f27",
+            },
+            "negative_control": {
+                "kind": "mutant",
+                "impl": "tests/parity/mutants.py::example_mutant@c4e8a1b93f27",
+                "expect": "fail",
+            },
+        }
+    ]
+    data["holdout"] = {"pool": "held-out", "permutation": 1, "floor": 0.1}
+    data["provenance"] = {
+        "modules": {
+            "pkg.model": {
+                "upstream": "https://github.com/bathos-tests/upstream",
+                "relationship": "ported",
+                "revision": "4f82c19b7d3e6a051c8f2b4d9e7a3c51b06d2e84",
+                "licence": "MIT",
+            }
+        },
+        "judgement_id": "jdg_eeeeeeeeeeeeeeee",
+    }
+    data["rng"] = {
+        "strategy": "deterministic",
+    }
+    return data
+
+
 # --- AC-11 error taxonomy ---------------------------------------------------
 
 
@@ -101,10 +271,9 @@ def test_dialogue_error_codes_are_lowercase_snake_and_registered() -> None:
         BathosErrorCode.BATCH_RUBBER_STAMP_FORBIDDEN,
     ]
     for code in codes:
-        assert code.value == code.value.lower()
-        assert "_" in code.value or code.value.islower()
+        assert _SNAKE.fullmatch(code.value)
         assert RESOLUTION_HINTS[code].strip()
-    assert EXCEPTION_TO_CODE["ParityDialogueError"] == BathosErrorCode.OWNER_ATTESTATION_REQUIRED
+    assert EXCEPTION_TO_CODE["ParityDialogueError"] == BathosErrorCode.DOCUMENT_INVALID
     err = ParityDialogueError("x", code=BathosErrorCode.WRONG_IF_TAUTOLOGICAL)
     assert err.error_code == "wrong_if_tautological"
 
@@ -143,7 +312,26 @@ def test_copied_literal_vocabularies_match_schema() -> None:
     assert set(get_args(ParityDataTier)) == set(DATA_TIER_RANK)
     assert set(get_args(ParityKind)) == set(PARITY_KINDS)
     assert set(get_args(ParityToleranceBasis)) == set(TOLERANCE_BASES)
-    assert set(get_args(ParityReferenceKind)) == set(REFERENCE_KINDS)
+    assert set(get_args(ParityReferenceKind)) == set(REFERENCE_KINDS) | set(SPECIFICATION_KINDS)
+    assert set(get_args(ParityAssumptionStatus)) == {"probed", "unprobed"}
+    assert set(get_args(ParityReferenceRole)) == set(REFERENCE_ROLES)
+    assert set(get_args(ParityLayerUnderTest)) == set(LAYERS_UNDER_TEST)
+    assert set(get_args(ParityInstrumentation)) == set(INSTRUMENTATIONS)
+    assert set(get_args(ParityStrictness)) == set(STRICTNESS_VALUES)
+    assert set(get_args(ParityPairing)) == set(PAIRINGS)
+    assert set(get_args(ParityPoolingRule)) == set(POOLING_RULES)
+    assert set(get_args(ParityComponentKind)) == set(COMPONENT_KINDS)
+    assert set(get_args(ParityRngStrategy)) == set(RNG_STRATEGIES)
+    assert set(get_args(ParityAmendmentPhase)) == set(AMENDMENT_PHASES)
+    assert set(get_args(ParityInputClass)) == set(INPUT_CLASSES)
+    assert set(get_args(ParityMultiplicity)) == set(MULTIPLICITY_VALUES)
+    assert set(get_args(ParityDistributionalProcedure)) == set(DISTRIBUTIONAL_PROCEDURES)
+    assert set(get_args(ParityCheckStatus)) == set(CHECK_STATUSES)
+    assert set(get_args(ParityCheckKind)) == set(CHECK_KINDS)
+    assert set(get_args(ParityMetricSource)) == set(METRIC_SOURCES)
+    assert set(get_args(ParityMetricPoolingLayout)) == set(METRIC_POOLING_LAYOUTS)
+    assert set(get_args(ParityNcExpectCellsMode)) == {"exact", "subset"}
+    assert set(get_args(ParityNcDomainScope)) == {"agreeing_only", "all_planned"}
 
 
 def test_author_parity_declaration_unknown_keys_refused(tmp_path: Path) -> None:
@@ -161,13 +349,68 @@ def test_author_parity_declaration_roundtrip(tmp_path: Path) -> None:
     payload = payload_from_declaration_dict(data)
     rendered = render_parity_declaration(payload)
     parsed = tomllib.loads(rendered)
-    assert validate_declaration(parsed, allow_draft=True) == [] or validate_declaration(parsed) == []
+    assert validate_declaration(parsed) == []
     target = tmp_path / "authored.parity.bth.toml"
     result = author_parity_declaration(payload, target, force=True)
     assert result.ok, result.errors
     assert target.is_file()
     reparsed = tomllib.loads(target.read_text())
     assert reparsed["parity"]["record_id"] == data["parity"]["record_id"]
+
+
+def test_full_schema_roundtrip_preserves_tables_and_per_kind_fields(tmp_path: Path) -> None:
+    data = _full_schema_decl()
+    payload = payload_from_declaration_dict(data)
+    rendered = render_parity_declaration(payload)
+    parsed = tomllib.loads(rendered)
+    assert parsed["reference_set"]["authoritative"] == "upstream-ref"
+    assert parsed["reference_set"]["authority_judgement"] == "jdg_cccccccccccccccc"
+    assert parsed["shared_stage"][0]["library"] == "hf-tokenizers"
+    assert parsed["amendment"]["phase"] == "pre_results"
+    assert parsed["tolerance"][0]["basis_evidence"]["run_id"] == "run_prod_71c2"
+    assert parsed["tolerance"][0]["floor_multiple"] == 4.0
+    use = parsed["use"][0]
+    for key in (
+        "pairing_unit",
+        "min_n",
+        "interval",
+        "threshold",
+        "multiplicity",
+        "delta",
+        "independent_unit",
+        "procedure",
+        "alpha",
+        "decision_function",
+        "quality_metric",
+        "quality_budget",
+        "gained_quantity",
+        "gained_measurement",
+        "floor_multiple",
+        "rejects_with",
+        "tensor_dtypes",
+        "allow_higher_precision_cast",
+        "strict_tensor_keys",
+    ):
+        assert key in use
+        assert use[key] == data["use"][0][key]
+    assert use["metric"]["source"] == "builtin"
+    assert use["metric"]["requires_scipy"] is False
+    assert use["metric"]["pooling_layout"] == "concat_axis0"
+    assert use["metric"]["kwargs"] == {"axis": 0}
+    assert use["negative_control"]["expect_cells_mode"] == "exact"
+    assert use["negative_control"]["domain_scope"] == "all_planned"
+    assert parsed["implementation"]["weights"]["artifact_sha256"] == (
+        "b7c1e4a90d2f6853c1a0e9b8d7c6a594837261504f3e2d1c0b9a887766554431"
+    )
+    assert parsed["implementation"]["loads_trained_parameters"] is True
+    assert parsed["provenance"]["modules"]["pkg.model"]["relationship"] == "ported"
+    assert parsed["check"][0]["id"] == "score-probe"
+    assert parsed["holdout"]["pool"] == "held-out"
+    assert validate_declaration(parsed) == []
+    target = tmp_path / "full.parity.bth.toml"
+    result = author_parity_declaration(payload, target, force=True)
+    assert result.ok, result.errors
+    assert result.unknown_keys == []
 
 
 # --- AC-02 / tiering --------------------------------------------------------
@@ -180,6 +423,13 @@ def test_data_tier_rank_not_lexicographic() -> None:
     decl["cell_plan"][0]["data_tier"] = "production_shape"
     decl["parity"]["badge_min_tier"] = "production_shape"
     assert classify_elicitation_tier(decl) == "F1"
+
+
+def test_clean_room_level_claimed_is_f2() -> None:
+    decl = _decl_dict()
+    decl["parity"]["mode"] = "exploratory"
+    decl["provenance"] = {"level_claimed": "L1"}
+    assert classify_elicitation_tier(decl) == "F2"
 
 
 def test_exploratory_is_f0() -> None:
@@ -202,7 +452,6 @@ def test_control_true_non_repo_reference_warns_and_is_not_f0() -> None:
     decl = _decl_dict()
     decl["parity"]["control"] = True
     decl["parity"]["mode"] = "exploratory"
-    # sealed_dump has no identity.repo
     classified = classify_elicitation(decl)
     assert "suspicious_control_flag" in classified.warnings
     assert classified.tier != "F0"
@@ -226,6 +475,56 @@ def test_headroom_threshold_unified() -> None:
     assert headroom_threshold("float64") == max(1e-2, 1e4 * 2.22e-16)
 
 
+def test_tier_downgrade_is_refused() -> None:
+    with pytest.raises(ParityDialogueError) as exc:
+        resolve_requested_tier("F2", "F1")
+    assert exc.value.error_code == BathosErrorCode.INVALID_PARAM.value
+    with pytest.raises(ParityDialogueError):
+        resolve_requested_tier("F2", "F0")
+    with pytest.raises(ParityDialogueError):
+        resolve_requested_tier("F1", "F0")
+    assert resolve_requested_tier("F1", "F2") == "F2"
+    assert resolve_requested_tier("F0", "auto") == "F0"
+
+
+def test_plan_refuses_tier_downgrade(tmp_path: Path) -> None:
+    path = _write_decl(tmp_path)
+    plan = plan_parity_dialogue(path, tier="F0")
+    assert plan.ok is False
+    assert plan.error_code == BathosErrorCode.INVALID_PARAM.value
+
+
+def test_exclusion_waiver_without_alias_map_is_f2() -> None:
+    decl = _decl_dict()
+    decl["waiver"] = [
+        {
+            "cell_selector": "score-main",
+            "reason_code": "exclusion",
+            "reason_text": "kernel is out of the compared surface",
+            "judgement_id": "jdg_1111111111111111",
+        }
+    ]
+    assert classify_elicitation_tier(decl) == "F2"
+
+
+def test_exclusion_waiver_with_alias_map_provenance_is_not_forced_f2() -> None:
+    decl = _decl_dict()
+    sha = "a" * 64
+    decl["registry"]["alias_map_sha256"] = sha
+    decl["alias_map"] = [{"reason": "exclusion", "ref": "alias-1"}]
+    decl["waiver"] = [
+        {
+            "cell_selector": "score-main",
+            "reason_code": "exclusion",
+            "reason_text": "kernel is out of the compared surface",
+            "judgement_id": "jdg_1111111111111111",
+            "alias_map_sha256": sha,
+            "alias_ref": "alias-1",
+        }
+    ]
+    assert classify_elicitation_tier(decl) != "F2"
+
+
 # --- AC-04 anti-rubber-stamping --------------------------------------------
 
 
@@ -233,6 +532,8 @@ def test_concise_falsifiable_wrong_if_passes() -> None:
     items = check_wrong_if_tautological([_good_judgement(wrong_if="rank order flips")])
     assert items == []
     items = check_wrong_if_tautological([_good_judgement(wrong_if="ULP > 4")])
+    assert items == []
+    items = check_wrong_if_tautological([_good_judgement(wrong_if="atol > 1e-4")])
     assert items == []
     entropy = check_judgement_entropy_and_clones([_good_judgement(wrong_if="ULP > 4")])
     assert not any(i.code == "judgement_low_entropy" and "wrong_if" in i.message for i in entropy)
@@ -244,12 +545,30 @@ def test_tautological_wrong_if_refused() -> None:
     assert items[0].code == BathosErrorCode.WRONG_IF_TAUTOLOGICAL.value
 
 
+def test_tautological_wrong_if_with_bare_digit_refused() -> None:
+    items = check_wrong_if_tautological([_good_judgement(wrong_if="if the test fails 1")])
+    assert items
+    assert items[0].code == BathosErrorCode.WRONG_IF_TAUTOLOGICAL.value
+
+
 def test_cloned_rationale_across_subjects_refused() -> None:
     a = _good_judgement(subject="use:a", rationale="Same copied rationale text here now.")
     b = _good_judgement(
         id="jdg_bbbbbbbbbbbbbbbb",
         subject="use:b",
         rationale="Same copied rationale text here now.",
+        wrong_if="atol exceeds 1e-3 on finite inputs",
+    )
+    items = check_judgement_entropy_and_clones([a, b])
+    assert any(i.code == BathosErrorCode.JUDGEMENT_CLONED_RATIONALE.value for i in items)
+
+
+def test_cloned_rationale_normalized_across_subjects_refused() -> None:
+    a = _good_judgement(subject="use:a", rationale="Same copied rationale text here now.")
+    b = _good_judgement(
+        id="jdg_bbbbbbbbbbbbbbbb",
+        subject="use:b",
+        rationale="SAME copied rationale, text here now!",
         wrong_if="atol exceeds 1e-3 on finite inputs",
     )
     items = check_judgement_entropy_and_clones([a, b])
@@ -308,6 +627,26 @@ def test_loose_owner_stated_tolerance_is_blocking_exception() -> None:
     assert classify_elicitation_tier(decl) == "F2"
 
 
+def test_headroom_ack_cannot_bypass_f2_without_owner_attestation() -> None:
+    decl = _decl_dict()
+    decl["tolerance"][0]["atol"] = 1e-1
+    decl["tolerance"][0]["rtol"] = 1e-1
+    report = run_anti_rubber_stamp_gate(
+        decl,
+        [_good_judgement()],
+        tier="F2",
+        newly_synthesized=True,
+        stdin_isatty=False,
+        answers_supplied=True,
+        owner_confirmed=False,
+        answers={"tolerance_headroom_ack": True},
+    )
+    assert report.ok is False
+    assert any(
+        i.code == BathosErrorCode.TOLERANCE_HEADROOM_UNJUSTIFIED.value for i in report.blocking
+    )
+
+
 def test_f2_batch_accept_all_refused() -> None:
     items = check_batch_rubber_stamp(
         {"response": "accept all"},
@@ -327,6 +666,7 @@ def test_velocity_anomaly_is_advisory_only() -> None:
 
 
 def test_dialogue_refusal_writes_nothing(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
     decl = _decl_dict()
     decl["tolerance"][0]["atol"] = 0.5
     path = _write_decl(tmp_path, decl)
@@ -342,9 +682,8 @@ def test_dialogue_refusal_writes_nothing(tmp_path: Path) -> None:
     )
     assert result.ok is False
     assert path.read_bytes() == before
-    assert list(store.glob("**/*")) == [] or not any(
-        p.suffix == ".jsonl" for p in store.rglob("*")
-    )
+    assert read_authoring_entries(tmp_path) == []
+    assert list(store.rglob("*.jsonl")) == []
 
 
 # --- AC-02 CI replay / skip-dialogue ----------------------------------------
@@ -353,8 +692,17 @@ def test_dialogue_refusal_writes_nothing(tmp_path: Path) -> None:
 def test_skip_dialogue_f0_allowed() -> None:
     decl = _decl_dict()
     decl["parity"]["mode"] = "exploratory"
-    ok, reason = skip_dialogue_allowed(decl, parity_store=None)
+    ok, reason, code = skip_dialogue_allowed(decl, parity_store=None)
     assert ok, reason
+    assert code == ""
+
+
+def test_skip_dialogue_f1_without_store_carries_specific_code() -> None:
+    decl = _decl_dict()
+    ok, reason, code = skip_dialogue_allowed(decl, parity_store=None)
+    assert ok is False
+    assert reason
+    assert code == BathosErrorCode.OWNER_ATTESTATION_REQUIRED.value
 
 
 def test_nontty_replay_of_stored_f1_judgements(tmp_path: Path) -> None:
@@ -363,8 +711,9 @@ def test_nontty_replay_of_stored_f1_judgements(tmp_path: Path) -> None:
     store.mkdir()
     seed_scaffold_judgements(store)
     data = tomllib.loads(path.read_text())
-    ok, reason = skip_dialogue_allowed(data, parity_store=store)
+    ok, reason, code = skip_dialogue_allowed(data, parity_store=store)
     assert ok, reason
+    assert code == ""
     rec = validate_recorded_judgement_without_actor_check(
         store, SCAFFOLD_USE_JUDGEMENT, "choose_metric"
     )
@@ -373,6 +722,38 @@ def test_nontty_replay_of_stored_f1_judgements(tmp_path: Path) -> None:
         store, SCAFFOLD_TOLERANCE_JUDGEMENT, "set_tolerance"
     )
     assert rec2.id == SCAFFOLD_TOLERANCE_JUDGEMENT
+
+
+def test_nontty_declare_replays_preexisting_f1_declaration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.cli_cyclopts import app
+    from tests._cyclopts_runner import CyclopticRunner
+
+    _init_git_repo(tmp_path)
+    path = _write_decl(tmp_path)
+    store = tmp_path / "parity-store"
+    store.mkdir()
+    monkeypatch.setenv("BTH_ALLOW_IN_REPO_PARITY_STORE", "1")
+    seed_scaffold_judgements(store)
+    result = CyclopticRunner().invoke(
+        app,
+        [
+            "parity",
+            "declare",
+            str(path),
+            "--parity-store",
+            str(store),
+            "--allow-in-repo-store",
+            "--json",
+        ],
+    )
+    assert "Confirm" not in result.output
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["declaration_sha256"]
+    assert payload["head_commit"]
+    assert payload["record_id"] == "dialogue-record-v1"
 
 
 # --- plan / CLI / MCP envelopes --------------------------------------------
@@ -387,6 +768,39 @@ def test_plan_parity_dialogue_is_read_only(tmp_path: Path) -> None:
     assert len(plan.facets) == 8
     assert plan.facilitation.get("reason") == "phase1_noop"
     assert path.read_bytes() == before
+    facet4 = next(f for f in plan.facets if f["n"] == 4)
+    facet8 = next(f for f in plan.facets if f["n"] == 8)
+    assert facet4["present"] is False
+    assert facet8["present"] is False
+
+
+def test_plan_facets_4_and_8_detect_real_presence(tmp_path: Path) -> None:
+    data = _decl_dict()
+    data["component"] = [
+        {
+            "id": "model",
+            "parent": "",
+            "kind": "model",
+            "order": 0,
+            "seam": {"adapter": "pkg.model:forward", "locator": "scores"},
+        }
+    ]
+    data["assumption"] = [
+        {
+            "id": "a-floor",
+            "text": "float32 noise stays under the owner floor",
+            "load_bearing": True,
+            "status": "unprobed",
+            "probe": "measure ULP on toy inputs",
+        }
+    ]
+    path = _write_decl(tmp_path, data)
+    plan = plan_parity_dialogue(path)
+    assert plan.ok
+    facet4 = next(f for f in plan.facets if f["n"] == 4)
+    facet8 = next(f for f in plan.facets if f["n"] == 8)
+    assert facet4["present"] is True
+    assert facet8["present"] is True
 
 
 def test_f0_dialogue_run_authors_without_cloned_judgements(tmp_path: Path) -> None:
@@ -394,10 +808,16 @@ def test_f0_dialogue_run_authors_without_cloned_judgements(tmp_path: Path) -> No
     data = tomllib.loads(path.read_text())
     data["parity"]["mode"] = "exploratory"
     path.write_text(render_parity_declaration(payload_from_declaration_dict(data)))
-    result = run_parity_dialogue(path, non_interactive=True, declare=False)
+    store = tmp_path / "store"
+    store.mkdir()
+    result = run_parity_dialogue(path, non_interactive=True, declare=False, parity_store=store)
     assert result.ok, result.error
     assert result.tier == "F0"
     assert result.authored_sha256
+    rec = load_judgement(store, result.judgement_ids[0])
+    assert rec.step == "choose_metric"
+    tol = load_judgement(store, result.judgement_ids[1])
+    assert tol.step == "set_tolerance"
 
 
 def test_f0_answers_person_actor_is_impersonation(tmp_path: Path) -> None:
@@ -426,6 +846,52 @@ def test_f0_answers_person_actor_is_impersonation(tmp_path: Path) -> None:
     assert path.read_bytes() == before
 
 
+def test_answers_plus_tty_owner_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CURSOR_AGENT", raising=False)
+    path = _write_decl(tmp_path)
+    store = tmp_path / "store"
+    store.mkdir()
+    answers = tmp_path / "answers.json"
+    answers.write_text(
+        json.dumps(
+            {
+                "rationale": (
+                    "Elementwise max abs diff is what the declared float32 tolerance bounds."
+                ),
+                "wrong_if": "rank order flips on score-main",
+                "tolerance_rationale": (
+                    "The owner-stated bound matches the declared float32 noise floor."
+                ),
+                "tolerance_wrong_if": "ULP > 4 on f32-owner",
+            }
+        ),
+        encoding="utf-8",
+    )
+    prompts: list[str] = []
+
+    def _fake_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", _fake_input)
+    result = run_parity_dialogue(
+        path,
+        answers_path=answers,
+        non_interactive=False,
+        declare=False,
+        parity_store=store,
+        owner_name="Owner",
+    )
+    assert prompts, "TTY owner confirmation must still run when --answers supplies text"
+    assert result.ok, result.error
+    rec = load_judgement(store, result.judgement_ids[0])
+    assert rec.actor.kind == "person"
+
+
 def test_cli_dialogue_json_envelope(tmp_path: Path) -> None:
     from bathos.cli_cyclopts import app
     from tests._cyclopts_runner import CyclopticRunner
@@ -444,14 +910,18 @@ def test_cli_dialogue_json_envelope(tmp_path: Path) -> None:
     assert payload["tier"] == "F0"
 
 
-def test_cli_declare_without_dialogue_still_works_nontty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_declare_without_dialogue_still_works_nontty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from bathos.cli_cyclopts import app
     from tests._cyclopts_runner import CyclopticRunner
 
+    _init_git_repo(tmp_path)
     path = _write_decl(tmp_path)
     store = tmp_path / "parity-store"
     store.mkdir()
     monkeypatch.setenv("BTH_ALLOW_IN_REPO_PARITY_STORE", "1")
+    seed_scaffold_judgements(store)
     result = CyclopticRunner().invoke(
         app,
         [
@@ -464,12 +934,116 @@ def test_cli_declare_without_dialogue_still_works_nontty(tmp_path: Path, monkeyp
             "--json",
         ],
     )
-    # declare captures git HEAD; tmp_path may not be a repo. Either a clean declare
-    # or a structured git error is acceptable; the command must not prompt.
     assert "Confirm" not in result.output
-    if result.exit_code == 0:
-        payload = json.loads(result.output)
-        assert "declaration_sha256" in payload
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["declaration_sha256"]
+    assert payload["record_id"] == "dialogue-record-v1"
+
+
+def test_cli_tier_downgrade_refused(tmp_path: Path) -> None:
+    from bathos.cli_cyclopts import app
+    from tests._cyclopts_runner import CyclopticRunner
+
+    path = _write_decl(tmp_path)
+    result = CyclopticRunner().invoke(
+        app,
+        ["parity", "dialogue", str(path), "--tier", "F0", "--non-interactive", "--json"],
+    )
+    assert result.exit_code != 0
+    payload = json.loads(result.output)
+    assert payload["ok"] is False
+    assert payload["error_code"] == BathosErrorCode.INVALID_PARAM.value
+
+
+def test_judgements_recorded_before_declare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_git_repo(tmp_path)
+    path = _write_decl(tmp_path)
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.setenv("BTH_ALLOW_IN_REPO_PARITY_STORE", "1")
+    seed_scaffold_judgements(store)
+    from bathos.parity import declare as declare_mod
+
+    real_declare = declare_mod.declare_parity_record
+    seen: dict[str, str] = {}
+
+    def _declare(decl_path, *, parity_store=None, **kwargs):
+        rec = validate_recorded_judgement_without_actor_check(
+            store, SCAFFOLD_USE_JUDGEMENT, "choose_metric"
+        )
+        seen["use"] = rec.id
+        return real_declare(decl_path, parity_store=parity_store, **kwargs)
+
+    monkeypatch.setattr(declare_mod, "declare_parity_record", _declare)
+    result = run_parity_dialogue(
+        path,
+        non_interactive=True,
+        declare=True,
+        parity_store=store,
+    )
+    assert seen.get("use") == SCAFFOLD_USE_JUDGEMENT
+    assert result.ok, result.error
+    assert result.declared is True
+
+
+def test_draft_save_and_resume(tmp_path: Path) -> None:
+    path = _write_decl(tmp_path)
+    data = tomllib.loads(path.read_text())
+    data["parity"]["mode"] = "exploratory"
+    path.write_text(render_parity_declaration(payload_from_declaration_dict(data)))
+    store = tmp_path / "store"
+    store.mkdir()
+    first = run_parity_dialogue(
+        path, non_interactive=True, draft=True, parity_store=store, declare=False
+    )
+    assert first.ok, first.error
+    assert first.draft is True
+    draft_path = Path(first.declaration_path)
+    assert draft_path.is_file()
+    state_files = list((store / "dialogues").glob("*.state.json"))
+    assert len(state_files) == 1
+    state = json.loads(state_files[0].read_text(encoding="utf-8"))
+    assert state["inputs_sha256"]
+    assert "clean_room_partition" in state
+    draft_path.write_text(
+        draft_path.read_text(encoding="utf-8").replace(
+            "dialogue-record-v1", "dialogue-record-v1"
+        ),
+        encoding="utf-8",
+    )
+    second = run_parity_dialogue(
+        path, non_interactive=True, draft=True, parity_store=store, declare=False
+    )
+    assert second.ok, second.error
+    assert second.draft is True
+    path.write_text(path.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+    refused = run_parity_dialogue(
+        path, non_interactive=True, draft=True, parity_store=store, declare=False
+    )
+    assert refused.ok is False
+    assert "inputs_sha256" in (refused.error or "")
+
+
+def test_ledger_rollback_on_append_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_git_repo(tmp_path)
+    payload = payload_from_declaration_dict(_decl_dict())
+    target = tmp_path / "rollback.parity.bth.toml"
+
+    def _boom(**_kwargs):
+        raise LedgerAppendError("forced ledger failure")
+
+    monkeypatch.setattr("bathos.authoring.write._record_mutation", _boom)
+    result = author_parity_declaration(
+        payload, target, force=True, workspace_root=tmp_path
+    )
+    assert result.ok is False
+    assert not target.exists()
+    assert read_authoring_entries(tmp_path) == []
 
 
 def test_mcp_dialogue_plan_and_author_envelopes(tmp_path: Path) -> None:
@@ -487,6 +1061,30 @@ def test_mcp_dialogue_plan_and_author_envelopes(tmp_path: Path) -> None:
     assert env["ok"] is True
     assert target.is_file()
     assert "error_code" in env
+
+
+def test_mcp_author_declaration_wrapper_requires_write_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.mcp import mcp_parity_author_declaration_tool, mcp_parity_dialogue_plan_tool
+
+    assert "token" in inspect.signature(mcp_parity_author_declaration_tool).parameters
+    assert "token" not in inspect.signature(mcp_parity_dialogue_plan_tool).parameters
+    monkeypatch.setenv("BTH_MCP_REQUIRE_TOKEN", "1")
+    path = _write_decl(tmp_path)
+    payload = payload_from_declaration_dict(tomllib.loads(path.read_text())).model_dump()
+    target = tmp_path / "mcp-token.parity.bth.toml"
+    env = asyncio.run(
+        mcp_parity_author_declaration_tool(
+            payload=payload,
+            target=str(target),
+            force=True,
+            workspace_root=str(tmp_path),
+        )
+    )
+    assert env["ok"] is False
+    assert env["error_code"] == BathosErrorCode.AUTH_ERROR.value
+    assert not target.exists()
 
 
 def test_payload_model_accepts_minimal_fields() -> None:

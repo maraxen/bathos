@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from bathos.errors import BathosErrorCode, ParityDialogueError
 from bathos.parity.judgement import WRONG_IF_STEPS
+from bathos.parity.provenance import _is_clean_room_decl
 from bathos.parity.schema import DATA_TIER_RANK
 
 ElicitationTier = Literal["F0", "F1", "F2"]
@@ -120,12 +121,18 @@ EPS_DTYPE: dict[str, float] = {
 }
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_.<>=+-]+")
-_NUMERIC_RE = re.compile(r"\d")
+_PUNCT_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _COMPARATOR_RE = re.compile(
-    r"(>=|<=|!=|==|>|<|exceeds?|flips?|ulp|atol|rtol|rank|order|mismatch|"
-    r"diverg|above|below|greater|less|threshold|invariant)",
+    r"(>=|<=|!=|==|>|<|\bexceeds?\b|\babove\b|\bbelow\b)",
     re.IGNORECASE,
 )
+_OBSERVABLE_RE = re.compile(
+    r"(\brank order flips\b|\brank[- ]order\b|\bulp\b|\batol\b|\brtol\b|"
+    r"\bmismatch\b|\bdiverg|\bflips?\b|\bthreshold\b|\binvariant\b)",
+    re.IGNORECASE,
+)
+_TIER_RANK: dict[str, int] = {"F0": 0, "F1": 1, "F2": 2}
+_ALIAS_SAFE_WAIVER_CODES = frozenset({"exclusion", "refused_by_design"})
 _TAUTOLOGY_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bif it fails\b", re.IGNORECASE),
     re.compile(r"\bif parity is bad\b", re.IGNORECASE),
@@ -148,9 +155,6 @@ _GENERIC_WHY = frozenset(
         "other",
         "skip",
     }
-)
-_NON_REPO_REFERENCE_KINDS = frozenset(
-    {"upstream_live", "sealed_dump", "published_values", "chained_record"}
 )
 _OWNER_STATED_KINDS = frozenset(
     {"within_tolerance", "distributional", "behavioural", "approximate"}
@@ -217,14 +221,47 @@ def _content_tokens(text: str) -> list[str]:
 
 
 def _has_technical_or_numeric(text: str) -> bool:
-    if _NUMERIC_RE.search(text or ""):
-        return True
-    return bool(_COMPARATOR_RE.search(text or ""))
+    """True when *text* names a comparator or an observable/domain condition.
+
+    Bare digits are not enough: ``if the test fails 1`` stays tautological.
+    """
+    blob = text or ""
+    return bool(_COMPARATOR_RE.search(blob) or _OBSERVABLE_RE.search(blob))
 
 
 def has_falsifiable_wrong_if_token(text: str) -> bool:
     """True when *text* names a comparator, quantity, or failure token."""
     return _has_technical_or_numeric(text)
+
+
+def normalize_clone_text(text: str) -> str:
+    """Case-, whitespace-, and punctuation-normalized form used for clone detection."""
+    folded = (text or "").casefold()
+    stripped = _PUNCT_RE.sub(" ", folded)
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
+def elicitation_tier_rank(tier: str) -> int:
+    return _TIER_RANK.get(str(tier), -1)
+
+
+def resolve_requested_tier(classified: str, requested: str) -> str:
+    """Apply ``--tier``. Downgrades that skip F1/F2 enforcement are refused."""
+    if requested in ("", "auto"):
+        return classified
+    if requested not in _TIER_RANK:
+        raise ParityDialogueError(
+            f"unknown elicitation tier {requested!r}; expected F0, F1, F2, or auto",
+            code=BathosErrorCode.INVALID_PARAM,
+        )
+    if elicitation_tier_rank(requested) < elicitation_tier_rank(classified):
+        raise ParityDialogueError(
+            f"--tier {requested} downgrades classified {classified} and would skip "
+            "F1/F2 enforcement",
+            code=BathosErrorCode.INVALID_PARAM,
+            facet="tier",
+        )
+    return requested
 
 
 def _trigrams(text: str) -> set[str]:
@@ -265,21 +302,8 @@ def _max_data_tier_rank(decl: Mapping[str, Any]) -> int:
 
 
 def _is_clean_room(decl: Mapping[str, Any]) -> bool:
-    prov = _as_mapping(decl.get("provenance"))
-    if str(prov.get("level_claimed") or "") == "clean_room":
-        return True
-    modules = prov.get("modules")
-    entries: list[Any] = []
-    if isinstance(modules, Mapping):
-        entries.extend(modules.values())
-    elif isinstance(modules, list):
-        entries.extend(modules)
-    for key, val in prov.items():
-        if key != "modules" and isinstance(val, Mapping):
-            entries.append(val)
-    return any(
-        isinstance(e, Mapping) and e.get("relationship") == "clean_room" for e in entries
-    )
+    """True for schema/provenance clean-room markers, including L1/L2-hook/L2-os."""
+    return _is_clean_room_decl(decl)
 
 
 def _has_owner_stated_tolerance(decl: Mapping[str, Any]) -> bool:
@@ -332,18 +356,38 @@ def _reference_self_check(decl: Mapping[str, Any]) -> bool:
     return False
 
 
-def _control_lacks_repo_identity(decl: Mapping[str, Any]) -> bool:
-    refs = [r for r in _as_list(decl.get("reference")) if isinstance(r, Mapping)]
-    if not refs:
+def _alias_map_proves_waiver(decl: Mapping[str, Any], waiver: Mapping[str, Any]) -> bool:
+    """True when exclusion/refused waiver cites proved alias-map provenance."""
+    code = str(waiver.get("reason_code") or "")
+    if code not in _ALIAS_SAFE_WAIVER_CODES:
+        return False
+    waiver_sha = str(waiver.get("alias_map_sha256") or "").strip()
+    waiver_ref = str(waiver.get("alias_ref") or "").strip()
+    registry = _as_mapping(decl.get("registry"))
+    registry_sha = str(registry.get("alias_map_sha256") or "").strip()
+    raw_alias = decl.get("alias_map")
+    alias_rows: list[Any] = []
+    if isinstance(raw_alias, list):
+        alias_rows = raw_alias
+    elif isinstance(raw_alias, Mapping):
+        nested = raw_alias.get("rows") or raw_alias.get("entries")
+        alias_rows = nested if isinstance(nested, list) else [raw_alias]
+    proved = False
+    for row in alias_rows:
+        if not isinstance(row, Mapping):
+            continue
+        reason = str(row.get("reason") or row.get("reason_code") or row.get("equivalence") or "")
+        mapped = "refused_by_design" if reason == "refused" else reason
+        if mapped == code:
+            proved = True
+            break
+        ref = str(row.get("ref") or row.get("id") or row.get("alias_ref") or "")
+        if waiver_ref and ref and waiver_ref == ref and mapped in _ALIAS_SAFE_WAIVER_CODES:
+            proved = True
+            break
+    if waiver_sha and registry_sha and waiver_sha == registry_sha and (proved or bool(alias_rows)):
         return True
-    for ref in refs:
-        kind = str(ref.get("kind") or "")
-        ident = _as_mapping(ref.get("identity"))
-        if kind in _NON_REPO_REFERENCE_KINDS and not str(ident.get("repo") or "").strip():
-            return True
-        if kind == "upstream_live" and not str(ident.get("repo") or "").strip():
-            return True
-    return False
+    return proved
 
 
 def classify_elicitation(decl: Mapping[str, Any]) -> TierClassification:
@@ -363,11 +407,13 @@ def classify_elicitation(decl: Mapping[str, Any]) -> TierClassification:
         f2 = True
     if any(str(r.get("kind") or "") == "chained_record" for r in references):
         f2 = True
-    if any(
-        str(w.get("reason_code") or "") not in {"exclusion", "refused_by_design"}
-        for w in waivers
-    ):
-        f2 = True
+    for waiver in waivers:
+        code = str(waiver.get("reason_code") or "")
+        if code in _ALIAS_SAFE_WAIVER_CODES:
+            if not _alias_map_proves_waiver(decl, waiver):
+                f2 = True
+        else:
+            f2 = True
     if _has_incompatibility(decl):
         f2 = True
     if _has_policy_difference(decl):
@@ -480,7 +526,8 @@ def check_owner_attestation(
         actor = _as_mapping(rec.get("actor"))
         kind = str(actor.get("kind") or "")
         step = str(rec.get("step") or "")
-        if kind == "person" and (answers_supplied or agent_session or not stdin_isatty):
+        person_from_answers = kind == "person" and answers_supplied and not owner_confirmed
+        if kind == "person" and (person_from_answers or agent_session or not stdin_isatty):
             items.append(
                 ExceptionItem(
                     code=BathosErrorCode.AGENT_IMPERSONATION_REFUSED.value,
@@ -565,9 +612,9 @@ def check_judgement_entropy_and_clones(
                     )
                 )
         if rationale:
-            by_rationale.setdefault(rationale.strip().casefold(), set()).add(subject)
+            by_rationale.setdefault(normalize_clone_text(rationale), set()).add(subject)
         if wrong_if:
-            by_wrong_if.setdefault(wrong_if.strip().casefold(), set()).add(subject)
+            by_wrong_if.setdefault(normalize_clone_text(wrong_if), set()).add(subject)
 
         alts = rec.get("alternatives") or []
         seen_why: dict[str, int] = {}
@@ -596,6 +643,20 @@ def check_judgement_entropy_and_clones(
                         )
                     )
 
+    rationale_rows = [
+        (
+            str(_judgement_mapping(raw).get("subject") or _judgement_mapping(raw).get("id") or ""),
+            str(_judgement_mapping(raw).get("rationale") or ""),
+        )
+        for raw in judgements
+    ]
+    wrong_rows = [
+        (
+            str(_judgement_mapping(raw).get("subject") or _judgement_mapping(raw).get("id") or ""),
+            str(_judgement_mapping(raw).get("wrong_if") or ""),
+        )
+        for raw in judgements
+    ]
     for text, subjects in by_rationale.items():
         if text and len(subjects) >= 2:
             items.append(
@@ -614,6 +675,48 @@ def check_judgement_entropy_and_clones(
                     facet="judgement",
                 )
             )
+    for i, (subj_a, text_a) in enumerate(rationale_rows):
+        if not text_a:
+            continue
+        for subj_b, text_b in rationale_rows[i + 1 :]:
+            if not text_b or subj_a == subj_b:
+                continue
+            sim = max(
+                trigram_jaccard(normalize_clone_text(text_a), normalize_clone_text(text_b)),
+                token_jaccard(normalize_clone_text(text_a), normalize_clone_text(text_b)),
+            )
+            if sim > 0.75 and normalize_clone_text(text_a) != normalize_clone_text(text_b):
+                items.append(
+                    ExceptionItem(
+                        code=BathosErrorCode.JUDGEMENT_CLONED_RATIONALE.value,
+                        message=(
+                            "near-identical rationale appears across distinct subjects "
+                            f"(similarity {sim:.2f} > 0.75)"
+                        ),
+                        facet="judgement",
+                    )
+                )
+    for i, (subj_a, text_a) in enumerate(wrong_rows):
+        if not text_a:
+            continue
+        for subj_b, text_b in wrong_rows[i + 1 :]:
+            if not text_b or subj_a == subj_b:
+                continue
+            sim = max(
+                trigram_jaccard(normalize_clone_text(text_a), normalize_clone_text(text_b)),
+                token_jaccard(normalize_clone_text(text_a), normalize_clone_text(text_b)),
+            )
+            if sim > 0.75 and normalize_clone_text(text_a) != normalize_clone_text(text_b):
+                items.append(
+                    ExceptionItem(
+                        code=BathosErrorCode.JUDGEMENT_CLONED_RATIONALE.value,
+                        message=(
+                            "near-identical wrong_if appears across distinct subjects "
+                            f"(similarity {sim:.2f} > 0.75)"
+                        ),
+                        facet="judgement",
+                    )
+                )
     return items
 
 
@@ -784,10 +887,13 @@ def run_anti_rubber_stamp_gate(
     items.extend(check_judgement_entropy_and_clones(judgements))
     items.extend(check_wrong_if_tautological(judgements))
     headroom = check_tolerance_headroom(decl)
-    # Headroom is a dialogue exception. An explicit owner ruling recorded in
-    # answers["tolerance_headroom_ack"] can discharge it during synthesis.
-    ack = bool(answers and answers.get("tolerance_headroom_ack"))
-    if newly_synthesized and not ack:
+    # Headroom is a dialogue exception. On F1/F2 an owner TTY attestation is
+    # required; a plain answers["tolerance_headroom_ack"] cannot discharge it.
+    ack_flag = bool(answers and answers.get("tolerance_headroom_ack"))
+    owner_ack = ack_flag and (
+        tier not in {"F1", "F2"} or (stdin_isatty and owner_confirmed and not agent_session)
+    )
+    if newly_synthesized and not owner_ack:
         items.extend(headroom)
     exception_ids = [i.code for i in items if i.blocking]
     items.extend(
@@ -812,5 +918,5 @@ def raise_if_blocked(report: CheckReport) -> None:
     try:
         code = BathosErrorCode(first.code)
     except ValueError:
-        code = BathosErrorCode.OWNER_ATTESTATION_REQUIRED
+        code = BathosErrorCode.DOCUMENT_INVALID
     raise ParityDialogueError(first.message, code=code, facet=first.facet)

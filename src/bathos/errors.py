@@ -1040,7 +1040,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "CodeDefectMissingLocationsError": BathosErrorCode.CODE_DEFECT_NO_LOCATIONS,
     "AttributionError": BathosErrorCode.FLAG_ATTRIBUTION_UNVERIFIED,
     # Declare-time HiTL dialogue (#4147 Phase 1).
-    "ParityDialogueError": BathosErrorCode.OWNER_ATTESTATION_REQUIRED,
+    "ParityDialogueError": BathosErrorCode.DOCUMENT_INVALID,
 }
 
 
@@ -2180,7 +2180,7 @@ class ParityDialogueError(BathosError):
         self,
         message: str,
         *,
-        code: BathosErrorCode = BathosErrorCode.OWNER_ATTESTATION_REQUIRED,
+        code: BathosErrorCode = BathosErrorCode.DOCUMENT_INVALID,
         facet: str = "",
     ) -> None:
         super().__init__(message)

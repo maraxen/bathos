@@ -29,7 +29,7 @@ cisternal later, following the ``bathos.git_pin`` precedent. Enforced by
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -427,6 +427,10 @@ ParityReferenceKind = Literal[
     "own_prior_version",
     "reference_implementation",
     "chained_record",
+    "paper",
+    "supplement",
+    "documentation",
+    "functional_spec",
 ]
 ParityComponentKind = Literal[
     "system", "model", "module", "layer", "kernel", "stage", "function"
@@ -434,7 +438,19 @@ ParityComponentKind = Literal[
 ParityRngStrategy = Literal[
     "deterministic", "injected_stream", "teacher_forced", "distributional_fallback"
 ]
-ParityAssumptionStatus = Literal["unprobed", "probed", "held", "waived"]
+ParityAssumptionStatus = Literal["probed", "unprobed"]
+ParityAmendmentPhase = Literal["pre_results", "post_results"]
+ParityInputClass = Literal["random", "bounded_random", "exemplar", "representative"]
+ParityMultiplicity = Literal["holm", "none"]
+ParityDistributionalProcedure = Literal["ci_within_margin", "tost"]
+ParityCheckStatus = Literal["required", "supplementary"]
+ParityCheckKind = Literal[
+    "probe", "invariant", "adversarial_input", "component_split", "metric"
+]
+ParityMetricSource = Literal["builtin", "entry_point", "file_pinned"]
+ParityMetricPoolingLayout = Literal["stack_axis0", "concat_axis0"]
+ParityNcExpectCellsMode = Literal["exact", "subset"]
+ParityNcDomainScope = Literal["agreeing_only", "all_planned"]
 
 
 class ParityNegativeControlPayload(_Payload):
@@ -444,17 +460,22 @@ class ParityNegativeControlPayload(_Payload):
     kind: str = Field(default="", description="Control kind, e.g. mutant")
     impl: str = Field(default="", description="Control implementation locator")
     expect: str = Field(default="", description="Expected outcome, e.g. fail")
+    expect_cells: list[Any] = Field(default_factory=list)
+    expect_cells_mode: ParityNcExpectCellsMode | None = Field(default=None)
+    domain_scope: ParityNcDomainScope | None = Field(default=None)
 
 
 class ParityReferencePayload(_Payload):
     """One ``[[reference]]`` row. ``identity`` stays a flat mapping of pin fields."""
 
     id: str = Field(default="", description="Reference id")
-    role: ParityReferenceRole | str = Field(default="comparator")
-    kind: ParityReferenceKind | str = Field(default="sealed_dump")
-    identity: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    role: ParityReferenceRole = Field(default="comparator")
+    kind: ParityReferenceKind = Field(default="sealed_dump")
+    identity: dict[str, Any] = Field(default_factory=dict)
     licence: str = Field(default="")
     in_house: bool | None = Field(default=None)
+    use_restriction: str | None = Field(default=None)
+    permitted_use_basis: str | None = Field(default=None)
 
 
 class ParityUsePayload(_Payload):
@@ -464,18 +485,56 @@ class ParityUsePayload(_Payload):
     purpose: str = Field(default="")
     output_type: str = Field(default="")
     quantity: str = Field(default="")
-    parity_kind: ParityKind | str = Field(default="within_tolerance")
+    parity_kind: ParityKind = Field(default="within_tolerance")
     metric_id: str = Field(default="")
     metric_impl: str = Field(default="")
     metric_sha256: str | None = Field(default=None)
+    metric_source: ParityMetricSource | None = Field(default=None)
+    metric_package: str | None = Field(default=None)
+    metric_version: str | None = Field(default=None)
+    metric_file: str | None = Field(default=None)
+    metric_attr: str | None = Field(default=None)
+    metric_entry_point: str | None = Field(default=None)
+    metric_wheel_sha256: str | None = Field(default=None)
+    metric_requires_scipy: bool | None = Field(default=None)
+    metric_stochastic: bool | None = Field(default=None)
+    metric_pooling_layout: ParityMetricPoolingLayout | None = Field(default=None)
+    metric_kwargs: dict[str, Any] | None = Field(default=None)
     judgement_id: str = Field(default="")
     precedent_followed: list[str] = Field(default_factory=list)
     precedent_departure_reason: str = Field(default="")
+    negative_control_id: str | None = Field(default=None)
     negative_control_kind: str | None = Field(default=None)
     negative_control_impl: str | None = Field(default=None)
     negative_control_expect: str | None = Field(default=None)
+    negative_control_expect_cells: list[Any] = Field(default_factory=list)
+    negative_control_expect_cells_mode: ParityNcExpectCellsMode | None = Field(default=None)
+    negative_control_domain_scope: ParityNcDomainScope | None = Field(default=None)
     negative_controls: list[ParityNegativeControlPayload] = Field(default_factory=list)
     tolerance_id: str | None = Field(default=None)
+    pairing_unit: str | None = Field(default=None)
+    min_n: int | None = Field(default=None)
+    interval: str | int | float | dict[str, Any] | None = Field(default=None)
+    threshold: float | dict[str, Any] | None = Field(default=None)
+    multiplicity: ParityMultiplicity | None = Field(default=None)
+    delta: float | None = Field(default=None)
+    independent_unit: str | None = Field(default=None)
+    procedure: ParityDistributionalProcedure | None = Field(default=None)
+    alpha: float | None = Field(default=None)
+    decision_function: str | None = Field(default=None)
+    quality_metric: str | None = Field(default=None)
+    quality_budget: float | dict[str, Any] | None = Field(default=None)
+    gained_quantity: str | None = Field(default=None)
+    gained_measurement: str | None = Field(default=None)
+    floor_multiple: float | None = Field(default=None)
+    rejects_with: list[str | int] = Field(default_factory=list)
+    precision_amplification: dict[str, Any] | None = Field(default=None)
+    report_in_scope_refused: bool | None = Field(default=None)
+    compare_refusal_codes: bool | None = Field(default=None)
+    stochastic: bool | None = Field(default=None)
+    tensor_dtypes: dict[str, Any] | None = Field(default=None)
+    allow_higher_precision_cast: bool | None = Field(default=None)
+    strict_tensor_keys: bool | None = Field(default=None)
 
 
 class ParityTolerancePayload(_Payload):
@@ -486,9 +545,10 @@ class ParityTolerancePayload(_Payload):
     applies_to: list[str] = Field(default_factory=list)
     atol: float | None = Field(default=None)
     rtol: float | None = Field(default=None)
-    basis: ParityToleranceBasis | str = Field(default="owner_stated")
+    basis: ParityToleranceBasis = Field(default="owner_stated")
     judgement_id: str | None = Field(default=None)
     floor_multiple: float | None = Field(default=None)
+    basis_evidence: dict[str, Any] | None = Field(default=None)
 
 
 class ParityIncompatibilityPayload(_Payload):
@@ -496,7 +556,10 @@ class ParityIncompatibilityPayload(_Payload):
 
     class_: str = Field(default="", alias="class")
     evidence: str = Field(default="")
-    fallback_use: str = Field(default="")
+    fallback_use: dict[str, Any] | str | None = Field(default=None)
+    discrepancy_id: str | None = Field(default=None)
+    behaviour: str | None = Field(default=None)
+    known_from: dict[str, Any] | None = Field(default=None)
 
     model_config = ConfigDict(extra="allow", str_strip_whitespace=True, populate_by_name=True)
 
@@ -506,15 +569,22 @@ class ParityCellPlanPayload(_Payload):
 
     use_id: str = Field(default="")
     component_id: str = Field(default="")
-    knob_setting: dict[str, str | int | float | bool] = Field(default_factory=dict)
-    axis_value: dict[str, str | int | float | bool] = Field(default_factory=dict)
-    data_tier: ParityDataTier | str = Field(default="toy")
-    pairing: ParityPairing | str = Field(default="fixture")
-    pooling_rule: ParityPoolingRule | str = Field(default="all_runs")
+    knob_setting: dict[str, Any] = Field(default_factory=dict)
+    axis_value: dict[str, Any] = Field(default_factory=dict)
+    data_tier: ParityDataTier = Field(default="toy")
+    pairing: ParityPairing = Field(default="fixture")
+    pooling_rule: ParityPoolingRule = Field(default="all_runs")
     tolerance_id: str | None = Field(default=None)
     corpus_sha256: str | None = Field(default=None)
     exploratory: bool | None = Field(default=None)
     incompatibility: ParityIncompatibilityPayload | None = Field(default=None)
+    input_class: ParityInputClass | None = Field(default=None)
+    input_assertion: dict[str, Any] | None = Field(default=None)
+    reference_members: dict[str, str] | None = Field(default=None)
+    discrepancy_id: str | None = Field(default=None)
+    discrepancy_ids: list[str] = Field(default_factory=list)
+    report_in_scope_refused: bool | None = Field(default=None)
+    compare_refusal_codes: bool | None = Field(default=None)
 
 
 class ParityComponentPayload(_Payload):
@@ -522,10 +592,13 @@ class ParityComponentPayload(_Payload):
 
     id: str = Field(default="")
     parent: str = Field(default="")
-    kind: ParityComponentKind | str = Field(default="model")
+    kind: ParityComponentKind = Field(default="model")
     order: int = Field(default=0)
-    seam: str = Field(default="")
-    reference_seam: str | None = Field(default=None)
+    seam: dict[str, Any] | str = Field(default="")
+    reference_seam: dict[str, Any] | str | None = Field(default=None)
+    track_node_graph: bool | None = Field(default=None)
+    precision_partition: dict[str, Any] | None = Field(default=None)
+    precision_qualification: dict[str, Any] | None = Field(default=None)
 
 
 class ParityAssumptionPayload(_Payload):
@@ -534,7 +607,7 @@ class ParityAssumptionPayload(_Payload):
     id: str = Field(default="")
     text: str = Field(default="")
     load_bearing: bool = Field(default=False)
-    status: ParityAssumptionStatus | str = Field(default="unprobed")
+    status: ParityAssumptionStatus = Field(default="unprobed")
     probe: str | None = Field(default=None)
     evidence: str | None = Field(default=None)
 
@@ -546,6 +619,31 @@ class ParityWaiverPayload(_Payload):
     reason_code: str = Field(default="")
     reason_text: str = Field(default="")
     judgement_id: str = Field(default="")
+    alias_map_sha256: str | None = Field(default=None)
+    alias_ref: str | None = Field(default=None)
+
+
+class ParitySharedStagePayload(_Payload):
+    """One ``[[shared_stage]]`` row."""
+
+    id: str = Field(default="")
+    name: str = Field(default="")
+    library: str = Field(default="")
+    version: str = Field(default="")
+    produces: str = Field(default="")
+
+
+class ParityCheckPayload(_Payload):
+    """One ``[[check]]`` row."""
+
+    id: str = Field(default="")
+    status: ParityCheckStatus = Field(default="required")
+    kind: ParityCheckKind = Field(default="probe")
+    impl: str = Field(default="")
+    targets: list[str] = Field(default_factory=list)
+    positive_control: dict[str, Any] | None = Field(default=None)
+    negative_control: dict[str, Any] | None = Field(default=None)
+    proposed_by: str | None = Field(default=None)
 
 
 class ParityDeclarationPayload(_Payload):
@@ -558,16 +656,17 @@ class ParityDeclarationPayload(_Payload):
 
     parity_schema_version: str = Field(default="1.0.0")
     parity_record_id: str = Field(default="")
-    parity_prong: ParityProng | str = Field(default="reimplementation")
-    parity_layer_under_test: ParityLayerUnderTest | str = Field(default="model")
-    parity_instrumentation: ParityInstrumentation | str = Field(default="instrumented")
-    parity_mode: ParityMode | str = Field(default="confirmatory")
-    parity_strictness: ParityStrictness | str = Field(default="inconclusive_blocks")
+    parity_prong: ParityProng = Field(default="reimplementation")
+    parity_layer_under_test: ParityLayerUnderTest = Field(default="model")
+    parity_instrumentation: ParityInstrumentation = Field(default="instrumented")
+    parity_mode: ParityMode = Field(default="confirmatory")
+    parity_strictness: ParityStrictness = Field(default="inconclusive_blocks")
     parity_prior_runs: list[str] = Field(default_factory=list)
     parity_control: bool = Field(default=False)
-    parity_badge_min_tier: ParityDataTier | str = Field(default="toy")
+    parity_badge_min_tier: ParityDataTier = Field(default="toy")
     parity_supersedes: str | None = Field(default=None)
     parity_store: str | None = Field(default=None)
+    top_level_parity_store: str | None = Field(default=None)
 
     implementation_name: str = Field(default="")
     implementation_repo: str = Field(default="")
@@ -575,9 +674,11 @@ class ParityDeclarationPayload(_Payload):
     implementation_paths: list[str] = Field(default_factory=list)
     implementation_third_party: bool = Field(default=False)
     implementation_loads_trained_parameters: bool | None = Field(default=None)
+    implementation_weights: dict[str, Any] | None = Field(default=None)
 
     registry_id: str = Field(default="")
     registry_drift_status_max_age_days: int = Field(default=30)
+    registry_alias_map_sha256: str | None = Field(default=None)
 
     environment_pool_critical: list[str] = Field(default_factory=list)
     environment_frameworks_ours: list[str] = Field(default_factory=list)
@@ -590,15 +691,42 @@ class ParityDeclarationPayload(_Payload):
     components: list[ParityComponentPayload] = Field(default_factory=list)
     assumptions: list[ParityAssumptionPayload] = Field(default_factory=list)
     waivers: list[ParityWaiverPayload] = Field(default_factory=list)
+    shared_stages: list[ParitySharedStagePayload] = Field(default_factory=list)
+    checks: list[ParityCheckPayload] = Field(default_factory=list)
 
-    rng_strategy: ParityRngStrategy | str | None = Field(default=None)
+    reference_set_authoritative: str | None = Field(default=None)
+    reference_set_authority_judgement: str | None = Field(default=None)
+    reference_settings: dict[str, Any] | None = Field(default=None)
+
+    amendment_phase: ParityAmendmentPhase | None = Field(default=None)
+    amendment_reason: str | None = Field(default=None)
+    amendment_judgement_id: str | None = Field(default=None)
+    amendment_derived_from_observation: str | None = Field(default=None)
+
+    holdout_pool: str | list[str] | None = Field(default=None)
+    holdout_permutation: str | int | None = Field(default=None)
+    holdout_floor: float | int | None = Field(default=None)
+
+    rng_strategy: ParityRngStrategy | None = Field(default=None)
     rng_transform: str | None = Field(default=None)
-    rng_uses: list[str] = Field(default_factory=list)
+    rng_uses: dict[str, Any] | list[str] = Field(default_factory=dict)
+    rng_draw_sites: list[dict[str, Any]] = Field(default_factory=list)
+    rng_scheme_mapping: list[dict[str, Any]] = Field(default_factory=list)
+    rng_stream_bundle_sha256: str | None = Field(default=None)
+    rng_judgement_id: str | None = Field(default=None)
+    rng_per_use: dict[str, Any] = Field(default_factory=dict)
 
     provenance_level_claimed: str | None = Field(default=None)
-    provenance_spec_sha256: str | None = Field(default=None)
+    provenance_spec_sha256: str | list[str] | None = Field(default=None)
     provenance_spec_author: str | None = Field(default=None)
     provenance_implementer_sessions: list[str] = Field(default_factory=list)
     provenance_deny_policy_sha256: str | None = Field(default=None)
     provenance_verifier_only_toml_path: str | None = Field(default=None)
     provenance_verifier_only_toml_sha256: str | None = Field(default=None)
+    provenance_modules: dict[str, Any] | list[dict[str, Any]] | None = Field(default=None)
+    provenance_judgement_id: str | None = Field(default=None)
+    provenance_verifier_sessions: list[str] = Field(default_factory=list)
+    provenance_live_reference: dict[str, Any] | None = Field(default=None)
+
+    discrepancies: list[dict[str, Any]] = Field(default_factory=list)
+    alias_map: list[dict[str, Any]] | dict[str, Any] | None = Field(default=None)
