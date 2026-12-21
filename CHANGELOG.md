@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-21
+
+### Added
+- **Adversarial Red-Team Harness (`#4152`, `#276`):** Added `src/bathos/parity/redteam.py` and `tests/test_parity_redteam_4152.py` covering hook, clean-room, ledger, mutation, and MCP probes with isolated environment contexts.
+- **Stage 3 Gate Ladder, Readiness & Negative-Control CLI (`#4153`, `#275`):** Implemented gate-ladder mode-state progression, readiness checks, and NC CLI validation/error handling.
+- **Stepback Lifecycle Seams & Dual-Oracle Pilot (`#263`):** Added FR-12..FR-15 stepback lifecycle seams, wrapper parity, anti-gaming checks, and dual-oracle pilot support.
+- **Precision & Input-Class Partitioning (`#4130`, `#4133`, `#265`, `#266`):** Added precision partitioning, `bfloat16`/complex dtype handling, `G10`–`G12`/`G25`/`G26` verification, per-input class partitioning, and `G21`/badge/discrepancy surfacing.
+- **Parity Configuration, Regrade, Selectors & Attribution (`#4120`–`#4128`, `#4156`–`#4157`, `#4081`, `#257`, `#260`, `#262`):** Added `[parity.records]` config, regrade, supersede helper, amended badge, selectors, `expect_cells` NC, predicted discrepancies, attribution, register ledger pointer, amend warning, and refusal probe.
+- **Declared Parity Metrics & `cisternal-core 0.1.1` (`#4109`, `#258`):** Added sandboxed Load/Call declared parity metrics and aligned with `cisternal-core 0.1.1`.
+- **Clean-Room Policy, Trace Audit & Spec Scan (`WP24`, `WP25`, `WP29b`, `#250`, `#254`):** Added OS-level read-deny clean-room policy, canary, marker, deny log, trace audit, spec scan, and link verification.
+- **WebAssembly Adapter, Modular Guidance Docs & `.bth/` Taxonomy (`WP33`, `WP34`, `#4146`, `#4134`, `#4023`, `#249`, `#251`, `#252`, `#255`, `#261`, `#264`):** Added WebAssembly adapter, `wasm_exports` extractor, foreign env capture, modular guidance docs, standalone `parity-report` skill, example-block lint, unified `.bth/` path-role taxonomy + `bth doctor` + pristine cited runs, fractional margin-burn ratchets, maintenance preflight allowlist + anti-dilution diagnostics, and `cisternal 0.1.16` alignment with schema deduplication and graduation eligibility (`#4062`).
+- **Skills & Subagent Review Protocol (`#4142`, `#4176`, `#4237`, `#273`):** Documented subagent review protocol and aligned skill & MCP documentation (also received `idea-127` in `#269`).
+
+### Fixed
+- **Wave 1 Parity, Grader & Runner Hardening (`#4224`–`#4227`, `#4240`, `#4241`, `#4203`, `#272`):** Fixed grader pooling, `G14` RNG, E3 categorical, `decision_function`, and runner hardening.
+- **Stage 5 Badge Grouping, T0–T3 Manifest & Waiver Traceability (`#4153`, `#271`):** Upgraded `render_t1`/`split_t1_groups`, "what this run can and cannot establish", and T2 traceability sections/IDs.
+- **Log-Mode Cool Scans & Stepback Triggers (`#4251`, `#4246`, `#274`):** Skipped legacy cool scans in log mode across direction/epistemic/stepback paths and hardened stepback triggers.
+- **Storage, Campaigns, Prereg, Invariants & Hooks Hardening (`#4178`–`#4180`, `#4202`, `#4204`, `#4222`, `#4223`, `#4232`–`#4236`, `#267`, `#268`, `#270`):** Wired fast-path clean-room hook, auto-latch, preflight hardening, MCP skew detection, fail-closed provenance/sidecar/coverage, integrity/anchor hardening, and surfaced query/TOML errors.
+- **Legacy Bundle Import, Divergence Slices, Audit History & s202 Pack (`#4136`, `#4144`, `#4113`, `#4119`, `#4122`, `#4123`, `#4097`, `#3973`, `#3974`, `#3952`, `#3953`, `#7207`, `#253`, `#256`, `#259`):** Failed closed on legacy bundle import and single-component divergence slices; added `AuditUsageError`, content-addressed audit history, declaration `parity_store`, run-time `G25`, and resolved the s202 parity/CLI debt pack.
+
 ## [0.23.1] - 2026-12-15
 
 ### Added
