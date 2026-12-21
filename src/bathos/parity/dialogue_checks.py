@@ -357,14 +357,18 @@ def _reference_self_check(decl: Mapping[str, Any]) -> bool:
 
 
 def _alias_map_proves_waiver(decl: Mapping[str, Any], waiver: Mapping[str, Any]) -> bool:
-    """True when exclusion/refused waiver cites proved alias-map provenance."""
+    """True only when SHA matches registry AND a waiver-referenced alias row matches the reason code."""
     code = str(waiver.get("reason_code") or "")
     if code not in _ALIAS_SAFE_WAIVER_CODES:
         return False
     waiver_sha = str(waiver.get("alias_map_sha256") or "").strip()
-    waiver_ref = str(waiver.get("alias_ref") or "").strip()
+    waiver_ref = str(
+        waiver.get("alias_ref") or waiver.get("knob_ref") or waiver.get("cell_selector") or ""
+    ).strip()
     registry = _as_mapping(decl.get("registry"))
     registry_sha = str(registry.get("alias_map_sha256") or "").strip()
+    if not (waiver_sha and registry_sha and waiver_sha == registry_sha and waiver_ref):
+        return False
     raw_alias = decl.get("alias_map")
     alias_rows: list[Any] = []
     if isinstance(raw_alias, list):
@@ -372,22 +376,15 @@ def _alias_map_proves_waiver(decl: Mapping[str, Any], waiver: Mapping[str, Any])
     elif isinstance(raw_alias, Mapping):
         nested = raw_alias.get("rows") or raw_alias.get("entries")
         alias_rows = nested if isinstance(nested, list) else [raw_alias]
-    proved = False
     for row in alias_rows:
         if not isinstance(row, Mapping):
             continue
         reason = str(row.get("reason") or row.get("reason_code") or row.get("equivalence") or "")
         mapped = "refused_by_design" if reason == "refused" else reason
-        if mapped == code:
-            proved = True
-            break
-        ref = str(row.get("ref") or row.get("id") or row.get("alias_ref") or "")
-        if waiver_ref and ref and waiver_ref == ref and mapped in _ALIAS_SAFE_WAIVER_CODES:
-            proved = True
-            break
-    if waiver_sha and registry_sha and waiver_sha == registry_sha and (proved or bool(alias_rows)):
-        return True
-    return proved
+        ref = str(row.get("ref") or row.get("id") or row.get("alias_ref") or "").strip()
+        if ref and ref == waiver_ref and mapped == code:
+            return True
+    return False
 
 
 def classify_elicitation(decl: Mapping[str, Any]) -> TierClassification:
@@ -420,6 +417,10 @@ def classify_elicitation(decl: Mapping[str, Any]) -> TierClassification:
         f2 = True
     if _loose_owner_stated(decl):
         f2 = True
+    self_check = _reference_self_check(decl)
+    if control and not self_check:
+        warnings.append("suspicious_control_flag")
+
     if f2:
         return TierClassification(tier="F2", warnings=warnings)
 
@@ -439,9 +440,7 @@ def classify_elicitation(decl: Mapping[str, Any]) -> TierClassification:
     ):
         f1 = True
 
-    self_check = _reference_self_check(decl)
     if control and not self_check:
-        warnings.append("suspicious_control_flag")
         f1 = True
 
     f0 = (

@@ -504,22 +504,17 @@ def render_parity_declaration(
         or payload.rng_scheme_mapping
         or payload.rng_stream_bundle_sha256
         or payload.rng_per_use
-        or payload.rng_judgement_id
     ):
         lines.append("")
         lines.append("[rng]")
         if payload.rng_strategy:
             lines.append(_kv("strategy", payload.rng_strategy))
-        if payload.rng_transform:
-            lines.append(_kv("transform", payload.rng_transform))
         if payload.rng_draw_sites:
             lines.append(_kv_any("draw_sites", list(payload.rng_draw_sites)))
         if payload.rng_scheme_mapping:
             lines.append(_kv_any("scheme_mapping", list(payload.rng_scheme_mapping)))
         if payload.rng_stream_bundle_sha256:
             lines.append(_kv("stream_bundle_sha256", payload.rng_stream_bundle_sha256))
-        if payload.rng_judgement_id:
-            lines.append(_kv("judgement_id", payload.rng_judgement_id))
         if isinstance(payload.rng_uses, dict) and payload.rng_uses:
             lines.append(_kv_any("uses", dict(payload.rng_uses)))
         elif isinstance(payload.rng_uses, list) and payload.rng_uses:
@@ -541,8 +536,6 @@ def render_parity_declaration(
             payload.provenance_verifier_only_toml_sha256,
             payload.provenance_modules,
             payload.provenance_judgement_id,
-            payload.provenance_verifier_sessions,
-            payload.provenance_live_reference,
         )
     ):
         lines.append("")
@@ -573,10 +566,6 @@ def render_parity_declaration(
             )
         if payload.provenance_judgement_id:
             lines.append(_kv("judgement_id", payload.provenance_judgement_id))
-        if payload.provenance_verifier_sessions:
-            lines.append(_kv("verifier_sessions", list(payload.provenance_verifier_sessions)))
-        if payload.provenance_live_reference:
-            lines.append(_kv_any("live_reference", dict(payload.provenance_live_reference)))
         modules = payload.provenance_modules
         if isinstance(modules, dict):
             for mod_key, entry in modules.items():

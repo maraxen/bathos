@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import inspect
 import json
 import re
@@ -1090,3 +1091,137 @@ def test_mcp_author_declaration_wrapper_requires_write_token(
 def test_payload_model_accepts_minimal_fields() -> None:
     payload = ParityDeclarationPayload(parity_record_id="x")
     assert payload.parity_schema_version == "1.0.0"
+
+
+def test_rng_roundtrip_excludes_forbidden_top_level_keys() -> None:
+    data = _full_schema_decl()
+    data["rng"] = {
+        "strategy": "deterministic",
+        "transform": "legacy-ignored",
+        "judgement_id": "jdg_1111222233334444",
+    }
+    payload = payload_from_declaration_dict(data)
+    rendered = render_parity_declaration(payload)
+    parsed = tomllib.loads(rendered)
+    assert "transform" not in parsed["rng"]
+    assert "judgement_id" not in parsed["rng"]
+    rng_issues = [i for i in validate_declaration(parsed) if i.path.startswith("rng")]
+    assert rng_issues == []
+
+
+def test_clean_room_split_writes_pinned_verifier_toml_and_strips_main(tmp_path: Path) -> None:
+    from bathos.parity.dialogue import _split_clean_room_verifier_toml
+
+    data = _full_schema_decl()
+    data["provenance"]["level_claimed"] = "blind_spec"
+    data["provenance"]["verifier_sessions"] = ["vsess_01"]
+    data["provenance"]["live_reference"] = {"url": "https://example.org/ref"}
+    data["component"] = [
+        {"id": "root", "kind": "system", "order": 0, "seam": "pkg:run", "reference_seam": "ref:run"}
+    ]
+    out_path = tmp_path / "clean.parity.bth.toml"
+    split = _split_clean_room_verifier_toml(data, out_path)
+    assert split is not None
+    v_path, digest = split
+    assert v_path.is_file()
+    assert hashlib.sha256(v_path.read_bytes()).hexdigest() == digest
+    assert "verifier_sessions" not in data["provenance"]
+    assert "live_reference" not in data["provenance"]
+    assert "reference_seam" not in data["component"][0]
+    assert data["provenance"]["verifier_only_toml_sha256"] == digest
+    v_doc = tomllib.loads(v_path.read_text(encoding="utf-8"))
+    assert v_doc["provenance"]["verifier_sessions"] == ["vsess_01"]
+    assert v_doc["reference_seams"]["root"] == "ref:run"
+
+
+def test_alias_map_proves_waiver_requires_matching_sha_and_row() -> None:
+    from bathos.parity.dialogue_checks import _alias_map_proves_waiver
+
+    base_decl = {
+        "registry": {"alias_map_sha256": "aaa111"},
+        "alias_map": [{"ref": "knob_x", "reason": "exclusion"}],
+    }
+    good = {
+        "reason_code": "exclusion",
+        "alias_map_sha256": "aaa111",
+        "alias_ref": "knob_x",
+    }
+    wrong_row = {
+        "reason_code": "exclusion",
+        "alias_map_sha256": "aaa111",
+        "alias_ref": "other_knob",
+    }
+    missing_sha = {"reason_code": "exclusion", "alias_ref": "knob_x"}
+    wrong_sha = {
+        "reason_code": "exclusion",
+        "alias_map_sha256": "bbb222",
+        "alias_ref": "knob_x",
+    }
+    assert _alias_map_proves_waiver(base_decl, good) is True
+    assert _alias_map_proves_waiver(base_decl, wrong_row) is False
+    assert _alias_map_proves_waiver(base_decl, missing_sha) is False
+    assert _alias_map_proves_waiver(base_decl, wrong_sha) is False
+
+
+def test_plan_surfaces_all_exception_classes(tmp_path: Path) -> None:
+    data = _full_schema_decl()
+    data["parity"]["mode"] = "confirmatory"
+    data["parity"]["control"] = True
+    data["cell_plan"] = [
+        {
+            **dict(data["cell_plan"][0]),
+            "data_tier": "production_shape",
+        }
+    ]
+    data["reference"] = [
+        {"id": "ext", "role": "comparator", "kind": "sealed_dump", "identity": {"dump_sha256": "d" * 64}, "licence": "MIT"}
+    ]
+    data["assumption"] = [
+        {"id": "a1", "text": "stationary distribution", "load_bearing": True, "status": "unprobed"}
+    ]
+    data["waiver"] = [
+        {"cell_selector": "c1", "reason_code": "out_of_scope", "reason_text": "excluded"}
+    ]
+    data["provenance"]["level_claimed"] = "blind_spec"
+    data["provenance"]["verifier_sessions"] = ["vsess_01"]
+    path = tmp_path / "plan.parity.bth.toml"
+    path.write_text(render_parity_declaration(payload_from_declaration_dict(data)), encoding="utf-8")
+    # Inject inline verifier_sessions directly to test EX-CLEANROOM-SPLIT detection on load
+    text = path.read_text(encoding="utf-8").replace(
+        "[provenance]\n", '[provenance]\nverifier_sessions = ["vsess_01"]\n', 1
+    )
+    path.write_text(text, encoding="utf-8")
+    plan = plan_parity_dialogue(path)
+    codes = {e["code"] for e in plan.exceptions}
+    assert "suspicious_control_flag" in codes
+    assert "EX-ASSUMPTION-UNPROBED" in codes
+    assert "EX-WAIVER-UNPROVED" in codes
+    assert "EX-CLEANROOM-SPLIT" in codes
+
+
+def test_synthesis_and_writeback_cover_extra_judgement_steps() -> None:
+    from bathos.parity.dialogue import _apply_minted_judgement_ids, _synthesize_judgements
+
+    decl = {
+        "use": [{"id": "u1", "parity_kind": "within_tolerance"}],
+        "tolerance": [{"id": "t1", "dtype": "float32", "atol": 1e-5, "rtol": 1e-5}],
+        "waiver": [{"cell_selector": "c1", "reason_code": "out_of_scope", "reason_text": "skip c1"}],
+        "reference_set": {"authoritative": "upstream-ref"},
+        "provenance": {"level_claimed": "blind_spec", "judgement_id": "jdg_1111111111111111"},
+        "amendment": {"phase": "pre_results", "reason": "clarify axis", "judgement_id": "jdg_2222222222222222"},
+        "discrepancies": [{"id": "d1", "kind": "ambiguity", "reason": "tie break", "judgement_id": "jdg_3333333333333333"}],
+    }
+    judgements = _synthesize_judgements(decl, {}, actor={"kind": "person", "name": "alice"})
+    steps = {j["step"] for j in judgements}
+    assert {
+        "choose_metric",
+        "set_tolerance",
+        "waive_cell",
+        "select_authoritative_source",
+        "issue_clean_room",
+        "amend",
+        "resolve_discrepancy",
+    } <= steps
+    _apply_minted_judgement_ids(decl, judgements)
+    assert decl["waiver"][0]["judgement_id"].startswith("jdg_")
+    assert decl["reference_set"]["authority_judgement"].startswith("jdg_")

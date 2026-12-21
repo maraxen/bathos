@@ -618,9 +618,6 @@ def payload_from_declaration_dict(data: dict[str, Any]) -> ParityDeclarationPayl
             modules = {**sibling_modules, **modules}
         elif modules is None:
             modules = sibling_modules
-    raw_vsess = prov.get("verifier_sessions")
-    raw_live = prov.get("live_reference")
-
     raw_alias = data.get("alias_map")
     alias_map: list[dict[str, Any]] | dict[str, Any] | None
     if isinstance(raw_alias, dict):
@@ -691,7 +688,6 @@ def payload_from_declaration_dict(data: dict[str, Any]) -> ParityDeclarationPayl
             "holdout_permutation": holdout.get("permutation"),
             "holdout_floor": holdout.get("floor"),
             "rng_strategy": rng.get("strategy"),
-            "rng_transform": rng.get("transform"),
             "rng_uses": rng_uses,
             "rng_draw_sites": [s for s in raw_draw_sites if isinstance(s, dict)]
             if isinstance(raw_draw_sites, list)
@@ -700,7 +696,6 @@ def payload_from_declaration_dict(data: dict[str, Any]) -> ParityDeclarationPayl
             if isinstance(raw_scheme, list)
             else [],
             "rng_stream_bundle_sha256": rng.get("stream_bundle_sha256"),
-            "rng_judgement_id": rng.get("judgement_id"),
             "rng_per_use": rng_per_use,
             "provenance_level_claimed": prov.get("level_claimed"),
             "provenance_spec_sha256": prov.get("spec_sha256"),
@@ -713,8 +708,6 @@ def payload_from_declaration_dict(data: dict[str, Any]) -> ParityDeclarationPayl
             "provenance_verifier_only_toml_sha256": prov.get("verifier_only_toml_sha256"),
             "provenance_modules": modules,
             "provenance_judgement_id": prov.get("judgement_id"),
-            "provenance_verifier_sessions": list(raw_vsess) if isinstance(raw_vsess, list) else [],
-            "provenance_live_reference": raw_live if isinstance(raw_live, dict) else None,
             "discrepancies": discrepancies,
             "alias_map": alias_map,
         }

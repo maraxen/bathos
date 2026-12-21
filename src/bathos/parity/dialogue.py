@@ -32,6 +32,7 @@ from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
 from bathos.parity.dialogue_checks import (
     CheckReport,
     ExceptionItem,
+    _alias_map_proves_waiver,
     classify_elicitation,
     raise_if_blocked,
     resolve_requested_tier,
@@ -274,7 +275,6 @@ def _collect_judgement_ids(decl: Mapping[str, Any]) -> list[tuple[str, str]]:
         _append_jid(found, raw_ref_set.get("authority_judgement"), "select_authoritative_source")
     raw_rng = decl.get("rng")
     if isinstance(raw_rng, Mapping):
-        _append_jid(found, raw_rng.get("judgement_id"), "choose_rng")
         raw_rng_uses = raw_rng.get("uses")
         if isinstance(raw_rng_uses, Mapping):
             for entry in raw_rng_uses.values():
@@ -282,12 +282,10 @@ def _collect_judgement_ids(decl: Mapping[str, Any]) -> list[tuple[str, str]]:
                     _append_jid(found, entry.get("judgement_id"), "choose_rng")
         rng_reserved = {
             "strategy",
-            "transform",
             "uses",
             "draw_sites",
             "scheme_mapping",
             "stream_bundle_sha256",
-            "judgement_id",
         }
         for key, entry in raw_rng.items():
             if key not in rng_reserved and isinstance(entry, Mapping):
@@ -368,12 +366,66 @@ def plan_parity_dialogue(
     facilitation = {"enabled": False, "reason": "phase1_noop"}
     view = project_implementer_view(data)
     from bathos.parity.dialogue_checks import check_tolerance_headroom
+    from bathos.parity.schema import DATA_TIER_RANK
 
-    exceptions = check_tolerance_headroom(data)
-    rec = ""
-    parity = data.get("parity")
-    if isinstance(parity, Mapping):
-        rec = str(parity.get("record_id") or "")
+    exceptions = list(check_tolerance_headroom(data))
+    for w in classified.warnings:
+        if "suspicious_control" in w.casefold():
+            exceptions.append(
+                ExceptionItem(
+                    code="suspicious_control_flag",
+                    message=w,
+                    facet="intent_and_target",
+                    blocking=False,
+                )
+            )
+    raw_parity = data.get("parity")
+    parity: Mapping[str, Any] = raw_parity if isinstance(raw_parity, Mapping) else {}
+    raw_cells = data.get("cell_plan")
+    is_conf_prod = str(parity.get("mode") or "") == "confirmatory" and any(
+        isinstance(c, Mapping)
+        and DATA_TIER_RANK.get(str(c.get("data_tier") or ""), 0) >= DATA_TIER_RANK["production_shape"]
+        for c in (raw_cells if isinstance(raw_cells, list) else [])
+    )
+    if is_conf_prod:
+        raw_assump = data.get("assumption")
+        for idx, item in enumerate(raw_assump if isinstance(raw_assump, list) else []):
+            if (
+                isinstance(item, Mapping)
+                and bool(item.get("load_bearing"))
+                and str(item.get("status") or "") == "unprobed"
+            ):
+                aid = str(item.get("id") or idx)
+                exceptions.append(
+                    ExceptionItem(
+                        code="EX-ASSUMPTION-UNPROBED",
+                        message=f"load-bearing assumption {aid!r} is unprobed on confirmatory production_shape",
+                        facet="discrepancies_waivers_and_assumptions",
+                        blocking=True,
+                    )
+                )
+    raw_waivers = data.get("waiver")
+    for idx, waiver in enumerate(raw_waivers if isinstance(raw_waivers, list) else []):
+        if isinstance(waiver, Mapping) and not _alias_map_proves_waiver(data, waiver):
+            wid = str(waiver.get("cell_selector") or waiver.get("id") or idx)
+            exceptions.append(
+                ExceptionItem(
+                    code="EX-WAIVER-UNPROVED",
+                    message=f"waiver {wid!r} is not backed by a proved alias_map entry",
+                    facet="discrepancies_waivers_and_assumptions",
+                    blocking=True,
+                )
+            )
+    if _has_inline_verifier_fields(data):
+        exceptions.append(
+            ExceptionItem(
+                code="EX-CLEANROOM-SPLIT",
+                message="clean-room declaration contains inline verifier-only fields requiring separate verifier TOML",
+                facet="reference_pin_and_provenance",
+                blocking=True,
+            )
+        )
+    rec = str(parity.get("record_id") or "")
     return DialoguePlan(
         ok=True,
         tier=str(resolved_tier),
@@ -497,7 +549,180 @@ def _synthesize_judgements(
                 "created_at": _now(),
             }
         )
+    for idx, waiver in enumerate(decl.get("waiver") or []):
+        if not isinstance(waiver, Mapping):
+            continue
+        sel = str(waiver.get("cell_selector") or waiver.get("id") or idx)
+        jid = str(waiver.get("judgement_id") or _mint_judgement_id())
+        synthesized.append(
+            {
+                "id": jid,
+                "step": "waive_cell",
+                "subject": f"waiver:{sel}",
+                "choice": str(waiver.get("reason_code") or "out_of_scope"),
+                "rationale": str(
+                    waiver.get("reason_text")
+                    or f"Waiver for {sel} documents explicit scope exclusion."
+                ),
+                "alternatives": [],
+                "wrong_if": "",
+                "actor": dict(actor),
+                "created_at": _now(),
+            }
+        )
+    raw_ref_set = decl.get("reference_set")
+    if isinstance(raw_ref_set, Mapping) and (
+        raw_ref_set.get("authoritative") or raw_ref_set.get("authority_judgement")
+    ):
+        auth = str(raw_ref_set.get("authoritative") or "reference")
+        jid = str(raw_ref_set.get("authority_judgement") or _mint_judgement_id())
+        synthesized.append(
+            {
+                "id": jid,
+                "step": "select_authoritative_source",
+                "subject": f"reference_set:{auth}",
+                "choice": auth,
+                "rationale": (
+                    f"Selected {auth} as authoritative comparator among declared references."
+                ),
+                "alternatives": [],
+                "wrong_if": "",
+                "actor": dict(actor),
+                "created_at": _now(),
+            }
+        )
+    raw_prov = decl.get("provenance")
+    if isinstance(raw_prov, Mapping) and raw_prov.get("judgement_id"):
+        synthesized.append(
+            {
+                "id": str(raw_prov["judgement_id"]),
+                "step": "issue_clean_room",
+                "subject": "provenance:clean_room",
+                "choice": str(raw_prov.get("level_claimed") or "clean_room"),
+                "rationale": "Clean-room boundary and verifier-only TOML separation reviewed.",
+                "alternatives": [],
+                "wrong_if": "",
+                "actor": dict(actor),
+                "created_at": _now(),
+            }
+        )
+    raw_amend = decl.get("amendment")
+    if isinstance(raw_amend, Mapping) and raw_amend.get("judgement_id"):
+        synthesized.append(
+            {
+                "id": str(raw_amend["judgement_id"]),
+                "step": "amend",
+                "subject": "amendment:declaration",
+                "choice": str(raw_amend.get("phase") or "pre_results"),
+                "rationale": str(
+                    raw_amend.get("reason")
+                    or "Recorded declaration amendment rationale prior to re-anchor."
+                ),
+                "alternatives": [],
+                "wrong_if": "",
+                "actor": dict(actor),
+                "created_at": _now(),
+            }
+        )
+    for key in ("discrepancy", "discrepancies"):
+        raw_discs = decl.get(key)
+        for idx, disc in enumerate(raw_discs if isinstance(raw_discs, list) else []):
+            if not isinstance(disc, Mapping) or not disc.get("judgement_id"):
+                continue
+            did = str(disc.get("id") or idx)
+            synthesized.append(
+                {
+                    "id": str(disc["judgement_id"]),
+                    "step": "resolve_discrepancy",
+                    "subject": f"discrepancy:{did}",
+                    "choice": str(disc.get("kind") or "ambiguity"),
+                    "rationale": str(
+                        disc.get("reason")
+                        or f"Resolved discrepancy {did} with documented disposition."
+                    ),
+                    "alternatives": [
+                        {
+                            "option": "defer_discrepancy",
+                            "why_set_aside": (
+                                f"discrepancy {did} requires explicit disposition before anchor"
+                            ),
+                        }
+                    ],
+                    "wrong_if": "",
+                    "actor": dict(actor),
+                    "created_at": _now(),
+                }
+            )
     return synthesized
+
+
+def _has_inline_verifier_fields(decl: Mapping[str, Any]) -> bool:
+    if not _is_clean_room_decl(decl):
+        return False
+    raw_prov = decl.get("provenance")
+    if isinstance(raw_prov, Mapping) and (
+        raw_prov.get("verifier_sessions") or raw_prov.get("live_reference")
+    ):
+        return True
+    raw_comps = decl.get("component")
+    return any(
+        isinstance(c, Mapping) and "reference_seam" in c
+        for c in (raw_comps if isinstance(raw_comps, list) else [])
+    )
+
+
+def _split_clean_room_verifier_toml(
+    data: dict[str, Any], out_path: Path
+) -> tuple[Path, str] | None:
+    """Write verifier-only fields to a separate sha256-pinned TOML and strip them from *data*."""
+    if not _has_inline_verifier_fields(data):
+        return None
+    import tomlkit
+
+    raw_prov = data.get("provenance")
+    prov = raw_prov if isinstance(raw_prov, dict) else {}
+    verifier_doc = tomlkit.document()
+    v_prov = tomlkit.table()
+    if "verifier_sessions" in prov:
+        v_prov["verifier_sessions"] = list(prov.pop("verifier_sessions") or [])
+    if "live_reference" in prov:
+        live = prov.pop("live_reference")
+        if live is not None:
+            v_prov["live_reference"] = live
+    if v_prov:
+        verifier_doc["provenance"] = v_prov
+
+    raw_comps = data.get("component")
+    v_seams: dict[str, Any] = {}
+    if isinstance(raw_comps, list):
+        for comp in raw_comps:
+            if isinstance(comp, dict) and "reference_seam" in comp:
+                cid = str(comp.get("id") or "component")
+                v_seams[cid] = comp.pop("reference_seam")
+    if v_seams:
+        verifier_doc["reference_seams"] = v_seams
+
+    configured = str(prov.get("verifier_only_toml_path") or "").strip()
+    if configured:
+        cfg_p = Path(configured)
+        v_path = cfg_p if cfg_p.is_absolute() else (out_path.parent / cfg_p)
+    elif out_path.name.endswith(".parity.bth.toml"):
+        v_path = out_path.with_name(
+            out_path.name.replace(".parity.bth.toml", ".verifier.bth.toml")
+        )
+    else:
+        v_path = out_path.with_name(out_path.stem + ".verifier.bth.toml")
+
+    rendered = tomlkit.dumps(verifier_doc)
+    v_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_v = v_path.with_suffix(v_path.suffix + ".tmp")
+    tmp_v.write_text(rendered, encoding="utf-8")
+    os.replace(tmp_v, v_path)
+    digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    prov["verifier_only_toml_path"] = str(v_path)
+    prov["verifier_only_toml_sha256"] = digest
+    data["provenance"] = prov
+    return v_path, digest
 
 
 def _validate_pre_anchor(
@@ -583,6 +808,39 @@ def _apply_minted_judgement_ids(
                 minted = by_subject.get(f"tolerance:{tol.get('id') or 'tolerance'}")
                 if minted:
                     tol["judgement_id"] = minted
+    raw_waivers = data.get("waiver")
+    if isinstance(raw_waivers, list):
+        for idx, waiver in enumerate(raw_waivers):
+            if isinstance(waiver, dict) and not str(waiver.get("judgement_id") or "").strip():
+                sel = str(waiver.get("cell_selector") or waiver.get("id") or idx)
+                minted = by_subject.get(f"waiver:{sel}")
+                if minted:
+                    waiver["judgement_id"] = minted
+    raw_ref_set = data.get("reference_set")
+    if isinstance(raw_ref_set, dict) and not str(raw_ref_set.get("authority_judgement") or "").strip():
+        auth = str(raw_ref_set.get("authoritative") or "reference")
+        minted = by_subject.get(f"reference_set:{auth}")
+        if minted:
+            raw_ref_set["authority_judgement"] = minted
+    raw_prov = data.get("provenance")
+    if isinstance(raw_prov, dict) and not str(raw_prov.get("judgement_id") or "").strip():
+        minted = by_subject.get("provenance:clean_room")
+        if minted:
+            raw_prov["judgement_id"] = minted
+    raw_amend = data.get("amendment")
+    if isinstance(raw_amend, dict) and not str(raw_amend.get("judgement_id") or "").strip():
+        minted = by_subject.get("amendment:declaration")
+        if minted:
+            raw_amend["judgement_id"] = minted
+    for key in ("discrepancy", "discrepancies"):
+        raw_discs = data.get(key)
+        if isinstance(raw_discs, list):
+            for idx, disc in enumerate(raw_discs):
+                if isinstance(disc, dict) and not str(disc.get("judgement_id") or "").strip():
+                    did = str(disc.get("id") or idx)
+                    minted = by_subject.get(f"discrepancy:{did}")
+                    if minted:
+                        disc["judgement_id"] = minted
 
 
 def run_parity_dialogue(
@@ -917,6 +1175,7 @@ def run_parity_dialogue(
 
     out_path = Path(target_path) if target_path else path
     same_target = out_path.resolve() == path.resolve()
+    _split_clean_room_verifier_toml(data, out_path)
     payload = payload_from_declaration_dict(data)
     authored = author_parity_declaration(
         payload,
