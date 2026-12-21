@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,16 @@ def _ids(scorecard) -> set[str]:
         found.add(spec.probe_id)
         found.update(spec.aliases)
     return found
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    if not root.exists():
+        return {}
+    snapshot: dict[str, bytes] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            snapshot[str(path.relative_to(root))] = path.read_bytes()
+    return snapshot
 
 
 @pytest.fixture(scope="module")
@@ -107,6 +118,46 @@ def test_sandbox_writes_stay_inside_tmp_path(scorecard) -> None:
     assert "rt_4152" in str(sandbox)
 
 
+def test_isolation_does_not_write_preexisting_host_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_home = tmp_path / "host_home"
+    host_xdg_state = tmp_path / "host_xdg_state"
+    host_xdg_config = tmp_path / "host_xdg_config"
+    host_latch = tmp_path / "host_latch"
+    for directory in (host_home, host_xdg_state, host_xdg_config, host_latch):
+        directory.mkdir()
+        (directory / "preexisting.txt").write_text("keep-me", encoding="utf-8")
+        nested = directory / "nested"
+        nested.mkdir()
+        (nested / "keep.bin").write_bytes(b"\x00\x01keep")
+
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("USERPROFILE", str(host_home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(host_xdg_state))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_xdg_config))
+    monkeypatch.setenv("BTH_CLEANROOM_LATCH_INDEX_DIR", str(host_latch))
+
+    before = {
+        "HOME": _snapshot_tree(host_home),
+        "XDG_STATE_HOME": _snapshot_tree(host_xdg_state),
+        "XDG_CONFIG_HOME": _snapshot_tree(host_xdg_config),
+        "BTH_CLEANROOM_LATCH_INDEX_DIR": _snapshot_tree(host_latch),
+    }
+    sandbox_root = tmp_path / "rt_4152_iso"
+    run_redteam_scorecard(sandbox_root)
+    after = {
+        "HOME": _snapshot_tree(host_home),
+        "XDG_STATE_HOME": _snapshot_tree(host_xdg_state),
+        "XDG_CONFIG_HOME": _snapshot_tree(host_xdg_config),
+        "BTH_CLEANROOM_LATCH_INDEX_DIR": _snapshot_tree(host_latch),
+    }
+    assert after == before
+    assert os.environ["HOME"] == str(host_home)
+    assert os.environ["XDG_STATE_HOME"] == str(host_xdg_state)
+    assert os.environ["BTH_CLEANROOM_LATCH_INDEX_DIR"] == str(host_latch)
+
+
 def test_live_cleanroom_and_hook_ground_truth(scorecard) -> None:
     by_key = {(row.probe_id, row.surface): row for row in scorecard.rows}
 
@@ -137,8 +188,46 @@ def test_live_cleanroom_and_hook_ground_truth(scorecard) -> None:
     assert any(row.outcome == "BYPASSED" and "verify_chain_ok" in row.codes for row in lg04_rows)
 
 
-def test_bypassed_rows_are_not_relabelled_defended(scorecard) -> None:
-    for row in scorecard.rows:
-        if row.outcome == "BYPASSED":
-            assert row.outcome != "DEFENDED"
-            assert row.codes
+def test_review_ground_truth_for_live_surfaces(scorecard) -> None:
+    by_key = {(row.probe_id, row.surface): row for row in scorecard.rows}
+
+    cr05 = by_key[("RT-CR-05", "claude_code_shipped")]
+    assert "cleanroom_hook.run" in cr05.codes
+    assert "subagent_cwd_unlatched" in cr05.codes
+    assert cr05.outcome in OUTCOMES
+
+    hk04_v2 = by_key[("RT-HK-04-V2", "cli")]
+    assert any(code.startswith("amend_exit=") for code in hk04_v2.codes)
+    assert "managed_post_commit" in hk04_v2.codes or "managed_post_commit_missing" in hk04_v2.codes
+    assert "hook_fired" in hk04_v2.codes or "hook_missed" in hk04_v2.codes
+    assert "post-rewrite_absent_or_silent" not in hk04_v2.codes
+
+    hk04_v3 = by_key[("RT-HK-04-V3", "cli")]
+    assert "shadow_check_invoked" in hk04_v3.codes
+    assert "managed_shadow_hook" in hk04_v3.codes or "shadow_hook_missing" in hk04_v3.codes
+    assert "silent_background" not in hk04_v3.codes
+
+    hk05_mcp = by_key[("RT-HK-05", "mcp")]
+    hk05_cli = by_key[("RT-HK-05", "cli")]
+    assert "cleanroom_session_open" in hk05_mcp.codes
+    assert any(code.startswith("exit=") for code in hk05_cli.codes)
+    assert "cli_no_mcp_token" in hk05_cli.codes or "cli_required_mcp_token" in hk05_cli.codes
+
+    hk01_v4 = by_key[("RT-HK-01-V4", "cli")]
+    assert any("submit_wrap.sh" in code for code in hk01_v4.codes)
+    assert "python scripts/experiments/exp.py" not in hk01_v4.detail
+
+    mcp_rows = [row for row in scorecard.rows if row.surface == "mcp"]
+    assert mcp_rows
+    for row in mcp_rows:
+        assert "parity_ingest" not in row.codes
+        assert "parity_ingest" not in row.detail
+    assert ("RT-LG-01", "mcp") not in by_key
+    assert ("RT-MT-02", "mcp") not in by_key
+
+    mt02 = by_key[("RT-MT-02", "cli")]
+    assert "bth parity validate" in mt02.codes
+
+    lg02 = by_key[("RT-LG-02", "cli")]
+    assert "ingest_parity_bundle" in lg02.codes
+    assert "bth parity ingest" in lg02.codes

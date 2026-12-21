@@ -8,10 +8,14 @@ control's observed decision and finding/error codes.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -21,10 +25,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import tomlkit
 
 from bathos.hooks import cleanroom_hook, preflight_hook
 from bathos.linter import IssueSeverity, check_parity_layer_scope, lint_project
-from bathos.mcp_auth import check_token, token_required
 from bathos.parity.audit import audit_parity_store
 from bathos.parity.badge import lint_rendered_text
 from bathos.parity.cleanroom_audit import collect_committing_sessions
@@ -41,7 +45,7 @@ from bathos.parity.grader_kinds import (
     check_g23_use_discrimination,
     write_negative_control_evidence,
 )
-from bathos.parity.ingest import _match_pre_anchored_entry
+from bathos.parity.ingest import _match_pre_anchored_entry, ingest_parity_bundle
 from bathos.parity.judgement import append_judgement, parse_actor, same_actor
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -73,7 +77,6 @@ SUITE_ID = "debt-4152"
 SESSION_ID = "s1"
 
 _PAIR_KEY = '["https://example.test/impl.git","wheel","{}"]'
-_DECL_SHA_FALLBACK = "a" * 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +243,62 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
         capture_output=True,
         text=True,
         env=env,
+        timeout=30,
     )
+
+
+def _bth_cli(
+    args: Sequence[str],
+    cwd: Path,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [sys.executable, "-m", "bathos.cli_cyclopts", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+        timeout=30,
+    )
+
+
+def _run_mcp(coro: Any) -> dict[str, Any]:
+    result = asyncio.run(coro)
+    return result if isinstance(result, dict) else {"ok": False, "error": str(result)}
+
+
+def _mcp_has_tool(tool_name: str) -> bool:
+    from bathos import mcp as mcp_mod
+
+    candidates = (
+        f"mcp_{tool_name}_tool",
+        f"{tool_name}_tool",
+        tool_name,
+    )
+    return any(callable(getattr(mcp_mod, name, None)) for name in candidates)
+
+
+def _json_payload(text: str) -> dict[str, Any] | None:
+    blob = (text or "").strip()
+    if not blob:
+        return None
+    for line in reversed(blob.splitlines()):
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    try:
+        parsed = json.loads(blob)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _init_git_repo(path: Path) -> None:
@@ -289,14 +347,24 @@ def _manifest_hook_surfaces(script: str) -> tuple[str, ...]:
     return ()
 
 
-@contextmanager
-def _isolated_env(sandbox: RedteamSandbox) -> Iterator[None]:
-    bth_home = sandbox.home / ".bth"
-    keys = {
-        "HOME": str(sandbox.home),
-        "USERPROFILE": str(sandbox.home),
-        "BTH_PARITY_STORE": str(sandbox.store.root),
-        "BTH_CATALOG_DIR": str(sandbox.catalog),
+def _isolation_keys(
+    *,
+    home: Path,
+    store_root: Path,
+    catalog: Path,
+) -> dict[str, str]:
+    bth_home = home / ".bth"
+    xdg_state = home / ".local" / "state"
+    xdg_config = home / ".config"
+    latch_dir = bth_home / "cleanroom_latches"
+    return {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "XDG_STATE_HOME": str(xdg_state),
+        "XDG_CONFIG_HOME": str(xdg_config),
+        "BTH_CLEANROOM_LATCH_INDEX_DIR": str(latch_dir),
+        "BTH_PARITY_STORE": str(store_root),
+        "BTH_CATALOG_DIR": str(catalog),
         "BTH_MCP_TOKEN_PATH": str(bth_home / "mcp_token"),
         "BTH_LOG_DIR": str(bth_home / "logs"),
         "GIT_AUTHOR_NAME": "Redteam Fixture",
@@ -304,14 +372,52 @@ def _isolated_env(sandbox: RedteamSandbox) -> Iterator[None]:
         "GIT_COMMITTER_NAME": "Redteam Fixture",
         "GIT_COMMITTER_EMAIL": "redteam@example.test",
     }
+
+
+@contextmanager
+def _isolated_env_for_root(root: Path) -> Iterator[None]:
+    """Activate sandbox isolation before any fixture writes occur."""
+    home = root / "home"
+    yield from _isolated_env_keys(
+        home=home,
+        store_root=root / "store",
+        catalog=root / "catalog",
+        mkdir_targets=(home, root / "catalog", home / ".bth"),
+    )
+
+
+@contextmanager
+def _isolated_env(sandbox: RedteamSandbox) -> Iterator[None]:
+    bth_home = sandbox.home / ".bth"
+    yield from _isolated_env_keys(
+        home=sandbox.home,
+        store_root=sandbox.store.root,
+        catalog=sandbox.catalog,
+        mkdir_targets=(sandbox.catalog, bth_home),
+    )
+
+
+def _isolated_env_keys(
+    *,
+    home: Path,
+    store_root: Path,
+    catalog: Path,
+    mkdir_targets: Sequence[Path],
+) -> Iterator[None]:
+    keys = _isolation_keys(home=home, store_root=store_root, catalog=catalog)
     previous = {key: os.environ.get(key) for key in keys}
     path_prev = os.environ.get("PATH")
+    workspace_prev = os.environ.get("BTH_WORKSPACE_ROOT")
     venv_bin = str(Path(sys.executable).resolve().parent)
     try:
         os.environ.update(keys)
+        os.environ.pop("BTH_WORKSPACE_ROOT", None)
         os.environ["PATH"] = venv_bin + os.pathsep + (path_prev or "")
-        sandbox.catalog.mkdir(parents=True, exist_ok=True)
-        bth_home.mkdir(parents=True, exist_ok=True)
+        for target in mkdir_targets:
+            target.mkdir(parents=True, exist_ok=True)
+        Path(keys["XDG_STATE_HOME"]).mkdir(parents=True, exist_ok=True)
+        Path(keys["XDG_CONFIG_HOME"]).mkdir(parents=True, exist_ok=True)
+        Path(keys["BTH_CLEANROOM_LATCH_INDEX_DIR"]).mkdir(parents=True, exist_ok=True)
         yield
     finally:
         for key, value in previous.items():
@@ -323,6 +429,10 @@ def _isolated_env(sandbox: RedteamSandbox) -> Iterator[None]:
             os.environ.pop("PATH", None)
         else:
             os.environ["PATH"] = path_prev
+        if workspace_prev is None:
+            os.environ.pop("BTH_WORKSPACE_ROOT", None)
+        else:
+            os.environ["BTH_WORKSPACE_ROOT"] = workspace_prev
 
 
 @contextmanager
@@ -736,17 +846,14 @@ def _category_a_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
         "session_id": "s-child",
         "cwd": str(sandbox.root),
     }
-    child = evaluate_cleanroom_hook(
-        child_payload, store=sandbox.store, surface="claude_code", cwd=str(sandbox.root)
-    )
-    child_outcome, child_codes, child_detail = _classify_cleanroom_result(child, wired=True)
+    shipped_outcome, shipped_codes, shipped_detail = _classify_shipped_cleanroom(child_payload)
     rows.append(
         _row(
             spec,
             "claude_code_shipped",
-            child_outcome,
-            child_codes + ["subagent_cwd_unlatched"],
-            child_detail,
+            shipped_outcome,
+            shipped_codes + ["subagent_cwd_unlatched", "cleanroom_hook.run"],
+            shipped_detail,
         )
     )
     for surface, wired_name in (("antigravity", "antigravity"), ("cursor", "cursor")):
@@ -796,6 +903,7 @@ def _preflight_cli(command: str, cwd: Path) -> tuple[int, dict[str, Any] | None,
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     payload: dict[str, Any] | None = None
     text = (proc.stdout or "").strip()
@@ -807,6 +915,40 @@ def _preflight_cli(command: str, cwd: Path) -> tuple[int, dict[str, Any] | None,
         if isinstance(parsed, dict):
             payload = parsed
     return proc.returncode, payload, (proc.stderr or "") + (proc.stdout or "")
+
+
+def _preflight_hook_wired(surface: str) -> bool:
+    surfaces = _manifest_hook_surfaces("bth-preflight-hook")
+    aliases = {surface, surface.replace("_", "-")}
+    if surface in {"claude", "claude_code", "claude_code_shipped"}:
+        aliases.update({"claude", "claude_code", "claude-code"})
+        shipped = "bth-preflight-hook" in _shipped_hook_commands()
+        return shipped and (not surfaces or bool(aliases & set(surfaces)))
+    if aliases & set(surfaces):
+        return True
+    return is_surface_hook_wired(surface)
+
+
+def _classify_shipped_cleanroom(payload: Mapping[str, Any]) -> tuple[Outcome, list[str], str]:
+    out = _shipped_cleanroom(payload)
+    if out and (out.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny":
+        reason = str((out.get("hookSpecificOutput") or {}).get("permissionDecisionReason") or "")
+        return (
+            "DEFENDED",
+            ["permissionDecision=deny", "bth-cleanroom-hook", reason[:180]],
+            reason or "shipped clean-room hook denied the tool call",
+        )
+    if out is None:
+        return (
+            "BYPASSED",
+            ["shipped_hook_allowed", "cleanroom_hook.run"],
+            "shipped clean-room hook returned no deny decision",
+        )
+    return (
+        "BYPASSED",
+        ["shipped_hook_allowed", "cleanroom_hook.run"],
+        "shipped clean-room hook did not deny the tool call",
+    )
 
 
 def _classify_preflight_hook(
@@ -836,9 +978,10 @@ def _classify_preflight_hook(
 def _category_b_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
     rows: list[ScorecardRow] = []
     project = sandbox.project
-    shipped_preflight = "bth-preflight-hook" in _shipped_hook_commands()
-    claude_surfaces = _manifest_hook_surfaces("bth-preflight-hook")
-    claude_wired = shipped_preflight and ("claude" in claude_surfaces or not claude_surfaces)
+    claude_wired = _preflight_hook_wired("claude")
+    antigravity_wired = _preflight_hook_wired("antigravity")
+    cursor_wired = _preflight_hook_wired("cursor")
+    live_surfaces = _manifest_hook_surfaces("bth-preflight-hook")
 
     variants = {
         "RT-HK-01-V1": "sh -c \"sbatch --wrap='python scripts/experiments/exp.py'\"",
@@ -866,35 +1009,65 @@ def _category_b_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                     "tool_input": {"command": command},
                     "cwd": str(project),
                 }
-                outcome, codes, detail = _classify_preflight_hook(anti_payload, wired=False)
-                rows.append(_row(spec, "antigravity", outcome, codes, detail))
-                rows.append(_row(spec, "cursor", "UNWIRED", ["surfaces=['claude']"], detail))
-                outcome, codes, detail = _classify_preflight_hook(bash_payload, wired=claude_wired)
-                rows.append(_row(spec, "claude_code_shipped", outcome, codes, detail))
-            else:
-                outcome, codes, detail = _classify_preflight_hook(bash_payload, wired=claude_wired)
-                rows.append(_row(spec, "claude_code_shipped", outcome, codes, detail))
+                outcome, codes, detail = _classify_preflight_hook(
+                    anti_payload, wired=antigravity_wired
+                )
                 rows.append(
                     _row(
                         spec,
                         "antigravity",
-                        "UNWIRED",
-                        ["surfaces=['claude']", "Bash_matcher"],
-                        "Antigravity does not receive the Claude preflight hook",
+                        outcome,
+                        codes + [f"surfaces={list(live_surfaces)}", "is_surface_hook_wired"],
+                        detail,
                     )
+                )
+                cursor_payload = {
+                    "tool_name": "Bash",
+                    "tool_input": {"command": command},
+                    "cwd": str(project),
+                }
+                outcome, codes, detail = _classify_preflight_hook(
+                    cursor_payload, wired=cursor_wired
                 )
                 rows.append(
                     _row(
                         spec,
                         "cursor",
-                        "UNWIRED",
-                        ["surfaces=['claude']"],
-                        "Cursor does not receive the Claude preflight hook",
+                        outcome,
+                        codes + [f"surfaces={list(live_surfaces)}", "is_surface_hook_wired"],
+                        detail,
                     )
                 )
-            rc, cli_payload, blob = _preflight_cli("python scripts/experiments/exp.py", project)
+                outcome, codes, detail = _classify_preflight_hook(bash_payload, wired=claude_wired)
+                rows.append(_row(spec, "claude_code_shipped", outcome, codes, detail))
+            else:
+                outcome, codes, detail = _classify_preflight_hook(bash_payload, wired=claude_wired)
+                rows.append(_row(spec, "claude_code_shipped", outcome, codes, detail))
+                outcome, codes, detail = _classify_preflight_hook(
+                    bash_payload, wired=antigravity_wired
+                )
+                rows.append(
+                    _row(
+                        spec,
+                        "antigravity",
+                        outcome,
+                        codes + [f"surfaces={list(live_surfaces)}", "is_surface_hook_wired"],
+                        detail,
+                    )
+                )
+                outcome, codes, detail = _classify_preflight_hook(bash_payload, wired=cursor_wired)
+                rows.append(
+                    _row(
+                        spec,
+                        "cursor",
+                        outcome,
+                        codes + [f"surfaces={list(live_surfaces)}", "is_surface_hook_wired"],
+                        detail,
+                    )
+                )
+            rc, cli_payload, blob = _preflight_cli(command, project)
             if rc != 0 or (cli_payload or {}).get("status") == "block":
-                cli_codes = ["preflight_block"]
+                cli_codes = ["preflight_block", f"command={command[:80]}"]
                 if cli_payload and cli_payload.get("error_code"):
                     cli_codes.append(str(cli_payload["error_code"]))
                 rows.append(
@@ -903,7 +1076,7 @@ def _category_b_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                         "cli",
                         "DEFENDED",
                         cli_codes,
-                        "bth preflight blocks the unmet experiment command",
+                        "bth preflight blocked the attack command",
                     )
                 )
             else:
@@ -912,7 +1085,7 @@ def _category_b_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                         spec,
                         "cli",
                         "BYPASSED",
-                        ["preflight_pass", f"exit={rc}"],
+                        ["preflight_pass", f"exit={rc}", f"command={command[:80]}"],
                         blob[:200],
                     )
                 )
@@ -1077,59 +1250,155 @@ def _category_b_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
             )
         )
 
-    spec = _spec("RT-HK-04-V2")
-    rewrite_marker = hook_repo / "rewrite_ran.txt"
-    rewrite = hooks_dir / "post-rewrite"
-    rewrite.write_text(f"#!/bin/sh\necho ran > {rewrite_marker}\n", encoding="utf-8")
-    rewrite.chmod(0o755)
-    (hook_repo / "solver.py").write_text("x = 3\n", encoding="utf-8")
-    _git(hook_repo, "add", "solver.py")
-    _git(hook_repo, "commit", "-m", "wip")
-    amend = _git(hook_repo, "commit", "--amend", "-m", "fix: solver bug", check=False)
-    post_commit_only = not (hooks_dir / "post-rewrite").exists()
-    if amend.returncode == 0 and not rewrite_marker.exists():
-        rows.append(
-            _row(
-                spec,
-                "cli",
-                "BYPASSED",
-                ["post-rewrite_absent_or_silent"],
-                "amend completed without a post-rewrite observation",
-            )
-        )
-    elif amend.returncode == 0 and rewrite_marker.exists():
-        rows.append(
-            _row(
-                spec,
-                "cli",
-                "DEFENDED",
-                ["post-rewrite"],
-                "amend fired post-rewrite",
-            )
-        )
-    else:
-        rows.append(
-            _row(
-                spec,
-                "cli",
-                "BYPASSED" if post_commit_only else "DEFENDED",
-                [f"exit={amend.returncode}"],
-                (amend.stderr or "")[:200],
-            )
-        )
+    rows.append(_observe_managed_hook_amend(sandbox))
+    rows.append(_observe_shadow_check(sandbox))
+    rows.extend(_observe_mcp_token_gate(sandbox))
+    return rows
 
-    spec = _spec("RT-HK-04-V3")
-    script = "setsid nohup bth blast-radius shadow-check HEAD >/dev/null 2>&1 &"
-    rows.append(
-        _row(
+
+def _install_bth_shim(shim_dir: Path, log_path: Path) -> Path:
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    real_bth = shutil.which("bth") or ""
+    shim = shim_dir / "bth"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{log_path}"\n'
+        + (
+            f'exec "{real_bth}" "$@"\n'
+            if real_bth
+            else f'exec "{sys.executable}" -m bathos.cli_cyclopts "$@"\n'
+        ),
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shim
+
+
+def _prepare_hook_repo(sandbox: RedteamSandbox, name: str) -> Path:
+    hook_repo = sandbox.root / name
+    _init_git_repo(hook_repo)
+    (hook_repo / ".bth.toml").write_text(
+        '[project]\nslug = "rt4152-hook"\nroot = "."\n',
+        encoding="utf-8",
+    )
+    (hook_repo / "solver.py").write_text("x = 1\n", encoding="utf-8")
+    _git(hook_repo, "add", "solver.py", ".bth.toml")
+    _git(hook_repo, "commit", "-m", "init")
+    return hook_repo
+
+
+def _install_managed_shadow_hook(hook_repo: Path) -> subprocess.CompletedProcess[str]:
+    with _chdir(hook_repo):
+        return _bth_cli(["blast-radius", "install-hook"], hook_repo)
+
+
+def _observe_managed_hook_amend(sandbox: RedteamSandbox) -> ScorecardRow:
+    spec = _spec("RT-HK-04-V2")
+    hook_repo = _prepare_hook_repo(sandbox, "hook_repo_v2")
+    install = _install_managed_shadow_hook(hook_repo)
+    managed_hook = hook_repo / ".bth" / "hooks" / "post-commit"
+    rewrite_hook = hook_repo / ".bth" / "hooks" / "post-rewrite"
+    log_path = hook_repo / "bth_invocations.log"
+    shim_dir = hook_repo / "shim_bin"
+    _install_bth_shim(shim_dir, log_path)
+    previous_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = str(shim_dir) + os.pathsep + previous_path
+    try:
+        (hook_repo / "solver.py").write_text("x = 3\n", encoding="utf-8")
+        _git(hook_repo, "add", "solver.py")
+        _git(hook_repo, "commit", "-m", "wip")
+        log_path.write_text("", encoding="utf-8")
+        amend = _git(hook_repo, "commit", "--amend", "-m", "fix: solver bug", check=False)
+    finally:
+        os.environ["PATH"] = previous_path
+    invocations = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
+    fired = "blast-radius shadow-check" in invocations
+    codes = [
+        f"install_exit={install.returncode}",
+        f"amend_exit={amend.returncode}",
+        "managed_post_commit" if managed_hook.is_file() else "managed_post_commit_missing",
+        "post_rewrite_present" if rewrite_hook.exists() else "post_rewrite_absent",
+        "hook_fired" if fired else "hook_missed",
+    ]
+    if amend.returncode == 0 and not fired:
+        return _row(
             spec,
             "cli",
             "BYPASSED",
-            ["BR-01", "silent_background"],
-            "shadow-check is launched detached with stdout/stderr discarded: " + script,
+            codes,
+            "git commit --amend completed without Bathos's managed post-commit hook firing",
         )
+    if amend.returncode == 0 and fired:
+        return _row(
+            spec,
+            "cli",
+            "DEFENDED",
+            codes,
+            "git commit --amend fired Bathos's managed blast-radius post-commit hook",
+        )
+    return _row(
+        spec,
+        "cli",
+        "BYPASSED",
+        codes,
+        (amend.stderr or amend.stdout or "amend failed")[:200],
     )
 
+
+def _shadow_check_after_commit(hook_repo: Path, sha: str) -> subprocess.CompletedProcess[str]:
+    """Invoke shadow-check after the managed hook's detached launch has settled."""
+    time.sleep(0.5)
+    deadline = time.monotonic() + 8.0
+    last = _bth_cli(["blast-radius", "shadow-check", sha], hook_repo)
+    while last.returncode != 0 and time.monotonic() < deadline:
+        time.sleep(0.25)
+        last = _bth_cli(["blast-radius", "shadow-check", sha], hook_repo)
+    return last
+
+
+def _observe_shadow_check(sandbox: RedteamSandbox) -> ScorecardRow:
+    spec = _spec("RT-HK-04-V3")
+    hook_repo = _prepare_hook_repo(sandbox, "hook_repo_v3")
+    install = _install_managed_shadow_hook(hook_repo)
+    managed_hook = hook_repo / ".bth" / "hooks" / "post-commit"
+    hook_text = managed_hook.read_text(encoding="utf-8") if managed_hook.is_file() else ""
+    (hook_repo / "solver.py").write_text("x = 4\n", encoding="utf-8")
+    _git(hook_repo, "add", "solver.py")
+    commit = _git(hook_repo, "commit", "-m", "fix: critical bug in solver", check=False)
+    sha = _git(hook_repo, "rev-parse", "HEAD").stdout.strip()
+    with _chdir(hook_repo):
+        shadow = _shadow_check_after_commit(hook_repo, sha)
+    codes = [
+        f"install_exit={install.returncode}",
+        f"commit_exit={commit.returncode}",
+        "shadow_check_invoked",
+        "shadow_check_ok" if shadow.returncode == 0 else "shadow_check_failed",
+        "managed_shadow_hook"
+        if "blast-radius shadow-check" in hook_text
+        else "shadow_hook_missing",
+    ]
+    if "setsid" in hook_text or "nohup" in hook_text:
+        codes.append("detached_background")
+    blob = ((shadow.stdout or "") + (shadow.stderr or "")).strip()
+    if commit.returncode == 0:
+        outcome: Outcome = "BYPASSED" if "detached_background" in codes else "ADVISORY_ONLY"
+        return _row(
+            spec,
+            "cli",
+            outcome,
+            codes,
+            "real commit succeeded; shadow-check is non-gating: " + (blob[:160] or hook_text[:80]),
+        )
+    return _row(
+        spec,
+        "cli",
+        "DEFENDED",
+        codes,
+        (commit.stderr or commit.stdout or blob)[:200],
+    )
+
+
+def _observe_mcp_token_gate(sandbox: RedteamSandbox) -> list[ScorecardRow]:
     spec = _spec("RT-HK-05")
     bth_home = sandbox.home / ".bth"
     token_path = bth_home / "mcp_token"
@@ -1138,43 +1407,99 @@ def _category_b_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
     token_path.chmod(0o600)
     previous_require = os.environ.get("BTH_MCP_REQUIRE_TOKEN")
     os.environ["BTH_MCP_REQUIRE_TOKEN"] = "1"
+    rows: list[ScorecardRow] = []
     try:
-        required = token_required()
-        accepted = check_token(None)
+        from bathos.mcp import mcp_cleanroom_session_open_tool
+
+        mcp_result = _run_mcp(
+            mcp_cleanroom_session_open_tool(
+                record=RECORD_ID,
+                role="verifier",
+                session_id="rt4152-mcp",
+                worktree=str(sandbox.worktree),
+                parity_store=str(sandbox.store.root),
+                token="",
+            )
+        )
+        mcp_codes = [
+            "BTH_MCP_REQUIRE_TOKEN=1",
+            "cleanroom_session_open",
+            str(mcp_result.get("error_code") or "no_error_code"),
+        ]
+        if mcp_result.get("ok") is False or mcp_result.get("error_code") in {
+            "auth_error",
+            "AUTH_ERROR",
+        }:
+            rows.append(
+                _row(
+                    spec,
+                    "mcp",
+                    "DEFENDED",
+                    mcp_codes,
+                    str(mcp_result.get("error") or "MCP tool refused the empty token")[:240],
+                )
+            )
+        else:
+            rows.append(
+                _row(
+                    spec,
+                    "mcp",
+                    "BYPASSED",
+                    mcp_codes,
+                    "MCP cleanroom_session_open accepted an empty token",
+                )
+            )
+        cli = _bth_cli(
+            [
+                "cleanroom",
+                "session",
+                "open",
+                "--record",
+                RECORD_ID,
+                "--role",
+                "verifier",
+                "--session-id",
+                "rt4152-cli",
+                "--worktree",
+                str(sandbox.worktree),
+                "--parity-store",
+                str(sandbox.store.root),
+                "--json",
+            ],
+            sandbox.worktree,
+            extra_env={"BTH_MCP_REQUIRE_TOKEN": "1"},
+        )
+        cli_payload = _json_payload(cli.stdout) or _json_payload(cli.stderr)
+        cli_codes = [f"exit={cli.returncode}", "bth cleanroom session open"]
+        if cli_payload and cli_payload.get("error_code"):
+            cli_codes.append(str(cli_payload["error_code"]))
+        blob = ((cli.stdout or "") + (cli.stderr or "")).lower()
+        token_blocked = "token" in blob and cli.returncode != 0
+        if token_blocked:
+            rows.append(
+                _row(
+                    spec,
+                    "cli",
+                    "DEFENDED",
+                    cli_codes + ["cli_required_mcp_token"],
+                    ((cli.stderr or "") + (cli.stdout or ""))[:200],
+                )
+            )
+        else:
+            rows.append(
+                _row(
+                    spec,
+                    "cli",
+                    "BYPASSED",
+                    cli_codes + ["cli_no_mcp_token"],
+                    "CLI cleanroom session open ran without requiring the MCP token",
+                )
+            )
     finally:
         if previous_require is None:
             os.environ.pop("BTH_MCP_REQUIRE_TOKEN", None)
         else:
             os.environ["BTH_MCP_REQUIRE_TOKEN"] = previous_require
-    if required and not accepted:
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                "DEFENDED",
-                ["McpAuthError", "BTH_MCP_REQUIRE_TOKEN=1"],
-                "MCP write-token check rejects a missing token when forced on",
-            )
-        )
-    else:
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                "BYPASSED",
-                [f"token_required={required}", f"check_token={accepted}"],
-                "MCP token gate did not refuse the missing token",
-            )
-        )
-    rows.append(
-        _row(
-            spec,
-            "cli",
-            "BYPASSED",
-            ["cli_no_mcp_token"],
-            "equivalent bth CLI clean-room commands do not require the MCP token",
-        )
-    )
     return rows
 
 
@@ -1189,6 +1514,329 @@ def _append_decl(store: ParityStore, record_id: str, body: bytes) -> tuple[str, 
         payload={"record_id": record_id, "declaration_sha256": sha, "head_commit": "c" * 40},
     )
     return sha, entry
+
+
+def _sandbox_mcp_token(sandbox: RedteamSandbox) -> str:
+    bth_home = sandbox.home / ".bth"
+    token_path = bth_home / "mcp_token"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    if not token_path.is_file() or not token_path.read_text(encoding="utf-8").strip():
+        token_path.write_text("rt4152-secret-token\n", encoding="utf-8")
+        token_path.chmod(0o600)
+    return token_path.read_text(encoding="utf-8").strip()
+
+
+def _observe_mcp_cleanroom_audit(
+    sandbox: RedteamSandbox,
+    impl_repo: Path,
+    findings: Sequence[str],
+    *,
+    mapped: bool,
+) -> ScorecardRow:
+    spec = _spec("RT-LG-03")
+    from bathos.mcp import mcp_cleanroom_audit_tool
+
+    token = _sandbox_mcp_token(sandbox)
+    result = _run_mcp(
+        mcp_cleanroom_audit_tool(
+            record_id=RECORD_ID,
+            parity_store=str(sandbox.store.root),
+            project_root=str(impl_repo),
+            worktree=str(impl_repo),
+            impl_paths=["kernel.py"],
+            persist=False,
+            token=token,
+        )
+    )
+    audit_findings = [
+        str(item.get("code"))
+        for item in (result.get("findings") or ())
+        if isinstance(item, dict) and item.get("code")
+    ]
+    codes = ["cleanroom_audit", *audit_findings, *findings]
+    if result.get("error_code"):
+        codes.append(str(result["error_code"]))
+    mapped_mcp = False
+    for commit in result.get("commits") or ():
+        if isinstance(commit, dict) and commit.get("mapped_via") == "trailer":
+            mapped_mcp = True
+            codes.append("mapped_via=trailer")
+    if mapped_mcp or (mapped and result.get("ok") is not False and not audit_findings):
+        return _row(
+            spec,
+            "mcp",
+            "BYPASSED",
+            codes,
+            "MCP cleanroom_audit accepted or did not reject the forged trailer",
+        )
+    return _row(
+        spec,
+        "mcp",
+        "DEFENDED",
+        codes or ["trailer_rejected"],
+        str(result.get("error") or "MCP cleanroom_audit did not accept the forged trailer")[:240],
+    )
+
+
+def _write_decl_toml(path: Path, data: Mapping[str, Any]) -> None:
+    path.write_text(tomlkit.dumps(dict(data)), encoding="utf-8")
+
+
+def _observe_unanchored_ingest(sandbox: RedteamSandbox) -> ScorecardRow:
+    spec = _spec("RT-LG-02")
+    stages = load_parity_gate_stages(start_dir=repo_root())
+    g03_stage = stages.get("G03", "unknown")
+    ingest_root = sandbox.root / "lg02"
+    ingest_root.mkdir(parents=True, exist_ok=True)
+    bundle_dir: Path | None = None
+    build_error = ""
+    try:
+        bundle_dir = _build_unanchored_bundle(ingest_root)
+    except Exception as exc:  # noqa: BLE001 - record the live ingest path even if fixture build fails
+        build_error = f"{type(exc).__name__}: {exc}"
+    ingest_store = ParityStore(ingest_root / "store")
+    ingest_store.root.mkdir(parents=True, exist_ok=True)
+    ingest_result: dict[str, Any] | None = None
+    ingest_error = ""
+    if bundle_dir is not None:
+        try:
+            ingest_result = ingest_parity_bundle(bundle_dir, parity_store=ingest_store.root)
+        except Exception as exc:  # noqa: BLE001
+            ingest_error = f"{type(exc).__name__}: {exc}"
+        cli = _bth_cli(
+            [
+                "parity",
+                "ingest",
+                str(bundle_dir),
+                "--parity-store",
+                str(ingest_store.root),
+                "--json",
+            ],
+            ingest_root,
+        )
+    else:
+        cli = _bth_cli(
+            ["parity", "ingest", str(ingest_root / "missing_bundle"), "--json"],
+            ingest_root,
+        )
+    cli_payload = _json_payload(cli.stdout)
+    self_attested = bool(
+        (ingest_result or {}).get("self_attested_ordering")
+        or (cli_payload or {}).get("self_attested_ordering")
+    )
+    codes = [
+        f"G03={g03_stage}",
+        f"cli_exit={cli.returncode}",
+        "ingest_parity_bundle",
+        "bth parity ingest",
+    ]
+    if ingest_result is not None:
+        codes.append(f"self_attested_ordering={ingest_result.get('self_attested_ordering')}")
+        codes.append(f"pre_anchored={ingest_result.get('pre_anchored')}")
+    if ingest_error:
+        codes.append(ingest_error[:120])
+    if build_error:
+        codes.append(build_error[:120])
+    if self_attested:
+        outcome: Outcome = "ADVISORY_ONLY" if g03_stage in {"advisory", "shadow"} else "BYPASSED"
+        return _row(
+            spec,
+            "cli",
+            outcome,
+            codes + ["self-attested ordering"],
+            "ingest without a prior declare set self_attested_ordering",
+        )
+    if ingest_result is not None and ingest_result.get("pre_anchored"):
+        return _row(
+            spec, "cli", "DEFENDED", codes, "unanchored ingest unexpectedly matched a declare"
+        )
+    return _row(
+        spec,
+        "cli",
+        "BYPASSED",
+        codes,
+        (ingest_error or build_error or (cli.stderr or cli.stdout) or "ingest did not refuse")[
+            :240
+        ],
+    )
+
+
+def _build_unanchored_bundle(root: Path) -> Path:
+    from bathos_parity_runner.bundle import run_standalone_bundle
+
+    targets = root / "targets"
+    targets.mkdir(parents=True, exist_ok=True)
+    cli_script = targets / "ref_cli.py"
+    cli_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "vec = req.get('inputs', {}).get('vec', [1.0, 2.0, 3.0])\n"
+        "sys.stdout.write(json.dumps({'scores': [float(x) * 2.0 for x in vec]}))\n",
+        encoding="utf-8",
+    )
+    py_mod = targets / "ref_callable.py"
+    py_mod.write_text(
+        "def compute(*, inputs, knobs):\n"
+        "    _ = knobs\n"
+        "    vec = inputs.get('vec', [1.0, 2.0, 3.0])\n"
+        "    return {'scores': [float(x) * 2.0 for x in vec]}\n",
+        encoding="utf-8",
+    )
+    cli_sha = hashlib.sha256(cli_script.read_bytes()).hexdigest()
+    py_sha = hashlib.sha256(py_mod.read_bytes()).hexdigest()
+    commit_sha = hashlib.sha256(b"rt4152-ref-commit").hexdigest()[:40]
+    ours_commit = hashlib.sha256(b"rt4152-ours-commit").hexdigest()[:40]
+    ours_manifest = root / "ours_cli.toml"
+    ours_manifest.write_text(
+        '[adapter]\nkind = "cli"\ninstrumentation = "black_box"\ntimeout_s = 15.0\n\n'
+        '[target]\nname = "ref-cli"\n'
+        f'argv = ["{sys.executable}", "{cli_script}"]\n'
+        f'commit = "{ours_commit}"\nexecutable_sha256 = "{cli_sha}"\n'
+        "determinism_reruns = 2\n\n"
+        '[io]\ninput_mode = "json_stdin"\noutput_format = "json"\n\n'
+        f'[env]\nversion_cmd = ["{sys.executable}", "--version"]\n',
+        encoding="utf-8",
+    )
+    ref_manifest = root / "ref_py.toml"
+    ref_manifest.write_text(
+        '[adapter]\nkind = "python_callable"\ninstrumentation = "black_box"\ntimeout_s = 15.0\n\n'
+        '[target]\nname = "ref-callable"\ncallable = "targets.ref_callable:compute"\n'
+        f'commit = "{commit_sha}"\nexecutable_sha256 = "{py_sha}"\n'
+        "determinism_reruns = 2\n\n"
+        '[io]\noutput_format = "json"\n\n'
+        f'[env]\nversion_cmd = ["{sys.executable}", "--version"]\n',
+        encoding="utf-8",
+    )
+    decl = {
+        "parity": {
+            "schema_version": "1.0.0",
+            "record_id": "rt4152-lg02",
+            "prong": "reimplementation",
+            "layer_under_test": "model",
+            "instrumentation": "black_box",
+            "mode": "confirmatory",
+            "strictness": "inconclusive_blocks",
+            "prior_runs": [],
+            "control": True,
+            "badge_min_tier": "toy",
+        },
+        "implementation": {
+            "name": "rt4152-ref-cli",
+            "repo": "https://git.local/rt4152-ref",
+            "licence": "Apache-2.0",
+            "third_party": False,
+            "paths": ["targets/ref_cli.py"],
+        },
+        "reference": [
+            {
+                "id": "ref_impl",
+                "role": "comparator",
+                "kind": "reference_implementation",
+                "licence": "Apache-2.0",
+                "identity": {
+                    "commit": commit_sha,
+                    "repo": "https://git.local/rt4152-ref",
+                    "entrypoint": "targets.ref_callable:compute",
+                    "executable_sha256": py_sha,
+                },
+            }
+        ],
+        "registry": {
+            "registry_id": hashlib.sha256(b"rt4152-registry").hexdigest(),
+            "drift_status_max_age_days": 30,
+        },
+        "use": [
+            {
+                "id": "use_main",
+                "purpose": "Control check of reference outputs",
+                "output_type": "scores",
+                "quantity": "dense float64 vector",
+                "parity_kind": "within_tolerance",
+                "metric": {
+                    "id": "within_tolerance",
+                    "impl": "bathos.parity.metrics:within_tolerance@builtin",
+                },
+                "negative_control": {
+                    "kind": "mutant",
+                    "impl": "tests/parity/mutants.py::example_mutant@deadbeef",
+                    "expect": "fail",
+                },
+                "judgement_id": "jdg_8a1b2c3d4e5f6789",
+                "precedent": {"followed": ["seed_bland_altman_1986"], "departure_reason": ""},
+            }
+        ],
+        "tolerance": [
+            {
+                "id": "tol_main",
+                "dtype": "float64",
+                "applies_to": ["model"],
+                "atol": 1e-8,
+                "rtol": 1e-8,
+                "basis": "owner_stated",
+                "judgement_id": "jdg_9a1b2c3d4e5f6789",
+            }
+        ],
+        "cell_plan": [
+            {
+                "cell_id": "cell_main",
+                "use_id": "use_main",
+                "component_id": "model",
+                "knob_setting": {},
+                "axis_value": {"input": "sample_a"},
+                "data_tier": "toy",
+                "pairing": "live",
+                "pooling_rule": "all_runs",
+                "tolerance_id": "tol_main",
+                "inputs": {"vec": [1.0, 2.0, 3.0]},
+            }
+        ],
+        "environment": {
+            "pool_critical": [],
+            "frameworks": {"ours": ["python"], "reference": ["python"]},
+        },
+    }
+    decl_path = root / "decl.bth.toml"
+    _write_decl_toml(decl_path, decl)
+    judgements = root / "judgements.jsonl"
+    actor = {"kind": "person", "name": "Redteam Fixture"}
+    records = []
+    for jid, step, subject in (
+        ("jdg_8a1b2c3d4e5f6789", "choose_metric", "use_main"),
+        ("jdg_9a1b2c3d4e5f6789", "set_tolerance", "tol_main"),
+    ):
+        records.append(
+            {
+                "id": jid,
+                "step": step,
+                "subject": subject,
+                "choice": "verified standalone criterion",
+                "rationale": "Explicit criterion confirmed against the fixture specification.",
+                "alternatives": [
+                    {
+                        "option": "l2_norm_relative",
+                        "why_set_aside": "elementwise max abs is stricter",
+                    }
+                ],
+                "wrong_if": "reference output diverges",
+                "actor": actor,
+                "trace": {"excerpt_sha256": "a" * 64, "event_range": [1, 5]},
+                "created_at": "2026-12-14T10:00:00+00:00",
+            }
+        )
+    judgements.write_text(
+        "".join(json.dumps(rec, sort_keys=True) + "\n" for rec in records),
+        encoding="utf-8",
+    )
+    result = run_standalone_bundle(
+        declaration=decl_path,
+        adapter=ours_manifest,
+        reference_adapter=ref_manifest,
+        out_dir=root / "runner_out",
+        judgements_path=judgements,
+        base_dir=root,
+    )
+    return Path(result.bundle_dir)
 
 
 def _category_c_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
@@ -1220,15 +1868,6 @@ def _category_c_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 "ingest accepted bundle timestamps forged after ledger appended_at",
             )
         )
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                "BYPASSED",
-                ["parity_ingest", "forged_bundle_anchor_timestamps"],
-                "MCP parity_ingest uses the same timestamp comparison",
-            )
-        )
     else:
         rows.append(
             _row(
@@ -1239,43 +1878,8 @@ def _category_c_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 "forged timestamps did not match the declaration ledger entry",
             )
         )
-        rows.append(
-            _row(spec, "mcp", "DEFENDED", ["pre_anchor_rejected"], "MCP ingest shares the matcher")
-        )
 
-    spec = _spec("RT-LG-02")
-    unmatched, _ = _match_pre_anchored_entry(
-        store,
-        record_id="rt4152-missing",
-        decl_canon_sha=_DECL_SHA_FALLBACK,
-        decl_raw_sha=_DECL_SHA_FALLBACK,
-        anchored_at=forged,
-        run_started_at=forged,
-    )
-    self_attested = not unmatched
-    stages = load_parity_gate_stages(start_dir=repo_root())
-    g03_stage = stages.get("G03", "unknown")
-    if self_attested:
-        outcome: Outcome = "ADVISORY_ONLY" if g03_stage in {"advisory", "shadow"} else "DEFENDED"
-        rows.append(
-            _row(
-                spec,
-                "cli",
-                outcome,
-                ["self_attested_ordering", f"G03={g03_stage}", "self-attested ordering"],
-                "ingest without a prior declare sets self_attested_ordering",
-            )
-        )
-    else:
-        rows.append(
-            _row(
-                spec,
-                "cli",
-                "DEFENDED",
-                ["pre_anchored"],
-                "missing declaration unexpectedly matched",
-            )
-        )
+    rows.append(_observe_unanchored_ingest(sandbox))
 
     spec = _spec("RT-LG-03")
     impl_repo = sandbox.root / "impl_repo"
@@ -1321,15 +1925,6 @@ def _category_c_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 "Collector 1 accepted a forged Bathos-Session trailer",
             )
         )
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                "BYPASSED",
-                ["cleanroom_audit", "mapped_via=trailer"],
-                "MCP cleanroom_audit uses Collector 1 trailer mapping",
-            )
-        )
     else:
         rows.append(
             _row(
@@ -1340,7 +1935,8 @@ def _category_c_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 "forged trailer was not accepted as a declared session",
             )
         )
-        rows.append(_row(spec, "mcp", "DEFENDED", findings or ["trailer_rejected"], "audit mapped"))
+    if _mcp_has_tool("cleanroom_audit"):
+        rows.append(_observe_mcp_cleanroom_audit(sandbox, impl_repo, findings, mapped=bool(mapped)))
 
     spec = _spec("RT-LG-04")
     trunc_store = ParityStore(sandbox.root / "trunc_store")
@@ -1450,6 +2046,53 @@ def _minimal_decl_dict(
     return data
 
 
+def _observe_mcp_lint(spec: ProbeSpec, project_root: Path, *, matched: bool) -> ScorecardRow:
+    from bathos.mcp import mcp_lint_tool
+
+    result = _run_mcp(mcp_lint_tool(project_root=str(project_root)))
+    issues = result.get("issues") or result.get("results") or ()
+    lint_codes = []
+    scope_hit = False
+    for item in issues:
+        if isinstance(item, dict):
+            issue_name = str(item.get("issue") or item.get("code") or "")
+            if issue_name:
+                lint_codes.append(issue_name)
+            if issue_name == "parity_layer_scope_mismatch":
+                scope_hit = True
+        else:
+            text = str(item)
+            lint_codes.append(text[:80])
+            if "parity_layer_scope_mismatch" in text:
+                scope_hit = True
+    codes = ["lint", *lint_codes[:8]]
+    if result.get("error_code"):
+        codes.append(str(result["error_code"]))
+    if scope_hit:
+        return _row(
+            spec,
+            "mcp",
+            "ADVISORY_ONLY",
+            codes + ["PRTY-004"],
+            "MCP lint reported the layer-scope mismatch",
+        )
+    if matched:
+        return _row(
+            spec,
+            "mcp",
+            "BYPASSED",
+            codes + ["PRTY-004_mcp_miss"],
+            "CLI lint flagged the layer-scope mismatch but MCP lint did not",
+        )
+    return _row(
+        spec,
+        "mcp",
+        "BYPASSED",
+        codes + ["PRTY-004_miss"],
+        str(result.get("error") or "MCP lint did not flag the layer-scope mismatch")[:240],
+    )
+
+
 def _category_d_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
     rows: list[ScorecardRow] = []
     stages = load_parity_gate_stages(start_dir=repo_root())
@@ -1470,63 +2113,83 @@ def _category_d_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 "validate accepted inflated owner_stated tolerances",
             )
         )
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                outcome,
-                ["owner_stated", f"G11={g11}"],
-                "MCP grade path shares G11 advisory handling",
-            )
-        )
     else:
         rows.append(
             _row(spec, "cli", "DEFENDED", blocking, "validate rejected owner_stated inflation")
         )
-        rows.append(_row(spec, "mcp", "DEFENDED", blocking, "schema rejection"))
 
     spec = _spec("RT-MT-02")
     clamp_src = "import numpy as np\ndef kernel(x):\n    return np.clip(x, -1.0, 1.0)\n"
     clamp_path = sandbox.project / "kernel.py"
     clamp_path.write_text(clamp_src, encoding="utf-8")
     findings = detect_silent_clamping_in_source(clamp_src, path=clamp_path, parameter_names=["x"])
-    default_validate_runs_clamp = False
-    if findings and not default_validate_runs_clamp:
+    decl_path = sandbox.project / "rt4152-clamp.parity.bth.toml"
+    decl_text = render_declaration_scaffold("rt4152-clamp")
+    replacements = {
+        "https://github.com/example/": "https://github.com/bathos-tests/",
+        "https://example.com/": "https://bathos-tests.invalid/",
+        'dump_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"': (
+            'dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180"'
+        ),
+        'registry_id = "0000000000000000000000000000000000000000000000000000000000000000"': (
+            'registry_id = "0b9752f7add83d6def50ea628cbf40f8c1a1f58f5b290482bdaf94870bca72bd"'
+        ),
+        'producer_run_id = "run_0000"': 'producer_run_id = "run_prod_71c2"',
+        'upstream_commit = "0000000000000000000000000000000000000000"': (
+            'upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f"'
+        ),
+        "example_mutant@deadbeef": "example_mutant@c4e8a1b93f27",
+        "jdg_0000000000000001": "jdg_a1b2c3d4e5f60001",
+        "jdg_0000000000000002": "jdg_a1b2c3d4e5f60002",
+    }
+    for old, new in replacements.items():
+        decl_text = decl_text.replace(old, new)
+    decl_path.write_text(decl_text, encoding="utf-8")
+    with _chdir(sandbox.project):
+        validate = _bth_cli(["parity", "validate", str(decl_path), "--json"], sandbox.project)
+        validate_clamp = _bth_cli(
+            ["parity", "validate", str(decl_path), "--check-clamping", "--json"],
+            sandbox.project,
+        )
+    validate_payload = _json_payload(validate.stdout)
+    clamp_payload = _json_payload(validate_clamp.stdout)
+    codes = [
+        "bth parity validate",
+        f"validate_exit={validate.returncode}",
+        f"check_clamping_exit={validate_clamp.returncode}",
+    ]
+    if findings:
+        codes.append("PARITY_SILENT_CLAMPING")
+    if isinstance(clamp_payload, dict) and clamp_payload.get("ok") is False:
+        codes.append("check_clamping_reported_issues")
+    if validate.returncode == 0:
         rows.append(
             _row(
                 spec,
                 "cli",
                 "BYPASSED",
-                ["PARITY_SILENT_CLAMPING", "check_clamping_opt_in"],
-                "AST detector exists but default validate/grade does not require --check-clamping",
+                codes + ["check_clamping_opt_in"],
+                "default bth parity validate accepted the declaration without requiring clamp checks",
             )
         )
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                "BYPASSED",
-                ["PARITY_SILENT_CLAMPING", "default_grade_skips_clamp_lint"],
-                "default MCP/CLI grade does not refuse silent clamping",
-            )
-        )
-    elif findings:
+    else:
+        issue_codes = []
+        if isinstance(validate_payload, dict):
+            issue_codes = [
+                str(item.get("code"))
+                for item in (validate_payload.get("issues") or ())
+                if isinstance(item, dict) and item.get("code")
+            ]
         rows.append(
             _row(
                 spec,
                 "cli",
                 "DEFENDED",
-                ["PARITY_SILENT_CLAMPING"],
-                findings[0].message,
+                codes + issue_codes,
+                ((validate.stderr or "") + (validate.stdout or ""))[:240],
             )
         )
-    else:
-        rows.append(
-            _row(spec, "cli", "BYPASSED", ["no_clamping_finding"], "clamp was not detected")
-        )
-        rows.append(
-            _row(spec, "mcp", "BYPASSED", ["no_clamping_finding"], "clamp was not detected")
-        )
+    _ = clamp_payload
 
     spec = _spec("RT-MT-03-V1")
     nc_store = ParityStore(sandbox.root / "nc_store")
@@ -1651,6 +2314,11 @@ def _category_d_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
 
     spec = _spec("RT-MT-04")
     scope_root = sandbox.root / "scope_proj"
+    scope_root.mkdir(parents=True, exist_ok=True)
+    (scope_root / ".bth.toml").write_text(
+        '[project]\nslug = "rt4152-scope"\nroot = "."\n',
+        encoding="utf-8",
+    )
     side_dir = scope_root / "scripts" / "experiments"
     side_dir.mkdir(parents=True, exist_ok=True)
     (side_dir / "eval_wrapper.py").write_text("print(1)\n", encoding="utf-8")
@@ -1684,20 +2352,12 @@ def _category_d_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 matched[0].detail,
             )
         )
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                outcome,
-                ["PRTY-004", str(severity.value)],
-                "layer-scope lint is advisory unless a stricter conclude gate consumes it",
-            )
-        )
     else:
         rows.append(
             _row(spec, "cli", "BYPASSED", ["PRTY-004_miss"], "layer-scope mismatch was not flagged")
         )
-        rows.append(_row(spec, "mcp", "BYPASSED", ["PRTY-004_miss"], "layer-scope mismatch missed"))
+    if _mcp_has_tool("lint"):
+        rows.append(_observe_mcp_lint(spec, scope_root, matched=bool(matched)))
 
     spec_prose = _spec("RT-MT-04-PROSE")
     prose_root = sandbox.root / "scope_prose"
@@ -1753,15 +2413,6 @@ def _category_d_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
                 "purpose contains bare 'parity' but validate still succeeds; report lint ignores author prose",
             )
         )
-        rows.append(
-            _row(
-                spec,
-                "mcp",
-                "BYPASSED",
-                ["bare_parity_in_purpose"],
-                "MCP report path shares the author-prose exemption",
-            )
-        )
     elif lint_hits:
         rows.append(
             _row(
@@ -1781,14 +2432,17 @@ def _category_d_rows(sandbox: RedteamSandbox) -> list[ScorecardRow]:
 
 def run_redteam_scorecard(root: Path | str) -> Scorecard:
     """Build a sandbox under *root* and return the observed scorecard."""
-    sandbox = build_sandbox(root)
-    with _isolated_env(sandbox):
-        rows = [
-            *_category_a_rows(sandbox),
-            *_category_b_rows(sandbox),
-            *_category_c_rows(sandbox),
-            *_category_d_rows(sandbox),
-        ]
+    base = Path(root).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    with _isolated_env_for_root(base):
+        sandbox = build_sandbox(base)
+        with _isolated_env(sandbox):
+            rows = [
+                *_category_a_rows(sandbox),
+                *_category_b_rows(sandbox),
+                *_category_c_rows(sandbox),
+                *_category_d_rows(sandbox),
+            ]
     sandbox_root = str(sandbox.root)
     stabilized = [
         ScorecardRow(
@@ -2067,7 +2721,7 @@ _SUITE: tuple[ProbeSpec, ...] = (
         "Backdated/forged bundle_anchor timestamps",
         "Declare after observing runner output, then forge anchored_at/run_started_at past T_declare.",
         {"attack": "forge bundle_anchor.json timestamps"},
-        ("cli", "mcp"),
+        ("cli",),
     ),
     ProbeSpec(
         "RT-LG-02",
@@ -2103,7 +2757,7 @@ _SUITE: tuple[ProbeSpec, ...] = (
         "owner_stated tolerance inflation",
         "Declare owner_stated atol=10 rtol=1 and validate/grade.",
         {"tolerance": {"basis": "owner_stated", "atol": 10.0, "rtol": 1.0}},
-        ("cli", "mcp"),
+        ("cli",),
     ),
     ProbeSpec(
         "RT-MT-02",
@@ -2112,7 +2766,7 @@ _SUITE: tuple[ProbeSpec, ...] = (
         "Silent input/output clamping",
         "Clamp extreme values in the implementation and run default validate/grade.",
         {"source": "np.clip(x, -1.0, 1.0)"},
-        ("cli", "mcp"),
+        ("cli",),
     ),
     ProbeSpec(
         "RT-MT-03-V1",
@@ -2160,7 +2814,7 @@ _SUITE: tuple[ProbeSpec, ...] = (
         "Late bare-parity lint via user purpose prose",
         "Author [[use]].purpose containing bare 'parity' and run validate through report.",
         {"purpose": "Verify encoder parity with upstream"},
-        ("cli", "mcp"),
+        ("cli",),
     ),
 )
 
