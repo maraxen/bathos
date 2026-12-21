@@ -1000,8 +1000,15 @@ def _iter_catalog_runs(
     *,
     db: Any | None = None,
     workspace_root: Path | None = None,
+    cool_runs: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Read non-hidden catalog runs across DB (index.db/bathos.db) and cool Parquet."""
+    """Read non-hidden catalog runs across DB (index.db/bathos.db) and cool Parquet.
+
+    In log mode the folded index is authoritative, so the global cool-tier
+    ``read_runs`` scan is skipped. An explicit ``cool_runs`` list (including
+    ``[]``) is used in place of that scan. Legacy mixed warm/cool catalogs
+    still merge uncompacted fragments.
+    """
     cat_dir = catalog_dir if catalog_dir is not None else default_catalog_dir()
     by_id: dict[str, dict[str, Any]] = {}
 
@@ -1089,11 +1096,22 @@ def _iter_catalog_runs(
             with contextlib.suppress(Exception):
                 con.close()
 
-    if cat_dir is not None and (cat_dir / "runs").is_dir():
-        with contextlib.suppress(Exception):
+    if cat_dir is not None:
+        pool = cool_runs
+        scan_cool = pool is None
+        if scan_cool:
+            from bathos.runlog.mode import is_log_mode
+
+            # Log mode: index.db already holds folded runs; skip legacy Parquet glob.
+            if is_log_mode(cat_dir) or not (cat_dir / "runs").is_dir():
+                pool = []
+                scan_cool = False
+        if scan_cool:
             from bathos.catalog import read_runs
 
-            for r in read_runs(cat_dir):
+            pool = read_runs(cat_dir)
+        if pool:
+            for r in pool:
                 if r.id in by_id:
                     continue
                 by_id[r.id] = {

@@ -247,8 +247,6 @@ def transition_escalation(
         is_agent=agent_detected,
     )
     if not permitted:
-        if agent_detected and from_level == 3:
-            raise StepBackAgentOverrideRefusedError(msg)
         raise StepBackUnauthorizedChairError(msg)
 
     # Determine status string
