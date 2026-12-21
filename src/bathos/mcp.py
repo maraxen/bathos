@@ -14212,7 +14212,7 @@ def parity_author_declaration_tool(
     """Author a parity declaration through the render/re-parse/validate write gate."""
     from bathos.authoring.write import author_parity_declaration
 
-    ws = Path(workspace_root) if workspace_root else Path.cwd()
+    ws = _resolve_live_workspace_root(workspace_root or None)
     path = Path(target)
     if not path.is_absolute():
         path = (ws / path).resolve()
