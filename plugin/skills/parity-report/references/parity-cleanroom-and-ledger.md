@@ -47,7 +47,7 @@ Before citing, publishing, or accepting a parity record as clean evidence (confi
 
 A review counts as **independent** only when ALL of the following hold:
 
-1. **Separate dispatch & context:** Invoke a fresh read-only subagent (`research` / audit role), never reusing the conversation or worker that wrote the port, built the declaration, or prepared the advocacy summary. (Where `dispatch_id` and `session_id` are recorded on judgements/clean-room events, verify distinct `dispatch_id` and distinct author attribution per PF5 `_same_session_distinct_dispatch`.)
+1. **Separate dispatch & context:** Invoke a fresh read-only subagent (`research` / audit role), never reusing the conversation or worker that wrote the port, built the declaration, or prepared the advocacy summary. (Where `dispatch_id` and `session_id` are recorded on judgements/clean-room events, verify distinct `session_id` and distinct author attribution. PF5 `_same_session_distinct_dispatch` catches same-session distinct-dispatch triggers on alias-map review.)
 2. **Read-only sandbox:** The reviewer inspects files and runs read-only verification commands (`ruff`, `ty`, `pytest`, `bth parity audit`, `bth parity grade --verify`) without modifying declarations, metrics, or evidence.
 3. **Model tier:** Use an equal-or-stronger model tier than the authoring agent (never downgrade a complex parity/clean-room audit to a minimal/lite tier).
 4. **Fresh audit on final SHA:** Every commit pushed after an initial review requires a delta-audit on the new final `HEAD` before acceptance.
