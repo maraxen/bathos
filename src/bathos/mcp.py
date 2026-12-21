@@ -12742,14 +12742,19 @@ def parity_report_show_tool(
         FileNotFoundError,
         OSError,
         ValueError,
+        KeyError,
+        TypeError,
         json.JSONDecodeError,
     ) as exc:
-        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.PARITY_REPORT_DIFF_ERROR)
+        code = EXCEPTION_TO_CODE.get(type(exc).__name__, BathosErrorCode.DOCUMENT_INVALID)
+        if isinstance(exc, (KeyError, TypeError)):
+            code = BathosErrorCode.INVALID_PARAM
         return {
             "ok": False,
-            "error": str(exc),
+            "error": str(exc) or type(exc).__name__,
             "error_code": code.value,
-            "resolution_hint": RESOLUTION_HINTS.get(code, ""),
+            "resolution_hint": RESOLUTION_HINTS.get(code, "")
+            or "Pass a readable parity_report.v1 JSON path inside project_root.",
         }
     flat = {k: v for k, v in payload.items() if k != "markdown"}
     return {"ok": True, **flat}

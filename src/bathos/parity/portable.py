@@ -181,6 +181,62 @@ def _deserialize_validity(obj: Mapping[str, Any]) -> ValidityResult:
     )
 
 
+def portable_replay_context_from_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    weights_included: bool | None = None,
+    weights_local_path: Path | None = None,
+) -> PortableReplayContext:
+    """Build a clean-shell ``PortableReplayContext`` from a WP58 ``portable_manifest.json``."""
+    if not isinstance(manifest, Mapping):
+        raise PortableRecordError("portable_manifest.json must be a JSON object")
+    project_slug = str(manifest.get("project_slug") or "").strip()
+    if not project_slug:
+        raise PortableRecordError("portable_manifest.json missing non-empty project_slug")
+    runs_by_id = {
+        run.id: run
+        for run in (
+            _deserialize_run(r) for r in (manifest.get("run_records") or ()) if isinstance(r, Mapping)
+        )
+    }
+    validity_by_id = {
+        v.run_id: v
+        for v in (
+            _deserialize_validity(vr)
+            for vr in (manifest.get("validity_records") or ())
+            if isinstance(vr, Mapping)
+        )
+    }
+    edges = tuple(
+        (str(e[0]), str(e[1]), str(e[2]))
+        for e in (manifest.get("run_supersession_edges") or ())
+        if isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 3
+    )
+    withheld_reasons = {
+        str(w["sha256"]).strip().lower(): str(w["reason"]).strip()
+        for w in (manifest.get("withheld") or ())
+        if isinstance(w, Mapping)
+        and str(w.get("section", "")) != "weights"
+        and str(w.get("sha256") or "").strip()
+    }
+    raw_weights = manifest.get("weights")
+    weights_obj: Mapping[str, Any] = raw_weights if isinstance(raw_weights, Mapping) else {}
+    included = bool(weights_obj.get("included")) if weights_included is None else bool(weights_included)
+    return PortableReplayContext(
+        project_slug=project_slug,
+        runs_by_id=runs_by_id,
+        validity_by_id=validity_by_id,
+        run_supersession_edges=edges,
+        withheld_shas=frozenset(withheld_reasons),
+        withheld_reasons=withheld_reasons,
+        weights_included=included,
+        weights_local_path=weights_local_path,
+        weights_metadata=weights_obj.get("metadata")
+        if isinstance(weights_obj.get("metadata"), Mapping)
+        else None,
+    )
+
+
 def _normalize_withheld_arg(
     withheld_members: Mapping[str, str] | Sequence[Mapping[str, Any]] | None,
 ) -> dict[str, str]:
@@ -1419,31 +1475,10 @@ def import_portable_record(
             atomic_write_bytes(weights_local_path, staged_path.read_bytes())
 
     # Build clean-shell PortableReplayContext and run verify_parity_report
-    runs_by_id = {
-        run.id: run for run in (_deserialize_run(r) for r in manifest.get("run_records", []))
-    }
-    validity_by_id = {
-        v.run_id: v
-        for v in (_deserialize_validity(vr) for vr in manifest.get("validity_records", []))
-    }
-    edges = tuple(
-        (str(e[0]), str(e[1]), str(e[2])) for e in manifest.get("run_supersession_edges", [])
-    )
-    withheld_reasons = {
-        str(w["sha256"]).strip().lower(): str(w["reason"]).strip()
-        for w in manifest.get("withheld", [])
-        if str(w.get("section", "")) != "weights"
-    }
-    ctx = PortableReplayContext(
-        project_slug=str(manifest["project_slug"]),
-        runs_by_id=runs_by_id,
-        validity_by_id=validity_by_id,
-        run_supersession_edges=edges,
-        withheld_shas=frozenset(withheld_reasons),
-        withheld_reasons=withheld_reasons,
+    ctx = portable_replay_context_from_manifest(
+        manifest,
         weights_included=weights_included,
         weights_local_path=weights_local_path,
-        weights_metadata=weights_obj.get("metadata"),
     )
 
     verify_info = verify_parity_report(
@@ -1468,7 +1503,7 @@ def import_portable_record(
     unrepeatable_checks: list[str] = [
         "evidence runs not re-executed (array comparisons replayed from stored arrays)",
         f"run records and project_slug ({manifest['project_slug']}) read from exporter's statement "
-        f"({len(runs_by_id)} run(s); not verified against a local bathos catalog)",
+        f"({len(ctx.runs_by_id)} run(s); not verified against a local bathos catalog)",
     ]
     if weights_obj.get("present") and not weights_included:
         unrepeatable_checks.append(
@@ -1525,7 +1560,7 @@ def import_portable_record(
         "withheld_details": list(verify_info.get("withheld_details", [])),
         "skipped_cells": skipped_cells,
         "weights_included": weights_included,
-        "run_records_count": len(runs_by_id),
+        "run_records_count": len(ctx.runs_by_id),
         "exporter_statement": True,
         "replay_statement": replay_statement,
         "store_statement": store_statement,
