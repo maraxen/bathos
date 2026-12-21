@@ -1111,13 +1111,20 @@ def test_rng_roundtrip_excludes_forbidden_top_level_keys() -> None:
 
 def test_clean_room_split_writes_pinned_verifier_toml_and_strips_main(tmp_path: Path) -> None:
     from bathos.parity.dialogue import _split_clean_room_verifier_toml
+    from bathos.parity.schema import load_verifier_only_toml, validate_verifier_only_toml
 
     data = _full_schema_decl()
     data["provenance"]["level_claimed"] = "blind_spec"
     data["provenance"]["verifier_sessions"] = ["vsess_01"]
-    data["provenance"]["live_reference"] = {"url": "https://example.org/ref"}
+    data["provenance"]["live_reference"] = {"kind": "upstream_live", "url": "https://example.org/ref"}
     data["component"] = [
-        {"id": "root", "kind": "system", "order": 0, "seam": "pkg:run", "reference_seam": "ref:run"}
+        {
+            "id": "root",
+            "kind": "system",
+            "order": 0,
+            "seam": {"adapter": "python_callable", "locator": "pkg:run"},
+            "reference_seam": {"adapter": "python_callable", "locator": "ref:run"},
+        }
     ]
     out_path = tmp_path / "clean.parity.bth.toml"
     split = _split_clean_room_verifier_toml(data, out_path)
@@ -1129,9 +1136,16 @@ def test_clean_room_split_writes_pinned_verifier_toml_and_strips_main(tmp_path: 
     assert "live_reference" not in data["provenance"]
     assert "reference_seam" not in data["component"][0]
     assert data["provenance"]["verifier_only_toml_sha256"] == digest
-    v_doc = tomllib.loads(v_path.read_text(encoding="utf-8"))
-    assert v_doc["provenance"]["verifier_sessions"] == ["vsess_01"]
-    assert v_doc["reference_seams"]["root"] == "ref:run"
+    loaded = load_verifier_only_toml(v_path, expected_sha256=digest)
+    assert loaded["verifier_sessions"] == ["vsess_01"]
+    assert loaded["reference_seam"]["root"] == {"adapter": "python_callable", "locator": "ref:run"}
+    issues = validate_verifier_only_toml(
+        loaded,
+        implementer_sessions=data["provenance"].get("implementer_sessions") or [],
+        spec_author=data["provenance"].get("spec_author"),
+        component_ids=["root"],
+    )
+    assert issues == []
 
 
 def test_alias_map_proves_waiver_requires_matching_sha_and_row() -> None:
@@ -1201,15 +1215,16 @@ def test_plan_surfaces_all_exception_classes(tmp_path: Path) -> None:
 
 def test_synthesis_and_writeback_cover_extra_judgement_steps() -> None:
     from bathos.parity.dialogue import _apply_minted_judgement_ids, _synthesize_judgements
+    from bathos.parity.judgement import parse_judgement
 
     decl = {
         "use": [{"id": "u1", "parity_kind": "within_tolerance"}],
         "tolerance": [{"id": "t1", "dtype": "float32", "atol": 1e-5, "rtol": 1e-5}],
         "waiver": [{"cell_selector": "c1", "reason_code": "out_of_scope", "reason_text": "skip c1"}],
         "reference_set": {"authoritative": "upstream-ref"},
-        "provenance": {"level_claimed": "blind_spec", "judgement_id": "jdg_1111111111111111"},
-        "amendment": {"phase": "pre_results", "reason": "clarify axis", "judgement_id": "jdg_2222222222222222"},
-        "discrepancies": [{"id": "d1", "kind": "ambiguity", "reason": "tie break", "judgement_id": "jdg_3333333333333333"}],
+        "provenance": {"level_claimed": "blind_spec"},
+        "amendment": {"phase": "pre_results", "reason": "clarify axis bounds before anchor"},
+        "discrepancies": [{"id": "d1", "kind": "ambiguity", "reason": "tie break rule"}],
     }
     judgements = _synthesize_judgements(decl, {}, actor={"kind": "person", "name": "alice"})
     steps = {j["step"] for j in judgements}
@@ -1222,6 +1237,12 @@ def test_synthesis_and_writeback_cover_extra_judgement_steps() -> None:
         "amend",
         "resolve_discrepancy",
     } <= steps
+    for body in judgements:
+        parsed = parse_judgement(body)
+        assert parsed.id.startswith("jdg_")
     _apply_minted_judgement_ids(decl, judgements)
     assert decl["waiver"][0]["judgement_id"].startswith("jdg_")
     assert decl["reference_set"]["authority_judgement"].startswith("jdg_")
+    assert decl["provenance"]["judgement_id"].startswith("jdg_")
+    assert decl["amendment"]["judgement_id"].startswith("jdg_")
+    assert decl["discrepancies"][0]["judgement_id"].startswith("jdg_")

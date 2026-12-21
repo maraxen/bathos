@@ -592,10 +592,13 @@ def _synthesize_judgements(
             }
         )
     raw_prov = decl.get("provenance")
-    if isinstance(raw_prov, Mapping) and raw_prov.get("judgement_id"):
+    if isinstance(raw_prov, Mapping) and (
+        raw_prov.get("judgement_id") or raw_prov.get("level_claimed")
+    ):
+        jid = str(raw_prov.get("judgement_id") or _mint_judgement_id())
         synthesized.append(
             {
-                "id": str(raw_prov["judgement_id"]),
+                "id": jid,
                 "step": "issue_clean_room",
                 "subject": "provenance:clean_room",
                 "choice": str(raw_prov.get("level_claimed") or "clean_room"),
@@ -607,10 +610,30 @@ def _synthesize_judgements(
             }
         )
     raw_amend = decl.get("amendment")
-    if isinstance(raw_amend, Mapping) and raw_amend.get("judgement_id"):
+    if isinstance(raw_amend, Mapping) and (
+        raw_amend.get("judgement_id") or raw_amend.get("reason") or raw_amend.get("phase")
+    ):
+        jid = str(raw_amend.get("judgement_id") or _mint_judgement_id())
+        raw_obs = raw_amend.get("observed")
+        observed = (
+            [str(x) for x in raw_obs if str(x).strip()]
+            if isinstance(raw_obs, list) and raw_obs
+            else ["obs_dialogue_amend_001"]
+        )
+        raw_ev = raw_amend.get("evidence")
+        evidence = (
+            raw_ev
+            if isinstance(raw_ev, list) and raw_ev
+            else [{"observation_id": observed[0], "bears_on": ["amendment:declaration"]}]
+        )
+        why_wrong = str(
+            raw_amend.get("why_original_wrong")
+            or raw_amend.get("reason")
+            or "Original declaration parameters needed revision prior to re-anchor."
+        )
         synthesized.append(
             {
-                "id": str(raw_amend["judgement_id"]),
+                "id": jid,
                 "step": "amend",
                 "subject": "amendment:declaration",
                 "choice": str(raw_amend.get("phase") or "pre_results"),
@@ -618,8 +641,16 @@ def _synthesize_judgements(
                     raw_amend.get("reason")
                     or "Recorded declaration amendment rationale prior to re-anchor."
                 ),
-                "alternatives": [],
+                "alternatives": [
+                    {
+                        "option": "keep_original_declaration",
+                        "why_set_aside": why_wrong,
+                    }
+                ],
                 "wrong_if": "",
+                "observed": observed,
+                "evidence": evidence,
+                "why_original_wrong": why_wrong,
                 "actor": dict(actor),
                 "created_at": _now(),
             }
@@ -627,12 +658,13 @@ def _synthesize_judgements(
     for key in ("discrepancy", "discrepancies"):
         raw_discs = decl.get(key)
         for idx, disc in enumerate(raw_discs if isinstance(raw_discs, list) else []):
-            if not isinstance(disc, Mapping) or not disc.get("judgement_id"):
+            if not isinstance(disc, Mapping):
                 continue
             did = str(disc.get("id") or idx)
+            jid = str(disc.get("judgement_id") or _mint_judgement_id())
             synthesized.append(
                 {
-                    "id": str(disc["judgement_id"]),
+                    "id": jid,
                     "step": "resolve_discrepancy",
                     "subject": f"discrepancy:{did}",
                     "choice": str(disc.get("kind") or "ambiguity"),
@@ -674,7 +706,7 @@ def _has_inline_verifier_fields(decl: Mapping[str, Any]) -> bool:
 def _split_clean_room_verifier_toml(
     data: dict[str, Any], out_path: Path
 ) -> tuple[Path, str] | None:
-    """Write verifier-only fields to a separate sha256-pinned TOML and strip them from *data*."""
+    """Write D3 verifier-only fields (top-level keys) to a sha256-pinned TOML and strip them from *data*."""
     if not _has_inline_verifier_fields(data):
         return None
     import tomlkit
@@ -682,25 +714,23 @@ def _split_clean_room_verifier_toml(
     raw_prov = data.get("provenance")
     prov = raw_prov if isinstance(raw_prov, dict) else {}
     verifier_doc = tomlkit.document()
-    v_prov = tomlkit.table()
     if "verifier_sessions" in prov:
-        v_prov["verifier_sessions"] = list(prov.pop("verifier_sessions") or [])
+        verifier_doc["verifier_sessions"] = list(prov.pop("verifier_sessions") or [])
     if "live_reference" in prov:
         live = prov.pop("live_reference")
         if live is not None:
-            v_prov["live_reference"] = live
-    if v_prov:
-        verifier_doc["provenance"] = v_prov
+            verifier_doc["live_reference"] = live
 
     raw_comps = data.get("component")
-    v_seams: dict[str, Any] = {}
+    v_seams = tomlkit.table()
     if isinstance(raw_comps, list):
         for comp in raw_comps:
             if isinstance(comp, dict) and "reference_seam" in comp:
                 cid = str(comp.get("id") or "component")
-                v_seams[cid] = comp.pop("reference_seam")
+                seam_val = comp.pop("reference_seam")
+                v_seams[cid] = seam_val
     if v_seams:
-        verifier_doc["reference_seams"] = v_seams
+        verifier_doc["reference_seam"] = v_seams
 
     configured = str(prov.get("verifier_only_toml_path") or "").strip()
     if configured:
@@ -1124,6 +1154,7 @@ def run_parity_dialogue(
                 )
 
     if draft:
+        _split_clean_room_verifier_toml(data, draft_path)
         payload = payload_from_declaration_dict(data)
         authored = author_parity_declaration(
             payload,
