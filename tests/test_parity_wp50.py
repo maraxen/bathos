@@ -25,7 +25,7 @@ from bathos.observations import create_observation
 from bathos.parity.amend import amend_parity_record
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
-from bathos.parity.gate_ladder import render_gate_mode_state_template
+from bathos.parity.gate_ladder import CORE_INTEGRITY_GATES, render_gate_mode_state_template
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.judgement import append_judgement
 from bathos.parity.readiness import (
@@ -94,7 +94,14 @@ def _seed_stage_records(
     ov = dict(overrides or {})
     for code in sorted(APPLICABLE_G_CODES):
         feat = f"parity.{code.lower()}"
-        cur = ov.get(code, stage)
+        if code in ov:
+            cur = ov[code]
+        elif stage == "advisory" and code in CORE_INTEGRITY_GATES:
+            # Submission-ready fixtures keep non-core gates at advisory and
+            # promote core integrity gates to enforce (#4153).
+            cur = "enforce"
+        else:
+            cur = stage
         content = render_gate_mode_state_template(
             feat,
             description=f"Fixture stage record for {code}",
@@ -537,6 +544,49 @@ def test_nc1_one_gate_at_shadow_preprint_met_submission_unmet(
     assert sub["criteria"]["C1"]["met"] is False
     assert "C1" in sub["unmet_criteria"]
     assert "G08" in sub["criteria"]["C1"]["summary"]
+    assert sub["ready"] is False
+
+
+def test_nc1b_core_integrity_gate_advisory_preprint_met_submission_unmet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Submission requires core integrity gates at enforce; preprint still accepts advisory."""
+    install_code_key_seed(monkeypatch)
+    fx = _build_ready_fixture(
+        tmp_path / "nc1b",
+        record_id="wp50-nc1b-v1",
+        stage_default="advisory",
+        stage_overrides={"G01": "advisory"},
+    )
+    pre = evaluate_readiness(
+        fx["record_id"],
+        bar="preprint",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert pre["criteria"]["C1"]["met"] is True
+    assert pre["ready"] is True
+
+    sub = evaluate_readiness(
+        fx["record_id"],
+        bar="submission",
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        decl_path=fx["decl_path"],
+        result_path=fx["res_path"],
+        report_path=fx["rep_path"],
+        mode_state_dir=fx["msd"],
+        ci_status="green",
+    )
+    assert sub["criteria"]["C1"]["met"] is False
+    assert "C1" in sub["unmet_criteria"]
+    assert "G01" in sub["criteria"]["C1"]["summary"]
+    assert "enforce" in sub["criteria"]["C1"]["summary"]
     assert sub["ready"] is False
 
 

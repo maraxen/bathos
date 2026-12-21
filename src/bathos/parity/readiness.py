@@ -23,7 +23,11 @@ from bathos.parity.amendments_g26 import STANDARD_DRIFT_MAX_AGE_DAYS, STANDARD_F
 from bathos.parity.axes import ACTIVE_G_CODES
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
-from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.gate_ladder import (
+    CORE_INTEGRITY_GATES,
+    load_parity_gate_stages,
+    min_readiness_stage,
+)
 from bathos.parity.grader import _load_runs_by_id
 from bathos.parity.grader_core import unprobed_assumption_ids
 from bathos.parity.grader_env import (
@@ -452,7 +456,9 @@ def _check_evidence_locations(
 ) -> tuple[list[str], dict[str, Any]]:
     errors: list[str] = []
     configured_root = store.root.resolve()
-    raw_store = result_obj.get("parity_store") or (result_obj.get("grade_inputs") or {}).get("parity_store")
+    raw_store = result_obj.get("parity_store") or (result_obj.get("grade_inputs") or {}).get(
+        "parity_store"
+    )
     if not isinstance(raw_store, Mapping):
         errors.append(
             f"Result is missing recorded parity_store metadata (configured store: {configured_root})"
@@ -461,7 +467,12 @@ def _check_evidence_locations(
 
     rec_path_raw = raw_store.get("path")
     rec_layer = str(raw_store.get("layer") or "").strip()
-    if not isinstance(rec_path_raw, str) or not rec_path_raw.strip() or not rec_layer or rec_layer in ("off", "disabled"):
+    if (
+        not isinstance(rec_path_raw, str)
+        or not rec_path_raw.strip()
+        or not rec_layer
+        or rec_layer in ("off", "disabled")
+    ):
         errors.append(
             f"Recorded parity_store {dict(raw_store)!r} is missing or disabled (configured store: {configured_root})"
         )
@@ -489,7 +500,9 @@ def _check_evidence_locations(
     for raw_ev in ev_paths:
         cand = Path(raw_ev).expanduser()
         resolved_ev = cand.resolve() if cand.is_absolute() else (recorded_root / cand).resolve()
-        if not resolved_ev.is_relative_to(recorded_root) or not resolved_ev.is_relative_to(configured_root):
+        if not resolved_ev.is_relative_to(recorded_root) or not resolved_ev.is_relative_to(
+            configured_root
+        ):
             errors.append(
                 f"Evidence path {raw_ev!r} lies outside recorded parity store {rec_path_raw!r} (layer={rec_layer})"
             )
@@ -520,14 +533,20 @@ def _evaluate_c1(
         assur = (cl.get("axes") or {}).get("assurance") or {}
         if assur.get("value") == "PROVISIONAL" or int(assur.get("pending_count") or 0) > 0:
             pend = assur.get("axis_basis_pending") or []
-            issues.append(f"assurance is PROVISIONAL (pending={pend or assur.get('pending_count')})")
+            issues.append(
+                f"assurance is PROVISIONAL (pending={pend or assur.get('pending_count')})"
+            )
             break
         low = str(assur.get("lowest_stage") or "shadow")
         if _STAGE_RANK.get(low, -1) < min_rank:
-            issues.append(f"effective clause lowest gate stage {low!r} < {min_stage!r} required for {bar}")
+            issues.append(
+                f"effective clause lowest gate stage {low!r} < {min_stage!r} required for {bar}"
+            )
             break
 
-    chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get("chained_base")
+    chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get(
+        "chained_base"
+    )
     if isinstance(chained_base, Mapping):
         b_assur = chained_base.get("assurance")
         if isinstance(b_assur, Mapping) and b_assur.get("value") == "PROVISIONAL":
@@ -544,28 +563,51 @@ def _evaluate_c1(
         if t1_txt and "gates:" not in t1_txt:
             issues.append("T1 badge missing 'gates:' level summary")
 
+    required_by_gate: dict[str, str] = {}
     for code in sorted(APPLICABLE_G_CODES):
+        required = min_readiness_stage(code, bar)
+        required_by_gate[code] = required
+        required_rank = _STAGE_RANK.get(required, -1)
         if code not in ACTIVE_G_CODES:
             issues.append(f"applicable gate {code} is not built in ACTIVE_G_CODES")
             continue
         st = gate_stages.get(code, "not_active")
         if st == "not_active":
             issues.append(f"gate {code} is not_active")
-        elif _STAGE_RANK.get(st, -1) < min_rank:
-            issues.append(f"gate {code} stage is {st!r} (< {min_stage!r} for {bar})")
+        elif _STAGE_RANK.get(st, -1) < required_rank:
+            if bar == "submission" and code in CORE_INTEGRITY_GATES:
+                issues.append(
+                    f"core integrity gate {code} stage is {st!r} (< {required!r} for {bar})"
+                )
+            else:
+                issues.append(f"gate {code} stage is {st!r} (< {required!r} for {bar})")
 
     met = len(issues) == 0
-    summary = (
-        f"all {len(APPLICABLE_G_CODES)} applicable gates >= {min_stage}, not PROVISIONAL"
-        if met
-        else "; ".join(issues)
-    )
+    if met:
+        if bar == "submission":
+            core = ", ".join(CORE_INTEGRITY_GATES)
+            summary = (
+                f"all {len(APPLICABLE_G_CODES)} applicable gates >= {min_stage}, "
+                f"core integrity gates ({core}) at enforce, not PROVISIONAL"
+            )
+        else:
+            summary = (
+                f"all {len(APPLICABLE_G_CODES)} applicable gates >= {min_stage}, not PROVISIONAL"
+            )
+    else:
+        summary = "; ".join(issues)
     return _criterion(
         "C1",
         "Assurance & gate stages",
         met=met,
         summary=summary,
-        details={"min_stage": min_stage, "gate_stages": dict(gate_stages), "issues": issues},
+        details={
+            "min_stage": min_stage,
+            "required_by_gate": required_by_gate,
+            "core_integrity_gates": list(CORE_INTEGRITY_GATES),
+            "gate_stages": dict(gate_stages),
+            "issues": issues,
+        },
     )
 
 
@@ -620,7 +662,9 @@ def _evaluate_c2(
             else:
                 other_downgrades.append(dict(dg))
         if other_downgrades:
-            issues.append(f"unexpected audit downgrades: {[d.get('code') for d in other_downgrades]}")
+            issues.append(
+                f"unexpected audit downgrades: {[d.get('code') for d in other_downgrades]}"
+            )
 
     met = len(issues) == 0
     if met:
@@ -682,7 +726,12 @@ def _evaluate_c3(
     for cell in result_obj.get("cells", ()) or ():
         if isinstance(cell, Mapping):
             flags = {str(f) for f in (cell.get("flags") or ())}
-            bad_ord = flags & {"ordering_violation", "order_violation", "g03_violation", "unregistered_run"}
+            bad_ord = flags & {
+                "ordering_violation",
+                "order_violation",
+                "g03_violation",
+                "unregistered_run",
+            }
             if bad_ord:
                 issues.append(f"cell {cell.get('cell_id')} ordering flag(s): {sorted(bad_ord)}")
 
@@ -691,7 +740,9 @@ def _evaluate_c3(
         "C3",
         "Confirmatory mode & G03 ordering",
         met=met,
-        summary="mode=confirmatory and G03 declaration-before-runs clean" if met else "; ".join(issues),
+        summary="mode=confirmatory and G03 declaration-before-runs clean"
+        if met
+        else "; ".join(issues),
         details={"mode": decl_mode, "issues": issues},
     )
 
@@ -752,7 +803,9 @@ def _evaluate_c4(
             nc_ids: list[str | None] = [
                 str(item["id"]).strip()
                 for item in neg_list
-                if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
+                if isinstance(item, Mapping)
+                and isinstance(item.get("id"), str)
+                and item["id"].strip()
             ]
         else:
             nc_ids = [None]
@@ -760,7 +813,9 @@ def _evaluate_c4(
             nc_json, nc_npz = _nc_path(store, record_id, uid, nc_id=nc_id)
             nc_label = f"{uid} ({nc_id})" if nc_id is not None else uid
             if not nc_json.is_file():
-                issues.append(f"missing negative-control evidence for use {nc_label!r} at {nc_json}")
+                issues.append(
+                    f"missing negative-control evidence for use {nc_label!r} at {nc_json}"
+                )
                 continue
             try:
                 nc_data = json.loads(nc_json.read_text(encoding="utf-8"))
@@ -771,19 +826,27 @@ def _evaluate_c4(
                 issues.append(f"negative-control evidence for use {nc_label!r} missing run_id")
                 continue
             if int(nc_data.get("n_crashed") or 0) != 0:
-                issues.append(f"negative-control run for use {nc_label!r} crashed (n_crashed={nc_data.get('n_crashed')})")
+                issues.append(
+                    f"negative-control run for use {nc_label!r} crashed (n_crashed={nc_data.get('n_crashed')})"
+                )
                 continue
             if "n_failed" in nc_data and int(nc_data.get("n_failed") or 0) == 0:
-                issues.append(f"negative-control run for use {nc_label!r} did not fail (n_failed=0)")
+                issues.append(
+                    f"negative-control run for use {nc_label!r} did not fail (n_failed=0)"
+                )
                 continue
             if nc_data.get("passed") is False:
-                issues.append(f"negative-control run for use {nc_label!r} failed discrimination check (passed=False)")
+                issues.append(
+                    f"negative-control run for use {nc_label!r} failed discrimination check (passed=False)"
+                )
                 continue
             if nc_data.get("discriminated") is False:
                 issues.append(f"negative-control run for use {nc_label!r} has discriminated=False")
                 continue
             if nc_data.get("verdict") == "pass":
-                issues.append(f"negative-control run for use {nc_label!r} passed gating metric instead of failing")
+                issues.append(
+                    f"negative-control run for use {nc_label!r} passed gating metric instead of failing"
+                )
                 continue
             has_raw_evidence = nc_npz.is_file() or isinstance(nc_data.get("per_input"), Mapping)
             if uid in uses_by_id and has_raw_evidence:
@@ -795,17 +858,27 @@ def _evaluate_c4(
                     store=store,
                     record_id=record_id,
                 ):
-                    issues.append(f"negative-control run for use {nc_label!r} did not fail gating metric as expected")
+                    issues.append(
+                        f"negative-control run for use {nc_label!r} did not fail gating metric as expected"
+                    )
             elif not (
                 (isinstance(nc_data.get("n_failed"), int) and nc_data["n_failed"] > 0)
                 or nc_data.get("discriminated") is True
                 or nc_data.get("verdict") == "fail"
             ):
-                issues.append(f"negative-control run for use {nc_label!r} lacks array/per_input failure evidence")
+                issues.append(
+                    f"negative-control run for use {nc_label!r} lacks array/per_input failure evidence"
+                )
 
     for supp in result_obj.get("supplementary", ()) or ():
-        if isinstance(supp, Mapping) and supp.get("ran") is True and supp.get("negative_control_failed") is not True:
-            issues.append(f"supplementary check {supp.get('id')!r} negative control did not fail as expected")
+        if (
+            isinstance(supp, Mapping)
+            and supp.get("ran") is True
+            and supp.get("negative_control_failed") is not True
+        ):
+            issues.append(
+                f"supplementary check {supp.get('id')!r} negative control did not fail as expected"
+            )
 
     if gate_nc_status is not None:
         norm_nc = gate_nc_status.strip().lower()
@@ -837,7 +910,9 @@ def _evaluate_c5(
     ev_runs = [
         r
         for r in (result_obj.get("evidence_runs") or ())
-        if isinstance(r, Mapping) and r.get("validity_state") != "superseded" and not r.get("is_hidden")
+        if isinstance(r, Mapping)
+        and r.get("validity_state") != "superseded"
+        and not r.get("is_hidden")
     ]
     if not ev_runs:
         issues.append("no active evidence runs recorded")
@@ -855,14 +930,22 @@ def _evaluate_c5(
         elif comp is None:
             # Check env_blob in store if Run row wasn't loaded
             eb_sha = er.get("env_blob_sha256")
-            if not (isinstance(eb_sha, str) and eb_sha.strip() and store.has(eb_sha.strip().lower())):
+            if not (
+                isinstance(eb_sha, str) and eb_sha.strip() and store.has(eb_sha.strip().lower())
+            ):
                 issues.append(f"evidence run {rid!r} missing env_completeness and env_blob")
         eb_sha = er.get("env_blob_sha256")
         if isinstance(eb_sha, str) and eb_sha.strip() and store.has(eb_sha.strip().lower()):
             try:
                 blob = json.loads(store.get_bytes(eb_sha.strip().lower()).decode("utf-8"))
-                if isinstance(blob, Mapping) and "env_completeness" in blob and not pool_complete(blob.get("env_completeness")):
-                    issues.append(f"evidence run {rid!r} env_blob env_completeness={blob.get('env_completeness')!r}")
+                if (
+                    isinstance(blob, Mapping)
+                    and "env_completeness" in blob
+                    and not pool_complete(blob.get("env_completeness"))
+                ):
+                    issues.append(
+                        f"evidence run {rid!r} env_blob env_completeness={blob.get('env_completeness')!r}"
+                    )
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 issues.append(f"evidence run {rid!r} env_blob unreadable: {exc}")
 
@@ -871,7 +954,11 @@ def _evaluate_c5(
         if isinstance(ref_sha, str) and ref_sha.strip() and store.has(ref_sha.strip().lower()):
             try:
                 rblob = json.loads(store.get_bytes(ref_sha.strip().lower()).decode("utf-8"))
-                if isinstance(rblob, Mapping) and "env_completeness" in rblob and not pool_complete(rblob.get("env_completeness")):
+                if (
+                    isinstance(rblob, Mapping)
+                    and "env_completeness" in rblob
+                    and not pool_complete(rblob.get("env_completeness"))
+                ):
                     issues.append(
                         f"cell {m.get('cell_id')} reference env_completeness={rblob.get('env_completeness')!r}"
                     )
@@ -891,7 +978,9 @@ def _evaluate_c5(
         "C5",
         "Environment completeness & pool-critical unanimity",
         met=met,
-        summary=f"env completeness=complete on {len(ev_runs)} run(s), pool-critical unanimous" if met else "; ".join(issues),
+        summary=f"env completeness=complete on {len(ev_runs)} run(s), pool-critical unanimous"
+        if met
+        else "; ".join(issues),
         details={"runs_checked": len(ev_runs), "issues": issues},
     )
 
@@ -906,7 +995,9 @@ def _evaluate_c6(
     gi = result_obj.get("grade_inputs") or {}
     as_of = str(gi.get("as_of") or datetime.now(UTC).isoformat())
     drift_rid = gi.get("drift_run_id") if isinstance(gi.get("drift_run_id"), str) else None
-    drift_sha = gi.get("drift_result_sha256") if isinstance(gi.get("drift_result_sha256"), str) else None
+    drift_sha = (
+        gi.get("drift_result_sha256") if isinstance(gi.get("drift_result_sha256"), str) else None
+    )
 
     reg_check = evaluate_registry_drift(
         store,
@@ -918,11 +1009,16 @@ def _evaluate_c6(
     )
     if not reg_check.verified:
         issues.append(f"registry drift check failed ({reg_check.reason}): {reg_check.detail}")
-    elif reg_check.drift_record is None or reg_check.drift_record.status not in VERIFIED_DRIFT_STATUSES:
+    elif (
+        reg_check.drift_record is None
+        or reg_check.drift_record.status not in VERIFIED_DRIFT_STATUSES
+    ):
         st = reg_check.drift_record.status if reg_check.drift_record else "missing"
         issues.append(f"registry drift status is {st!r}")
 
-    if (result_obj.get("parity_metadata") or {}).get("registry_unverified") or gi.get("registry_unverified"):
+    if (result_obj.get("parity_metadata") or {}).get("registry_unverified") or gi.get(
+        "registry_unverified"
+    ):
         issues.append("result marked registry_unverified")
     for cell in result_obj.get("cells", ()) or ():
         if isinstance(cell, Mapping) and "registry_unverified" in (cell.get("flags") or ()):
@@ -949,7 +1045,13 @@ def _evaluate_c7(
     issues: list[str] = []
     if report_obj is None:
         issues.append("parity report JSON not found (run `bth parity report build`)")
-        return _criterion("C7", "Report schema & rendering", met=False, summary="; ".join(issues), details={"issues": issues})
+        return _criterion(
+            "C7",
+            "Report schema & rendering",
+            met=False,
+            summary="; ".join(issues),
+            details={"issues": issues},
+        )
 
     struct_issues = validate_report_structure(report_obj)
     if struct_issues:
@@ -984,7 +1086,11 @@ def _evaluate_c7(
                 issues.append(f"rendered report at {rp} is stale relative to report JSON")
         elif report_path is not None:
             cand_md = report_path.with_suffix(".md")
-            if cand_md.is_file() and rendered_md and cand_md.read_text(encoding="utf-8") != rendered_md:
+            if (
+                cand_md.is_file()
+                and rendered_md
+                and cand_md.read_text(encoding="utf-8") != rendered_md
+            ):
                 issues.append(f"rendered markdown at {cand_md} is stale relative to report JSON")
 
     met = len(issues) == 0
@@ -992,7 +1098,9 @@ def _evaluate_c7(
         "C7",
         "Report schema & rendering",
         met=met,
-        summary="report schema-valid, tier links valid, rendering generated" if met else "; ".join(issues),
+        summary="report schema-valid, tier links valid, rendering generated"
+        if met
+        else "; ".join(issues),
         details={"rendered_markdown_sha256": rendered_md_sha, "issues": issues},
     )
 
@@ -1047,7 +1155,9 @@ def _evaluate_c8(
                 status_source = f"store:{cp.name}"
                 break
         if observed_status is None:
-            gi_ci = (result_obj.get("grade_inputs") or {}).get("ci_status") or result_obj.get("ci_status")
+            gi_ci = (result_obj.get("grade_inputs") or {}).get("ci_status") or result_obj.get(
+                "ci_status"
+            )
             if isinstance(gi_ci, str) and gi_ci.strip():
                 observed_status = gi_ci.strip().lower()
                 status_source = "result"
@@ -1068,10 +1178,18 @@ def _evaluate_c8(
     else:
         if observed_status not in _CI_GREEN_VALUES:
             reason = "ci_failed"
-            issues.append(f"main CI status is {observed_status!r} at revision {impl_rev[:12]!r} ({status_source})")
-        if observed_rev and impl_rev and not (impl_rev.startswith(observed_rev) or observed_rev.startswith(impl_rev)):
+            issues.append(
+                f"main CI status is {observed_status!r} at revision {impl_rev[:12]!r} ({status_source})"
+            )
+        if (
+            observed_rev
+            and impl_rev
+            and not (impl_rev.startswith(observed_rev) or observed_rev.startswith(impl_rev))
+        ):
             reason = "ci_revision_mismatch"
-            issues.append(f"CI status revision {observed_rev!r} != implementation revision {impl_rev!r}")
+            issues.append(
+                f"CI status revision {observed_rev!r} != implementation revision {impl_rev!r}"
+            )
 
     met = len(issues) == 0
     return _criterion(
@@ -1111,7 +1229,9 @@ def _evaluate_c10(
 
     parity_sec = declaration.get("parity") or {}
     decl_bmt = str(parity_sec.get("badge_min_tier", "")).strip()
-    res_bmt = str((result_obj.get("parity_metadata") or {}).get("badge_min_tier") or decl_bmt).strip()
+    res_bmt = str(
+        (result_obj.get("parity_metadata") or {}).get("badge_min_tier") or decl_bmt
+    ).strip()
     if decl_bmt != "production_shape":
         issues.append(f"badge_min_tier is {decl_bmt!r}, expected 'production_shape'")
     elif res_bmt != "production_shape":
@@ -1136,7 +1256,9 @@ def _evaluate_c10(
             issues.append(f"clause freshness is {fresh.get('value')!r} (expected 'current')")
             break
 
-    chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get("chained_base")
+    chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get(
+        "chained_base"
+    )
     if isinstance(chained_base, Mapping):
         if chained_base.get("status") == "unresolved":
             issues.append("chained base record is unresolved")
@@ -1153,7 +1275,9 @@ def _evaluate_c10(
         if (cell_rank >= badge_min_rank or is_decl_dev) and any(
             ov.startswith("stale") for ov in overlays
         ):
-            issues.append(f"cell {cell.get('cell_id')} ({cell.get('verdict')}) is stale: {overlays}")
+            issues.append(
+                f"cell {cell.get('cell_id')} ({cell.get('verdict')}) is stale: {overlays}"
+            )
         if is_decl_dev:
             flags = {str(f) for f in (cell.get("flags") or ())}
             bad_dev = flags & _DEVIATION_BAD_FLAGS
@@ -1163,7 +1287,9 @@ def _evaluate_c10(
                 )
             dids = cell.get("discrepancy_ids")
             if not isinstance(dids, Sequence) or isinstance(dids, (str, bytes)) or len(dids) != 1:
-                issues.append(f"declared_deviation cell {cell.get('cell_id')} missing single discrepancy_id")
+                issues.append(
+                    f"declared_deviation cell {cell.get('cell_id')} missing single discrepancy_id"
+                )
 
     if (against_rev or reference_heads) and decl_path is not None:
         stale_res = assess_record_staleness(
@@ -1175,11 +1301,15 @@ def _evaluate_c10(
             reference_heads=list(reference_heads) if reference_heads else None,
         )
         if stale_res.get("freshness_token") != "current":
-            issues.append(f"staleness check against cited revisions returned {stale_res.get('freshness_token')!r}")
+            issues.append(
+                f"staleness check against cited revisions returned {stale_res.get('freshness_token')!r}"
+            )
 
     refs_list = [r for r in (declaration.get("reference") or ()) if isinstance(r, Mapping)]
     in_house_only = bool(refs_list) and all(r.get("in_house") is True for r in refs_list)
-    if isinstance(report_obj, Mapping) and "in_house_only" in (report_obj.get("parity_metadata") or {}):
+    if isinstance(report_obj, Mapping) and "in_house_only" in (
+        report_obj.get("parity_metadata") or {}
+    ):
         in_house_only = bool(report_obj["parity_metadata"]["in_house_only"])
     if in_house_only:
         if bar == "submission":
@@ -1189,7 +1319,9 @@ def _evaluate_c10(
             t0 = str(badge.get("t0", ""))
             t1 = str(badge.get("t1", ""))
             if "in-house reference" not in t0 or "in-house reference" not in t1:
-                issues.append("in-house-only record missing 'in-house reference' label in T0/T1 badges")
+                issues.append(
+                    "in-house-only record missing 'in-house reference' label in T0/T1 badges"
+                )
             else:
                 labels.append("in-house reference")
 
@@ -1199,7 +1331,9 @@ def _evaluate_c10(
             "C10",
             "Tier, assumptions, freshness, deviations & reference independence",
             met=met,
-            summary="production_shape, no unprobed assumptions, current, deviations clean" if met else "; ".join(issues),
+            summary="production_shape, no unprobed assumptions, current, deviations clean"
+            if met
+            else "; ".join(issues),
             details={"badge_min_tier": decl_bmt, "in_house_only": in_house_only, "issues": issues},
         ),
         labels,
@@ -1236,7 +1370,9 @@ def _has_owner_stated_threshold(
             and float(u["threshold"]) < 1.0 - 1e-12
             and not isinstance(u.get("reference_repro_floor"), Mapping)
         ):
-            found.append(f"use:{uid} (behavioural threshold={u['threshold']} without reference_repro_floor)")
+            found.append(
+                f"use:{uid} (behavioural threshold={u['threshold']} without reference_repro_floor)"
+            )
     return found
 
 
@@ -1252,31 +1388,51 @@ def _evaluate_c11(
     waivers: list[dict[str, Any]] = []
 
     clauses = [c for c in (result_obj.get("clauses") or ()) if isinstance(c, Mapping)]
-    reg_values = {str((cl.get("axes") or {}).get("registration", {}).get("value", "prospective")) for cl in clauses}
-    has_reg_flags = {bool((cl.get("axes") or {}).get("registration", {}).get("has_registered_declaration")) for cl in clauses}
+    reg_values = {
+        str((cl.get("axes") or {}).get("registration", {}).get("value", "prospective"))
+        for cl in clauses
+    }
+    has_reg_flags = {
+        bool((cl.get("axes") or {}).get("registration", {}).get("has_registered_declaration"))
+        for cl in clauses
+    }
 
     if "amended" in reg_values:
         issues.append("effective registration is AMENDED")
-    chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get("chained_base")
+    chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get(
+        "chained_base"
+    )
     if isinstance(chained_base, Mapping) and chained_base.get("registration") == "amended":
         issues.append("chained base record registration is AMENDED")
 
     prior_runs = list((declaration.get("parity") or {}).get("prior_runs") or ())
-    is_retrospective = ("retrospective" in reg_values) or bool(prior_runs) or (has_reg_flags == {False})
-    reg_state = "amended" if "amended" in reg_values else ("retrospective" if is_retrospective else "prospective")
+    is_retrospective = (
+        ("retrospective" in reg_values) or bool(prior_runs) or (has_reg_flags == {False})
+    )
+    reg_state = (
+        "amended"
+        if "amended" in reg_values
+        else ("retrospective" if is_retrospective else "prospective")
+    )
 
     raw_amendments = [a for a in (result_obj.get("amendments") or ()) if isinstance(a, Mapping)]
-    uncleared = [a for a in raw_amendments if a.get("status") != "cleared" and a.get("cleared") is not True]
+    uncleared = [
+        a for a in raw_amendments if a.get("status") != "cleared" and a.get("cleared") is not True
+    ]
 
     for a in uncleared:
         if a.get("from_baseline_diff") is True:
-            issues.append(f"uncleared post-results amendment: {a.get('entry_id')} ({a.get('detail', '')})")
+            issues.append(
+                f"uncleared post-results amendment: {a.get('entry_id')} ({a.get('detail', '')})"
+            )
 
     tols = [t for t in (declaration.get("tolerance") or ()) if isinstance(t, Mapping)]
     has_owner_tol = any(t.get("basis") == "owner_stated" for t in tols)
     owner_thr_hits = _has_owner_stated_threshold(declaration, raw_amendments)
     if owner_thr_hits:
-        issues.append(f"owner-stated threshold disallowed at {bar} bar: {', '.join(owner_thr_hits)}")
+        issues.append(
+            f"owner-stated threshold disallowed at {bar} bar: {', '.join(owner_thr_hits)}"
+        )
 
     if not is_retrospective:
         # Prospective (registered declaration): M must be empty; no owner-stated tolerance
@@ -1291,17 +1447,29 @@ def _evaluate_c11(
         # Retrospective / existing work rules (§11.1)
         reg_sec = declaration.get("registry") or {}
         max_age = reg_sec.get("drift_status_max_age_days")
-        if isinstance(max_age, (int, float)) and not isinstance(max_age, bool) and float(max_age) > STANDARD_DRIFT_MAX_AGE_DAYS:
+        if (
+            isinstance(max_age, (int, float))
+            and not isinstance(max_age, bool)
+            and float(max_age) > STANDARD_DRIFT_MAX_AGE_DAYS
+        ):
             issues.append(
                 f"retrospective record drift_status_max_age_days={max_age} > standard {STANDARD_DRIFT_MAX_AGE_DAYS}"
             )
-        env_pc = {str(x) for x in ((declaration.get("environment") or {}).get("pool_critical") or ())}
+        env_pc = {
+            str(x) for x in ((declaration.get("environment") or {}).get("pool_critical") or ())
+        }
         missing_pc = sorted(set(STANDARD_POOL_CRITICAL_1_0_0) - env_pc)
         if missing_pc:
-            issues.append(f"retrospective record pool_critical missing standard fields: {missing_pc}")
+            issues.append(
+                f"retrospective record pool_critical missing standard fields: {missing_pc}"
+            )
         for tol in tols:
             fm = tol.get("floor_multiple")
-            if isinstance(fm, (int, float)) and not isinstance(fm, bool) and float(fm) > STANDARD_FLOOR_MULTIPLE + 1e-12:
+            if (
+                isinstance(fm, (int, float))
+                and not isinstance(fm, bool)
+                and float(fm) > STANDARD_FLOOR_MULTIPLE + 1e-12
+            ):
                 issues.append(
                     f"retrospective tolerance {tol.get('id')!r} floor_multiple={fm} > standard {STANDARD_FLOOR_MULTIPLE}"
                 )
@@ -1328,7 +1496,9 @@ def _evaluate_c11(
                     t0 = str(badge.get("t0", ""))
                     t1 = str(badge.get("t1", ""))
                     if "owner-stated tolerance" not in t0 or "owner-stated tolerance" not in t1:
-                        issues.append("owner-stated tolerance missing 'owner-stated tolerance' label in T0/T1 badges")
+                        issues.append(
+                            "owner-stated tolerance missing 'owner-stated tolerance' label in T0/T1 badges"
+                        )
                     elif "owner-stated tolerance" not in labels:
                         labels.append("owner-stated tolerance")
             elif kind == "threshold":
@@ -1336,14 +1506,18 @@ def _evaluate_c11(
                 if not owner_thr_hits:
                     issues.append(f"owner-stated threshold ({eid}) disallowed at {bar} bar")
             else:
-                issues.append(f"disallowed first-declaration M entry {eid!r} ({kind}): {a.get('detail', '')}")
+                issues.append(
+                    f"disallowed first-declaration M entry {eid!r} ({kind}): {a.get('detail', '')}"
+                )
 
         if has_owner_tol and not any(a.get("kind") == "tolerance" for a in uncleared):
             if bar == "submission":
                 issues.append("owner-stated tolerance disallowed at submission bar")
             else:
                 badge = (report_obj or {}).get("badge") or {}
-                if "owner-stated tolerance" not in str(badge.get("t0", "")) or "owner-stated tolerance" not in str(badge.get("t1", "")):
+                if "owner-stated tolerance" not in str(
+                    badge.get("t0", "")
+                ) or "owner-stated tolerance" not in str(badge.get("t1", "")):
                     issues.append("owner-stated tolerance missing label in T0/T1 badges")
                 elif "owner-stated tolerance" not in labels:
                     labels.append("owner-stated tolerance")
@@ -1351,7 +1525,9 @@ def _evaluate_c11(
         if waivers and isinstance(report_obj, Mapping):
             t1_txt = str((report_obj.get("badge") or {}).get("t1", ""))
             if "waived (" not in t1_txt and not report_obj.get("waivers"):
-                issues.append("retrospective waivers present in M but badge/report does not list waivers")
+                issues.append(
+                    "retrospective waivers present in M but badge/report does not list waivers"
+                )
 
     met = len(issues) == 0
     if met:
@@ -1406,9 +1582,7 @@ def parse_readiness_table(text: str) -> list[dict[str, str]]:
     expected_header = "| " + " | ".join(TABLE_COLUMNS) + " |"
     expected_sep = "|" + "|".join(["---"] * len(TABLE_COLUMNS)) + "|"
     if raw_lines[0] != expected_header or raw_lines[1] != expected_sep:
-        raise ValueError(
-            f"Tracking table header/separator mismatch (expected {expected_header!r})"
-        )
+        raise ValueError(f"Tracking table header/separator mismatch (expected {expected_header!r})")
     rows: list[dict[str, str]] = []
     for idx, ln in enumerate(raw_lines[2:], start=3):
         if not (ln.startswith("| ") and ln.endswith(" |")):
@@ -1597,7 +1771,9 @@ def evaluate_readiness(
         if env_cat:
             cat_p = Path(env_cat).resolve()
 
-    anchor_for_stages = d_p.parent if d_p is not None else (res_p.parent if res_p is not None else start_dir)
+    anchor_for_stages = (
+        d_p.parent if d_p is not None else (res_p.parent if res_p is not None else start_dir)
+    )
     gate_stages = _resolve_gate_stages(
         mode_state_dir=mode_state_dir,
         start_dir=anchor_for_stages,
@@ -1621,7 +1797,9 @@ def evaluate_readiness(
         report_obj=rep_obj,
         manifests=manifests,
     )
-    c3 = _evaluate_c3(declaration=decl_obj, result_obj=res_obj, report_obj=rep_obj, audit_payload=audit_payload)
+    c3 = _evaluate_c3(
+        declaration=decl_obj, result_obj=res_obj, report_obj=rep_obj, audit_payload=audit_payload
+    )
     c4 = _evaluate_c4(
         bar=bar,
         store=store,
@@ -1684,7 +1862,11 @@ def evaluate_readiness(
         "C10": c10,
         "C11": c11,
     }
-    pre_unmet = [cid for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C10", "C11") if not pre_criteria[cid]["met"]]
+    pre_unmet = [
+        cid
+        for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C10", "C11")
+        if not pre_criteria[cid]["met"]
+    ]
     labels = sorted(set(c10_labels + c11_labels))
 
     payload: dict[str, Any] = {
@@ -1693,7 +1875,9 @@ def evaluate_readiness(
         "bar": bar,
         "record_id": record_id,
         "record_sha256": res_obj.get("record_sha256"),
-        "result_sha256": hashlib.sha256(res_p.read_bytes()).hexdigest() if res_p and res_p.is_file() else None,
+        "result_sha256": hashlib.sha256(res_p.read_bytes()).hexdigest()
+        if res_p and res_p.is_file()
+        else None,
         "report_t2_sha256": badge_obj.get("t2_sha256"),
         "repo": str(impl_sec.get("repo", "")),
         "prong": str(parity_sec.get("prong", "")),
@@ -1712,10 +1896,7 @@ def evaluate_readiness(
     }
 
     c9, table_written = _apply_c9_table(readiness_payload=payload, write_table=write_table)
-    criteria_ordered = {
-        f"C{i}": (c9 if i == 9 else pre_criteria[f"C{i}"])
-        for i in range(1, 12)
-    }
+    criteria_ordered = {f"C{i}": (c9 if i == 9 else pre_criteria[f"C{i}"]) for i in range(1, 12)}
     unmet = [f"C{i}" for i in range(1, 12) if not criteria_ordered[f"C{i}"]["met"]]
     payload["criteria"] = criteria_ordered
     payload["unmet_criteria"] = unmet

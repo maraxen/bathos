@@ -18,7 +18,9 @@ from bathos.parity.compared_call import compared_call
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.gate_ladder import (
+    CORE_INTEGRITY_GATES,
     GATE_FAMILIES,
+    STAGE_PROGRESSION,
     GateLadderConfigError,
     check_gate_writes_isolated,
     corpus_dirs,
@@ -27,11 +29,14 @@ from bathos.parity.gate_ladder import (
     ensure_corpus_layout,
     flush_shadow_pipeline,
     gate_feature_name,
+    inspect_mode_state_progression,
     label_legacy_runs,
     load_all_parity_gate_stages,
     load_corpus_cases,
     load_gate_mode_state,
     load_parity_gate_stages,
+    min_readiness_stage,
+    next_ladder_stage,
     render_gate_mode_state_template,
     validate_gate_mode_state,
     verdict_column_hash,
@@ -58,6 +63,7 @@ def both_sides(ours_value: object = 0, ref_value: object = 0) -> list[dict]:
             cc.call(_compared_call_entry, val)
         records.extend(cc.records)
     return records
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_MODE_STATE_DIR = REPO_ROOT / ".praxia" / "mode_state"
@@ -145,9 +151,7 @@ def test_nc_shadow_gate_mutating_outcome_fails_isolation(tmp_path: Path) -> None
 def test_repo_parity_mode_states_valid_and_enforcers_resolve() -> None:
     """All PF1-PF5 parity mode-state TOMLs in .praxia/mode_state pass WP17 validation & enforcer lookup."""
     expected_pf1_5 = {
-        gate
-        for fam in ("PF1", "PF2", "PF3", "PF4", "PF5")
-        for gate in GATE_FAMILIES[fam]
+        gate for fam in ("PF1", "PF2", "PF3", "PF4", "PF5") for gate in GATE_FAMILIES[fam]
     }
     expected_g_codes = {g for g in expected_pf1_5 if g.startswith("G")}
     assert len(expected_pf1_5) == 30
@@ -163,9 +167,53 @@ def test_repo_parity_mode_states_valid_and_enforcers_resolve() -> None:
     for gate in sorted(expected_pf1_5):
         data = load_gate_mode_state(REPO_MODE_STATE_DIR / f"{gate_feature_name(gate)}.toml")
         assert data["promotion"]["target_stage"] == "enforce"
+        assert data["ladder"]["current_stage"] in STAGE_PROGRESSION
+        assert next_ladder_stage(data["ladder"]["current_stage"]) == "enforce"
         sym = data["shadow"]["writes_isolated_enforced_by"]
         fn = resolve_enforcer_symbol(sym, repo_root=REPO_ROOT)
         assert callable(fn)
+
+    progression = inspect_mode_state_progression(REPO_MODE_STATE_DIR)
+    assert set(progression) == set(expected_pf1_5)
+    for gate, info in progression.items():
+        assert info["current_stage"] == "advisory"
+        assert info["target_stage"] == "enforce"
+        assert info["next_stage"] == "enforce"
+        if gate in CORE_INTEGRITY_GATES:
+            assert min_readiness_stage(gate, "submission") == "enforce"
+        elif gate.startswith("G"):
+            assert min_readiness_stage(gate, "submission") == "advisory"
+        assert min_readiness_stage(gate, "preprint") == "shadow"
+
+
+def test_mode_state_stage_progression_shadow_advisory_enforce(tmp_path: Path) -> None:
+    """Mode-state records can sit at each ladder step: shadow -> advisory -> enforce."""
+    assert STAGE_PROGRESSION == ("shadow", "advisory", "enforce")
+    assert next_ladder_stage("shadow") == "advisory"
+    assert next_ladder_stage("advisory") == "enforce"
+    assert next_ladder_stage("enforce") is None
+    with pytest.raises(GateLadderConfigError, match="Invalid ladder stage"):
+        next_ladder_stage("off")
+
+    ms_dir = tmp_path / "mode_state"
+    ms_dir.mkdir()
+    for stage in STAGE_PROGRESSION:
+        (ms_dir / "parity.g01.toml").write_text(
+            render_gate_mode_state_template(
+                "parity.g01",
+                description="G01 progression",
+                enforcer_symbol="tests/test_parity_gate_ladder.py::test_parity_gate_shadow_writes_isolated",
+                threshold_basis="WP17 stage progression test",
+                current_stage=stage,
+                target_stage="enforce",
+            ),
+            encoding="utf-8",
+        )
+        loaded = load_parity_gate_stages(ms_dir)
+        assert loaded["G01"] == stage
+        inspected = inspect_mode_state_progression(ms_dir)
+        assert inspected["G01"]["current_stage"] == stage
+        assert inspected["G01"]["next_stage"] == next_ladder_stage(stage)
 
 
 def test_nc_template_and_missing_mandatory_keys_rejected(tmp_path: Path) -> None:
@@ -351,7 +399,12 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo), check=True)
     (repo / "a.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", "a.txt"], cwd=str(repo), check=True)
-    subprocess.run(["git", "commit", "--no-verify", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "--no-verify", "-m", "init"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
 
     store = tmp_path / "store"
     cat = tmp_path / "catalog"
@@ -370,7 +423,14 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
     decl_path.write_text(raw, encoding="utf-8")
     decl = tomllib.loads(raw)
     c = decl["cell_plan"][0]
-    cid = compute_cell_id(c["component_id"], c["use_id"], c["knob_setting"], c["axis_value"], c["data_tier"], c["pairing"])
+    cid = compute_cell_id(
+        c["component_id"],
+        c["use_id"],
+        c["knob_setting"],
+        c["axis_value"],
+        c["data_tier"],
+        c["pairing"],
+    )
     declare_parity_record(decl_path, parity_store=store)
     # G16: the scaffold's judgement ids need records. Imported here, not at module top: cisternal loads
     # this file by path as the enforcer, where the `tests` package is not importable.
@@ -384,7 +444,9 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
             git_hash="0" * 40,
             git_branch="main",
             git_dirty=False,
-            declaration_blob_sha256=hashlib.sha256(decl_path.read_bytes()).hexdigest(),  # G03: cite the version
+            declaration_blob_sha256=hashlib.sha256(
+                decl_path.read_bytes()
+            ).hexdigest(),  # G03: cite the version
             epistemic_class="confirmatory",
             stage_name="validation",  # G05
             env_completeness="complete",  # G07
@@ -422,14 +484,28 @@ def test_grader_reads_stage_records_without_changing_verdicts(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    g_shadow = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=REPO_MODE_STATE_DIR, track_run=False)
-    g_adv = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir, track_run=False)
+    g_shadow = grade_parity_record(
+        decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        mode_state_dir=REPO_MODE_STATE_DIR,
+        track_run=False,
+    )
+    g_adv = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir, track_run=False
+    )
     assert g_adv.result["cells"] == g_shadow.result["cells"]
     assert g_adv.result["grade_inputs"]["gate_stages"]["G01"] == "advisory"
     assert g_adv.result["grade_inputs"]["gate_stages"]["G02"] == "shadow"
     assert g_adv.result["grade_inputs"]["gate_stages"]["G04"] == "shadow"
     assert len(g_adv.result["grade_inputs"]["gate_stages"]) == 26
 
-    _, rep = build_parity_report(g_adv.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, mode_state_dir=ms_dir)
+    _, rep = build_parity_report(
+        g_adv.result_path,
+        decl_path=decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        mode_state_dir=ms_dir,
+    )
     # WP55 + WP05e + WP44 + WP05c + WP45 + WP05b -> 26 active (1 advisory + 25 shadow), 0 not active.
     assert "gates: 0 enforce, 1 advisory, 25 shadow, 0 not active" in rep["badge"]["t1"]
