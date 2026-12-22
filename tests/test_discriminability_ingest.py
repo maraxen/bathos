@@ -17,10 +17,11 @@ import json
 from pathlib import Path
 
 import duckdb
+import pytest
 
 from bathos.campaigns import create_campaign
 from bathos.catalog import init_catalog, write_run
-from bathos.claim import parse_claim, run_union_gate, validate_claim
+from bathos.claim import parse_claim, register_claim, run_union_gate, validate_claim
 from bathos.compact import compact
 from bathos.schema import Run
 
@@ -300,11 +301,23 @@ def test_claim_discriminates_absent_stays_null(tmp_path: Path):
 # Backlog 7149: sidecar FILE -> `bth run --campaign-id` -> warm runs.claim_discriminates
 # -> Union Gate covered at conclude. Starts from a real sidecar file on disk, never a
 # hand-built Run, so it fails if the sidecar value is not carried through the run.
+# The uncovered case proves that conclude itself depends on the value.
 # ---------------------------------------------------------------------------
 
 
-def test_sidecar_claim_discriminates_reaches_covered_union_gate_at_conclude(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("discriminates", "expected_verdict", "expected_label"),
+    [
+        (["H_primary", "H_null"], "covered", "pass"),
+        (["H_primary"], "confounded", "confounded"),
+    ],
+)
+def test_sidecar_claim_discriminates_decides_union_gate_at_conclude(
+    tmp_path: Path,
+    monkeypatch,
+    discriminates: list[str],
+    expected_verdict: str,
+    expected_label: str,
 ) -> None:
     from bathos.campaigns import conclude_campaign
     from bathos.cli_cyclopts import app
@@ -346,7 +359,7 @@ def test_sidecar_claim_discriminates_reaches_covered_union_gate_at_conclude(
     (exp_dir / "disc_run.bth.toml").write_text(
         _experiment_sidecar(
             '        stage_name = "validation"\n'
-            '        claim_discriminates = ["H_primary", "H_null"]\n'
+            f"        claim_discriminates = {json.dumps(discriminates)}\n"
             '        claim_isolates = ["C1"]'
         ),
         encoding="utf-8",
@@ -373,15 +386,17 @@ def test_sidecar_claim_discriminates_reaches_covered_union_gate_at_conclude(
         row = db.execute(
             "SELECT claim_discriminates FROM runs WHERE campaign_id = ?", [camp.id]
         ).fetchone()
-        assert row is not None and json.loads(row[0]) == ["H_primary", "H_null"]
+        assert row is not None and json.loads(row[0]) == discriminates
 
         claim_path = project / "claim.bth.toml"
         claim_path.write_text(_UNION_GATE_CLAIM, encoding="utf-8")
         claim = parse_claim(claim_path)
         verdict, uncovered = run_union_gate(db, camp.id, claim)
-        assert verdict == "covered", (verdict, uncovered)
-        assert uncovered == []
+        assert verdict == expected_verdict, (verdict, uncovered)
+        assert uncovered == ([] if expected_verdict == "covered" else ["C_main"])
 
+        # Without a registered claim, conclude skips the Union Gate.
+        register_claim(claim_path, camp.id, db, project, catalog_dir=cat)
         conclude_campaign(
             db,
             camp.id,
@@ -393,6 +408,6 @@ def test_sidecar_claim_discriminates_reaches_covered_union_gate_at_conclude(
         status = db.execute(
             "SELECT outcome_label FROM campaigns WHERE id = ?", [camp.id]
         ).fetchone()
-        assert status is not None and status[0] == "pass", status
+        assert status is not None and status[0] == expected_label, status
     finally:
         db.close()
