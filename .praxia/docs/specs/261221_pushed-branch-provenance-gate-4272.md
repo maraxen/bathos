@@ -59,7 +59,7 @@ GitHub PR 280 is open and edits `cli_cyclopts.py`, `mcp.py` and `errors.py`. Loc
 | Exemption (only when `level` is not `none`) | `exempt_reason` |
 |---|---|
 | Non-empty override reason (`--bth-allow-unpushed-reason`) | `cli:<reason>` |
-| Else experiment sidecar with `stage_name_raw == "spike"` | `stage:spike` |
+| Else experiment sidecar with `stage_name_raw == "spike"`, and no sidecar declares a finding stage | `stage:spike` |
 
 | Finding trigger | Condition |
 |---|---|
@@ -67,7 +67,7 @@ GitHub PR 280 is open and edits `cli_cyclopts.py`, `mcp.py` and `errors.py`. Loc
 | `campaign` | `--campaign` / `--campaign-id` given |
 | `parity_record` | `sidecar.parity_record` is non-empty |
 | `deciding_check` | the `deciding_check_for` argument of the run is non-empty |
-| `finding_dir` | the entry script's path, relative to the project config directory, is under a `finding_dirs` entry |
+| `finding_dir` | the entry script's path, relative to the project config directory, is under a `finding_dirs` entry; `"."` is every script |
 
 | Advisory trigger (owner decision 1) | Condition |
 |---|---|
@@ -103,7 +103,7 @@ Files under the running package's `bathos/harness_adapters/` are never entry fil
 
 The sidecar of a `bth run` invocation is `--sidecar`, else the file adjacent to the `_find_script_path` result, else none (`runner.py:2204-2238`). Every `Entry` of the invocation carries it; a `-m` module never adds its own adjacent file. `bth run` and launch classify and check once per invocation.
 
-The checked files are the entry files, each invocation's effective sidecar (FR-6) and, when `check_imports` is true, the import closure. Symlinks are resolved before files are grouped or hashed, because `ls-tree` holds a link's own blob while `hash-object` follows it. These steps are the pushed check only; the attestation digest is computed separately, without git (FR-7).
+The checked files are the entry files, each invocation's effective sidecar (FR-6), the `__init__.py` files of each package a `-m` module runs under (r5), and, when `check_imports` is true, the import closure. Symlinks are resolved before files are grouped or hashed, because `ls-tree` holds a link's own blob while `hash-object` follows it. These steps are the pushed check only; the attestation digest is computed separately, without git (FR-7).
 
 1. Group files by the `git rev-parse --show-toplevel` of their own directory.
 2. An entry file or sidecar in no git repository is `outside_repo`, whatever `no_remote` says. An imported file in no repository is skipped and listed in `external_files`. A `--sidecar` in another repository is checked in that repository. With no entry file, the only group is the cwd's repository; if the cwd is in none, the outcome is `no_remote`.
@@ -122,7 +122,7 @@ The outcome is the first that applies:
 |---|---|---|
 | Any problem, `policy = refuse` | `refused` | `warned` |
 | Any problem, `policy = warn` | `warned` | `warned` |
-| No problem, a `no_remote` group, `no_remote = refuse` | `refused` under `refuse`, else `warned` | `warned` |
+| A `no_remote` group under `no_remote = refuse` (problem `no_remote`, with its hint and override flag) | as row 1 | as row 2 |
 | No problem, a `no_remote` group, `no_remote` = `warn` or `off` | `no_remote` | `no_remote` |
 | Otherwise | `passed` | `passed` |
 
@@ -165,7 +165,7 @@ An attestation is emitted when at least one entry has `level` other than `none`.
 - There is one entry per entry script whose `level` is not `none`; the scripts of one `bth run` segment share its level and status. Its digest is SHA-256 over, for each digest file in sorted relpath order, `relpath + "\0" + sha256(bytes) + "\n"`.
 - Both sides compute the digest with no git call. The base directory is that of the nearest `.bth.toml` above the script; else the nearest ancestor holding `.git` or `.myxcel_provenance.json`; else the script's directory.
 - The closure roots are derived from the base: the entry's directory, `_discover_python_source_roots(base)`, the base, `base/src` and `base/scripts`; for `-m`, the cwd first.
-- The digest files are the entry, its effective sidecar, and every closure file under the base. Closure files outside the base take part in the pushed check only. `myxcel push` copies the project directory, so relpaths agree.
+- The digest files are the entry, its effective sidecar, the `__init__.py` files of a `-m` module's packages (r5), and every closure file under the base. Closure files outside the base take part in the pushed check only. `myxcel push` copies the project directory, so relpaths agree.
 
 The transport is the environment variable `BTH_PUSHED_ATTESTATION`.
 
@@ -233,7 +233,7 @@ compute_closure(entries: Sequence[Path], *, roots: Sequence[Path], follow_import
 | `policy` | `off`, `warn`, `refuse` | `refuse` |
 | `no_remote` | `off`, `warn`, `refuse` | `warn` |
 | `remote` | remote name, `""` for any | `""` |
-| `finding_dirs` | list of relative directory prefixes | `[]` |
+| `finding_dirs` | list of relative directory prefixes, normalised; `"."` is every script; an absolute path or a `..` part is refused | `[]` |
 | `check_imports` | bool | `true` |
 
 The table is read from the nearest `.bth.toml` above the first entry file, or above the cwd with none. `BTH_PUSHED_POLICY` overrides `policy`; an invalid value stops the run. An unknown key or wrong type raises `PushedGateConfigError` (`invalid_param`), including for `level = none` runs. A `.bth.toml` that is not valid TOML is skipped with an advisory, as the runner already tolerates one (`runner.py:2095-2104`). `load_run_pristine_config` reads only known `[run]` keys (`pristine.py:87-133`), so the new sub-table does not break it.
@@ -278,7 +278,7 @@ Testable criteria: `test_no_remote_prints_one_stderr_line` (exactly the line abo
 ### Errors reach MCP with their own codes
 
 - `BathosErrorCode.UNPUSHED_RUN_CODE = "unpushed_run_code"`, appended after `BTH_DOCTOR_ERROR` (`src/bathos/errors.py:349`), with a `RESOLUTION_HINTS` entry.
-- `EXCEPTION_TO_CODE` gains `UnpushedRunCodeError` and `PushedGateConfigError` (`invalid_param`). Both subclass `BathosError` (`errors.py:1032`), not `RemoteLaunchError`, which `run_tool` would report as `remote_launch_failed`.
+- `EXCEPTION_TO_CODE` gains `UnpushedRunCodeError` and `PushedGateConfigError` (`invalid_param`), and the internal `_GitError` (`internal`, caught inside `check`; r5).
 - `unpushed_run_code` joins `refusal_codes` in `run_tool` (`mcp.py`, around line 5456).
 - `run_script` and `_run_script_impl` gain `allow_unpushed_reason: str = ""`. `run_tool` and `mcp_run_tool` gain `allow_unpushed_reason`; `run_cli_tool` gains `bth_allow_unpushed_reason`.
 - A refusal prints one JSON object to stderr with `error_code`, `error`, `resolution_hint` and `pushed_gate`, appends the advisory and exits 1.
@@ -288,13 +288,16 @@ Testable criteria: `test_no_remote_prints_one_stderr_line` (exactly the line abo
 
 ```python
 # src/bathos/pushed_gate.py  (all dataclasses frozen)
-class Entry:            path: Path; sidecar: Path | None
-def entry_files(argv: Sequence[str], cwd: Path) -> list[Path]
+class Entry:            path: Path; sidecar: Path | None; via_module: bool = False
+def entry_files(argv: Sequence[str], cwd: Path) -> list[Entry]     # Entry.via_module marks a -m module (r5)
 class PushedGateConfig: policy: str; no_remote: str; remote: str; finding_dirs: tuple[str, ...]
                         check_imports: bool; policy_source: str; project_dir: Path | None
                         advisories: tuple[str, ...]
 def load_config(start: Path) -> PushedGateConfig          # raises PushedGateConfigError
+def adjacent_sidecar(script: Path) -> Path | None        # public (r5)
+def emit_no_remote_notice() -> bool                      # one stderr line per process (r5)
 class Segment:          argv: tuple[str, ...]; is_bth_run: bool; sidecar: str; no_sidecar: bool
+                        campaign: str; deciding_check_for: str; allow_unpushed_reason: str   # r5
 def parse_submit_command(command: Sequence[str]) -> list[Segment]   # argv: inner argv, else the segment's tokens
 class Classification:   level: Literal["finding", "advisory", "none"]
                         triggers: tuple[str, ...]; exempt_reason: str   # "" = not exempt
@@ -303,7 +306,7 @@ def classify(*, sidecars: Sequence[Sidecar], entries: Sequence[Path], config: Pu
              override_reason: str = "") -> Classification
 # submit calls classify and check once per bth run segment (entries may be empty)
 # and once per entry script elsewhere; bth run calls them once per invocation
-class Problem:          kind: str; path: str; repo: str; detail: str
+class Problem:          kind: str; path: str; repo: str; detail: str; hint: str   # hint: runnable commands (r5)
     # untracked modified outside_repo head_not_pushed gitlink_mismatch dirty_tree
     # no_remote unverifiable git_error attestation_conflict
 class CheckResult:      status: Literal["passed", "warned", "refused", "no_remote", "off"]
@@ -312,7 +315,9 @@ class CheckResult:      status: Literal["passed", "warned", "refused", "no_remot
                         external_files: tuple[str, ...]; dynamic_sites: tuple[str, ...]
                         parse_errors: tuple[str, ...]
 def check(entries: Sequence[Entry], *, cwd: Path, config: PushedGateConfig,
-          level: str, on_host: bool) -> CheckResult
+          level: str, on_host: bool, sidecar: Path | None = None) -> CheckResult
+# sidecar: the effective sidecar, checked even with no entries (r5). level "none" returns passed without a check; do not call it.
+# The caller applies an exemption and prints the no_remote notice; check does neither (r5).
 def entry_digest(entry: Entry, *, cwd: Path, config: PushedGateConfig) -> tuple[str, str]  # relpath, sha256
 class Attested:         digest: str; level: str; status: str; reason: str; head_sha: str
 def encode_attestation(entries: Mapping[str, Attested]) -> str
@@ -327,7 +332,7 @@ def gate_record(classification: Classification, config: PushedGateConfig, *,
 def refusal_payload(record: dict) -> dict   # error_code, error, resolution_hint, pushed_gate
 
 # src/bathos/errors.py
-class UnpushedRunCodeError(BathosError):  payload: dict   # refusal_payload()
+class UnpushedRunCodeError(BathosError):  __init__(message, *, payload: dict | None = None); attribute payload   # refusal_payload() (r5)
 class PushedGateConfigError(BathosError)
 ```
 
@@ -566,3 +571,4 @@ flowchart TD
 - r2: Applies round 1 review and the two owner decisions of 2026-12-21. C1 effective sidecar (BLOCKER 2). C2 digest-only matching, sha recorded (BLOCKER 2, D2). The defender's `.hash` is not applied: `GitState.sha` exists (cisternal `provenance/channels.py`) and `.hash` can be the non-sha strings `nogit` or `unknown`. C3 both flags forwarded (path table). C4 settled by owner decision 2 (FR-4, pushed check step 2). C5 per-group checks and gitlink walk (steps 3-6). C6 per-entry attestation (BLOCKER 2). C7 `entry_files`, `-m`, wrapper note (pushed check, BLOCKER 2). C8 adapters excluded (pushed check). C9 env cleanup (Task 2). C10 "Interfaces shared by the tasks". C12 ignored-file hint, Deferred row. C13 tasks split (2, 3). Owner decision 1: advisory class (FR-13, decision table, outcome table, attestation). Owner decision 2: `outside_repo` (FR-4, path table, Task 4). C11 (owner questions Q1, Q3) settled by the two owner decisions. Q1-Q3 removed. Status: pending review.
 - r3: Applies round 2 review and the owner answers of 2026-12-22. C7 and C14 `-m` scan, invocation sidecar, submit segments (pushed check, BLOCKER 2, interfaces), with two additions to the proposed text: backslash continuations and redirection `&`. C15 no-entry segment (BLOCKER 2). C16 host `unverifiable` list and D8. C17 corrected test. C18 no override for `attestation_conflict` (BLOCKER 2, remediation). C19 `test_closing` (Task 4). C20 `gate_record` and `refusal_payload(record)` (interfaces, Task 3). Answer 1: D8. Answer 2: FR-10, "Test risk" section, D9, matrix, acceptance, Tasks 4 to 6; the launch now prints its own line, and `test_outputs_remote_binding` joins Task 4. Answer 3: D10. Status: pending review.
 - r4: Final check, limited to r3 changes (owner decision D10): challenger verdict REVISE with 0 blocking objections; C7 and C14 to C20 resolved. Applies its replacement text for C21 (inner argv start), C22 (`python3.<n>` and package `-m`), C23 (note guard reset) and C24 (shell comments), and names the two tests it asked for. The challenger saw no need for another pass, so r4 itself was not re-reviewed. Under D10 no blocking problem remains, so implementation may start. Status: accepted for implementation.
+- r5: Fix round on the core implementation (commit 01ef5e44), from the NEEDS_WORK review dsp_3144742749796e03 (critical C1-C10, warnings W1-W9, suggestions S1-S5). Changes: `no_remote` is decided from any remote's ref, and `config.remote` narrows only step 5 (C1); `bth run` options are read from anywhere before `--`, and the inner argv drops them, checked against the real cyclopts app (C2, C3); `-m` is found under cwd, cwd/src and discovered roots, in every option spelling (C4); a `-m` package's `__init__.py` files join the check and the digest (C5); git runs with replace refs, grafts and ceiling variables disabled, under `LC_ALL=C`, and an ancestor `.git` with a git error is never `outside` (C6, C7, S4); relative imports resolve from the link and its target (C8); `import_module` with a literal package (C9); a name the OS refuses is not a file, and a parser nest error is a parse error (C10, W7); `finding_dirs` normalised, `.` is every script (W1); `entry_files` returns `Entry` objects (W2); a spike exempts only when no sidecar declares a finding stage (W3); redirections, parentheses and `$'...'` are split correctly (W4); a `no_remote` refusal carries a `no_remote` problem (W5); remediation is one `git -C` publish per repository, quoted and runnable from any directory (W6); attestation decoding is size-capped (S5); the check takes the effective sidecar explicitly (W8); the attested skip keeps its exempt reason (S1); docstrings state the level-none and verified rules (S2); redundant helpers removed and a parity test pins `_scan_script` to `runner._find_script_path` (S3). Named reason: review dsp_3144742749796e03. Status: pending re-review; not marked reviewed.

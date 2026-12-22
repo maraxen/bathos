@@ -14,6 +14,7 @@ No git command contacts a remote: the check reads local remote-tracking refs onl
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import json
 import os
@@ -24,8 +25,8 @@ import sys
 import tomllib
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from bathos.cluster import _find_bth_run_idx
@@ -46,9 +47,10 @@ __all__ = [
     "PushedGateConfig",
     "Problem",
     "Segment",
-    "adjacent_sidecar",
     "check",
+    "emit_no_remote_notice",
     "classify",
+    "adjacent_sidecar",
     "decode_attestation",
     "encode_attestation",
     "entry_digest",
@@ -69,18 +71,46 @@ _GIT_TIMEOUT_S = 30
 _SCRIPT_SUFFIXES = (".py", ".sh", ".bash", ".slurm", ".R", ".jl")
 _INTERPRETER_RE = re.compile(r"python(?:3(?:\.\d+)?)?|uv")
 _INTERPRETER_PASSTHROUGH = {"run", "python", "python3"}
-# Value-taking options of `bth run` (plus the value forms of its gate flags). Used only to find
-# where the inner argv of a `bth run` segment starts.
+# Options of `bth run`, as the real cyclopts app declares them (test_pushed_gate compares both
+# lists with the app). `_bth_run_segment` reads these to find the inner argv and the sidecar.
 _BTH_RUN_VALUE_OPTS = frozenset(
     {
-        "--sidecar",
-        "--campaign",
+        "--script-path",
+        "--project-slug",
+        "--catalog-dir",
+        "--output-paths",
+        "--tags",
+        "--agent-mode",
+        "--derived-from",
         "--campaign-id",
+        "--sidecar",
+        "--component-id",
+        "--component-sidecar-sha256",
+        "--bth-seed",
+        "--from-observation",
+        "--bth-on-remote",
+        "--bth-remote-worktree",
+        "--bth-remote-bth",
         "--deciding-check-for",
-        "--bth-allow-unpushed-reason",
-        "--bth-attest",
-        "--bth-pristine-share",
+        "--inputs",
+        "--bth-project-root",
+        "--bth-allow-dirty-reason",
         "--bth-pristine-root",
+        "--bth-pristine-share",
+    }
+)
+# Read by the gate from a `bth submit` run but not an option of the `bth run` app itself.
+_GATE_ONLY_VALUE_OPTS = frozenset({"--bth-allow-unpushed-reason"})
+_BTH_RUN_FLAG_OPTS = frozenset(
+    {
+        "--no-sidecar",
+        "--allow-stale",
+        "--bth-allow-unbound-outputs",
+        "--bth-push-bundle",
+        "--coverage-validation",
+        "--bth-require-clean",
+        "--bth-pristine",
+        "--heldout-fast-path",
     }
 )
 _PY_VALUE_FLAGS = frozenset(
@@ -139,16 +169,14 @@ def _find_config_file(start: Path) -> Path | None:
 
 
 def _normalise_finding_dir(value: str, cfg: Path) -> str:
+    """A relative directory prefix, normalised ("." = every script in the project)."""
     text = value.strip().replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    text = text.rstrip("/")
-    if not text or text.startswith("/") or ".." in text.split("/"):
+    if not text or text.startswith("/") or ".." in PurePosixPath(text).parts:
         raise PushedGateConfigError(
             f"{cfg}: [run.pushed].finding_dirs entry {value!r} must be a relative directory "
             "prefix with no '..' part"
         )
-    return text
+    return "/".join(part for part in PurePosixPath(text).parts if part != ".") or "."
 
 
 def load_config(start: Path) -> PushedGateConfig:
@@ -253,32 +281,46 @@ class Entry:
     via_module: bool = False
 
 
+def _is_file(path: Path) -> bool:
+    """``Path.is_file`` that reads an OS refusal (name too long, bad bytes) as "not a file"."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def adjacent_sidecar(script: Path) -> Path | None:
     """The `<stem>.bth.toml` next to ``script`` when it exists, else None."""
     cand = script.with_name(script.stem + ".bth.toml")
-    return cand if cand.is_file() else None
+    return cand if _is_file(cand) else None
 
 
 def _is_harness_adapter(path: Path) -> bool:
     adapters = Path(__file__).resolve().parent / "harness_adapters"
     try:
         path.resolve().relative_to(adapters)
-    except ValueError:
+    except (ValueError, OSError, RuntimeError):
         return False
     return True
 
 
 def _module_file(name: str, cwd: Path) -> Path | None:
-    """The local file a `-m` module resolves to under ``cwd``; a package gives its __main__."""
-    if not name or name.split(".")[0] == "bathos":
+    """The local file a `-m` module resolves to: under ``cwd``, ``cwd/src`` or a discovered
+    source root. A package gives its ``__main__.py``."""
+    parts = name.split(".") if name else []
+    if not parts or not all(parts) or parts[0] == "bathos":
         return None
-    base = cwd.joinpath(*name.split("."))
-    main = base / "__main__.py"
-    if main.is_file():
-        return main.resolve()
-    py = base.with_suffix(".py")
-    if py.is_file():
-        return py.resolve()
+    roots: list[Path] = [cwd, cwd / "src"]
+    try:
+        discovered, _names = _discover_python_source_roots(cwd)
+    except OSError:
+        discovered = []
+    roots.extend(Path(d) for d in discovered)
+    for root in roots:
+        base = root.joinpath(*parts)
+        for cand in (base / "__main__.py", base.with_suffix(".py")):
+            if _is_file(cand):
+                return cand.resolve()
     return None
 
 
@@ -286,8 +328,10 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
     """The script `_find_script_path` would return, and the `-m` module file met before it.
 
     Mirrors `runner._find_script_path` without importing `runner` (which imports duckdb).
-    Two additions: `python3.<n>` counts as `python3`, also after `uv run`, and a `-m` module
-    met before the script is reported.
+    Differences, each pinned in test_pushed_gate: `python3.<n>` counts as `python3` (also after
+    `uv run`); `-m` yields a module, never the script; the harness adapter rule is in
+    `entry_files`. `-m` is read in every spelling: `-m pkg`, `-mpkg`, `-um pkg`, `--module pkg`,
+    `--module=pkg`.
     """
     if not argv:
         return None, None
@@ -298,7 +342,7 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
     first = Path(argv[0]).name.lower()
     if not _INTERPRETER_RE.fullmatch(first):
         candidate = cwd / argv[0] if not Path(argv[0]).is_absolute() else Path(argv[0])
-        if candidate.exists() and candidate.suffix == ".py":
+        if _is_file(candidate) and candidate.suffix == ".py":
             return candidate.resolve(), None
         return None, None
 
@@ -314,21 +358,44 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
                 module = _module_file(argv[i + 1], cwd)
             i += 2
             continue
+        if arg == "--module" or arg.startswith("--module="):
+            value = (
+                arg.split("=", 1)[1] if "=" in arg else (argv[i + 1] if i + 1 < len(argv) else "")
+            )
+            if module is None:
+                module = _module_file(value, cwd)
+            i += 1 if "=" in arg else 2
+            continue
+        if re.fullmatch(r"-[A-Za-z][^=]*", arg) and "m" in arg[1:]:
+            letters = arg[1:]
+            k = letters.index("m")
+            if not any(c in "cWX" for c in letters[:k]):
+                # `-mpkg` carries the module; `-um` takes it from the next argument.
+                if k == len(letters) - 1:
+                    value = argv[i + 1] if i + 1 < len(argv) else ""
+                    step = 2
+                else:
+                    value = letters[k + 1 :]
+                    step = 1
+                if module is None:
+                    module = _module_file(value, cwd)
+                i += step
+                continue
         if arg.startswith("-"):
             i += 1
             continue
         candidate = cwd / arg if not Path(arg).is_absolute() else Path(arg)
-        if candidate.exists() and candidate.suffix == ".py":
+        if _is_file(candidate) and candidate.suffix == ".py":
             return candidate.resolve(), module
         return None, module
     return None, module
 
 
-def entry_files(argv: Sequence[str], cwd: Path) -> list[Path]:
+def entry_files(argv: Sequence[str], cwd: Path) -> list[Entry]:
     """The entry files of one invocation, in order, without duplicates (BLOCKER 2 rules 1-3).
 
     1. The script `_find_script_path` would return.
-    2. A `-m` module met before any script, when it resolves to a local file.
+    2. A `-m` module met before any script, when it resolves to a local file (``via_module``).
     3. With neither, every argv token that names an existing file with a script suffix.
 
     Files under the running package's `harness_adapters/` are never entry files; the rest of
@@ -337,27 +404,40 @@ def entry_files(argv: Sequence[str], cwd: Path) -> list[Path]:
     cwd = Path(cwd)
     tokens = [str(a) for a in argv]
     script, module = _scan_script(tokens, cwd)
-    found: list[Path] = []
     if script is not None and _is_harness_adapter(script):
-        script = None
-        # Rule 3 over the rest of argv: the adapter itself is not an entry file.
-        rest = [t for t in tokens if not _names_adapter(t, cwd)]
-        for tok in rest:
-            p = cwd / tok if not Path(tok).is_absolute() else Path(tok)
-            if p.is_file() and p.suffix in _SCRIPT_SUFFIXES:
-                found.append(p.resolve())
-        return _dedupe(found)
+        return _rule_three(tokens, cwd, skip_adapter=True)
+    found: list[Entry] = []
     if script is not None:
-        found.append(script)
+        found.append(Entry(script))
     if module is not None:
-        found.append(module)
-    if found:
-        return _dedupe(found)
+        found.append(Entry(module, via_module=True))
+    return _dedupe_entries(found) if found else _rule_three(tokens, cwd, skip_adapter=False)
+
+
+def _rule_three(tokens: Sequence[str], cwd: Path, *, skip_adapter: bool) -> list[Entry]:
+    found: list[Entry] = []
     for tok in tokens:
+        if skip_adapter and _names_adapter(tok, cwd):
+            continue
         p = cwd / tok if not Path(tok).is_absolute() else Path(tok)
-        if p.is_file() and p.suffix in _SCRIPT_SUFFIXES:
-            found.append(p.resolve())
-    return _dedupe(found)
+        if _is_file(p) and p.suffix in _SCRIPT_SUFFIXES:
+            found.append(Entry(p.resolve()))
+    return _dedupe_entries(found)
+
+
+def _names_adapter(token: str, cwd: Path) -> bool:
+    p = cwd / token if not Path(token).is_absolute() else Path(token)
+    return _is_file(p) and _is_harness_adapter(p)
+
+
+def _dedupe_entries(entries: Sequence[Entry]) -> list[Entry]:
+    out: list[Entry] = []
+    seen: set[Path] = set()
+    for entry in entries:
+        if entry.path not in seen:
+            seen.add(entry.path)
+            out.append(entry)
+    return out
 
 
 def _names_adapter(token: str, cwd: Path) -> bool:
@@ -383,26 +463,78 @@ def _dedupe(paths: Sequence[Path]) -> list[Path]:
 class Segment:
     """One command of a `bth submit` line.
 
-    For a `bth run` segment ``argv`` is the inner argv (what `bth run` receives as script path
-    plus arguments); otherwise it is the segment's own tokens. ``sidecar`` and ``no_sidecar``
-    are read from a `bth run` segment's options before its first `--`.
+    For a `bth run` segment ``argv`` is the inner argv: the script path and its arguments, as
+    cyclopts binds them, with every `bth run` option removed. Options are read from anywhere
+    before the first `--` (``sidecar``, ``no_sidecar``, ``campaign``, ``deciding_check_for``,
+    ``allow_unpushed_reason``). For other commands ``argv`` is the segment's own tokens.
     """
 
     argv: tuple[str, ...]
     is_bth_run: bool
     sidecar: str = ""
     no_sidecar: bool = False
+    campaign: str = ""
+    deciding_check_for: str = ""
+    allow_unpushed_reason: str = ""
 
 
 def _is_single_string(command: Sequence[str]) -> bool:
     return len(command) == 1 and any(ch in command[0] for ch in (" ", "\t", "\n", ";", "&", "|"))
 
 
-def _split_raw(text: str) -> list[str]:
-    """Split a shell line at unquoted newlines, `;`, `&&`, `||`, `|` and `&`.
+def _ansi_c(text: str, i: int) -> tuple[str, int]:
+    """A `$'...'` word at ``i``, as one shell-quoted word, and the index after it."""
+    n = len(text)
+    j = i + 2
+    buf: list[str] = []
+    while j < n and text[j] != "'":
+        if text[j] == "\\" and j + 1 < n:
+            buf.append(text[j : j + 2])
+            j += 2
+        else:
+            buf.append(text[j])
+            j += 1
+    raw = "".join(buf)
+    try:
+        value = codecs.decode(raw, "unicode_escape")
+    except (UnicodeDecodeError, ValueError):
+        value = raw
+    return shlex.quote(value), min(j + 1, n)
 
-    Backslash-newline continuations and unquoted `#` comments are removed first. The `&` of a
-    redirection (`2>&1`, `>&`, `&>`) is not an operator. Quotes are kept for `shlex`.
+
+def _skip_redirect(text: str, i: int, cur: list[str]) -> int:
+    """Consume a redirection at ``i``: the operator, the fd digit before it, and its target."""
+    cur[:] = list(re.sub(r"(^|\s)\d+$", r"\1", "".join(cur)))
+    n = len(text)
+    while i < n and text[i] in "<>&":
+        i += 1
+    while i < n and text[i] in " \t":
+        i += 1
+    quote = ""
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"':
+                i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        elif ch in " \t\n;&|()<>":
+            break
+        i += 1
+    return i
+
+
+def _split_raw(text: str) -> list[str]:
+    """Split a shell line into command segments.
+
+    Breaks at unquoted newlines, `;`, `&&`, `||`, `|`, `&`, `(` and `)`. Backslash-newline
+    continuations and unquoted `#` comments are removed; redirections (`>`, `>>`, `2>&1`,
+    `&>`, `<`) are removed with their targets; `$'...'` words are decoded. Other quotes are
+    kept for `shlex`.
     """
     segments: list[str] = []
     cur: list[str] = []
@@ -420,6 +552,11 @@ def _split_raw(text: str) -> list[str]:
                 cur.append(text[i + 1])
                 i += 1
             i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            piece, i = _ansi_c(text, i)
+            cur.append(piece)
+            word_start = False
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -440,30 +577,22 @@ def _split_raw(text: str) -> list[str]:
             while i < n and text[i] != "\n":
                 i += 1
             continue
-        if ch == "\n" or ch == ";":
+        if ch in "<>" or (ch == "&" and i + 1 < n and text[i + 1] == ">"):
+            i = _skip_redirect(text, i, cur)
+            word_start = False
+            continue
+        if ch in "\n;()":
             segments.append("".join(cur))
             cur = []
             word_start = True
             i += 1
             continue
-        if ch == "&":
-            prev = text[i - 1] if i > 0 else ""
-            nxt = text[i + 1] if i + 1 < n else ""
-            if prev in "<>" or nxt == ">":
-                cur.append(ch)
-                word_start = False
-                i += 1
-                continue
+        if ch in "&|":
+            doubled = i + 1 < n and text[i + 1] == ch
             segments.append("".join(cur))
             cur = []
             word_start = True
-            i += 2 if nxt == "&" else 1
-            continue
-        if ch == "|":
-            segments.append("".join(cur))
-            cur = []
-            word_start = True
-            i += 2 if i + 1 < n and text[i + 1] == "|" else 1
+            i += 2 if doubled else 1
             continue
         cur.append(ch)
         word_start = ch in " \t"
@@ -483,46 +612,61 @@ def _tokens_of(text: str) -> list[str]:
 def _bth_run_segment(tokens: list[str]) -> Segment:
     run_idx = _find_bth_run_idx(tokens)
     assert run_idx is not None
-    sidecar = ""
-    no_sidecar = False
+    rest = tokens[run_idx + 1 :]
+    opts: dict[str, str | bool] = {
+        "sidecar": "",
+        "no_sidecar": False,
+        "campaign": "",
+        "deciding": "",
+        "allow": "",
+    }
     inner: list[str] = []
-    i = run_idx + 1
-    while i < len(tokens):
-        tok = tokens[i]
+    started = False  # an unknown option before the script is skipped, after it is an argument
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
         if tok == "--":
-            inner = tokens[i + 1 :]
+            inner.extend(rest[i + 1 :])
             break
-        if tok.startswith("--script-path"):
-            if tok == "--script-path":
-                inner = tokens[i + 1 :]
+        if not tok.startswith("--"):
+            inner.append(tok)
+            started = True
+            i += 1
+            continue
+        name, has_eq, inline = tok.partition("=")
+        if name in _BTH_RUN_VALUE_OPTS or name in _GATE_ONLY_VALUE_OPTS:
+            if has_eq:
+                value, i = inline, i + 1
             else:
-                inner = [tok.split("=", 1)[1], *tokens[i + 1 :]]
-            break
-        if tok == "--no-sidecar":
-            no_sidecar = True
+                value, i = (rest[i + 1] if i + 1 < len(rest) else ""), i + 2
+            if name == "--script-path":
+                inner.append(value)
+                started = True
+            elif name == "--sidecar":
+                opts["sidecar"] = value
+            elif name == "--campaign-id":
+                opts["campaign"] = value
+            elif name == "--deciding-check-for":
+                opts["deciding"] = value
+            elif name == "--bth-allow-unpushed-reason":
+                opts["allow"] = value
+            continue
+        if name in _BTH_RUN_FLAG_OPTS:
+            if name == "--no-sidecar":
+                opts["no_sidecar"] = True
             i += 1
             continue
-        if tok == "--sidecar":
-            sidecar = tokens[i + 1] if i + 1 < len(tokens) else ""
-            i += 2
-            continue
-        if tok.startswith("--sidecar="):
-            sidecar = tok.split("=", 1)[1]
-            i += 1
-            continue
-        if tok in _BTH_RUN_VALUE_OPTS:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        inner = tokens[i:]
-        break
+        if started:
+            inner.append(tok)
+        i += 1
     return Segment(
         argv=tuple(inner),
         is_bth_run=True,
-        sidecar=sidecar,
-        no_sidecar=no_sidecar,
+        sidecar=str(opts["sidecar"]),
+        no_sidecar=bool(opts["no_sidecar"]),
+        campaign=str(opts["campaign"]),
+        deciding_check_for=str(opts["deciding"]),
+        allow_unpushed_reason=str(opts["allow"]),
     )
 
 
@@ -585,7 +729,7 @@ def _in_finding_dir(entries: Sequence[Path], config: PushedGateConfig) -> bool:
         except ValueError:
             continue
         for prefix in config.finding_dirs:
-            if rel == prefix or rel.startswith(prefix + "/"):
+            if prefix == "." or rel == prefix or rel.startswith(prefix + "/"):
                 return True
     return False
 
@@ -635,7 +779,10 @@ def classify(
     exempt = ""
     if override_reason.strip():
         exempt = f"cli:{override_reason.strip()}"
-    elif any(_kind(sc) == "experiment" and _spike(sc) for sc in sidecars):
+    elif not any(_stage_trigger(sc) for sc in sidecars) and any(
+        _kind(sc) == "experiment" and _spike(sc) for sc in sidecars
+    ):
+        # A spike is exempt only when no sidecar declares a finding stage (W3).
         exempt = "stage:spike"
     return Classification(level=level, triggers=tuple(triggers), exempt_reason=exempt)
 
@@ -687,15 +834,32 @@ class _GitError(Exception):
     """A git command failed or timed out. Never read as "pushed"."""
 
 
+# Variables that steer git's object or repository lookup. An inherited value would make the
+# gate read another repository, replaced objects or grafted history (C6, C7).
+_GIT_SCRUBBED_ENV = frozenset(
+    {"GIT_CEILING_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_NO_REPLACE_OBJECTS"}
+)
+
+
+def _git_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _GIT_REPO_LOCATION_ENV_VARS and k not in _GIT_SCRUBBED_ENV
+    }
+    # English messages ("not a git repository") and no replace refs or grafts.
+    env.update(LC_ALL="C", GIT_GRAFT_FILE=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+    return env
+
+
 def _git(cwd: Path, args: Sequence[str], *, stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_LOCATION_ENV_VARS}
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
             input=stdin,
             capture_output=True,
             timeout=_GIT_TIMEOUT_S,
-            env=env,
+            env=_git_env(),
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -703,12 +867,27 @@ def _git(cwd: Path, args: Sequence[str], *, stdin: bytes | None = None) -> tuple
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _git_marker_above(directory: Path) -> bool:
+    """True when ``directory`` or an ancestor holds a `.git` entry (a repository or a broken one)."""
+    for d in (directory.absolute(), *directory.absolute().parents):
+        try:
+            if (d / ".git").exists():
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
 def _toplevel(directory: Path) -> tuple[str, str]:
-    """("ok", repo root) or ("outside", "") for a directory outside every repository."""
+    """("ok", repo root), or ("outside", "") when no repository holds ``directory``.
+
+    A "not a git repository" answer under a `.git` entry (a broken gitfile, say) is a git
+    error, never "outside": the gate must not read it as unchecked.
+    """
     rc, out, err = _git(directory, ["rev-parse", "--show-toplevel"])
     if rc == 0:
         return "ok", os.fsdecode(out).strip()
-    if b"not a git repository" in err.lower():
+    if b"not a git repository" in err.lower() and not _git_marker_above(directory):
         return "outside", ""
     raise _GitError((err or out).decode(errors="replace").strip() or f"git rc={rc}")
 
@@ -739,10 +918,36 @@ def _remote_name(config: PushedGateConfig, remote_ref: str) -> str:
     return "origin"
 
 
-def _push_hint(remote: str, branch: str, head: str) -> str:
+def _publish_hint(
+    top: str,
+    rels: Sequence[str],
+    remote: str,
+    branch: str,
+    *,
+    dirty: bool = False,
+) -> str:
+    """Commands that publish ``rels`` (or the tracked changes) and push. Each line runs from any
+    directory: the repository is given with `git -C`, every path is shell-quoted."""
+    repo = shlex.quote(top)
+    lines: list[str] = []
+    if rels:
+        lines.append(f"git -C {repo} add -- " + " ".join(shlex.quote(r) for r in rels))
+        lines.append(f"git -C {repo} commit -m 'bth: commit run code'")
+    if dirty:
+        lines.append(f"git -C {repo} commit -a -m 'bth: commit tracked changes'")
     if branch:
-        return f"git commit\ngit push -u {remote} {branch}"
-    return f"git branch <new-branch> {head}\ngit push -u {remote} <new-branch>"
+        lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {shlex.quote(branch)}")
+    else:
+        name = f"bth-run-$(git -C {repo} rev-parse --short HEAD)"
+        lines.append(f"git -C {repo} branch {name}")
+        lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {name}")
+    return "\n".join(lines)
+
+
+_NO_REMOTE_HINT = (
+    "no remote-tracking ref confirms this code is pushed; add a remote and push the branch that "
+    "holds it, or pass --bth-allow-unpushed-reason '<why>' to run once with a recorded reason"
+)
 
 
 def _gitlink_walk(root: Path, head: str) -> list[Problem]:
@@ -807,32 +1012,46 @@ class _GroupOutcome:
     branch: str = ""
     remote_ref: str = ""
     no_remote: bool = False
-    problems: list[Problem] | None = None
+    step7_ran: bool = False
+    problems: list[Problem] = field(default_factory=list)
+
+
+def _hash_paths(root: Path, paths: Sequence[str]) -> list[str]:
+    """Blob digests of working-tree files, one `git hash-object` per chunk of paths."""
+    digests: list[str] = []
+    for start in range(0, len(paths), 200):
+        chunk = list(paths[start : start + 200])
+        rc, hout, herr = _git(root, ["hash-object", "--", *chunk])
+        got = os.fsdecode(hout).split()
+        if rc != 0 or len(got) != len(chunk):
+            raise _GitError(herr.decode(errors="replace").strip() or "hash-object failed")
+        digests.extend(got)
+    return digests
 
 
 def _check_group(
     top: str,
-    files: Mapping[Path, str],
+    files: Sequence[Path],
     *,
     config: PushedGateConfig,
     on_host: bool,
-    cwd_only: bool,
-) -> tuple[_GroupOutcome, bool]:
-    """Steps 3 to 7 for one repository. Returns the outcome and whether step 7 ran."""
+    step7: bool,
+) -> _GroupOutcome:
+    """Steps 3 to 7 for one repository (FR-2, FR-12, FR-13). ``step7`` is set for the cwd's
+    repository of a run with no entry file."""
     root = Path(top)
-    out = _GroupOutcome(top=top, problems=[])
+    out = _GroupOutcome(top=top)
     problems = out.problems
-    assert problems is not None
-    rc, head_out, _ = _git(root, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+    # An unborn branch has no HEAD ref; a HEAD whose object is missing is a git error later.
+    rc, head_out, _ = _git(root, ["rev-parse", "--verify", "-q", "HEAD"])
     head = os.fsdecode(head_out).strip() if rc == 0 else ""
     rc, br_out, _ = _git(root, ["symbolic-ref", "-q", "--short", "HEAD"])
     branch = os.fsdecode(br_out).strip() if rc == 0 else ""
-    refs = _remote_refs(root, config.remote)
-    shared = [name for name, sym in refs if not sym]
-    out.head, out.branch = head, branch
+    # "Pushed" means any remote's tracking ref; config.remote only narrows step 5 (C1).
+    shared = [name for name, sym in _remote_refs(root, "") if not sym]
     remote = _remote_name(config, shared[0] if shared else "")
     no_remote = (not head) or (not shared)
-    out.no_remote = no_remote
+    out.head, out.branch, out.no_remote = head, branch, no_remote
 
     if no_remote:
         if on_host:
@@ -841,103 +1060,30 @@ def _check_group(
                     kind="unverifiable",
                     repo=top,
                     detail="no_remote",
-                    hint=(
-                        "this host cannot confirm the push (no commit or no remote-tracking ref "
-                        "here); submit the run with bth submit so its attestation carries the check"
-                    ),
+                    hint="this host cannot confirm the push (no commit or no remote-tracking "
+                    "ref here); submit the run with bth submit so its attestation carries the check",
+                )
+            )
+        elif config.no_remote == "refuse":
+            problems.append(
+                Problem(
+                    kind="no_remote",
+                    repo=top,
+                    detail="no remote-tracking ref",
+                    hint=_NO_REMOTE_HINT,
                 )
             )
     else:
-        # Step 4: compare each file's bytes with HEAD's blob.
-        if files:
-            rels = [os.path.relpath(f, root).replace(os.sep, "/") for f in files]
-            rc, lout, lerr = _git(root, ["ls-tree", "-z", head, "--", *rels])
-            if rc != 0:
-                raise _GitError(lerr.decode(errors="replace").strip() or f"ls-tree rc={rc}")
-            tracked: dict[str, str] = {}
-            for entry in os.fsdecode(lout).split("\0"):
-                if not entry:
-                    continue
-                meta, _, path = entry.partition("\t")
-                parts = meta.split()
-                if len(parts) == 3:
-                    tracked[path] = parts[2]
-            paths = [str(f) for f in files]
-            rc, hout, herr = _git(
-                root,
-                ["hash-object", "--stdin-paths"],
-                stdin=("\n".join(paths) + "\n").encode(),
-            )
-            digests = os.fsdecode(hout).split()
-            if rc != 0 or len(digests) != len(paths):
-                raise _GitError(herr.decode(errors="replace").strip() or "hash-object failed")
-            for f, rel, digest in zip(files, rels, digests, strict=True):
-                if rel not in tracked:
-                    rc_i, _, _ = _git(root, ["check-ignore", "-q", "--", rel])
-                    if rc_i == 0:
-                        hint = (
-                            f"{rel} is git-ignored. Add it with `git add -f -- {rel}` only if it is "
-                            "source; otherwise pass --bth-allow-unpushed-reason '<why>' or set "
-                            "check_imports = false under [run.pushed] (a generated module such as "
-                            "_version.py should not be force-added)"
-                        )
-                    else:
-                        hint = f"git add -- {rel}\n" + _push_hint(remote, branch, head)
-                    problems.append(
-                        Problem(kind="untracked", path=str(f), repo=top, detail=rel, hint=hint)
-                    )
-                elif tracked[rel] != digest:
-                    problems.append(
-                        Problem(
-                            kind="modified",
-                            path=str(f),
-                            repo=top,
-                            detail=rel,
-                            hint=f"git add -- {rel}\n" + _push_hint(remote, branch, head),
-                        )
-                    )
-        # Step 5: HEAD itself must be contained in a pushed remote-tracking ref.
-        rc, cout, cerr = _git(
-            root,
-            [
-                "for-each-ref",
-                "--contains",
-                head,
-                "--format=%(refname)%00%(symref)",
-                "refs/remotes/" + (f"{config.remote}/" if config.remote else ""),
-            ],
-        )
-        if rc != 0:
-            raise _GitError(cerr.decode(errors="replace").strip() or f"for-each-ref rc={rc}")
-        containing = [name for name, sym in _parse_refs(cout) if not sym]
-        if not containing:
-            hint = _push_hint(remote, branch, head)
-            if branch:
-                hint += f"\ngit fetch {remote}"
-            rc_s, sh_out, _ = _git(root, ["rev-parse", "--is-shallow-repository"])
-            if rc_s == 0 and os.fsdecode(sh_out).strip() == "true":
-                hint += (
-                    "\ngit fetch --unshallow  # shallow clone: HEAD may be pushed but not fetched"
-                )
-            problems.append(
-                Problem(
-                    kind="head_not_pushed",
-                    repo=top,
-                    detail=branch or f"detached at {head}",
-                    hint=hint,
-                )
-            )
-        else:
-            out.remote_ref = containing[0]
+        _check_files(root, top, files, head, branch, remote, problems)
+        out.remote_ref, step5 = _check_head_pushed(root, top, head, branch, remote, config)
+        problems.extend(step5)
 
-    # Step 6: a submodule's HEAD must match each superproject's gitlink.
-    if head:
+    if head:  # Step 6: a submodule's HEAD must match each superproject's gitlink.
         problems.extend(_gitlink_walk(root, head))
 
     # Step 7: a run with no entry file must have no tracked changes.
-    ran_step7 = False
-    if cwd_only and not no_remote:
-        ran_step7 = True
+    if step7 and not no_remote:
+        out.step7_ran = True
         # --no-optional-locks: a read-only status that never refreshes the index.
         rc, sout, serr = _git(
             root, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]
@@ -951,11 +1097,93 @@ def _check_group(
                     kind="dirty_tree",
                     repo=top,
                     detail=dirty,
-                    hint="commit the tracked changes shown by `git status --short`, then push\n"
-                    + _push_hint(remote, branch, head),
+                    hint=_publish_hint(top, [], remote, branch, dirty=True),
                 )
             )
-    return out, ran_step7
+    return out
+
+
+def _check_files(
+    root: Path,
+    top: str,
+    files: Sequence[Path],
+    head: str,
+    branch: str,
+    remote: str,
+    problems: list[Problem],
+) -> None:
+    """Step 4: each file's bytes must equal HEAD's blob for that path."""
+    if not files:
+        return
+    rels = [os.path.relpath(f, root).replace(os.sep, "/") for f in files]
+    rc, lout, lerr = _git(root, ["ls-tree", "-z", head, "--", *rels])
+    if rc != 0:
+        raise _GitError(lerr.decode(errors="replace").strip() or f"ls-tree rc={rc}")
+    tracked: dict[str, str] = {}
+    for entry in os.fsdecode(lout).split("\0"):
+        meta, _, path = entry.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3:
+            tracked[path] = parts[2]
+    digests = _hash_paths(root, [str(f) for f in files])
+    to_add: list[str] = []
+    pending: list[tuple[str, Path, str, bool]] = []
+    for f, rel, digest in zip(files, rels, digests, strict=True):
+        if rel not in tracked:
+            ignored = _git(root, ["check-ignore", "-q", "--", rel])[0] == 0
+            pending.append(("untracked", f, rel, ignored))
+            if not ignored:
+                to_add.append(rel)
+        elif tracked[rel] != digest:
+            pending.append(("modified", f, rel, False))
+            to_add.append(rel)
+    publish = _publish_hint(top, to_add, remote, branch) if to_add else ""
+    for kind, f, rel, ignored in pending:
+        if ignored:
+            hint = (
+                f"{shlex.quote(rel)} is git-ignored. Add it with `git add -f -- {shlex.quote(rel)}` "
+                "only if it is source; otherwise pass --bth-allow-unpushed-reason '<why>' or set "
+                "check_imports = false under [run.pushed] (a generated module such as _version.py "
+                "should not be force-added)"
+            )
+        else:
+            hint = publish
+        problems.append(Problem(kind=kind, path=str(f), repo=top, detail=rel, hint=hint))
+
+
+def _check_head_pushed(
+    root: Path,
+    top: str,
+    head: str,
+    branch: str,
+    remote: str,
+    config: PushedGateConfig,
+) -> tuple[str, list[Problem]]:
+    """Step 5: HEAD must be contained in a pushed remote-tracking ref (of ``config.remote`` when
+    it is set). Returns the first containing ref ("" if none) and the problems."""
+    pattern = "refs/remotes/" + (f"{config.remote}/" if config.remote else "")
+    rc, cout, cerr = _git(
+        root, ["for-each-ref", "--contains", head, "--format=%(refname)%00%(symref)", pattern]
+    )
+    if rc != 0:
+        raise _GitError(cerr.decode(errors="replace").strip() or f"for-each-ref rc={rc}")
+    containing = [name for name, sym in _parse_refs(cout) if not sym]
+    if containing:
+        return containing[0], []
+    hint = _publish_hint(top, [], remote, branch)
+    if branch:
+        hint += f"\ngit -C {shlex.quote(top)} fetch {shlex.quote(remote)}"
+    rc_s, sh_out, _ = _git(root, ["rev-parse", "--is-shallow-repository"])
+    if rc_s == 0 and os.fsdecode(sh_out).strip() == "true":
+        hint += f"\ngit -C {shlex.quote(top)} fetch --unshallow  # shallow clone: HEAD may be pushed but not fetched"
+    return "", [
+        Problem(
+            kind="head_not_pushed",
+            repo=top,
+            detail=branch or f"detached at {head}",
+            hint=hint,
+        )
+    ]
 
 
 def _outside_problem(path: Path, on_host: bool) -> Problem:
@@ -1009,12 +1237,15 @@ def check(
     config: PushedGateConfig,
     level: str,
     on_host: bool,
+    sidecar: Path | None = None,
 ) -> CheckResult:
     """Run the pushed check for one invocation (FR-2, FR-4, FR-13).
 
-    Call it only for a finding or advisory run that is not exempt. ``policy = off`` and
-    ``level = none`` make no git call. ``on_host`` is true on a compute or remote host, where
-    ``no_remote`` and outside-repo cases become ``unverifiable`` problems instead.
+    ``sidecar`` is the effective sidecar of the run; it is checked even when there are no
+    entries. Callers must not call this for ``level = "none"`` (it returns "passed" without a
+    check). The caller applies an exemption and prints the no_remote notice; this function does
+    neither. ``policy = "off"`` makes no git call. ``on_host`` is true on a compute or remote
+    host, where ``no_remote`` and outside-repo cases become ``unverifiable`` problems instead.
     """
     if level == "none":
         return CheckResult(status="passed")
@@ -1022,7 +1253,8 @@ def check(
         return CheckResult(status="off")
     cwd = Path(cwd)
     problems: list[Problem] = []
-    roles: dict[Path, str] = {}
+    own: set[Path] = set()
+    imported: set[Path] = set()
     dynamic: set[str] = set()
     parse_errors: set[str] = set()
     dir_cache: dict[str, tuple[str, str]] = {}
@@ -1033,12 +1265,14 @@ def check(
             dir_cache[key] = _toplevel(directory)
         return dir_cache[key]
 
-    # 1. Files: each entry, its sidecar, and (when check_imports) its import closure.
+    # 1. Files: each entry, its module package (C5), its sidecar and its import closure.
     for entry in entries:
         ep = entry.path.resolve()
-        roles[ep] = "entry"
-        if entry.sidecar is not None and entry.sidecar.is_file():
-            roles.setdefault(entry.sidecar.resolve(), "sidecar")
+        own.add(ep)
+        if entry.sidecar is not None and _is_file(entry.sidecar):
+            own.add(entry.sidecar.resolve())
+        if entry.via_module:
+            imported.update(_package_inits(ep))
         if not config.check_imports:
             continue
         repo_top = None
@@ -1051,46 +1285,42 @@ def check(
         closure = compute_closure(
             [ep], roots=_closure_roots(entry, cwd, base, repo_top), follow_imports=True
         )
-        for f in closure.files:
-            roles.setdefault(f, "import")
+        imported.update(closure.files)
         dynamic.update(closure.dynamic_sites)
         parse_errors.update(closure.parse_errors)
+    if sidecar is not None and _is_file(sidecar):
+        own.add(sidecar.resolve())
 
     # 2. Group by repository of each file's own directory.
-    groups: dict[str, dict[Path, str]] = {}
+    groups: dict[str, list[Path]] = {}
     external: list[str] = []
-    for f, role in roles.items():
+    for f in sorted(own | imported):
         try:
             status, top = toplevel_of(f.parent)
         except _GitError as exc:
             problems.append(Problem(kind="git_error", path=str(f), detail=str(exc)))
             continue
         if status == "outside":
-            if role == "import":
+            if f in imported and f not in own:
                 external.append(str(f))
             else:
                 problems.append(_outside_problem(f, on_host))
             continue
-        groups.setdefault(top, {})[f] = role
+        groups.setdefault(top, []).append(f)
 
-    # 3. No entry file: the only group is the cwd's repository.
-    cwd_only = not entries
+    # 3. No entry file: the only group is the cwd's repository (step 7 applies there).
+    cwd_top = ""
     cwd_outside = False
-    if cwd_only:
+    if not entries:
         try:
-            status, top = toplevel_of(cwd)
+            status, cwd_top = toplevel_of(cwd)
         except _GitError as exc:
             problems.append(Problem(kind="git_error", path=str(cwd), detail=str(exc)))
-            status, top = "error", ""
+            status = "error"
         if status == "ok":
-            groups.setdefault(top, {})
+            groups.setdefault(cwd_top, [])
         elif status == "outside":
             cwd_outside = True
-
-    # 4. Per-repository checks.
-    outcomes: list[_GroupOutcome] = []
-    untracked_unchecked = False
-    no_remote_seen = cwd_outside and on_host is False
     if cwd_outside and on_host:
         problems.append(
             Problem(
@@ -1101,17 +1331,20 @@ def check(
                 "so its attestation carries the check",
             )
         )
+
+    # 4. Per-repository checks.
+    outcomes: list[_GroupOutcome] = []
+    no_remote_seen = cwd_outside and not on_host
     for top, files in groups.items():
         try:
-            outcome, ran7 = _check_group(
-                top, files, config=config, on_host=on_host, cwd_only=cwd_only and not files
+            outcome = _check_group(
+                top, files, config=config, on_host=on_host, step7=(not entries and top == cwd_top)
             )
         except _GitError as exc:
             problems.append(Problem(kind="git_error", repo=top, detail=str(exc)))
             continue
         outcomes.append(outcome)
-        problems.extend(outcome.problems or [])
-        untracked_unchecked = untracked_unchecked or ran7
+        problems.extend(outcome.problems)
         if outcome.no_remote and not on_host:
             no_remote_seen = True
 
@@ -1120,17 +1353,8 @@ def check(
     # 5. The outcome table (FR-1 level, policy, no_remote).
     if problems:
         status = "refused" if (config.policy == "refuse" and level == "finding") else "warned"
-        if config.policy == "warn":
-            status = "warned"
     elif no_remote_seen:
-        if config.no_remote == "refuse":
-            status = (
-                ("refused" if config.policy == "refuse" else "warned")
-                if level == "finding"
-                else "warned"
-            )
-        else:
-            status = "no_remote"
+        status = "no_remote"
     else:
         status = "passed"
 
@@ -1140,7 +1364,7 @@ def check(
         branch=primary.branch if primary else "",
         remote_ref=primary.remote_ref if primary else "",
         problems=tuple(problems),
-        untracked_unchecked=untracked_unchecked,
+        untracked_unchecked=any(o.step7_ran for o in outcomes),
         external_files=tuple(sorted(external)),
         dynamic_sites=tuple(sorted(dynamic)),
         parse_errors=tuple(sorted(parse_errors)),
@@ -1164,30 +1388,46 @@ def _base_dir(script: Path) -> Path:
 # ── Attestation (FR-7; the digest is computed without git) ──────────────────
 
 
-def _digest_roots(entry: Entry, cwd: Path, base: Path) -> list[Path]:
-    return _closure_roots(entry, cwd, base, None)
+def _package_inits(module_file: Path) -> list[Path]:
+    """The `__init__.py` files a `-m` run executes: those of the module's package and each
+    ancestor package, while they exist (C5)."""
+    out: list[Path] = []
+    d = module_file.parent
+    while _is_file(d / "__init__.py"):
+        out.append((d / "__init__.py").resolve())
+        d = d.parent
+    return out
 
 
 def entry_digest(entry: Entry, *, cwd: Path, config: PushedGateConfig) -> tuple[str, str]:
-    """(entry relpath, SHA-256) over the entry, its effective sidecar and its closure under the base.
+    """(entry relpath, SHA-256) over the entry, its effective sidecar, its package inits (for a
+    `-m` run) and its closure under the base.
 
     The digest is SHA-256 over, for each digest file in sorted relpath order,
-    ``relpath + "\\0" + sha256(bytes) + "\\n"``. Relpaths are relative to the base. The closure
-    is included only when ``config.check_imports`` is true, so both sides must share the config.
+    ``relpath + "\\0" + sha256(bytes) + "\\n"`` (relpath as bytes, so any filename is
+    covered). Relpaths are relative to the base. The closure is included only when
+    ``config.check_imports`` is true, so both sides must share the config.
     """
     ep = entry.path.resolve()
     base = _base_dir(ep)
     files: dict[Path, None] = {ep: None}
-    if entry.sidecar is not None and entry.sidecar.is_file():
+    if entry.sidecar is not None and _is_file(entry.sidecar):
         files[entry.sidecar.resolve()] = None
+    if entry.via_module:
+        for init in _package_inits(ep):
+            if init.is_relative_to(base):
+                files[init] = None
     if config.check_imports:
-        closure = compute_closure([ep], roots=_digest_roots(entry, cwd, base))
+        closure = compute_closure([ep], roots=_closure_roots(entry, cwd, base, None))
         for f in closure.files:
             if f.is_relative_to(base):
                 files[f] = None
     items = sorted((os.path.relpath(f, base).replace(os.sep, "/"), f) for f in files)
-    body = "".join(f"{rel}\0{hashlib.sha256(f.read_bytes()).hexdigest()}\n" for rel, f in items)
-    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    body = b"".join(
+        os.fsencode(rel) + b"\0" + hashlib.sha256(f.read_bytes()).hexdigest().encode() + b"\n"
+        for rel, f in items
+    )
+    digest = hashlib.sha256(body).hexdigest()
     return os.path.relpath(ep, base).replace(os.sep, "/"), digest
 
 
@@ -1225,15 +1465,23 @@ def encode_attestation(entries: Mapping[str, Attested]) -> str:
     return "v1:" + body
 
 
+_MAX_ATTESTATION_BYTES = 1 << 20
+
+
 def decode_attestation(value: str) -> dict[str, Attested] | None:
-    """The attested entries, or None when the value is malformed or not version 1."""
+    """The attested entries, or None when the value is malformed, not version 1, or inflates
+    past ``_MAX_ATTESTATION_BYTES``."""
     if not isinstance(value, str) or not value.startswith("v1:"):
         return None
     body = value[3:]
     try:
-        raw = zlib.decompress(base64.urlsafe_b64decode((body + "=" * (-len(body) % 4)).encode()))
+        packed = base64.urlsafe_b64decode((body + "=" * (-len(body) % 4)).encode("ascii"))
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(packed, _MAX_ATTESTATION_BYTES)
+        if inflater.unconsumed_tail or not inflater.eof:
+            return None
         data = json.loads(raw)
-    except (ValueError, zlib.error, TypeError):
+    except (ValueError, zlib.error, TypeError, RecursionError):
         return None
     if not isinstance(data, dict) or type(data.get("v")) is not int or data.get("v") != 1:
         return None
@@ -1339,6 +1587,7 @@ def gate_record(
     parse: list[str] = []
     untracked_unchecked = False
     branch = remote_ref = ""
+    exempt_reason = classification.exempt_reason
     if result is not None:
         status = result.status
         head_sha = result.head_sha
@@ -1363,6 +1612,8 @@ def gate_record(
         status = chosen.status
         head_sha = chosen.head_sha
         checked_by = "attestation"
+        if status == "exempt":
+            exempt_reason = chosen.reason
     else:
         status = "exempt" if classification.exempt_reason else "off"
         head_sha = ""
@@ -1372,7 +1623,7 @@ def gate_record(
         "level": classification.level,
         "status": status,
         "triggers": list(classification.triggers),
-        "exempt_reason": classification.exempt_reason,
+        "exempt_reason": exempt_reason,
         "policy": config.policy,
         "policy_source": config.policy_source,
         "head_sha": head_sha,

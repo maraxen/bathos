@@ -34,6 +34,12 @@ from bathos.pushed_gate import (
 )
 from bathos.sidecar import CANONICAL_STAGES, Sidecar, SidecarKind, parse_sidecar
 
+
+def entry_paths(argv, cwd):
+    """Paths of the entry files of one invocation (the Entry objects carry more)."""
+    return [e.path for e in entry_files(argv, cwd)]
+
+
 # ── git fixtures ─────────────────────────────────────────────────────────────
 
 _GIT_ID = [
@@ -328,51 +334,51 @@ def test_matrix_unknown_config_key(tmp_path: Path, monkeypatch) -> None:
 
 def test_entry_files_script(tmp_path: Path) -> None:
     script = write(tmp_path / "scripts" / "run.py")
-    assert entry_files(["python", "scripts/run.py", "--n", "3"], tmp_path) == [script.resolve()]
+    assert entry_paths(["python", "scripts/run.py", "--n", "3"], tmp_path) == [script.resolve()]
 
 
 def test_entry_files_wrapper_and_uv(tmp_path: Path) -> None:
     script = write(tmp_path / "run.py")
-    assert entry_files(["uv", "run", "--no-sync", "python", "run.py"], tmp_path) == [
+    assert entry_paths(["uv", "run", "--no-sync", "python", "run.py"], tmp_path) == [
         script.resolve()
     ]
-    assert entry_files(["timeout", "900", "python", "run.py"], tmp_path) == [script.resolve()]
+    assert entry_paths(["timeout", "900", "python", "run.py"], tmp_path) == [script.resolve()]
 
 
 def test_dash_m_package_and_versioned_python(tmp_path: Path) -> None:
     main = write(tmp_path / "pkg" / "run" / "__main__.py")
-    assert entry_files(["python3.12", "-m", "pkg.run"], tmp_path) == [main.resolve()]
-    assert entry_files(["uv", "run", "python3.12", "-m", "pkg.run"], tmp_path) == [main.resolve()]
+    assert entry_paths(["python3.12", "-m", "pkg.run"], tmp_path) == [main.resolve()]
+    assert entry_paths(["uv", "run", "python3.12", "-m", "pkg.run"], tmp_path) == [main.resolve()]
     mod = write(tmp_path / "pkg" / "tool.py")
-    assert entry_files(["python", "-m", "pkg.tool"], tmp_path) == [mod.resolve()]
+    assert entry_paths(["python", "-m", "pkg.tool"], tmp_path) == [mod.resolve()]
 
 
 def test_dash_m_with_py_argument_checks_module(tmp_path: Path) -> None:
     mod = write(tmp_path / "pkg" / "run.py")
     cfg = write(tmp_path / "cfg.py")
-    got = entry_files(["python", "-m", "pkg.run", "cfg.py"], tmp_path)
+    got = entry_paths(["python", "-m", "pkg.run", "cfg.py"], tmp_path)
     assert got == [cfg.resolve(), mod.resolve()]
 
 
 def test_bathos_module_is_never_an_entry(tmp_path: Path) -> None:
     write(tmp_path / "bathos" / "run.py")
-    assert entry_files(["python", "-m", "bathos.run"], tmp_path) == []
+    assert entry_paths(["python", "-m", "bathos.run"], tmp_path) == []
 
 
 def test_entry_files_rule_three_for_pytest(tmp_path: Path) -> None:
     test_file = write(tmp_path / "tests" / "x.py", "def test_x(): pass\n")
-    got = entry_files(["uv", "run", "pytest", "tests/x.py"], tmp_path)
+    got = entry_paths(["uv", "run", "pytest", "tests/x.py"], tmp_path)
     assert got == [test_file.resolve()]
 
 
 def test_entry_files_non_python_suffixes(tmp_path: Path) -> None:
     job = write(tmp_path / "job.slurm")
-    assert entry_files(["bash", "job.slurm"], tmp_path) == [job.resolve()]
+    assert entry_paths(["bash", "job.slurm"], tmp_path) == [job.resolve()]
 
 
 def test_entry_files_none_for_missing(tmp_path: Path) -> None:
-    assert entry_files(["python", "missing.py"], tmp_path) == []
-    assert entry_files([], tmp_path) == []
+    assert entry_paths(["python", "missing.py"], tmp_path) == []
+    assert entry_paths([], tmp_path) == []
 
 
 def test_harness_run_checks_harness_not_adapter(tmp_path: Path) -> None:
@@ -381,7 +387,7 @@ def test_harness_run_checks_harness_not_adapter(tmp_path: Path) -> None:
     )
     assert adapter.is_file()
     harness = write(tmp_path / "harness.py")
-    got = entry_files(["python", str(adapter), "harness.py"], tmp_path)
+    got = entry_paths(["python", str(adapter), "harness.py"], tmp_path)
     assert got == [harness.resolve()]
 
 
@@ -421,7 +427,7 @@ def test_parse_script_path_forms() -> None:
 
 
 def test_parse_dash_dash_starts_inner_argv() -> None:
-    segs = parse_submit_command(["bth", "run", "--campaign", "c1", "--", "python", "x.py"])
+    segs = parse_submit_command(["bth", "run", "--campaign-id", "c1", "--", "python", "x.py"])
     assert segs[0].argv == ("python", "x.py")
 
 
@@ -451,7 +457,8 @@ def test_parse_operators_and_redirection() -> None:
     segs = parse_submit_command(["python a.py && python b.py || python c.py ; python d.py | tee x"])
     assert [s.argv[-1] for s in segs] == ["a.py", "b.py", "c.py", "d.py", "x"]
     segs = parse_submit_command(["python a.py 2>&1"])
-    assert len(segs) == 1 and segs[0].argv == ("python", "a.py", "2>&1")
+    # W4: redirections are removed with their targets, so only the command remains.
+    assert len(segs) == 1 and segs[0].argv == ("python", "a.py")
 
 
 def test_parse_backslash_continuation_and_comment() -> None:
@@ -495,7 +502,7 @@ def test_matrix_unpushed(tmp_path: Path) -> None:
     assert res.status == "refused"
     assert statuses(res) == {"head_not_pushed"}
     hint = res.problems[0].hint
-    assert "git push -u origin main" in hint and "git fetch origin" in hint
+    assert "push -u origin main" in hint and " fetch origin" in hint
 
 
 def test_matrix_unpushed_advisory_warns(tmp_path: Path) -> None:
@@ -520,7 +527,7 @@ def test_matrix_detached(tmp_path: Path) -> None:
     res = run_check(repo, [entry(repo / "scripts/run.py")])
     assert res.status == "refused"
     hint = res.problems[0].hint
-    assert "git branch <new-branch>" in hint
+    assert "branch bth-run-" in hint
 
 
 def test_matrix_dirty_import(tmp_path: Path) -> None:
@@ -690,15 +697,19 @@ def test_matrix_shallow(tmp_path: Path) -> None:
     commit_all(clone, "local")
     res = run_check(clone, [entry(clone / "scripts/run.py")])
     assert res.status == "refused"
-    assert "git fetch --unshallow" in res.problems[0].hint
+    assert " fetch --unshallow" in res.problems[0].hint
 
 
 def test_matrix_remote_name_filter(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
     add_origin(repo, tmp_path / "origin.git")
-    # No ref under refs/remotes/upstream/: the repository is a no_remote group, not pushed.
+    # C1: any remote's ref counts for "pushed". config.remote narrows only the --contains step,
+    # so HEAD (pushed to origin) is head_not_pushed for upstream, never no_remote.
     cfg = PushedGateConfig(remote="upstream")
-    assert run_check(repo, [entry(repo / "scripts/run.py")], cfg=cfg).status == "no_remote"
+    res = run_check(repo, [entry(repo / "scripts/run.py")], cfg=cfg)
+    assert res.status == "refused"
+    assert "head_not_pushed" in statuses(res)
+    assert "no_remote" not in statuses(res)
 
 
 def test_check_import_closure_disabled(tmp_path: Path) -> None:
@@ -943,3 +954,589 @@ def test_no_remote_notice_prints_once(capsys) -> None:
     out = capsys.readouterr()
     assert out.out == ""
     assert out.err.count("note: pushed-gate: no remote-tracking ref") == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Review round 1 (fix round on 01ef5e44). One group per review id.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+import bathos.pushed_gate as pg  # noqa: E402
+
+# ── C1: no_remote is decided from any remote ref; config.remote only filters step 5 ─
+
+
+def test_c1_configured_remote_without_refs_is_head_not_pushed(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts/run.py", "x = 2\n")
+    res = run_check(repo, [entry(repo / "scripts/run.py")], cfg=PushedGateConfig(remote="upstream"))
+    assert res.status == "refused"
+    assert {"modified", "head_not_pushed"} <= statuses(res)
+
+
+# ── C2: bth run options after the script are read; inner argv drops them ─────
+
+
+def test_c2_sidecar_after_script_is_read() -> None:
+    segs = parse_submit_command(["bth", "run", "train.py", "--sidecar", "v.bth.toml"])
+    assert segs[0].sidecar == "v.bth.toml"
+    assert segs[0].argv == ("train.py",)
+    segs = parse_submit_command(["bth run train.py --sidecar v.bth.toml"])
+    assert segs[0].sidecar == "v.bth.toml" and segs[0].argv == ("train.py",)
+    segs = parse_submit_command(["bth", "run", "--script-path", "x.py", "--no-sidecar", "a"])
+    assert segs[0].no_sidecar and segs[0].argv == ("x.py", "a")
+
+
+def test_c2_campaign_and_gate_options_are_read_anywhere_before_dash_dash() -> None:
+    segs = parse_submit_command(
+        [
+            "bth",
+            "run",
+            "a.py",
+            "--campaign-id",
+            "c9",
+            "--deciding-check-for",
+            "chk",
+            "--bth-allow-unpushed-reason",
+            "demo",
+            "--",
+            "--sidecar",
+            "x",
+        ]
+    )
+    seg = segs[0]
+    assert (seg.campaign, seg.deciding_check_for, seg.allow_unpushed_reason) == (
+        "c9",
+        "chk",
+        "demo",
+    )
+    assert seg.sidecar == ""
+    assert seg.argv == ("a.py", "--sidecar", "x")
+
+
+PARSER_CASES = [
+    ["bth", "run", "train.py", "--sidecar", "v.bth.toml"],
+    ["bth", "run", "--sidecar", "v.bth.toml", "train.py", "--n", "3"],
+    ["bth", "run", "train.py", "--", "--sidecar", "x"],
+    ["bth", "run", "--script-path", "x.py", "a", "--bth-seed", "4"],
+    ["bth", "run", "--no-sidecar", "a.py", "--allow-stale", "--bth-pristine", "b"],
+    ["bth", "run", "a.py", "--campaign-id", "c1", "--tags", "t1", "--tags", "t2"],
+    ["bth", "run", "--sidecar=v.bth.toml", "--catalog-dir", "/x", "train.py"],
+]
+
+
+@pytest.mark.parametrize("tokens", PARSER_CASES)
+def test_c2_parser_matches_real_cyclopts_app(tokens) -> None:
+    """The gate's parse and the real `bth run` app bind the same script, args and sidecar."""
+    from bathos.cli_cyclopts import app
+
+    _cmd, bound, _ign = app.parse_args(tokens[1:], exit_on_error=False, print_error=False)
+    args = dict(bound.arguments)
+    script = args.get("script_path")
+    expected = ((script,) if script else ()) + tuple(args.get("args", ()))
+    (seg,) = parse_submit_command(tokens)
+    assert seg.argv == expected
+    assert seg.sidecar == (args.get("sidecar") or "")
+    assert seg.no_sidecar == bool(args.get("no_sidecar", False))
+
+
+# ── C3: option lists are checked against the real app, both directions ──────
+
+
+def _app_bth_run_names() -> tuple[set[str], set[str]]:
+    """(value options, flag options) of the real `bth run` app, primary names only.
+
+    A bool option's first name is its positive form; its `--no-...` negation is not listed.
+    `--empty-*` companions of list options are left out (C3).
+    """
+    from bathos.cli_cyclopts import app
+
+    values: set[str] = set()
+    flags: set[str] = set()
+    for arg in app["run"].assemble_argument_collection(parse_docstring=False):
+        if not arg.names or arg.names[0] == "ARGS" or arg.names[0].startswith("--empty-"):
+            continue
+        if arg.hint is bool:
+            flags.add(arg.names[0])
+        else:
+            values.add(arg.names[0])
+    return values, flags
+
+
+def test_c3_value_options_match_the_app_both_ways() -> None:
+    app_values, _ = _app_bth_run_names()
+    # The gate gets one option the app does not declare (see _GATE_ONLY_VALUE_OPTS).
+    assert set(pg._BTH_RUN_VALUE_OPTS) == app_values, set(pg._BTH_RUN_VALUE_OPTS) ^ app_values
+    assert set(pg._GATE_ONLY_VALUE_OPTS) == {"--bth-allow-unpushed-reason"}
+
+
+def test_c3_flag_options_match_the_app_both_ways() -> None:
+    _, app_flags = _app_bth_run_names()
+    assert set(pg._BTH_RUN_FLAG_OPTS) == app_flags
+
+
+# ── W1: finding_dirs normalisation; "." means every script ──────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "norm"),
+    [
+        ("scripts//analysis", "scripts/analysis"),
+        ("./scripts/analysis/", "scripts/analysis"),
+        ("scripts/./analysis", "scripts/analysis"),
+        (".", "."),
+    ],
+)
+def test_w1_finding_dirs_normalised(tmp_path: Path, monkeypatch, raw: str, norm: str) -> None:
+    monkeypatch.delenv("BTH_PUSHED_POLICY", raising=False)
+    write(tmp_path / ".bth.toml", f"[run.pushed]\nfinding_dirs = [{raw!r}]\n".replace("'", '"'))
+    assert load_config(tmp_path).finding_dirs == (norm,)
+
+
+@pytest.mark.parametrize("bad", ["/abs/path", "../up", "scripts/../../x", ""])
+def test_w1_finding_dirs_rejects_absolute_and_parent(tmp_path: Path, monkeypatch, bad: str) -> None:
+    monkeypatch.delenv("BTH_PUSHED_POLICY", raising=False)
+    write(tmp_path / ".bth.toml", f'[run.pushed]\nfinding_dirs = ["{bad}"]\n')
+    with pytest.raises(PushedGateConfigError):
+        load_config(tmp_path)
+
+
+def test_w1_dot_finding_dir_matches_every_script(tmp_path: Path) -> None:
+    cfg = PushedGateConfig(finding_dirs=(".",), project_dir=tmp_path)
+    script = write(tmp_path / "anywhere" / "x.py")
+    assert classify(sidecars=[], entries=[script], config=cfg).triggers == ("finding_dir",)
+
+
+# ── W2: entry_files returns Entry objects that carry via_module ─────────────
+
+
+def test_w2_entry_files_return_entries_with_via_module(tmp_path: Path) -> None:
+    write(tmp_path / "lib" / "jobs" / "run.py")
+    write(tmp_path / "lib" / "helper.py")
+    ents = entry_files(["python", "-m", "jobs.run"], tmp_path / "lib")
+    assert len(ents) == 1 and isinstance(ents[0], Entry)
+    assert ents[0].via_module is True
+    (script,) = entry_files(["python", "helper.py"], tmp_path / "lib")
+    assert script.via_module is False
+
+
+# ── W3: spike exemption only when no effective sidecar declares a finding stage ─
+
+
+def test_w3_spike_does_not_exempt_a_finding_stage() -> None:
+    cls = classify(sidecars=[sc(stage="spike"), sc(stage="validation")], entries=[], config=CFG)
+    assert cls.level == "finding"
+    assert cls.exempt_reason == ""
+
+
+def test_w3_spike_alone_still_exempt() -> None:
+    cls = classify(sidecars=[sc(stage="spike")], entries=[], config=CFG)
+    assert (cls.level, cls.exempt_reason) == ("advisory", "stage:spike")
+
+
+# ── W4: parentheses and redirections do not swallow the script ──────────────
+
+
+def test_w4_subshell_and_redirection_keep_the_script() -> None:
+    (seg,) = parse_submit_command(["(cd . && bth run new.py)"])[-1:]
+    assert seg.is_bth_run and seg.argv == ("new.py",)
+    (seg,) = parse_submit_command(["bth run new.py>log"])
+    assert seg.argv == ("new.py",)
+    (seg,) = parse_submit_command(["bth run new.py 2>&1"])
+    assert seg.argv == ("new.py",)
+
+
+def test_w4_ansi_quote_does_not_swallow_the_next_command() -> None:
+    segs = parse_submit_command(["echo $'it\\'s' ; bth run a.py"])
+    assert len(segs) == 2
+    assert segs[1].is_bth_run and segs[1].argv == ("a.py",)
+
+
+# ── W5: a no_remote refusal carries a problem, the hint and the override flag ─
+
+
+def test_w5_no_remote_refuse_names_a_problem(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    cfg = PushedGateConfig(no_remote="refuse")
+    res = run_check(repo, [entry(repo / "scripts/run.py")], cfg=cfg)
+    assert res.status == "refused"
+    assert statuses(res) == {"no_remote"}
+    payload = refusal_payload(
+        gate_record(
+            Classification(level="finding", triggers=("stage",), exempt_reason=""), cfg, result=res
+        )
+    )
+    assert "--bth-allow-unpushed-reason" in payload["resolution_hint"]
+    assert payload["error"].endswith("no_remote")
+
+
+# ── W6: remediation commands are complete, quoted, and run from any directory ─
+
+
+def _run_hint_commands(hint: str, cwd: Path) -> None:
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Gate Test",
+        "GIT_AUTHOR_EMAIL": "g@example.invalid",
+        "GIT_COMMITTER_NAME": "Gate Test",
+        "GIT_COMMITTER_EMAIL": "g@example.invalid",
+    }
+    for line in hint.splitlines():
+        if line.startswith("git -C "):
+            subprocess.run(
+                ["bash", "-c", line], cwd=cwd, check=True, env=env, capture_output=True, text=True
+            )
+
+
+def test_w6_remediation_commands_publish_every_file(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "import helper\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts" / "helper.py", "y = 1\n")
+    write(repo / "scripts" / "a b.py", "z = 1\n")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused"
+    hint = refusal_payload(
+        gate_record(
+            Classification(level="finding", triggers=("stage",), exempt_reason=""), CFG, result=res
+        )
+    )["resolution_hint"]
+    _run_hint_commands(hint, tmp_path)  # cwd is not the repository
+    again = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert again.status == "passed", again.problems
+
+
+def test_w6_detached_remediation_creates_a_branch_and_pushes(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts" / "more.py", "y = 1\n")
+    commit_all(repo)  # HEAD is now a commit no remote has
+    git(repo, "checkout", "-q", "--detach")
+    write(repo / "scripts" / "new.py", "y = 1\n")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused"
+    hint = res.problems[0].hint
+    assert "git -C " in hint and "branch bth-run-" in hint
+    _run_hint_commands(hint, tmp_path)
+    assert run_check(repo, [entry(repo / "scripts/run.py")]).status == "passed"
+
+
+def test_w6_untracked_hint_names_files_with_shell_quoting(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts" / "a b.py", "y = 1\n")  # untracked entry with a space in its name
+    res = run_check(repo, [entry(repo / "scripts" / "a b.py")])
+    lines = [ln for ln in res.problems[0].hint.splitlines() if ln.startswith("git -C ")]
+    assert any("'scripts/a b.py'" in ln for ln in lines)
+
+
+# ── W7: attestation, names and nesting never crash the gate ─────────────────
+
+
+def test_w7_deeply_nested_attestation_is_refused_not_raised() -> None:
+    import base64
+    import zlib
+
+    raw = b"[" * 200_000 + b"]" * 200_000
+    value = "v1:" + base64.urlsafe_b64encode(zlib.compress(raw)).decode().rstrip("=")
+    assert decode_attestation(value) is None
+
+
+def test_w7_oversize_attestation_is_refused_not_expanded() -> None:
+    import base64
+    import zlib
+
+    # Valid version-1 JSON, padded past the cap: only the size bound can refuse it.
+    raw = b'{"v":1,"entries":{},"pad":"' + b"x" * (8 << 20) + b'"}'
+    value = "v1:" + base64.urlsafe_b64encode(zlib.compress(raw)).decode().rstrip("=")
+    assert decode_attestation(value) is None
+
+
+def test_w7_newline_in_pushed_filename_passes(tmp_path: Path) -> None:
+    """A checked file whose name holds a newline is hashed by path, not by a stdin line."""
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    weird = write(repo / "scripts" / "h\nx.bth.toml", '[experiment]\nhypothesis = "h"\n')
+    commit_all(repo)
+    add_origin(repo, tmp_path / "origin.git")
+    res = check(
+        [Entry(repo / "scripts/run.py", sidecar=weird)],
+        cwd=repo,
+        config=CFG,
+        level="finding",
+        on_host=False,
+    )
+    assert res.status == "passed", res.problems
+
+
+def test_w7_non_utf8_filename_does_not_crash(tmp_path: Path) -> None:
+    """A checked sidecar whose name is not UTF-8 gets a digest, not a UnicodeError."""
+    proj = tmp_path / "proj"
+    write(proj / ".bth.toml", "[run]\n")
+    write(proj / "run.py", "x = 1\n")
+    bad = proj / os.fsdecode(b"bad\xffname.bth.toml")
+    write(bad, '[experiment]\nhypothesis = "h"\n')
+    rel, digest = entry_digest(Entry(proj / "run.py", sidecar=bad), cwd=proj, config=CFG)
+    assert rel == "run.py" and len(digest) == 64
+
+
+def test_w8_untracked_sidecar_refused_without_entry(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"README.md": "x\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    side = write(repo / "run.bth.toml", '[experiment]\nhypothesis = "h"\n')
+    res = check([], cwd=repo, config=CFG, level="finding", on_host=False, sidecar=side)
+    assert res.status == "refused"
+    assert statuses(res) == {"untracked"}
+
+
+# ── C4: -m resolves under cwd, cwd/src and discovered roots; all option forms ─
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["python", "-m", "pkg.run", "cfg.py"],
+        ["python", "-mpkg.run", "cfg.py"],
+        ["python", "-um", "pkg.run", "cfg.py"],
+        ["python", "-u", "-m", "pkg.run", "cfg.py"],
+        ["python", "--module", "pkg.run", "cfg.py"],
+        ["uv", "run", "python", "-m", "pkg.run", "cfg.py"],
+        ["uv", "run", "--module", "pkg.run", "cfg.py"],
+        ["uv", "run", "--module=pkg.run", "cfg.py"],
+    ],
+)
+def test_c4_module_found_in_src_layout(tmp_path: Path, argv) -> None:
+    mod = write(tmp_path / "src" / "pkg" / "run.py")
+    write(tmp_path / "cfg.py")
+    ents = entry_files(argv, tmp_path)
+    assert [e.path for e in ents if e.via_module] == [mod.resolve()], argv
+
+
+# ── C5: a package __init__ that -m executes is part of the closure and digest ─
+
+
+def test_c5_editing_package_init_refuses_a_pushed_module_run(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path / "proj",
+        {"pkg/__init__.py": "x = 1\n", "pkg/run.py": "y = 1\n"},
+    )
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "pkg" / "__init__.py", "x = 2\n")
+    (ent,) = [e for e in entry_files(["python", "-m", "pkg.run"], repo) if e.via_module]
+    res = check([ent], cwd=repo, config=CFG, level="finding", on_host=False)
+    assert res.status == "refused"
+    assert statuses(res) == {"modified"}
+
+
+def test_c5_digest_changes_when_package_init_changes(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    write(proj / ".bth.toml", "[run]\n")
+    write(proj / "pkg" / "__init__.py", "x = 1\n")
+    write(proj / "pkg" / "run.py", "y = 1\n")
+    (ent,) = [e for e in entry_files(["python", "-m", "pkg.run"], proj) if e.via_module]
+    before = entry_digest(ent, cwd=proj, config=CFG)
+    write(proj / "pkg" / "__init__.py", "x = 2\n")
+    assert entry_digest(ent, cwd=proj, config=CFG) != before
+
+
+# ── C6, C7: git is not steered by replace, graft or ceiling environment ─────
+
+
+def test_c6_replace_ref_does_not_make_unpushed_head_pushed(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts/more.py")
+    commit_all(repo)
+    origin_main = git(repo, "rev-parse", "origin/main")
+    git(repo, "replace", "--graft", origin_main, "HEAD")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused" and "head_not_pushed" in statuses(res)
+
+
+def test_c6_graft_file_does_not_make_unpushed_head_pushed(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts/more.py")
+    commit_all(repo)
+    head = git(repo, "rev-parse", "HEAD")
+    origin_main = git(repo, "rev-parse", "origin/main")
+    write(repo / ".git" / "info" / "grafts", f"{origin_main} {head}\n")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused" and "head_not_pushed" in statuses(res)
+
+
+def test_c7a_ceiling_directories_do_not_hide_the_repository(tmp_path: Path, monkeypatch) -> None:
+    # The changed file is below the ceiling, so git run from its folder cannot find the repository.
+    repo = make_repo(
+        tmp_path / "proj",
+        {"scripts/t.py": "import sub.helper\n", "sub/helper.py": "y = 1\n"},
+    )
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "sub" / "helper.py", "y = 2\n")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(repo))
+    res = run_check(repo, [entry(repo / "scripts/t.py")])
+    assert res.status == "refused" and "modified" in statuses(res)
+
+
+def test_c7b_broken_gitfile_is_git_error(tmp_path: Path) -> None:
+    """A nested checkout whose .git file points nowhere is a git error, not 'outside git'."""
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts" / "vendor" / "mod.py", "z = 1\n")
+    write(repo / "scripts" / "vendor" / ".git", "gitdir: /nonexistent/nowhere\n")
+    res = check(
+        [Entry(repo / "scripts" / "vendor" / "mod.py")],
+        cwd=repo / "scripts" / "vendor",
+        config=CFG,
+        level="finding",
+        on_host=False,
+    )
+    assert res.status == "refused"
+    assert statuses(res) == {"git_error"}
+
+
+def test_c7c_missing_head_object_is_git_error_not_no_remote(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts/more.py")
+    commit_all(repo)
+    head = git(repo, "rev-parse", "HEAD")
+    obj = repo / ".git" / "objects" / head[:2] / head[2:]
+    obj.unlink()
+    write(repo / "scripts/run.py", "x = 2\n")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused"
+    assert "git_error" in statuses(res)
+
+
+# ── W9: the surviving mutants, each with a test that fails without it ─────────
+
+
+def test_w9_symref_to_local_branch_is_not_a_remote_ref(tmp_path: Path) -> None:
+    """Step 3: a symref alone under refs/remotes/ is not a remote-tracking ref."""
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "no_remote"
+
+
+def test_w9_symref_does_not_count_as_containing_head(tmp_path: Path) -> None:
+    """Step 5: a symref that contains HEAD does not make an unpushed HEAD pushed."""
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts/more.py")
+    commit_all(repo)
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused" and "head_not_pushed" in statuses(res)
+
+
+def test_w9_git_dir_environment_is_scrubbed(tmp_path: Path, monkeypatch) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    other = make_repo(tmp_path / "other", {"a.txt": "x\n"})
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "passed", res.problems
+
+
+def test_w9_timeout_is_git_error_with_a_fake_git(tmp_path: Path, monkeypatch) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+
+    def hang(*_a, **_k):
+        raise subprocess.TimeoutExpired(cmd="git", timeout=30)
+
+    monkeypatch.setattr(pg.subprocess, "run", hang)
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused" and statuses(res) == {"git_error"}
+
+
+def test_w9_missing_git_binary_is_git_error(tmp_path: Path, monkeypatch) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+
+    def missing(*_a, **_k):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(pg.subprocess, "run", missing)
+    res = run_check(repo, [entry(repo / "scripts/run.py")])
+    assert res.status == "refused" and statuses(res) == {"git_error"}
+
+
+def test_w9_failing_toplevel_is_git_error(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    write(proj / "scripts" / "run.py", "x = 1\n")
+    write(proj / ".git", "gitdir: /nowhere\n")  # metadata present, git cannot use it
+    res = run_check(proj, [entry(proj / "scripts/run.py")])
+    assert res.status != "passed"
+    assert "git_error" in statuses(res)
+
+
+# ── C10 / W7: names the OS refuses never raise from the gate ────────────────
+
+
+def test_c10_overlong_python_c_argument_is_no_entry(tmp_path: Path) -> None:
+    assert entry_paths(["python", "-c", "x" * 300], tmp_path) == []
+    assert entry_paths(["bash", "-c", "a" * 5000], tmp_path) == []
+
+
+# ── S1: an attested exempt skip keeps its reason ─────────────────────────────
+
+
+def test_s1_attested_exempt_keeps_reason() -> None:
+    cls = Classification(level="finding", triggers=("stage",), exempt_reason="")
+    att = {"a.py": Attested("d", "finding", "exempt", "cli:demo", "")}
+    rec = gate_record(cls, CFG, attested=att)
+    assert rec["status"] == "exempt"
+    assert rec["exempt_reason"] == "cli:demo"
+
+
+# ── S3: _scan_script stays in step with runner._find_script_path ─────────────
+
+
+def test_s3_scan_script_matches_runner_on_common_commands(tmp_path: Path) -> None:
+    from bathos.runner import _find_script_path
+
+    write(tmp_path / "scripts" / "run.py")
+    write(tmp_path / "sh" / "job.sh")
+    common = [
+        ["python", "scripts/run.py", "--n", "3"],
+        ["python3", "scripts/run.py"],
+        ["uv", "run", "python", "scripts/run.py"],
+        ["uv", "run", "--no-sync", "python", "scripts/run.py"],
+        ["timeout", "900", "python", "scripts/run.py"],
+        ["env", "A=1", "python", "scripts/run.py"],
+        ["python", "-c", "print(1)"],
+        ["python", "-u", "scripts/run.py"],
+        ["python", "missing.py"],
+        ["bash", "sh/job.sh"],
+        [],
+    ]
+    for argv in common:
+        ours, _mod = pg._scan_script(argv, tmp_path)
+        theirs = _find_script_path(argv, tmp_path)
+        assert ours == theirs, argv
+
+
+def test_s3_intended_differences_from_runner(tmp_path: Path) -> None:
+    from bathos.runner import _find_script_path
+
+    write(tmp_path / "t.py")
+    # Intended: a versioned interpreter name counts as python (runner: not a script).
+    assert pg._scan_script(["python3.12", "t.py"], tmp_path)[0] == (tmp_path / "t.py").resolve()
+    assert _find_script_path(["python3.12", "t.py"], tmp_path) is None
+    # Intended: `mypython` is not an interpreter (runner treats any name ending in python as one).
+    assert pg._scan_script(["mypython", "t.py"], tmp_path)[0] is None
+    assert _find_script_path(["mypython", "t.py"], tmp_path) == (tmp_path / "t.py").resolve()
+
+
+# ── S5: decoding is capped, and S4 keeps git's messages in English ──────────
+
+
+def test_s5_decode_has_a_size_cap() -> None:
+    import base64
+    import zlib
+
+    raw = b'{"v":1,"entries":{},"pad":"' + b"x" * (3 << 20) + b'"}'
+    value = "v1:" + base64.urlsafe_b64encode(zlib.compress(raw)).decode().rstrip("=")
+    assert decode_attestation(value) is None

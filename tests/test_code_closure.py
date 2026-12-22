@@ -144,3 +144,57 @@ def test_module_import_loads_neither_duckdb_nor_parity() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=120
     )
     assert out.stdout.strip() == "[]"
+
+
+# ── Review round 1 (C8, C9, C10, W7) ──────────────────────────────────────────
+
+
+def test_relative_import_resolves_from_unresolved_symlink_dir(tmp_path: Path) -> None:
+    """C8: pkg/a.py is a symlink to real/a.py; Python resolves `from . import b` in pkg/."""
+    root = tmp_path / "src"
+    _write(root / "pkg" / "__init__.py")
+    _write(root / "pkg" / "b.py", "x = 1\n")
+    _write(root / "real" / "a.py", "from . import b\n")
+    (root / "pkg" / "a.py").symlink_to(root / "real" / "a.py")
+    res = compute_closure([root / "pkg" / "a.py"], roots=[root])
+    assert (root / "pkg" / "b.py").resolve() in res.files
+
+
+def test_import_module_relative_name_with_literal_package(tmp_path: Path) -> None:
+    """C9: import_module('.x', package='pkg') loads pkg/x.py."""
+    root = tmp_path / "src"
+    _write(root / "pkg" / "__init__.py")
+    _write(root / "pkg" / "x.py", "y = 1\n")
+    entry = _write(
+        tmp_path / "run.py",
+        "import importlib\nimportlib.import_module('.x', package='pkg')\n",
+    )
+    res = compute_closure([entry], roots=[root])
+    assert (root / "pkg" / "x.py").resolve() in res.files
+    assert res.dynamic_sites == ()
+
+
+def test_import_module_relative_name_without_literal_package_is_dynamic(tmp_path: Path) -> None:
+    entry = _write(
+        tmp_path / "run.py",
+        "import importlib\npkg = input()\nimportlib.import_module('.x', package=pkg)\n",
+    )
+    res = compute_closure([entry], roots=[tmp_path])
+    assert len(res.dynamic_sites) == 1
+
+
+def test_overlong_module_name_does_not_crash(tmp_path: Path) -> None:
+    """C10: a name the OS refuses is simply not a file."""
+    entry = _write(
+        tmp_path / "run.py", f"import importlib\nimportlib.import_module('{'a' * 300}')\n"
+    )
+    res = compute_closure([entry], roots=[tmp_path])
+    assert res.files == (entry.resolve(),)
+
+
+def test_deeply_nested_source_is_a_parse_error(tmp_path: Path) -> None:
+    """W7: a parser recursion failure is recorded, never raised."""
+    src = "x = " + "1" + " + 1" * 200_000 + "\n"
+    entry = _write(tmp_path / "run.py", src)
+    res = compute_closure([entry], roots=[tmp_path])
+    assert str(entry.resolve()) in res.parse_errors

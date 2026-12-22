@@ -48,6 +48,14 @@ class ClosureResult:
     parse_errors: tuple[str, ...]
 
 
+def _is_file(path: Path) -> bool:
+    """``Path.is_file`` that reads an OS refusal (name too long, bad bytes) as "not a file"."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def _module_candidates(root: Path, dotted: str) -> list[Path]:
     """Files that define ``dotted`` under ``root``: ``a/b.py`` and ``a/b/__init__.py``."""
     parts = dotted.split(".")
@@ -56,7 +64,7 @@ def _module_candidates(root: Path, dotted: str) -> list[Path]:
     base = root.joinpath(*parts)
     out: list[Path] = []
     for cand in (base.with_suffix(".py"), base / "__init__.py"):
-        if cand.is_file():
+        if _is_file(cand):
             out.append(cand)
     return out
 
@@ -67,14 +75,42 @@ def _ancestor_inits(root: Path, dotted: str) -> list[Path]:
     out: list[Path] = []
     for i in range(1, len(parts)):
         init = root.joinpath(*parts[:i], "__init__.py")
-        if init.is_file():
+        if _is_file(init):
             out.append(init)
     return out
 
 
-def _dir_candidates(anchor: Path, name: str) -> list[Path]:
-    """Relative-import lookup: ``anchor/name.py`` and ``anchor/name/__init__.py``."""
-    return _module_candidates(anchor, name)
+def _anchor_dirs(path: Path) -> list[Path]:
+    """Directories a relative import in ``path`` may resolve from: the link's own directory and
+    the directory of its resolved target (a symlinked module imports from both)."""
+    dirs = [path.absolute().parent]
+    try:
+        target = path.resolve().parent
+    except (OSError, RuntimeError):
+        return dirs
+    if target not in dirs:
+        dirs.append(target)
+    return dirs
+
+
+def _package_arg(node: ast.Call) -> str | None:
+    """The literal ``package=`` (keyword or second positional) of an import_module call."""
+    for kw in node.keywords:
+        if kw.arg == "package":
+            value = kw.value
+            return (
+                value.value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                else None
+            )
+    if len(node.args) >= 2:
+        value = node.args[1]
+        return (
+            value.value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+            else None
+        )
+    return None
 
 
 class _Walker:
@@ -88,11 +124,17 @@ class _Walker:
         self.parse_errors: set[str] = set()
 
     def add(self, path: Path, *, entry: bool = False) -> None:
-        resolved = path.resolve()
+        # The queue keeps the unresolved path: a relative import resolves from the link's own
+        # directory as well as from its target's (see `_anchor_dirs`).
+        unresolved = path.absolute()
+        try:
+            resolved = unresolved.resolve()
+        except (OSError, RuntimeError):
+            resolved = unresolved
         if resolved in self.seen:
             return
         self.seen.add(resolved)
-        self.queue.append(resolved)
+        self.queue.append(unresolved)
         if not entry and self.roots and not any(resolved.is_relative_to(r) for r in self.roots):
             self.external.add(resolved)
 
@@ -115,7 +157,8 @@ class _Walker:
     def _scan(self, path: Path) -> None:
         try:
             tree = ast.parse(path.read_bytes(), filename=str(path))
-        except (SyntaxError, ValueError, OSError):
+        except (SyntaxError, ValueError, OSError, RecursionError):
+            # RecursionError: a nest the parser cannot build. The file stays checked.
             self.parse_errors.add(str(path))
             return
         if not self.follow:
@@ -131,28 +174,11 @@ class _Walker:
 
     def _scan_import_from(self, path: Path, node: ast.ImportFrom) -> None:
         if node.level and node.level > 0:
-            anchor = path.parent
-            for _ in range(node.level - 1):
-                anchor = anchor.parent
-            anchor = anchor.resolve()
-            if node.module:
-                # `from .x.y import z`: the module below the anchor, then `z` inside it.
-                target = anchor.joinpath(*node.module.split("."))
-                for cand in (target.with_suffix(".py"), target / "__init__.py"):
-                    if cand.is_file():
-                        self.add(cand)
-                        self._add_anchor_inits(anchor, node.module)
-                for alias in node.names:
-                    for cand in _dir_candidates(target, alias.name):
-                        self.add(cand)
-            else:
-                # `from . import y`: each name is a module or a package under the anchor.
-                for alias in node.names:
-                    for cand in _dir_candidates(anchor, alias.name):
-                        self.add(cand)
-                init = anchor / "__init__.py"
-                if init.is_file():
-                    self.add(init)
+            for start_dir in _anchor_dirs(path):
+                anchor = start_dir
+                for _ in range(node.level - 1):
+                    anchor = anchor.parent
+                self._relative(anchor, node)
             return
         if not node.module:
             return
@@ -161,14 +187,34 @@ class _Walker:
             if alias.name != "*":
                 self.add_dotted(f"{node.module}.{alias.name}")
 
+    def _relative(self, anchor: Path, node: ast.ImportFrom) -> None:
+        if node.module:
+            # `from .x.y import z`: the module below the anchor, then `z` inside it.
+            target = anchor.joinpath(*node.module.split("."))
+            for cand in (target.with_suffix(".py"), target / "__init__.py"):
+                if _is_file(cand):
+                    self.add(cand)
+                    self._add_anchor_inits(anchor, node.module)
+            for alias in node.names:
+                for cand in _module_candidates(target, alias.name):
+                    self.add(cand)
+            return
+        # `from . import y`: each name is a module or a package under the anchor.
+        for alias in node.names:
+            for cand in _module_candidates(anchor, alias.name):
+                self.add(cand)
+        init = anchor / "__init__.py"
+        if _is_file(init):
+            self.add(init)
+
     def _add_anchor_inits(self, anchor: Path, dotted: str) -> None:
         parts = dotted.split(".")
         for i in range(1, len(parts)):
             init = anchor.joinpath(*parts[:i], "__init__.py")
-            if init.is_file():
+            if _is_file(init):
                 self.add(init)
         init = anchor / "__init__.py"
-        if init.is_file():
+        if _is_file(init):
             self.add(init)
 
     def _scan_call(self, path: Path, node: ast.Call) -> None:
@@ -188,8 +234,19 @@ class _Walker:
         )
         if name in _LITERAL_IMPORT_CALLS and literal:
             assert isinstance(node.args[0], ast.Constant)
-            self.add_dotted(str(node.args[0].value))
-            return
+            dotted = str(node.args[0].value)
+            if not dotted.startswith("."):
+                self.add_dotted(dotted)
+                return
+            # `import_module(".x", package="pkg")`: relative to a literal package only.
+            package = _package_arg(node) if name == "import_module" else None
+            if package:
+                level = len(dotted) - len(dotted.lstrip("."))
+                pkg_parts = package.split(".")
+                keep = pkg_parts[: max(len(pkg_parts) - (level - 1), 0)]
+                tail = dotted.lstrip(".")
+                self.add_dotted(".".join([*keep, *([tail] if tail else [])]))
+                return
         self.dynamic.add(f"{path}:{node.lineno}")
 
 
