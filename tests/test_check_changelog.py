@@ -89,6 +89,21 @@ def test_ordinary_entry_under_unreleased_passes(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr + result.stdout
 
 
+def test_unusual_line_separators_do_not_shift_line_numbers(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    text = _BASE_CHANGELOG.replace(
+        "# Changelog\n", "# Changelog\n\nIntro\x0c with\u2028breaks\x0c\n"
+    )
+    _commit(repo, "docs: intro", {"CHANGELOG.md": text})
+    _git(repo, "branch", "-f", "main", "HEAD")
+    entry = text.replace("## [Unreleased]\n", "## [Unreleased]\n- new thing\n")
+    _commit(repo, "feat: new thing", {"CHANGELOG.md": entry})
+
+    result = _run(repo)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
 def test_entry_added_in_released_section_fails(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     text = _BASE_CHANGELOG.replace("- first entry\n", "- first entry\n- sneaky late entry\n")

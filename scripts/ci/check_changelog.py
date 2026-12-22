@@ -92,7 +92,8 @@ def added_lines(diff: str) -> list[tuple[int, str]]:
     """Return ``(new_line_number, text)`` for each added line in a ``-U0`` diff."""
     added: list[tuple[int, str]] = []
     new_no: int | None = None
-    for line in diff.splitlines():
+    # Split on newlines only, as git does; splitlines() also breaks on form feeds and U+2028.
+    for line in diff.split("\n"):
         hunk = HUNK_RE.match(line)
         if hunk:
             new_no = int(hunk.group(1))
@@ -146,7 +147,7 @@ def check(repo: Path, base: str, head: str = "HEAD") -> tuple[int, list[str]]:
         return 0, [f"{CHANGELOG} unchanged since merge base {base_mb[:12]}: nothing to check"]
 
     new_text = read_at(repo, head_sha, CHANGELOG) or ""
-    numbers, texts = heading_index(new_text.splitlines())
+    numbers, texts = heading_index(new_text.split("\n"))
     offenders: list[tuple[int, str | None, str]] = []
     for lineno, text in added_lines(diff):
         if not text.strip():
