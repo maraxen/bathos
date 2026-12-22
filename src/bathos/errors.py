@@ -348,6 +348,15 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     DIRTY_WORKING_TREE = "dirty_working_tree"
     BTH_DOCTOR_ERROR = "bth_doctor_error"
 
+    # Declare-time HiTL dialogue (#4147 Phase 1).
+    OWNER_ATTESTATION_REQUIRED = "owner_attestation_required"
+    AGENT_IMPERSONATION_REFUSED = "agent_impersonation_refused"
+    JUDGEMENT_LOW_ENTROPY = "judgement_low_entropy"
+    JUDGEMENT_CLONED_RATIONALE = "judgement_cloned_rationale"
+    WRONG_IF_TAUTOLOGICAL = "wrong_if_tautological"
+    TOLERANCE_HEADROOM_UNJUSTIFIED = "tolerance_headroom_unjustified"
+    BATCH_RUBBER_STAMP_FORBIDDEN = "batch_rubber_stamp_forbidden"
+
 
 # Resolution hints registry: every BathosErrorCode member must have a non-empty entry
 RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
@@ -609,6 +618,13 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.NODE_GRAPH_CHANGED: "Inspect the changed compared_call node graph pins and either link a [[discrepancy]] or record a clean-refactor amend judgement.",
     BathosErrorCode.GRAPH_KEY_UNAVAILABLE: "Ensure every compared_call under [[component]] with track_node_graph=true emits coverage='graph_key' rather than file_hash/WASM fallback.",
     BathosErrorCode.SINGLE_SEED_CONTRAST_UNSCATTERED: "Provide [provenance].n_seeds >= 2, cite dispersion (scatter_ref/sigma_est/se_est), or mark [experiment].deterministic = true for comparative/stochastic sidecars.",
+    BathosErrorCode.OWNER_ATTESTATION_REQUIRED: "Newly synthesized F1/F2 dialogue commitments require an interactive TTY owner confirmation with actor.kind='person'. Replay of already-stored judgements via non-TTY `bth parity declare` remains allowed.",
+    BathosErrorCode.AGENT_IMPERSONATION_REFUSED: "Do not supply actor.kind='person' through --answers, MCP, or a non-TTY session. Owner attestation must come from an interactive TTY confirmation.",
+    BathosErrorCode.JUDGEMENT_LOW_ENTROPY: "Write a rationale or wrong_if with at least three non-stopword tokens, or a concise falsifiable clause that names a comparator, quantity, or failure token (for example 'rank order flips' or 'ULP > 4').",
+    BathosErrorCode.JUDGEMENT_CLONED_RATIONALE: "Give each judgement a distinct rationale and wrong_if; do not copy the same text across subjects or clone rationale into wrong_if (Jaccard/trigram similarity must stay at or below 0.75).",
+    BathosErrorCode.WRONG_IF_TAUTOLOGICAL: "Replace tautological wrong_if text ('if it fails', 'if the test fails') with an observable quantity, comparator, direction, or numeric/structural condition.",
+    BathosErrorCode.TOLERANCE_HEADROOM_UNJUSTIFIED: "Tighten the owner_stated atol/rtol below max(1e-2, 1e4 * eps_dtype), switch basis to decomposition_floor or published_precision, declare precision_amplification, or record an explicit owner ruling acknowledging the loose bound.",
+    BathosErrorCode.BATCH_RUBBER_STAMP_FORBIDDEN: "F2 EXCEPTION_REQUIRED items must be ruled individually; do not answer 'a' or 'accept all'.",
 }
 
 
@@ -1023,6 +1039,8 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "DiscrepancyCellLinkMismatchError": BathosErrorCode.SELECTOR_INVALID,
     "CodeDefectMissingLocationsError": BathosErrorCode.CODE_DEFECT_NO_LOCATIONS,
     "AttributionError": BathosErrorCode.FLAG_ATTRIBUTION_UNVERIFIED,
+    # Declare-time HiTL dialogue (#4147 Phase 1).
+    "ParityDialogueError": BathosErrorCode.DOCUMENT_INVALID,
 }
 
 
@@ -2153,3 +2171,19 @@ class BthDoctorError(BathosError):
     """Raised when `bth doctor --fix-ignores` cannot repair unfixable ignore rules outside info/exclude (#4146)."""
 
     code: BathosErrorCode = BathosErrorCode.BTH_DOCTOR_ERROR
+
+
+class ParityDialogueError(BathosError):
+    """Raised when declare-time HiTL dialogue refuses a newly synthesized commitment (#4147)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: BathosErrorCode = BathosErrorCode.DOCUMENT_INVALID,
+        facet: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.error_code = code.value
+        self.facet = facet
