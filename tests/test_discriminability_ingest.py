@@ -294,3 +294,105 @@ def test_claim_discriminates_absent_stays_null(tmp_path: Path):
     assert len(runs) == 1
     assert runs[0].claim_discriminates is None
     assert runs[0].claim_isolates is None
+
+
+# ---------------------------------------------------------------------------
+# Backlog 7149: sidecar FILE -> `bth run --campaign-id` -> warm runs.claim_discriminates
+# -> Union Gate covered at conclude. Starts from a real sidecar file on disk, never a
+# hand-built Run, so it fails if the sidecar value is not carried through the run.
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_claim_discriminates_reaches_covered_union_gate_at_conclude(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bathos.campaigns import conclude_campaign
+    from bathos.cli_cyclopts import app
+    from tests._cyclopts_runner import CyclopticRunner
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / ".bth.toml").write_text('[project]\nslug = "proj"\n', encoding="utf-8")
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    compact(cat)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setenv("BTH_PROJECT_SLUG", "proj")
+
+    db = duckdb.connect(str(cat / "bathos.db"))
+    try:
+        camp = create_campaign(
+            db,
+            name="disc-7149",
+            project_slug="proj",
+            mode="confirmation",
+            catalog_dir=cat,
+            cwd=project,
+        )
+    finally:
+        db.close()
+
+    # Real sidecar file on disk: declares the discriminator and a passing outcome.
+    exp_dir = project / "scripts" / "experiments"
+    exp_dir.mkdir(parents=True)
+    script = exp_dir / "disc_run.py"
+    script.write_text(
+        "import json, os\n"
+        "with open(os.environ['BTH_RESULTS_PATH'], 'w') as fh:\n"
+        "    json.dump({'x': 1.0}, fh)\n",
+        encoding="utf-8",
+    )
+    (exp_dir / "disc_run.bth.toml").write_text(
+        _experiment_sidecar(
+            '        stage_name = "validation"\n'
+            '        claim_discriminates = ["H_primary", "H_null"]\n'
+            '        claim_isolates = ["C1"]'
+        ),
+        encoding="utf-8",
+    )
+
+    cli = CyclopticRunner().invoke(
+        app,
+        [
+            "run",
+            str(script),
+            "--campaign-id",
+            camp.id,
+            "--project-slug",
+            "proj",
+            "--catalog-dir",
+            str(cat),
+        ],
+    )
+    assert cli.exit_code == 0, cli.output
+
+    compact(cat)
+    db = duckdb.connect(str(cat / "bathos.db"))
+    try:
+        row = db.execute(
+            "SELECT claim_discriminates FROM runs WHERE campaign_id = ?", [camp.id]
+        ).fetchone()
+        assert row is not None and json.loads(row[0]) == ["H_primary", "H_null"]
+
+        claim_path = project / "claim.bth.toml"
+        claim_path.write_text(_UNION_GATE_CLAIM, encoding="utf-8")
+        claim = parse_claim(claim_path)
+        verdict, uncovered = run_union_gate(db, camp.id, claim)
+        assert verdict == "covered", (verdict, uncovered)
+        assert uncovered == []
+
+        conclude_campaign(
+            db,
+            camp.id,
+            conclusion="discriminator covered from sidecar",
+            outcome_label="pass",
+            catalog_dir=cat,
+            workspace_root=project,
+        )
+        status = db.execute(
+            "SELECT outcome_label FROM campaigns WHERE id = ?", [camp.id]
+        ).fetchone()
+        assert status is not None and status[0] == "pass", status
+    finally:
+        db.close()
