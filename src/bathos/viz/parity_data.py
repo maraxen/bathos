@@ -247,13 +247,13 @@ def _glob(directory: Path, pattern: str, rows: list[ParityRecordRow], label: str
 
 
 def _read_report(
-    path: Path, expected_rid: str, version: int
+    path: Path, expected_rids: set[str], version: int
 ) -> tuple[ParityRecordRow, tuple[str, str] | None]:
     """Parse one candidate report. Returns its row and ``(record_id, sha)`` if usable.
 
     Error reasons are fixed strings or exception text that names no file contents.
     """
-    if expected_rid and not path.name.endswith(_REPORT_SUFFIX):
+    if expected_rids and not path.name.endswith(_REPORT_SUFFIX):
         return _row(
             "error", file=path.name, version=version, reason="not a parity report file"
         ), None
@@ -269,7 +269,7 @@ def _read_report(
         rsha = _check_sha(view.get("record_sha256"), "record_sha256")
     except _READ_ERRORS as exc:
         return _row("error", file=path.name, version=version, reason=str(exc)), None
-    if expected_rid and rid != expected_rid:
+    if expected_rids and rid not in expected_rids:
         return _row(
             "error", file=path.name, version=version, reason="report belongs to a different record"
         ), None
@@ -298,11 +298,14 @@ def _build_index(
     A declared or registered record with no report yields a ``no_report`` row.
     """
     rows: list[ParityRecordRow] = []
-    cands: dict[str, tuple[Path, int, str]] = {}
+    cands: dict[str, tuple[Path, int, set[str]]] = {}
     known: dict[str, str] = {}
 
     def add(path: Path, version: int, expected_rid: str) -> None:
-        cands.setdefault(str(path), (path, version, expected_rid))
+        # Records that share a declaration stem discover each other's reports, so keep every claimant.
+        _path, _version, expected = cands.setdefault(str(path), (path, version, set()))
+        if expected_rid:
+            expected.add(expected_rid)
 
     decl_root = store.root / _DECLARATIONS_DIR
     if decl_root.is_dir():

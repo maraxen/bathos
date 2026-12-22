@@ -300,6 +300,29 @@ def test_registration_report_for_other_record_is_error_without_contents(tmp_path
     assert view["report"] is None
 
 
+def test_records_sharing_a_declaration_stem_each_find_their_report(tmp_path: Path) -> None:
+    """A record_id bumped in the same TOML: both declarations discover both report files."""
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    decl_dir = tmp_path / "decls"
+    _write_report(decl_dir, "demo.parity.report.json", "demo-v1", _sha("d1"))
+    _write_report(decl_dir, "demo.v2.parity.report.json", "demo-v2", _sha("d2"))
+    decl = decl_dir / "demo.parity.bth.toml"
+    decl.write_text("", encoding="utf-8")
+    for rid, sha in (("demo-v1", _sha("d1")), ("demo-v2", _sha("d2"))):
+        rec_dir = store_dir / "declarations" / rid
+        rec_dir.mkdir(parents=True)
+        (rec_dir / f"{sha}.json").write_text(
+            json.dumps({"declaration_sha256": sha, "source_path": str(decl)}), encoding="utf-8"
+        )
+    listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    status = {r["record_id"]: r["status"] for r in listing["records"]}
+    assert status == {"rec_a": "ok", "demo-v1": "ok", "demo-v2": "ok"}
+    for rid in ("demo-v1", "demo-v2"):
+        view = pd.load_parity_record_report(rid, project_root=project, parity_store=store_dir)
+        assert view["status"] == "ok"
+        assert view["record_id"] == rid
+
+
 def test_symlinked_report_outside_report_suffix_is_rejected(tmp_path: Path) -> None:
     store_dir, project, _rec_sha = _synthetic_store(tmp_path)
     secret = tmp_path / "secret.json"
