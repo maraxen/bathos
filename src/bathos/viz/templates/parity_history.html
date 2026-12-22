@@ -5,10 +5,11 @@
 {% include "_parity_store.html" %}
 {% if store_status == "ok" %}
   {% if history.status == "ok" %}
-  <p>{{ history.count }} version(s), oldest first.</p>
+  <h2>Declarations</h2>
+  <p>{{ history.count }} declaration(s) in the store, oldest first.</p>
   {% for rec in history.records %}
   <details {% if loop.last %}open{% endif %}>
-    <summary>Entry {{ loop.index }}{% if rec.timestamp %} · {{ rec.timestamp }}{% endif %}</summary>
+    <summary>Declaration {{ loop.index }}{% if rec.timestamp %} · {{ rec.timestamp }}{% endif %}</summary>
     <dl>
       {% for k, v in rec|dictsort %}
       {% if v is string or v is number or v is boolean or v is none %}
@@ -21,5 +22,28 @@
   {% else %}
   <p class="banner banner-bad" role="alert">{{ history.status|upper|replace("_", " ") }}: {{ history.reason }}</p>
   {% endif %}
+
+  <h2>Report versions</h2>
+  {% for g in report_groups %}
+  <h3 class="mono">Report sha256 {{ g.sha[:12] }}</h3>
+  <table>
+    <thead><tr><th>Version</th><th>State</th><th>Cell verdicts</th><th>File</th></tr></thead>
+    <tbody>
+    {% for v in g.versions %}
+      <tr>
+        <td><a href="{{ v.href }}">version {{ v.version }}</a></td>
+        <td><span class="state-tag">{{ v.state }}</span></td>
+        <td>{{ v.verdicts or "—" }}</td>
+        <td class="mono">{{ v.file }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% for d in g.diffs %}
+  <p><a href="{{ d.href }}">Compare version {{ d.a }} with version {{ d.b }}</a></p>
+  {% endfor %}
+  {% else %}
+  <p>No report versions are readable for this record.</p>
+  {% endfor %}
 {% endif %}
 {% endblock %}

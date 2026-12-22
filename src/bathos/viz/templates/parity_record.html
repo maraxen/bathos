@@ -49,6 +49,17 @@
   {% else %}
   <p class="banner banner-bad">Bundle members not shown: {{ members.reason }}</p>
   {% endif %}
+
+  <h2>Evidence runs</h2>
+  {% if evidence %}
+  <ul>
+    {% for e in evidence %}
+    <li>{% if e.loaded %}<a href="/runs/{{ e.run_id|urlencode }}">{{ e.run_id }}</a>{% else %}<span class="mono">{{ e.run_id }}</span>{% endif %} · {{ e.status }}{% if not e.loaded %} · not loaded by bth view{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>The report lists no evidence runs.</p>
+  {% endif %}
 {% else %}
   {% if store_status == "ok" or store_status == "" %}
   <p class="banner banner-bad" role="alert">{{ view.status|upper|replace("_", " ") }}: {{ view.reason or "no report is available for this record" }}</p>

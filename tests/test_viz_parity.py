@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
+import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -65,6 +68,18 @@ def _run(run_id: str = "run-12345") -> Run:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _iframe_src(text: str) -> str:
+    match = re.search(r'<iframe[^>]*src="([^"]+)"', text)
+    assert match is not None, "no report frame on the page"
+    return html.unescape(match.group(1))
+
+
+def _pre_text(text: str) -> str:
+    match = re.search(r"<pre>(.*?)</pre>", text, re.S)
+    assert match is not None, "no diff block on the page"
+    return html.unescape(match.group(1))
 
 
 def _graded_client(tmp_path: Path) -> tuple[TestClient, str, str, Path, Path]:
@@ -204,9 +219,16 @@ def test_record_regrade_selects_versions_and_marks_superseded(tmp_path: Path) ->
     latest = client.get(f"/parity/records/{rid}", params={"record_sha256": sha})
     assert latest.status_code == 200
     assert "version 2" in latest.text.lower()
+    assert "SUPERSEDED: this is report version" not in latest.text
+    assert "LATEST: report version 2" in latest.text
+    assert "<iframe" not in latest.text
+    assert "fail" in latest.text
     older = client.get(f"/parity/records/{rid}", params={"record_sha256": sha, "report_version": 1})
     assert older.status_code == 200
-    assert "superseded" in older.text.lower()
+    assert "SUPERSEDED: this is report version 1" in older.text
+    older_frame = _iframe_src(older.text)
+    assert "report_version=1" in older_frame
+    assert f"record_sha256={sha}" in older_frame
     assert "version 1" in older.text.lower()
     assert f"/parity/records/{rid}/diff/{sha}..{sha}" in latest.text
 
@@ -285,7 +307,10 @@ def test_diff_between_two_regrades(tmp_path: Path) -> None:
         f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
     )
     assert response.status_code == 200
-    assert "diff" in response.text.lower()
+    assert "A: " + sha + " · version 1" in response.text
+    assert "B: " + sha + " · version 2" in response.text
+    body = _pre_text(response.text)
+    assert '"to": "fail"' in body
 
 
 def test_diff_bad_pair_and_bad_sha_are_400(tmp_path: Path) -> None:
@@ -420,3 +445,199 @@ def test_declared_record_without_report_shows_no_report_state(tmp_path: Path) ->
     assert response.status_code == 200
     assert "NO REPORT" in response.text
     assert client.get("/parity").status_code == 200
+
+
+# ------------------------------------------------------------------ fix round (review dsp_dc66cf25ece23d64)
+
+
+def test_cli_store_argument_resolves_against_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.viz.parity_data import resolve_store_argument
+
+    store_dir, _project, _sha_ = _synthetic_store(tmp_path)
+    sub = tmp_path / "repo" / "sub"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    assert resolve_store_argument("../../store") == str(store_dir.resolve())
+    assert resolve_store_argument("none") == "none"
+    assert resolve_store_argument(None) is None
+
+
+def test_missing_store_is_an_error_naming_the_path_not_an_empty_list(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    missing = tmp_path / "stroe"
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(missing)))
+    response = client.get("/parity")
+    assert response.status_code == 200
+    assert "No parity records were found" not in response.text
+    assert "does not exist" in response.text
+    assert str(missing) in response.text
+    record = client.get("/parity/records/rec_a")
+    assert "does not exist" in record.text
+    assert str(missing) in record.text
+
+
+def test_store_path_is_shown_on_every_page(tmp_path: Path) -> None:
+    client, rid, _sha_, _rep, store_dir = _graded_client(tmp_path)
+    for path in ("/parity", f"/parity/records/{rid}", f"/parity/records/{rid}/history"):
+        assert str(store_dir.resolve()) in client.get(path).text, path
+
+
+def test_history_after_regrade_lists_declarations_versions_and_verdicts(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    text = client.get(f"/parity/records/{rid}/history").text
+    assert "1 version" not in text
+    assert "declaration" in text
+    assert "version 1" in text and "version 2" in text
+    assert "fail" in text
+    assert "version_a=1" in text and "version_b=2" in text
+    assert f"/parity/records/{rid}/diff/{sha}..{sha}" in text
+
+
+def test_record_not_found_shows_unreadable_error_rows(tmp_path: Path) -> None:
+    client, _rid, _sha_, _rep, store_dir = _graded_client(tmp_path)
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "stray.json").write_text("{not json", encoding="utf-8")
+    response = client.get("/parity/records/no_such_record")
+    assert response.status_code == 404
+    assert "stray.json" in response.text
+    assert "ERROR" in response.text
+
+
+def test_unparseable_report_of_a_known_record_is_shown_on_its_page(tmp_path: Path) -> None:
+    client, rid, _sha_, rep_path, _store = _graded_client(tmp_path)
+    rep_path.write_text("{not json", encoding="utf-8")
+    response = client.get(f"/parity/records/{rid}")
+    assert response.status_code == 200
+    assert rep_path.name in response.text
+    assert "ERROR" in response.text
+
+
+def test_record_beyond_the_1000_row_cap_is_served_from_the_full_index(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    project = tmp_path / "project"
+    project.mkdir()
+    ParityStore(store_dir)
+    reports = store_dir / "reports"
+    for i in range(1000):
+        _write_report(reports, f"rec_{i:04d}.json", f"rec_{i:04d}", _sha(f"r{i}"))
+    rec_sha = _sha("zzz")
+    _write_report(reports, "zzz.v1.parity.report.json", "zzz", rec_sha)
+    _write_report(
+        reports,
+        "zzz.v2.parity.report.json",
+        "zzz",
+        rec_sha,
+        cells=[{"cell_id": "c1", "verdict": "fail"}],
+    )
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    older = client.get(
+        "/parity/records/zzz", params={"record_sha256": rec_sha, "report_version": 1}
+    )
+    assert older.status_code == 200
+    assert "SUPERSEDED: this is report version 1" in older.text
+    assert "version_b=2" in older.text
+    assert (
+        "LATEST: report version 2"
+        in client.get("/parity/records/zzz", params={"record_sha256": rec_sha}).text
+    )
+
+
+def test_declared_record_beyond_the_cap_shows_no_report_state(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    project = tmp_path / "project"
+    project.mkdir()
+    ParityStore(store_dir)
+    reports = store_dir / "reports"
+    for i in range(1000):
+        _write_report(reports, f"rec_{i:04d}.json", f"rec_{i:04d}", _sha(f"r{i}"))
+    decl_dir = store_dir / "declarations" / "zzzn"
+    decl_dir.mkdir(parents=True)
+    dsha = _sha("zzzn-decl")
+    (decl_dir / f"{dsha}.json").write_text(
+        json.dumps({"declaration_sha256": dsha}), encoding="utf-8"
+    )
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get("/parity/records/zzzn")
+    assert response.status_code == 200
+    assert "NO REPORT" in response.text
+
+
+def test_run_page_shows_supersession_banner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.verdicts as verdicts
+
+    monkeypatch.setattr(
+        verdicts,
+        "resolve_supersession_banners",
+        lambda *_a, **_k: [{"banner_text": "SUPERSEDED-BY-TEST banner"}],
+    )
+    client = TestClient(create_app([_run("run-banner")], workspace_root=tmp_path))
+    assert "SUPERSEDED-BY-TEST banner" in client.get("/runs/run-banner").text
+
+
+def test_identical_duplicate_candidate_is_not_an_error(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, store_dir = _graded_client(tmp_path)
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "copy.json").write_bytes(rep_path.read_bytes())
+    listing = pd.list_parity_records(project_root=None, parity_store=store_dir)
+    assert not [r for r in listing["records"] if "duplicate" in r["reason"]]
+    ok_rows = [r for r in listing["records"] if r["record_id"] == rid and r["status"] == "ok"]
+    assert len(ok_rows) == 1
+
+
+def test_record_page_lists_evidence_runs_and_links_only_loaded_runs(tmp_path: Path) -> None:
+    client, rid, _sha_, _rep, store_dir = _graded_client(tmp_path)
+    view = pd.load_parity_record_report(rid, parity_store=store_dir)
+    run_ids = [r["run_id"] for r in view["report"]["environment"]["evidence_runs"]]
+    assert run_ids, "graded fixture has no evidence runs"
+    loaded = run_ids[0]
+    app = create_app([_run(loaded)], workspace_root=tmp_path / "repo", parity_store=str(store_dir))
+    text = TestClient(app).get(f"/parity/records/{rid}").text
+    assert f'href="/runs/{loaded}"' in text
+    other = create_app(
+        [_run("unrelated-run")], workspace_root=tmp_path / "repo", parity_store=str(store_dir)
+    )
+    text = TestClient(other).get(f"/parity/records/{rid}").text
+    assert f'href="/runs/{loaded}"' not in text
+    assert loaded in text
+
+
+def test_lone_surrogate_in_a_report_is_not_a_500(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    project = tmp_path / "project"
+    project.mkdir()
+    ParityStore(store_dir)
+    _write_report(
+        store_dir / "reports",
+        "rec_s.json",
+        "rec_s",
+        _sha("rec-s"),
+        tool={"name": "bad\ud800name", "revision": "r"},
+    )
+    client = TestClient(
+        create_app([_run()], workspace_root=project, parity_store=str(store_dir)),
+        raise_server_exceptions=False,
+    )
+    for path in ("/parity", "/parity/records/rec_s", "/parity/records/rec_s/history"):
+        assert client.get(path).status_code == 200, path
+
+
+def test_bth_view_passes_the_store_flag_resolved_against_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.cli_cyclopts import view
+
+    store_dir, _project, _sha_ = _synthetic_store(tmp_path)
+    sub = tmp_path / "repo" / "sub"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_path / "catalog"))
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("bathos.viz.server.run_server", lambda *_a, **kw: captured.update(kw))
+    view(no_open=True, parity_store="../../store")
+    assert captured["parity_store"] == str(store_dir.resolve())

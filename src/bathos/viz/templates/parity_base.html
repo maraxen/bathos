@@ -27,6 +27,9 @@
     <nav><a href="/">Runs</a><a href="/parity">Parity records</a></nav>
   </header>
   <main class="bathos-main">
+    {% if store and store.configured and store.path %}
+    <p class="mono" role="note">Parity store: {{ store.path }} (from {{ store_label }})</p>
+    {% endif %}
     {% block body %}{% endblock %}
   </main>
 </body>

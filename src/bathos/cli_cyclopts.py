@@ -2353,6 +2353,7 @@ def view(
     from bathos.campaigns import connect_catalog_db, list_campaigns
     from bathos.cli_common import catalog_dir
     from bathos.query import list_runs
+    from bathos.viz.parity_data import resolve_store_argument
 
     catalog = catalog_dir()
     runs = list_runs(catalog, project=project, limit=1001)
@@ -2382,7 +2383,7 @@ def view(
             port=port,
             open_browser=not no_open,
             workspace_root=ws_root,
-            parity_store=parity_store,
+            parity_store=resolve_store_argument(parity_store),
             parity_link=True,
         )
     except OSError as e:

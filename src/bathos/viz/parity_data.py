@@ -9,15 +9,24 @@ history, diffs and bundle summaries come from the existing ``bathos.parity`` mod
 Several report versions of one record can share a ``record_sha256`` after a regrade. The
 highest version is served as ``ok``; older ones are listed as ``superseded``.
 
-Withheld (WP58) bundle members expose only their ``section``, ``status`` and ``reason``.
-Their bytes are never read. A present member whose blob is not in the store is reported
-as ``unavailable``, with no ids.
+Withheld (WP58) bundle members expose only their ``section``, ``status`` and ``reason``, and
+:func:`summarise_parity_bundle_members` never reads their bytes. A present member whose blob
+is not in the store is reported as ``unavailable``, with no ids. The history function is the
+exception: it calls ``bathos.parity.history.query_parity_history``, which parses each
+declaration blob in the store, including one that a sibling ``portable_manifest.json`` lists
+as withheld. The history page shows only the parsed scalar fields.
+
+Every public function returns text that is valid UTF-8: lone surrogates from a corrupt
+file become ``?`` at one point, :func:`_utf8_safe`, so no page can fail to encode.
 """
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
@@ -37,6 +46,10 @@ from bathos.parity.report import (
 from bathos.parity.report_diff import diff_parity_report_files
 from bathos.parity.schema import STANDARD_VERSION
 from bathos.parity.store import (
+    LAYER_CLI,
+    LAYER_ENV,
+    LAYER_PYPROJECT,
+    LAYER_XDG,
     ParityStore,
     resolve_parity_store,
     validate_safe_store_segment,
@@ -85,6 +98,7 @@ class ParityRecordRow(TypedDict):
     schema_status: str
     tool: str
     reason: str
+    verdicts: str  # cell verdict counts of the report, e.g. "fail 1 · pass 2"; "" if none
 
 
 class ParityRecordListing(TypedDict):
@@ -135,6 +149,15 @@ class ParityDiffView(TypedDict):
     reason: str
 
 
+class ParityRecordRowsView(TypedDict):
+    status: str  # "ok" | "not_configured" | "error" | "invalid_id"
+    store: ParityStoreInfo
+    record_id: str
+    rows: list[ParityRecordRow]
+    unattributed: list[ParityRecordRow]
+    reason: str
+
+
 class ParityBundleMember(TypedDict):
     section: str
     status: str
@@ -154,6 +177,59 @@ class ParityBundleView(TypedDict):
     counts: dict[str, int]
     members: list[ParityBundleMember]
     reason: str
+
+
+def _utf8_clean(value: Any) -> Any:
+    """Replace what UTF-8 cannot encode (lone surrogates) in every string, recursively."""
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_utf8_clean(k): _utf8_clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_utf8_clean(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_utf8_clean(v) for v in value)
+    return value
+
+
+def _utf8_safe[T](fn: Callable[..., T]) -> Callable[..., T]:
+    """Single cleaning point for every public function's return value."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> T:
+        return _utf8_clean(fn(*args, **kwargs))
+
+    return wrapper
+
+
+_SOURCE_LABELS = {
+    LAYER_CLI: "the --parity-store flag",
+    LAYER_ENV: "the BTH_PARITY_STORE environment variable",
+    LAYER_PYPROJECT: "[tool.bathos.parity] store in pyproject.toml",
+    LAYER_XDG: "[parity] store in ~/.config/bathos/config.toml",
+}
+
+
+def store_source_label(source: str) -> str:
+    """Name the setting that supplied a resolved store, for the pages and error messages."""
+    for layer, label in _SOURCE_LABELS.items():
+        if source == layer or source.startswith(layer):
+            return label
+    return source or "no setting"
+
+
+def resolve_store_argument(value: str | None) -> str | None:
+    """Resolve a ``--parity-store`` value against the current directory, as ``bth view`` does.
+
+    ``None`` stays ``None``; ``"none"`` and the empty string are returned unchanged so they
+    keep disabling the store. Any other value becomes an absolute path.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text == "" or text.lower() == "none":
+        return text
+    return str(Path(text).expanduser().resolve())
 
 
 def _info(configured: bool, source: str, path: str, trace: list[str]) -> ParityStoreInfo:
@@ -177,6 +253,13 @@ def _open_store(
             _info(False, res.source, "", trace),
             "not_configured",
             "no parity store configured",
+        )
+    if not res.path.is_dir():
+        return (
+            None,
+            _info(True, res.source, str(res.path), trace),
+            "error",
+            f"store directory does not exist: {res.path} (set by {store_source_label(res.source)})",
         )
     store = ParityStore(res.path)
     if store.root.exists() and not os.access(store.root, os.R_OK | os.X_OK):
@@ -218,6 +301,7 @@ def _row(
     schema_status: str = "",
     tool: str = "",
     reason: str = "",
+    verdicts: str = "",
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -228,7 +312,21 @@ def _row(
         schema_status=schema_status,
         tool=tool,
         reason=reason,
+        verdicts=verdicts,
     )
+
+
+def _verdict_text(view: dict[str, Any]) -> str:
+    """Count the cell verdicts of a report, e.g. ``"fail 1 · pass 2"``."""
+    cells = view.get("cells")
+    if not isinstance(cells, list):
+        return ""
+    counts: dict[str, int] = {}
+    for cell in cells:
+        if isinstance(cell, dict):
+            verdict = str(cell.get("verdict") or "unknown")
+            counts[verdict] = counts.get(verdict, 0) + 1
+    return " · ".join(f"{name} {counts[name]}" for name in sorted(counts))
 
 
 def _glob(directory: Path, pattern: str, rows: list[ParityRecordRow], label: str) -> list[Path]:
@@ -253,9 +351,15 @@ def _read_report(
 
     Error reasons are fixed strings or exception text that names no file contents.
     """
+    # A candidate that the declaration or registration names is attributed to its record.
+    attributed = next(iter(expected_rids)) if len(expected_rids) == 1 else ""
     if expected_rids and not path.name.endswith(_REPORT_SUFFIX):
         return _row(
-            "error", file=path.name, version=version, reason="not a parity report file"
+            "error",
+            file=path.name,
+            record_id=attributed,
+            version=version,
+            reason="not a parity report file",
         ), None
     try:
         obj = _parse_json_obj(path.read_bytes(), source=path.name)
@@ -268,7 +372,9 @@ def _read_report(
             raise ValueError("report has an invalid record_id") from None
         rsha = _check_sha(view.get("record_sha256"), "record_sha256")
     except _READ_ERRORS as exc:
-        return _row("error", file=path.name, version=version, reason=str(exc)), None
+        return _row(
+            "error", file=path.name, record_id=attributed, version=version, reason=str(exc)
+        ), None
     if expected_rids and rid not in expected_rids:
         return _row(
             "error", file=path.name, version=version, reason="report belongs to a different record"
@@ -283,8 +389,17 @@ def _read_report(
         version=version,
         schema_status=str(meta.get("status") or ""),
         tool=tool_name,
+        verdicts=_verdict_text(view),
     )
     return row, (rid, rsha)
+
+
+def _same_content(a: Path, b: Path) -> bool:
+    """True when both files hold identical bytes. An unreadable file counts as different."""
+    try:
+        return hashlib.sha256(a.read_bytes()).digest() == hashlib.sha256(b.read_bytes()).digest()
+    except OSError:
+        return False
 
 
 def _build_index(
@@ -394,11 +509,13 @@ def _build_index(
         else:
             entries.append((path, row, key))
 
-    seen: set[tuple[str, str, int]] = set()
+    first_path: dict[tuple[str, str, int], Path] = {}
     groups: dict[tuple[str, str], list[tuple[int, Path, ParityRecordRow]]] = {}
     for path, row, (rid, rsha) in entries:
         triple = (rid, rsha, row["version"])
-        if triple in seen:
+        if triple in first_path and _same_content(first_path[triple], path):
+            continue  # the same report reached by two routes (e.g. an import beside its source)
+        if triple in first_path:
             rows.append(
                 _row(
                     "error",
@@ -410,7 +527,7 @@ def _build_index(
                 )
             )
             continue
-        seen.add(triple)
+        first_path[triple] = path
         groups.setdefault((rid, rsha), []).append((row["version"], path, row))
 
     versions: dict[tuple[str, str], list[tuple[int, Path]]] = {}
@@ -469,6 +586,7 @@ def _select(
     return "not_found", None, f"no version {version} of that report"
 
 
+@_utf8_safe
 def list_parity_records(
     *,
     project_root: Path | str | None = None,
@@ -493,6 +611,46 @@ def list_parity_records(
     )
 
 
+@_utf8_safe
+def list_parity_record_rows(
+    record_id: str,
+    *,
+    project_root: Path | str | None = None,
+    parity_store: Path | str | None = None,
+) -> ParityRecordRowsView:
+    """Every index row of one record, from the uncapped index (no 1000-row limit).
+
+    ``unattributed`` holds the error rows whose file could not be read far enough to name a
+    record. Any of them may belong to this record, so the page shows them.
+    """
+    try:
+        rid = validate_safe_store_segment(record_id, "record_id")
+    except ValueError as exc:
+        return ParityRecordRowsView(
+            status="invalid_id",
+            store=_info(False, "", "", []),
+            record_id=str(record_id),
+            rows=[],
+            unattributed=[],
+            reason=str(exc),
+        )
+    store, info, status, reason = _open_store(project_root, parity_store)
+    if store is None:
+        return ParityRecordRowsView(
+            status=status, store=info, record_id=rid, rows=[], unattributed=[], reason=reason
+        )
+    rows, _versions = _build_index(store)
+    return ParityRecordRowsView(
+        status="ok",
+        store=info,
+        record_id=rid,
+        rows=[r for r in rows if r["record_id"] == rid],
+        unattributed=[r for r in rows if r["status"] == "error" and not r["record_id"]],
+        reason="",
+    )
+
+
+@_utf8_safe
 def load_parity_record_report(
     record_id: str,
     *,
@@ -568,6 +726,7 @@ def load_parity_record_report(
     return view
 
 
+@_utf8_safe
 def list_parity_record_history(
     record_id: str,
     *,
@@ -608,6 +767,7 @@ def list_parity_record_history(
     )
 
 
+@_utf8_safe
 def diff_parity_record_reports(
     record_id: str,
     record_sha256_a: str,
@@ -704,6 +864,7 @@ def _portable_overlay(path: Path, record_id: str) -> tuple[dict[str, str], bool]
     return overlay, True
 
 
+@_utf8_safe
 def summarise_parity_bundle_members(
     record_id: str,
     *,
@@ -815,6 +976,10 @@ def summarise_parity_bundle_members(
 
 __all__ = [
     "MAX_LISTED_RECORDS",
+    "ParityRecordRowsView",
+    "list_parity_record_rows",
+    "resolve_store_argument",
+    "store_source_label",
     "ParityBundleMember",
     "ParityBundleView",
     "ParityDiffView",

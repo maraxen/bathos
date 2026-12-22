@@ -28,6 +28,7 @@ from bathos.schema import Run
 from bathos.viz import parity_data as pd
 from bathos.viz.data import project_run
 from bathos.viz.html import _load_static_asset, render_html_report
+from bathos.viz.parity_data import store_source_label
 
 _PARITY_ENV = Environment(
     loader=PackageLoader("bathos.viz", "templates"),
@@ -91,6 +92,12 @@ def create_app(
 def _page(template: str, status: int = 200, **ctx: Any) -> HTMLResponse:
     """Render one parity page with the bundled Pico stylesheet (no external requests)."""
     ctx.setdefault("hint", _NO_STORE_HINT)
+    store = ctx.get("store")
+    ctx["store_label"] = (
+        store_source_label(str(store.get("source", "")))
+        if isinstance(store, dict) and store.get("configured")
+        else ""
+    )
     html = _PARITY_ENV.get_template(template).render(
         pico_css=Markup(_load_static_asset("pico.min.css")), **ctx
     )
@@ -163,6 +170,45 @@ def _run_banners(
     return banners, verdicts
 
 
+def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[str, Any]]:
+    """Report versions of one record, grouped by record_sha256, with verdicts and diff links."""
+    qid = quote(record_id)
+    by_sha: dict[str, list[pd.ParityRecordRow]] = {}
+    for row in rows:
+        if row["status"] in ("ok", "superseded") and row["record_sha256"]:
+            by_sha.setdefault(row["record_sha256"], []).append(row)
+    groups: list[dict[str, Any]] = []
+    for sha in sorted(by_sha):
+        versions = sorted(by_sha[sha], key=lambda r: r["version"])
+        latest = versions[-1]["version"]
+        groups.append(
+            {
+                "sha": sha,
+                "versions": [
+                    {
+                        "version": v["version"],
+                        "state": "LATEST" if v["version"] == latest else "SUPERSEDED",
+                        "verdicts": v["verdicts"],
+                        "file": v["file"],
+                        "href": f"/parity/records/{qid}?"
+                        + urlencode({"record_sha256": sha, "report_version": v["version"]}),
+                    }
+                    for v in versions
+                ],
+                "diffs": [
+                    {
+                        "a": a["version"],
+                        "b": b["version"],
+                        "href": f"/parity/records/{qid}/diff/{sha}{_PAIR_SEP}{sha}?"
+                        + urlencode({"version_a": a["version"], "version_b": b["version"]}),
+                    }
+                    for a, b in zip(versions, versions[1:], strict=False)
+                ],
+            }
+        )
+    return groups
+
+
 def _register_parity_routes(
     app: FastAPI,
     runs: list[Run],
@@ -173,9 +219,6 @@ def _register_parity_routes(
 
     def _listing() -> pd.ParityRecordListing:
         return pd.list_parity_records(project_root=root, parity_store=parity_store)
-
-    def _rows_for(listing: pd.ParityRecordListing, record_id: str) -> list[pd.ParityRecordRow]:
-        return [r for r in listing["records"] if r["record_id"] == record_id]
 
     @app.get("/parity", response_class=HTMLResponse)
     def parity_list() -> HTMLResponse:
@@ -225,8 +268,11 @@ def _register_parity_routes(
                 return HTMLResponse(f"<p>Report body not rendered: {why}</p>", status_code=200)
             return HTMLResponse(body_html, headers={"X-Content-Type-Options": "nosniff"})
 
-        listing = _listing()
-        rows = _rows_for(listing, record_id)
+        rows_view = pd.list_parity_record_rows(
+            record_id, project_root=root, parity_store=parity_store
+        )
+        rows = rows_view["rows"]
+        unattributed = rows_view["unattributed"]
         if view["status"] == "not_configured":
             return _page(
                 "parity_record.html",
@@ -240,7 +286,7 @@ def _register_parity_routes(
                 store_reason="",
                 hint=_NO_STORE_HINT,
             )
-        if view["status"] == "not_found" and not rows:
+        if view["status"] == "not_found" and not rows and not unattributed:
             return _page(
                 "parity_message.html",
                 404,
@@ -253,19 +299,20 @@ def _register_parity_routes(
                 hint="",
             )
         if view["status"] != "ok":
-            # A declared record with no report is a state (200). A requested sha or version
-            # that the store does not hold is an unknown id (404).
+            # 404 when a requested sha or version is missing, or when no file names this id. The
+            # page still lists unreadable files, since one of them may hold the record.
             asked = sha is not None or version is not None
-            code = (
-                200 if view["status"] == "not_found" and not asked else _status_code(view["status"])
-            )
+            if view["status"] == "not_found":
+                code = 404 if asked or not rows else 200
+            else:
+                code = _status_code(view["status"])
             return _page(
                 "parity_record.html",
                 code,
                 title=f"Record {record_id}",
                 record_id=record_id,
                 view=view,
-                rows=rows,
+                rows=rows + unattributed,
                 store=view["store"],
                 store_status="error" if view["status"] == "error" else "ok",
                 store_reason=view["reason"] if view["status"] == "error" else "",
@@ -311,6 +358,18 @@ def _register_parity_routes(
             for a, b in zip(versions, versions[1:], strict=False)
         ]
         cells = view["report"].get("cells", []) if view["report"] else []
+        env = (view["report"] or {}).get("environment")
+        raw_runs = env.get("evidence_runs") if isinstance(env, dict) else None
+        loaded_ids = {r.id for r in runs}
+        evidence = [
+            {
+                "run_id": str(item.get("run_id", "")),
+                "status": str(item.get("status", "")),
+                "loaded": str(item.get("run_id", "")) in loaded_ids,
+            }
+            for item in (raw_runs if isinstance(raw_runs, list) else [])
+            if isinstance(item, dict)
+        ]
         return _page(
             "parity_record.html",
             200,
@@ -332,6 +391,7 @@ def _register_parity_routes(
                 if isinstance(c, dict)
             ],
             diff_pairs=diff_pairs,
+            evidence=evidence,
             store=view["store"],
             store_status="ok",
             store_reason="",
@@ -343,12 +403,17 @@ def _register_parity_routes(
         history = pd.list_parity_record_history(
             record_id, project_root=root, parity_store=parity_store
         )
+        rows_view = pd.list_parity_record_rows(
+            record_id, project_root=root, parity_store=parity_store
+        )
+        groups = _report_groups(record_id, rows_view["rows"]) if rows_view["status"] == "ok" else []
         return _page(
             "parity_history.html",
             _status_code(history["status"]),
             title=f"History {record_id}",
             record_id=record_id,
             history=history,
+            report_groups=groups,
             store=history["store"],
             store_status=history["status"]
             if history["status"] in ("error", "not_configured")
