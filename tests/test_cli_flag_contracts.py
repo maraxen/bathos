@@ -240,6 +240,8 @@ COMMAND_APP_PATHS: dict[str, tuple[str, ...]] = {
     "check": ("check",),
     "validate-sidecar": ("validate-sidecar",),
     "verify-citations": ("verify-citations",),
+    "parity dialogue": ("parity", "dialogue"),
+    "parity declare": ("parity", "declare"),
 }
 
 # Flags valid for every command regardless of its own signature.
