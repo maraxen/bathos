@@ -1,0 +1,14 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>Diff for record <span class="mono">{{ record_id }}</span></h1>
+{% include "_parity_store.html" %}
+{% if store_status == "ok" %}
+  {% if diff.status == "ok" %}
+  <p class="mono">A: {{ diff.record_sha256_a }} · version {{ diff.version_a }}</p>
+  <p class="mono">B: {{ diff.record_sha256_b }} · version {{ diff.version_b }}</p>
+  <pre>{{ diff_json }}</pre>
+  {% else %}
+  <p class="banner banner-bad" role="alert">{{ diff.status|upper|replace("_", " ") }}: {{ diff.reason }}</p>
+  {% endif %}
+{% endif %}
+{% endblock %}

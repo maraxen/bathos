@@ -1,0 +1,75 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>Record <span class="mono">{{ record_id }}</span></h1>
+{% include "_parity_store.html" %}
+{% if view.status == "ok" %}
+  <p class="mono">Report version {{ view.version }} · file {{ view.file }} · record sha256 {{ view.record_sha256 }}</p>
+  {% if superseded %}
+  <p class="banner" role="status">SUPERSEDED: this is report version {{ view.version }}. The latest version is {{ latest }}.</p>
+  {% else %}
+  <p class="banner banner-ok" role="status">LATEST: report version {{ view.version }} is the newest version of this declaration.</p>
+  {% endif %}
+
+  <h2>Verification</h2>
+  <ul>
+    <li>T0–T2 chain: {% if tier.verified %}<strong>VERIFIED IN-MEMORY</strong>{% else %}<strong>NOT VERIFIED</strong>{% if tier.reason %} ({{ tier.reason }}){% endif %}{% endif %}</li>
+    <li>T3 store and bundle members: <strong>NOT CHECKED</strong> on this page. Member status and reason come from the bundle manifest; no member bytes are served.</li>
+  </ul>
+
+  {% if versions|length > 1 %}
+  <h2>Versions</h2>
+  <ul>
+    {% for v in versions %}
+    <li><a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ view.record_sha256 }}&amp;report_version={{ v.version }}">version {{ v.version }}</a> · <span class="state-tag">{{ "LATEST" if v.version == latest else "SUPERSEDED" }}</span></li>
+    {% endfor %}
+  </ul>
+  {% for d in diff_pairs %}
+  <p><a href="{{ d.href }}">Compare version {{ d.a }} with version {{ d.b }}</a></p>
+  {% endfor %}
+  {% endif %}
+
+  <h2>Report</h2>
+  {% if has_body %}
+  <iframe title="Report for record {{ record_id }}" src="{{ frame_src }}" sandbox="allow-scripts"></iframe>
+  {% else %}
+  <p class="banner banner-bad" role="alert">The full report could not be rendered ({{ render_reason }}). Cells are listed without the verdict matrix.</p>
+  <table>
+    <thead><tr><th>Cell</th><th>Verdict</th></tr></thead>
+    <tbody>{% for c in fallback_cells %}<tr><td class="mono">{{ c.cell_id }}</td><td>{{ c.verdict }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+
+  <h2>Bundle members</h2>
+  {% if members.status == "ok" %}
+  <p>{% for k, v in members.counts|dictsort %}{{ k }}: {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <table>
+    <thead><tr><th>Section</th><th>Status</th><th>Reason</th></tr></thead>
+    <tbody>{% for m in members.members %}<tr><td>{{ m.section }}</td><td>{{ m.status }}</td><td>{{ m.reason or "" }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}
+  <p class="banner banner-bad">Bundle members not shown: {{ members.reason }}</p>
+  {% endif %}
+{% else %}
+  {% if store_status == "ok" or store_status == "" %}
+  <p class="banner banner-bad" role="alert">{{ view.status|upper|replace("_", " ") }}: {{ view.reason or "no report is available for this record" }}</p>
+  {% endif %}
+  {% if rows %}
+  <h2>Store rows for this record</h2>
+  <table>
+    <thead><tr><th>State</th><th>Version</th><th>Report sha256</th><th>File</th><th>Reason</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td><span class="state-tag">{{ r.status|upper|replace("_", " ") }}</span></td>
+        <td>{% if r.status in ["ok", "superseded"] %}<a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ r.record_sha256 }}&amp;report_version={{ r.version }}">version {{ r.version }}</a>{% else %}{{ r.version or "—" }}{% endif %}</td>
+        <td class="mono" title="{{ r.record_sha256 }}">{{ r.record_sha256[:12] or "—" }}</td>
+        <td class="mono">{{ r.file or "—" }}</td>
+        <td>{{ r.reason or "" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% endif %}
+<p><a href="/parity/records/{{ record_id|urlencode }}/history">History of this record</a> · <a href="/parity">All parity records</a></p>
+{% endblock %}

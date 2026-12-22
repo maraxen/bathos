@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Parity explorer pages in `bathos[viz]` (`#4253`, Sprint 210 `b2`):** `bth view` serves read-only `/parity` (record list with state labels, a banner above 1000 rows), `/parity/records/<id>` (report embedded in a sandboxed frame, version selection with `record_sha256` and `report_version`, superseded and tier-chain state, and bundle members as status and reason only), `/parity/records/<id>/history`, `/parity/records/<id>/diff/<a>..<b>` (`version_a`/`version_b`), and `/runs/<run_id>` for loaded runs. Every read goes through `bathos.viz.parity_data`; no route serves store member bytes. New `bth view --parity-store DIR` option. `GET /` is unchanged unless the new `parity_link` argument is set, which `bth view` sets.
+
 ## [0.24.0] - 2026-12-21
 
 ### Added

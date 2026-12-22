@@ -1,0 +1,422 @@
+"""Tests for the read-only parity explorer pages in ``bathos[viz]`` (spec #4253, Phase 2)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("jinja2")
+
+from fastapi.testclient import TestClient
+
+from bathos.parity.store import ParityStore
+from bathos.schema import Run
+from bathos.viz import parity_data as pd
+from bathos.viz.html import render_html_report
+from bathos.viz.server import create_app
+from tests import test_parity_report as _parity_report_tests
+from tests._parity_clock import freeze_ledger_clock
+from tests._parity_env_seed import install_code_key_seed
+from tests._parity_judgements import install_declare_seed
+from tests.test_viz_parity_data import _graded, _synthetic_store, _write_report, _write_version
+
+SECRET = b"SECRET-WITHHELD-CONTENT-7f3a9c"
+SECRET_TEXT = "SECRET-WITHHELD-CONTENT-7f3a9c"
+
+
+@pytest.fixture(autouse=True)
+def _scaffold_judgements_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_declare_seed(monkeypatch, _parity_report_tests)
+
+
+@pytest.fixture(autouse=True)
+def _our_code_key_seeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_code_key_seed(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _ledger_clock_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_ledger_clock(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never read the user's real parity store or config."""
+    monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+
+def _run(run_id: str = "run-12345") -> Run:
+    return Run(
+        id=run_id,
+        project_slug="demo",
+        command="python t.py",
+        argv=["t.py"],
+        git_hash="abc123def456",
+        git_branch="main",
+        git_dirty=False,
+    )
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _graded_client(tmp_path: Path) -> tuple[TestClient, str, str, Path, Path]:
+    store_dir, project, rep_path, rep = _graded(tmp_path)
+    app = create_app([_run()], workspace_root=project, parity_store=str(store_dir))
+    return TestClient(app), str(rep["record_id"]), str(rep["record_sha256"]), rep_path, store_dir
+
+
+# ------------------------------------------------------------------ GET /  unchanged
+
+
+def test_main_page_unchanged_for_callers_without_new_arguments() -> None:
+    run = _run()
+    client = TestClient(create_app([run]))
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.text == render_html_report([run], campaigns=[], total_run_count=None)
+    assert "/parity" not in response.text
+
+
+def test_main_page_links_to_parity_only_when_asked() -> None:
+    client = TestClient(create_app([_run()], parity_link=True))
+    assert 'href="/parity"' in client.get("/").text
+
+
+# ------------------------------------------------------------------ routes: list
+
+
+def test_list_page_shows_record_and_links_to_report(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    response = client.get("/parity")
+    assert response.status_code == 200
+    assert rid in response.text
+    assert f"/parity/records/{rid}?record_sha256={sha}" in response.text
+
+
+def test_list_page_banner_over_1000_rows(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    project = tmp_path / "project"
+    project.mkdir()
+    ParityStore(store_dir)
+    reports = store_dir / "reports"
+    for i in range(1001):
+        _write_report(reports, f"rec_{i:04d}.json", f"rec_{i:04d}", _sha(f"r{i}"))
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get("/parity")
+    assert response.status_code == 200
+    assert "1001" in response.text
+    assert "1000" in response.text
+    assert "more than 1000" in response.text
+
+
+def test_list_page_small_store_has_no_banner(tmp_path: Path) -> None:
+    client, _rid, _sha_, _rep, _store = _graded_client(tmp_path)
+    assert "more than 1000" not in client.get("/parity").text
+
+
+def test_list_page_error_rows_show_reason(tmp_path: Path) -> None:
+    store_dir, project, _rep, _rep_obj = _graded(tmp_path)
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "broken.json").write_text("{not json", encoding="utf-8")
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get("/parity")
+    assert response.status_code == 200
+    assert "broken.json" in response.text
+    assert "ERROR" in response.text
+
+
+def test_no_store_configured_explains_how_to_configure(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    client = TestClient(create_app([_run()], workspace_root=project))
+    for path in ("/parity", "/parity/records/rec_a", "/parity/records/rec_a/history"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert "BTH_PARITY_STORE" in response.text or "parity store" in response.text.lower()
+
+
+# ------------------------------------------------------------------ routes: record
+
+
+def test_record_page_embeds_report_body_in_sandboxed_frame(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    response = client.get(f"/parity/records/{rid}")
+    assert response.status_code == 200
+    assert "<iframe" in response.text
+    assert 'sandbox="allow-scripts"' in response.text
+    assert "allow-same-origin" not in response.text
+    assert f"/parity/records/{rid}?body=1" in response.text
+    assert "T0-T2" in response.text or "T0–T2" in response.text or "Tier chain" in response.text
+
+
+def test_record_body_is_report_document_for_that_record(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    response = client.get(f"/parity/records/{rid}", params={"body": 1, "record_sha256": sha})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert f'data-bth-record-id="{rid}"' in response.text
+
+
+def test_record_unknown_id_is_404(tmp_path: Path) -> None:
+    client, _rid, _sha_, _rep, _store = _graded_client(tmp_path)
+    assert client.get("/parity/records/no_such_record").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["%2e%2e", "..%2Fescape", "a%2Fb", "%00", "%3Cscript%3Ealert(1)%3C%2Fscript%3E", "x%20y"],
+)
+def test_record_unsafe_ids_are_refused_without_500(tmp_path: Path, bad: str) -> None:
+    client, _rid, _sha_, _rep, _store = _graded_client(tmp_path)
+    response = client.get(f"/parity/records/{bad}")
+    assert response.status_code in (400, 404)
+    assert "<script>alert" not in response.text
+
+
+def test_record_bad_version_is_400_and_missing_version_is_404(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    assert client.get(f"/parity/records/{rid}", params={"report_version": "abc"}).status_code == 400
+    assert client.get(f"/parity/records/{rid}", params={"report_version": "0"}).status_code == 400
+    assert (
+        client.get(
+            f"/parity/records/{rid}", params={"record_sha256": sha, "report_version": 99}
+        ).status_code
+        == 404
+    )
+
+
+def test_record_bad_sha_is_400(tmp_path: Path) -> None:
+    client, rid, _sha_, _rep, _store = _graded_client(tmp_path)
+    assert client.get(f"/parity/records/{rid}", params={"record_sha256": "xyz"}).status_code == 400
+
+
+def test_record_regrade_selects_versions_and_marks_superseded(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    latest = client.get(f"/parity/records/{rid}", params={"record_sha256": sha})
+    assert latest.status_code == 200
+    assert "version 2" in latest.text.lower()
+    older = client.get(f"/parity/records/{rid}", params={"record_sha256": sha, "report_version": 1})
+    assert older.status_code == 200
+    assert "superseded" in older.text.lower()
+    assert "version 1" in older.text.lower()
+    assert f"/parity/records/{rid}/diff/{sha}..{sha}" in latest.text
+
+
+def test_record_with_several_declarations_is_a_chooser(tmp_path: Path) -> None:
+    store_dir, project, rep_path, rep = _graded(tmp_path)
+    rid = str(rep["record_id"])
+    other = json.loads(rep_path.read_text(encoding="utf-8"))
+    other["record_sha256"] = _sha("other-declaration")
+    (rep_path.parent / f"{rid}.other.parity.report.json").write_text(
+        json.dumps(other), encoding="utf-8"
+    )
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get(f"/parity/records/{rid}")
+    assert response.status_code == 200
+    assert "record_sha256=" in response.text
+
+
+def test_record_with_error_reason_and_unverified_chain_is_honest(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get("/parity/records/rec_a")
+    assert response.status_code == 200
+    assert "NOT VERIFIED" in response.text
+    assert "T3" in response.text and "not checked" in response.text.lower()
+    assert rec_sha in response.text
+
+
+def test_record_withheld_member_shows_status_and_reason_only(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get("/parity/records/rec_a")
+    assert response.status_code == 200
+    assert "withheld" in response.text
+    assert "licence restricted" in response.text
+    secret_sha = ParityStore(store_dir).put_bytes(SECRET)
+    assert SECRET_TEXT not in response.text
+    assert secret_sha not in response.text
+    body = client.get("/parity/records/rec_a", params={"body": 1, "record_sha256": rec_sha})
+    assert SECRET_TEXT not in body.text
+
+
+def test_record_markup_in_report_text_is_escaped(tmp_path: Path) -> None:
+    store_dir, project, rep_path, rep = _graded(tmp_path)
+    rid = str(rep["record_id"])
+    body = json.loads(rep_path.read_text(encoding="utf-8"))
+    body["cells"][0]["cell_id"] = "<script>alert(1)</script>"
+    rep_path.write_text(json.dumps(body), encoding="utf-8")
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get(f"/parity/records/{rid}", params={"body": 1})
+    assert "<script>alert(1)</script>" not in response.text
+    page = client.get(f"/parity/records/{rid}")
+    assert "<script>alert(1)</script>" not in page.text
+
+
+# ------------------------------------------------------------------ routes: history, diff
+
+
+def test_history_page_lists_versions(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2)
+    response = client.get(f"/parity/records/{rid}/history")
+    assert response.status_code == 200
+    assert sha in response.text
+
+
+def test_history_unknown_record_is_404(tmp_path: Path) -> None:
+    client, _rid, _sha_, _rep, _store = _graded_client(tmp_path)
+    assert client.get("/parity/records/no_such_record/history").status_code == 404
+
+
+def test_diff_between_two_regrades(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    response = client.get(
+        f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
+    )
+    assert response.status_code == 200
+    assert "diff" in response.text.lower()
+
+
+def test_diff_bad_pair_and_bad_sha_are_400(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    assert client.get(f"/parity/records/{rid}/diff/{sha}").status_code == 400
+    assert client.get(f"/parity/records/{rid}/diff/zz..{sha}").status_code == 400
+
+
+def test_diff_unknown_sha_is_404(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    missing = _sha("nothing")
+    assert client.get(f"/parity/records/{rid}/diff/{missing}..{sha}").status_code == 404
+
+
+def test_diff_encoded_slash_in_pair_is_refused(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    response = client.get(f"/parity/records/{rid}/diff/..%2F..%2Fetc..{sha}")
+    assert response.status_code in (400, 404)
+
+
+# ------------------------------------------------------------------ routes: run
+
+
+def test_run_page_and_unknown_run() -> None:
+    client = TestClient(create_app([_run("run-abc")]))
+    assert client.get("/runs/run-abc").status_code == 200
+    assert client.get("/runs/run-missing").status_code == 404
+
+
+def test_run_page_escapes_run_fields() -> None:
+    run = _run("run-<b>x</b>")
+    client = TestClient(create_app([run]))
+    response = client.get("/runs/run-<b>x</b>")
+    assert "<b>x</b>" not in response.text
+
+
+# ------------------------------------------------------------------ data-layer contract
+
+
+def test_data_layer_status_for_no_store_is_not_configured(tmp_path: Path) -> None:
+    view = pd.load_parity_record_report("rec_a", project_root=tmp_path)
+    assert view["status"] == "not_configured"
+
+
+# ------------------------------------------------------------------ CLI wiring
+
+
+def test_view_command_accepts_parity_store() -> None:
+    import inspect
+
+    from bathos.cli_cyclopts import view
+
+    assert "parity_store" in inspect.signature(view).parameters
+
+
+def test_server_signatures_have_optional_parity_arguments() -> None:
+    import inspect
+
+    from bathos.viz.server import create_app as ca
+    from bathos.viz.server import run_server
+
+    for fn in (ca, run_server):
+        param = inspect.signature(fn).parameters["parity_store"]
+        assert param.default is None
+
+
+def test_store_bytes_never_served_by_any_route(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    store = ParityStore(store_dir)
+    secret_sha = store.put_bytes(SECRET)
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    for path in (
+        "/parity",
+        "/parity/records/rec_a",
+        "/parity/records/rec_a/history",
+        f"/parity/records/rec_a/diff/{rec_sha}..{rec_sha}",
+    ):
+        assert SECRET_TEXT not in client.get(path).text, path
+    assert secret_sha not in client.get("/parity/records/rec_a").text
+
+
+def test_store_files_unchanged_by_reads(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    before = {str(p): p.read_bytes() for p in store_dir.rglob("*") if p.is_file()}
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    client.get("/parity")
+    client.get("/parity/records/rec_a")
+    client.get("/parity/records/rec_a/history")
+    after = {str(p): p.read_bytes() for p in store_dir.rglob("*") if p.is_file()}
+    assert before == after
+    assert os.path.isdir(store_dir)
+
+
+def test_render_failure_is_fallback_not_500(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    response = client.get("/parity/records/rec_a", params={"body": 1})
+    assert response.status_code in (200, 404, 422)
+    assert "Traceback" not in response.text
+
+
+def test_every_route_status_on_graded_store(tmp_path: Path) -> None:
+    """One load of each route on a real graded store, with the status each one must return."""
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    missing = _sha("nothing")
+    expected = {
+        "/": 200,
+        "/parity": 200,
+        f"/parity/records/{rid}": 200,
+        f"/parity/records/{rid}?body=1&record_sha256={sha}&report_version=2": 200,
+        f"/parity/records/{rid}?report_version=2": 200,
+        f"/parity/records/{rid}?report_version=9": 404,
+        f"/parity/records/{rid}?report_version=x": 400,
+        f"/parity/records/{rid}/history": 200,
+        "/parity/records/no_such_record": 404,
+        "/parity/records/no_such_record/history": 404,
+        f"/parity/records/{rid}/diff/{sha}..{sha}?version_a=1&version_b=2": 200,
+        f"/parity/records/{rid}/diff/{sha}": 400,
+        f"/parity/records/{rid}/diff/{missing}..{sha}": 404,
+        "/runs/run-12345": 200,
+        "/runs/run-missing": 404,
+    }
+    got = {path: client.get(path).status_code for path in expected}
+    assert got == expected
+
+
+def test_declared_record_without_report_shows_no_report_state(tmp_path: Path) -> None:
+    client, rid, _sha_, rep_path, _store = _graded_client(tmp_path)
+    rep_path.unlink()
+    response = client.get(f"/parity/records/{rid}")
+    assert response.status_code == 200
+    assert "NO REPORT" in response.text
+    assert client.get("/parity").status_code == 200

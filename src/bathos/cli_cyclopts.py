@@ -2328,6 +2328,7 @@ def view(
     host: str = "127.0.0.1",
     no_open: bool = False,
     project: str | None = None,
+    parity_store: str | None = None,
 ) -> None:
     """Launch a local FastAPI dashboard to visualize runs and campaigns.
 
@@ -2337,6 +2338,8 @@ def view(
     host: Host to bind to.
     no_open: Do not open browser automatically.
     project: Scope to single project.
+    parity_store: Parity store directory for the read-only /parity pages. When omitted,
+        the store is resolved from BTH_PARITY_STORE or the config files.
     """
     try:
         from bathos.viz.server import run_server
@@ -2379,6 +2382,8 @@ def view(
             port=port,
             open_browser=not no_open,
             workspace_root=ws_root,
+            parity_store=parity_store,
+            parity_link=True,
         )
     except OSError as e:
         print(f"Error: {e}", file=sys.stderr)

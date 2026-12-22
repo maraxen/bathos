@@ -1,0 +1,25 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>History of <span class="mono">{{ record_id }}</span></h1>
+<p><a href="/parity/records/{{ record_id|urlencode }}">Back to the record</a></p>
+{% include "_parity_store.html" %}
+{% if store_status == "ok" %}
+  {% if history.status == "ok" %}
+  <p>{{ history.count }} version(s), oldest first.</p>
+  {% for rec in history.records %}
+  <details {% if loop.last %}open{% endif %}>
+    <summary>Entry {{ loop.index }}{% if rec.timestamp %} · {{ rec.timestamp }}{% endif %}</summary>
+    <dl>
+      {% for k, v in rec|dictsort %}
+      {% if v is string or v is number or v is boolean or v is none %}
+      <dt class="mono">{{ k }}</dt><dd class="mono">{{ "—" if v is none else v }}</dd>
+      {% endif %}
+      {% endfor %}
+    </dl>
+  </details>
+  {% endfor %}
+  {% else %}
+  <p class="banner banner-bad" role="alert">{{ history.status|upper|replace("_", " ") }}: {{ history.reason }}</p>
+  {% endif %}
+{% endif %}
+{% endblock %}
