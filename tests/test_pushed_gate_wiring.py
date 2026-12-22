@@ -17,16 +17,20 @@ from pathlib import Path
 
 import pytest
 
+from bathos import remote_run
 from bathos.catalog import init_catalog, read_runs
-from bathos.errors import BathosErrorCode
+from bathos.cluster import build_submit_command
+from bathos.errors import BathosErrorCode, UnpushedRunCodeError
 from bathos.mcp import mcp_run_tool, run_cli_tool, run_tool
 from bathos.pushed_gate import (
     Attested,
     adjacent_sidecar,
+    decode_attestation,
     encode_attestation,
     entry_digest,
     entry_files,
     load_config,
+    submit_gate,
 )
 from bathos.runner import run_script
 from tests.test_pushed_gate import add_origin, commit_all, git, make_repo, write
@@ -265,7 +269,8 @@ def test_no_remote_off_prints_nothing(tmp_path: Path, cat: Path, capsys) -> None
     assert _meta(cat)["pushed_gate"]["status"] == "no_remote"
 
 
-def test_no_entry_file_notice_prints_at_level_none(pushed: Path, cat: Path, capsys) -> None:
+def test_no_entry_file_local_level_none_prints_nothing(pushed: Path, cat: Path, capsys) -> None:
+    """Locally the arguments are resolved, so a level-none run with no entry file says nothing."""
     rc = run_script(
         argv=[sys.executable, "-c", "print('hi')"],
         project_slug="gateproj",
@@ -273,6 +278,23 @@ def test_no_entry_file_notice_prints_at_level_none(pushed: Path, cat: Path, caps
         output_paths=[],
         tags=[],
         cwd=pushed,
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert NO_ENTRY_PREFIX not in captured.err
+    assert "pushed-gate" not in captured.err
+
+
+def test_no_entry_file_finding_prints_notice(pushed: Path, cat: Path, capsys) -> None:
+    """A finding with no entry file (a pushed validation sidecar) still prints the one note."""
+    rc = run_script(
+        argv=[sys.executable, "-c", "print('hi')"],
+        project_slug="gateproj",
+        catalog_dir=cat,
+        output_paths=[],
+        tags=[],
+        cwd=pushed,
+        sidecar_path=str(pushed / "scripts/analysis/fin.bth.toml"),
     )
     assert rc == 0
     captured = capsys.readouterr()
@@ -530,3 +552,279 @@ def test_run_cli_tool_new_params_wire() -> None:
         param = inspect.signature(fn).parameters[name]
         assert param.default == ""
         assert param.annotation in (str, "str"), (fn.__name__, param.annotation)
+
+
+# ── submit and remote launch (#4272, Task 6, FR-6 to FR-8) ───────────────────
+
+FIN_REL = "scripts/analysis/fin.py"
+NEW_REL = "scripts/analysis/new.py"
+
+
+def _submit(repo: Path, command: list[str], **kw) -> object:
+    return submit_gate(command, cwd=repo, config_start=repo, submit_sidecar=None, **kw)
+
+
+def test_submit_gate_refuses_unpushed_finding(pushed: Path) -> None:
+    script = _unpushed_finding(pushed)
+    res = _submit(pushed, [sys.executable, str(script)])
+    assert res.attestation is None
+    assert res.refusal is not None
+    assert res.refusal["error_code"] == "unpushed_run_code"
+
+
+def test_submit_gate_pushed_finding_attests_its_entry(pushed: Path) -> None:
+    res = _submit(pushed, [sys.executable, str(pushed / FIN_REL)])
+    assert res.refusal is None
+    att = decode_attestation(res.attestation or "")
+    assert att is not None and set(att) == {FIN_REL}
+    assert att[FIN_REL].level == "finding"
+    assert att[FIN_REL].status == "passed"
+
+
+def test_submit_gate_override_covers_every_entry(pushed: Path) -> None:
+    script = _unpushed_finding(pushed)
+    res = _submit(pushed, [sys.executable, str(script)], submit_override="one-off reason")
+    assert res.refusal is None
+    att = decode_attestation(res.attestation or "")
+    assert att is not None and att[NEW_REL].status == "exempt"
+
+
+def test_submit_gate_no_entry_file_notes_and_attests_nothing(pushed: Path) -> None:
+    fin_sidecar = pushed / "scripts/analysis/fin.bth.toml"
+    res = _submit(
+        pushed,
+        ["bth", "run", "--sidecar", str(fin_sidecar), "--", sys.executable, "-c", "print(1)"],
+    )
+    assert res.refusal is None
+    assert res.attestation is None
+    assert any("has no entry file" in line for line in res.lines)
+
+
+def test_submit_gate_unreadable_segment_notes_and_attests_nothing(pushed: Path) -> None:
+    res = _submit(pushed, ['bth run "unterminated'])
+    assert res.refusal is None
+    assert res.attestation is None
+    assert any("cannot be read" in line for line in res.lines)
+
+
+def test_submit_gate_sidecar_not_a_file_gets_no_attestation(pushed: Path) -> None:
+    res = _submit(
+        pushed,
+        ["bth", "run", "--sidecar", "${SD}/v.toml", "--", sys.executable, str(pushed / FIN_REL)],
+    )
+    assert res.attestation is None
+    assert any("not a file" in line for line in res.lines)
+
+
+def test_submit_gate_unparseable_sidecar_blocks(pushed: Path) -> None:
+    bad = write(pushed / "scripts/analysis/bad.bth.toml", "[experiment\n")
+    res = _submit(
+        pushed,
+        ["bth", "run", "--sidecar", str(bad), "--", sys.executable, str(pushed / FIN_REL)],
+    )
+    assert res.refusal is not None
+    assert res.refusal["error_code"] == "sidecar_invalid"
+
+
+def test_submit_gate_same_script_two_sidecars_is_a_conflict(pushed: Path) -> None:
+    _commit_push(
+        pushed,
+        "scripts/analysis/other.bth.toml",
+        FIN_SIDECAR.replace("wiring fixture", "a second invocation"),
+    )
+    other = pushed / "scripts/analysis/other.bth.toml"
+    fin_sidecar = pushed / "scripts/analysis/fin.bth.toml"
+    line = (
+        f"bth run --sidecar {fin_sidecar} -- {sys.executable} {pushed / FIN_REL} && "
+        f"bth run --sidecar {other} -- {sys.executable} {pushed / FIN_REL}"
+    )
+    res = _submit(pushed, [line])
+    assert res.refusal is not None
+    assert "attestation_conflict" in res.refusal["error"]
+    assert res.attestation is None
+
+
+def test_submit_gate_inline_override_is_not_shared_across_segments(pushed: Path) -> None:
+    unpushed = _unpushed_finding(pushed)
+    line = (
+        f"bth run --bth-allow-unpushed-reason why -- {sys.executable} {pushed / FIN_REL} && "
+        f"bth run -- {sys.executable} {unpushed}"
+    )
+    res = _submit(pushed, [line])
+    assert any("is ignored" in ln for ln in res.lines)
+    assert res.refusal is not None
+    assert res.refusal["error_code"] == "unpushed_run_code"
+
+
+def test_submit_attestation_prefix_is_stable() -> None:
+    plain = build_submit_command(["python", "x.py"])
+    prefixed = build_submit_command(["python", "x.py"], attestation="v1:abc")
+    assert prefixed == "export BTH_PUSHED_ATTESTATION=v1:abc;\n" + plain
+    assert build_submit_command(["python", "x.py"], attestation=None) == plain
+
+
+def test_submit_cli_refuses_unpushed_before_any_push(pushed: Path, cat: Path, monkeypatch) -> None:
+    """The CLI runs the gate before resolve_cluster_config: no push and no submit_job call."""
+    from bathos import cluster
+    from bathos import epistemic as epistemic_mod
+    from bathos.cli_cyclopts import submit
+
+    script = _unpushed_finding(pushed)
+    (pushed / ".bth.toml").write_text(
+        '[project]\nslug = "gateproj"\n'
+        f'root = "{pushed}"\n\n[slurm]\nremote = "engaging"\npreset = "gpu"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(pushed)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setattr(epistemic_mod, "check_epistemic_blockers_for_run", lambda **_kw: None)
+    pushes: list[tuple] = []
+    jobs: list[tuple] = []
+    monkeypatch.setattr(cluster, "push_project", lambda *a, **_kw: pushes.append(a))
+    monkeypatch.setattr(cluster, "submit_job", lambda *a, **_kw: jobs.append(a))
+    with pytest.raises(SystemExit) as exc:
+        submit(command=[sys.executable, str(script)])
+    assert exc.value.code == 1
+    assert pushes == []
+    assert jobs == []
+
+
+def _commit_push(repo: Path, rel: str, text: str) -> None:
+    """Commit and push one file: the pushed check needs it tracked and on the remote."""
+    write(repo / rel, text)
+    commit_all(repo, f"add {rel}")
+    git(repo, "push", "-q", "origin", "HEAD")
+
+
+def _project_toml(repo: Path) -> None:
+    """The project's .bth.toml. The node resolves its base from it, as the submit side does."""
+    _commit_push(repo, ".bth.toml", f'[project]\nslug = "gateproj"\nroot = "{repo}"\n')
+
+
+def _copy_without_git(src: Path, dst: Path) -> Path:
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git"))
+    return dst
+
+
+def test_node_copy_without_git_skips_on_matching_attestation(
+    pushed: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Submit side in a pushed repository; node side on a copy with no .git: skipped, not re-checked."""
+    _project_toml(pushed)
+    att = _submit(pushed, [sys.executable, str(pushed / FIN_REL)]).attestation
+    assert att
+    node = _copy_without_git(pushed, tmp_path / "node")
+    node_cat = tmp_path / "node_cat"
+    init_catalog(node_cat)
+    monkeypatch.setenv("BTH_PUSHED_ATTESTATION", att)
+    rc = _run(node, node_cat, node / FIN_REL)
+    assert rc == 0
+    assert _meta(node_cat)["pushed_gate"]["checked_by"] == "attestation"
+
+
+def test_node_copy_without_git_refuses_after_an_edit(
+    pushed: Path, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """One file edited on the node: the digest differs, so nothing is skipped and the copy has no git."""
+    _project_toml(pushed)
+    att = _submit(pushed, [sys.executable, str(pushed / FIN_REL)]).attestation
+    assert att
+    node = _copy_without_git(pushed, tmp_path / "node")
+    (node / FIN_REL).write_text(SCRIPT + "\n# edited on the node\n", encoding="utf-8")
+    node_cat = tmp_path / "node_cat"
+    init_catalog(node_cat)
+    monkeypatch.setenv("BTH_PUSHED_ATTESTATION", att)
+    rc = _run(node, node_cat, node / FIN_REL)
+    assert rc == 1
+    assert _stderr_json(capsys.readouterr().err)["error_code"] == "unpushed_run_code"
+    assert not (node / "ran.marker").exists()
+
+
+def _launch_stubs(monkeypatch, *, on_preflight=None) -> None:
+    monkeypatch.setattr(
+        remote_run,
+        "_resolve_remote_config",
+        lambda _name, _cwd: ("host.example", "/remote/root", "gateproj"),
+    )
+    monkeypatch.setattr(
+        remote_run,
+        "_run_remote_preflight",
+        on_preflight
+        or (
+            lambda **_kw: {
+                "bth_cmd": ["bth"],
+                "remote_worktree": "/remote/root",
+                "remote_log_mode": False,
+                "worktree_exists": True,
+            }
+        ),
+    )
+
+
+def test_launch_refuses_unpushed_before_stub_and_ssh(pushed: Path, cat: Path, monkeypatch) -> None:
+    script = _unpushed_finding(pushed)
+    _launch_stubs(monkeypatch, on_preflight=lambda **_kw: pytest.fail("ssh preflight ran"))
+    monkeypatch.setattr(
+        remote_run,
+        "_emit_remote_dispatched_stub",
+        lambda **_kw: pytest.fail("stub written before the gate"),
+    )
+    with pytest.raises(UnpushedRunCodeError) as exc:
+        remote_run.launch_remote_run(
+            script_path=str(script),
+            remote_name="engaging",
+            cwd=pushed,
+            catalog_dir=cat,
+            allow_unbound_outputs=True,
+        )
+    assert exc.value.payload["error_code"] == "unpushed_run_code"
+
+
+def test_launch_forwards_attestation_and_override(pushed: Path, cat: Path, monkeypatch) -> None:
+    class _Stop(Exception):
+        pass
+
+    seen: dict = {}
+
+    def capture_shell(**kw):
+        seen.update(kw)
+        raise _Stop()
+
+    _launch_stubs(monkeypatch)
+    monkeypatch.setattr(remote_run, "_build_remote_bth_run_shell", capture_shell)
+    with pytest.raises(_Stop):
+        remote_run.launch_remote_run(
+            script_path=str(pushed / FIN_REL),
+            remote_name="engaging",
+            cwd=pushed,
+            catalog_dir=cat,
+            allow_unbound_outputs=True,
+        )
+    assert seen["pushed_attestation"].startswith("v1:")
+    assert seen["allow_unpushed_reason"] == ""
+
+
+def test_launch_override_reaches_the_remote_shell(pushed: Path, cat: Path, monkeypatch) -> None:
+    class _Stop(Exception):
+        pass
+
+    seen: dict = {}
+
+    def capture_shell(**kw):
+        seen.update(kw)
+        raise _Stop()
+
+    script = _unpushed_finding(pushed)
+    _launch_stubs(monkeypatch)
+    monkeypatch.setattr(remote_run, "_build_remote_bth_run_shell", capture_shell)
+    with pytest.raises(_Stop):
+        remote_run.launch_remote_run(
+            script_path=str(script),
+            remote_name="engaging",
+            cwd=pushed,
+            catalog_dir=cat,
+            allow_unbound_outputs=True,
+            allow_unpushed_reason="one-off reason",
+        )
+    assert seen["allow_unpushed_reason"] == "one-off reason"
+    assert seen["pushed_attestation"].startswith("v1:")

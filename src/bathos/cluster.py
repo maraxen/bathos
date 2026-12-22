@@ -236,6 +236,7 @@ def build_submit_command(
     require_capabilities: Sequence[str] | None = None,
     require_commit: str | None = None,
     pristine: bool = False,
+    attestation: str | None = None,
 ) -> str:
     """Build the shell command string passed to ``myxcel submit-job --command``.
 
@@ -243,7 +244,22 @@ def build_submit_command(
     commands, prepends log-mode env vars when provided, forwards an explicit
     ``--sidecar`` into an inner ``bth run`` invocation, and prepends a fail-fast
     ``bth capability-probe`` gate when submitting a parity-bound job (#6928).
+
+    ``attestation`` (#4272) prefixes ``export BTH_PUSHED_ATTESTATION=...;`` so the node can skip
+    its own pushed check for an entry whose bytes the submit side already checked.
     """
+    if attestation:
+        inner = build_submit_command(
+            command,
+            env_pairs=env_pairs,
+            sidecar=sidecar,
+            project_root=project_root,
+            require_parity_ring=require_parity_ring,
+            require_capabilities=require_capabilities,
+            require_commit=require_commit,
+            pristine=pristine,
+        )
+        return f"export BTH_PUSHED_ATTESTATION={shlex.quote(attestation)};\n{inner}"
     tokens = list(command)
     if sidecar:
         portable = _portable_submit_sidecar(sidecar, project_root)

@@ -1853,3 +1853,305 @@ def refusal_payload(record: dict) -> dict:
         "resolution_hint": "\n".join(hints),
         "pushed_gate": record,
     }
+
+
+# ── Submit and remote launch (#4272, Task 6, FR-6 to FR-8). Pure decisions; callers print. ───
+
+# Least permissive first (spec "Attestation": same digest, two invocations).
+_SUBMIT_STATUS_ORDER = ("warned", "off", "no_remote", "exempt", "passed")
+
+
+@dataclass(frozen=True)
+class InvocationGate:
+    """The decision for one invocation. ``attested`` is empty when refused or level none."""
+
+    level: str
+    record: dict | None
+    refused: bool
+    attested: dict[str, Attested]
+    lines: tuple[str, ...]
+
+
+def decide_invocation(
+    entries: Sequence[Entry],
+    *,
+    cwd: Path,
+    config: PushedGateConfig,
+    sidecar_file: Path | None,
+    sidecar: Sidecar | None,
+    campaign: str = "",
+    deciding_check_for: str = "",
+    override_reason: str = "",
+    on_host: bool = False,
+    attest: bool = True,
+) -> InvocationGate:
+    """Classify and check one invocation locally. Each entry must already carry its sidecar.
+
+    ``attest`` is False when the invocation names a sidecar that is not a file: it then gets no
+    attestation, and the node checks it alone (spec, submit rules).
+    """
+    cls = classify(
+        sidecars=[sidecar] if sidecar is not None else [],
+        entries=[e.path for e in entries],
+        config=config,
+        campaign=campaign,
+        deciding_check_for=deciding_check_for,
+        override_reason=override_reason,
+    )
+    if cls.level == "none":
+        return InvocationGate("none", None, False, {}, ())
+    if cls.exempt_reason or config.policy == "off":
+        record = gate_record(cls, config)
+    else:
+        result = check(
+            entries,
+            cwd=cwd,
+            config=config,
+            level=cls.level,
+            on_host=on_host,
+            sidecar=sidecar_file,
+        )
+        record = gate_record(cls, config, result=result)
+    status = str(record["status"])
+    if status == "refused":
+        return InvocationGate(cls.level, record, True, {}, ())
+    lines: list[str] = []
+    if status == "warned":
+        kinds = ", ".join(sorted({str(p.get("kind", "")) for p in record["problems"]}))
+        lines.append(
+            f"WARNING: pushed-gate: {kinds or 'problem'}; running anyway (policy = {config.policy})"
+        )
+    elif status == "no_remote" and config.no_remote == "warn":
+        lines.append(_NO_REMOTE_NOTICE)
+    attested: dict[str, Attested] = {}
+    if attest:
+        for e in entries:
+            rel, digest = entry_digest(e, cwd=cwd, config=config)
+            attested[rel] = Attested(
+                digest=digest,
+                level=cls.level,
+                status=status,
+                reason=str(record["exempt_reason"]),
+                head_sha=str(record["head_sha"]),
+            )
+    return InvocationGate(cls.level, record, False, attested, tuple(lines))
+
+
+@dataclass(frozen=True)
+class SubmitGate:
+    """What `bth submit` does with one command: the attestation to send, a refusal, notes."""
+
+    attestation: str | None
+    refusal: dict | None
+    lines: tuple[str, ...]
+
+
+def _sidecar_refusal(path: Path, exc: Exception) -> dict:
+    return {
+        "error_code": "sidecar_invalid",
+        "error": f"sidecar {path} does not parse: {exc}",
+        "resolution_hint": "Fix the sidecar TOML syntax, or pass --sidecar with a valid file.",
+    }
+
+
+def _conflict_refusal(rel: str) -> dict:
+    return {
+        "error_code": "unpushed_run_code",
+        "error": "run refused by the pushed-branch gate: attestation_conflict",
+        "resolution_hint": (
+            f"{rel} is named by two invocations with different sidecars or contents. "
+            "Submit the two invocations separately; an override does not clear this."
+        ),
+    }
+
+
+def _merge_same_digest(items: Sequence[Attested]) -> Attested:
+    level = "finding" if any(a.level == "finding" for a in items) else "advisory"
+    for want in _SUBMIT_STATUS_ORDER:
+        for a in items:
+            if a.status == want:
+                return Attested(
+                    digest=a.digest,
+                    level=level,
+                    status=a.status,
+                    reason=a.reason,
+                    head_sha=a.head_sha,
+                )
+    return items[0]
+
+
+def submit_gate(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    config_start: Path,
+    submit_sidecar: Path | None,
+    submit_override: str = "",
+    submit_campaign: str = "",
+    submit_deciding: str = "",
+    attest_paths: Sequence[str] = (),
+) -> SubmitGate:
+    """Classify and check every invocation in one `bth submit` command (FR-6, submit rules).
+
+    Runs before anything is pushed or sent to the cluster. A refusal, a sidecar that does not
+    parse or an attestation conflict stops the submit; ``lines`` are stderr notes in order.
+    ``submit_sidecar`` is the submit-level ``--sidecar``; ``submit_override`` covers every entry.
+    """
+    from bathos.sidecar import parse_sidecar
+
+    segments = parse_submit_command(list(command))
+    has_run = any(s.is_bth_run for s in segments)
+    single = len(segments) == 1 and segments[0].is_bth_run
+    token_list = len(command) > 1
+    lines: list[str] = []
+    if not single and any(s.allow_unpushed_reason for s in segments):
+        lines.append(
+            "note: pushed-gate: --bth-allow-unpushed-reason inside a command with more than one "
+            "segment is ignored; pass it to bth submit, which covers every entry"
+        )
+    collected: dict[str, list[Attested]] = {}
+    refuse_policy = False
+    named_entry = bool(attest_paths)
+
+    def run_one(
+        ents: list[Entry],
+        eff: Path | None,
+        *,
+        attest: bool,
+        campaign: str,
+        deciding: str,
+        override: str,
+    ) -> dict | None:
+        """Decide one invocation. Returns a refusal payload, or None; notes go to ``lines``."""
+        nonlocal refuse_policy
+        parsed = None
+        if eff is not None and eff.is_file():
+            try:
+                parsed = parse_sidecar(eff)
+            except Exception as exc:  # noqa: BLE001 - any parse failure blocks the submit
+                return _sidecar_refusal(eff, exc)
+        config = load_config(ents[0].path if ents else config_start)
+        refuse_policy = refuse_policy or config.policy == "refuse"
+        gate = decide_invocation(
+            ents,
+            cwd=cwd,
+            config=config,
+            sidecar_file=eff if eff is not None and eff.is_file() else None,
+            sidecar=parsed,
+            campaign=campaign,
+            deciding_check_for=deciding,
+            override_reason=override,
+            attest=attest,
+        )
+        if gate.refused:
+            return refusal_payload(gate.record or {})
+        lines.extend(gate.lines)
+        if (
+            config.policy_source == "env"
+            and config.policy in ("warn", "off")
+            and gate.level == "finding"
+        ):
+            lines.append(
+                "note: pushed-gate: BTH_PUSHED_POLICY is not forwarded to the node, so the node may refuse this finding run"
+            )
+        for rel, att in gate.attested.items():
+            collected.setdefault(rel, []).append(att)
+        return None
+
+    first_run = True
+    for seg in segments:
+        if seg.is_bth_run:
+            injectable = token_list and first_run and not seg.no_sidecar
+            first_run = False
+            entries = [] if seg.unresolved else entry_files(list(seg.argv), cwd)
+            script = entries[0].path if entries else None
+            eff: Path | None
+            if seg.sidecar:
+                eff = Path(seg.sidecar)
+                eff = eff if eff.is_absolute() else cwd / eff
+            elif submit_sidecar is not None and injectable:
+                eff = submit_sidecar
+            else:
+                eff = adjacent_sidecar(script) if script is not None else None
+            sidecar_ok = eff is None or eff.is_file()
+            reasons: list[str] = []
+            if seg.unresolved:
+                reasons.append(f"a script that cannot be read ({seg.unresolved})")
+            if not entries:
+                reasons.append("no entry file")
+            if not sidecar_ok:
+                reasons.append(f"a sidecar that is not a file ({eff})")
+            if reasons:
+                name = " ".join(seg.argv) or "<unreadable>"
+                lines.append(
+                    f"note: pushed-gate: bth run `{name}` has {', '.join(reasons)}; it gets no "
+                    "attestation, so the node checks it alone. An override must go on the inner "
+                    "bth run, not on submit."
+                )
+            named_entry = named_entry or bool(entries)
+            payload = run_one(
+                [replace(e, sidecar=eff) for e in entries],
+                eff,
+                attest=sidecar_ok,
+                campaign=seg.campaign or submit_campaign,
+                deciding=seg.deciding_check_for or submit_deciding,
+                override=submit_override or (seg.allow_unpushed_reason if single else ""),
+            )
+            if payload is not None:
+                return SubmitGate(None, payload, tuple(lines))
+            continue
+        for e in entry_files(list(seg.argv), cwd):
+            named_entry = True
+            eff = submit_sidecar if submit_sidecar is not None and not has_run else None
+            if eff is None:
+                eff = adjacent_sidecar(e.path)
+            payload = run_one(
+                [replace(e, sidecar=eff)],
+                eff,
+                attest=eff is None or eff.is_file(),
+                campaign=submit_campaign,
+                deciding=submit_deciding,
+                override=submit_override,
+            )
+            if payload is not None:
+                return SubmitGate(None, payload, tuple(lines))
+
+    for raw in attest_paths:
+        path = Path(raw)
+        path = path if path.is_absolute() else cwd / path
+        if not path.is_file():
+            lines.append(
+                f"note: pushed-gate: --bth-attest {raw} is not a file; nothing is attested for it"
+            )
+            continue
+        eff = adjacent_sidecar(path)
+        payload = run_one(
+            [Entry(path=path, sidecar=eff)],
+            eff,
+            attest=eff is None or eff.is_file(),
+            campaign=submit_campaign,
+            deciding=submit_deciding,
+            override=submit_override,
+        )
+        if payload is not None:
+            return SubmitGate(None, payload, tuple(lines))
+
+    if not has_run and not named_entry:
+        lines.append(
+            "note: pushed-gate: this command names no Python entry file, so the node cannot take "
+            "an attestation for it; an override must go on the inner bth run"
+        )
+
+    merged: dict[str, Attested] = {}
+    for rel, items in collected.items():
+        if len({a.digest for a in items}) > 1:
+            if refuse_policy and any(a.level == "finding" for a in items):
+                return SubmitGate(None, _conflict_refusal(rel), tuple(lines))
+            lines.append(
+                f"note: pushed-gate: {rel} is named by two invocations with different contents; "
+                "neither is attested, so the node checks it alone"
+            )
+            continue
+        merged[rel] = _merge_same_digest(items)
+    attestation = encode_attestation(merged) if merged else None
+    return SubmitGate(attestation, None, tuple(lines))

@@ -5242,7 +5242,12 @@ def run_tool(
                 "error_code": BathosErrorCode.INVALID_PARAM.value,
                 "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
             }
-        from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
+        from bathos.errors import (
+            PushedGateConfigError,
+            RemoteLaunchError,
+            RemoteOutputsUndeclaredError,
+            UnpushedRunCodeError,
+        )
         from bathos.remote_run import launch_remote_run
 
         cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
@@ -5271,7 +5276,26 @@ def run_tool(
                 remote_worktree=remote_worktree or None,
                 push_bundle=push_bundle,
                 remote_bth=remote_bth or None,
+                deciding_check_for=deciding_check_for,
+                allow_unpushed_reason=allow_unpushed_reason,
             )
+        except UnpushedRunCodeError as exc:
+            # The pushed-branch gate refused before any stub or SSH call (#4272, FR-11).
+            payload = exc.payload or {}
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": payload.get("error_code", BathosErrorCode.UNPUSHED_RUN_CODE.value),
+                "resolution_hint": payload.get("resolution_hint", ""),
+                "pushed_gate": payload.get("pushed_gate"),
+            }
+        except PushedGateConfigError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            }
         except RemoteOutputsUndeclaredError as exc:
             return {
                 "ok": False,
@@ -5298,7 +5322,7 @@ def run_tool(
             "import_method": remote_res["import_method"],
             "import_status": remote_res.get("import_status"),
             "bundle_sha256": remote_res.get("bundle_sha256"),
-            "warnings": [],
+            "warnings": list(remote_res.get("advisories") or []),
         }
         if remote_res.get("outcome"):
             response["outcome"] = remote_res["outcome"]

@@ -22,11 +22,13 @@ Implements spec 261125 (§7, AC-12, NC-7, NC-10):
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,7 @@ from typing import Any
 from bathos.catalog import write_run
 from bathos.cluster import pull_path
 from bathos.config import default_catalog_dir, find_project_config, load_project_config
-from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
+from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError, UnpushedRunCodeError
 from bathos.git import capture_run_git_state
 from bathos.prereg import SidecarBundle, resolve_sidecar
 from bathos.run_bundle import import_run_bundle
@@ -399,6 +401,9 @@ def _build_remote_bth_run_shell(
     seed: int | None,
     from_observation: str | None,
     allow_unbound_outputs: bool,
+    deciding_check_for: str = "",
+    allow_unpushed_reason: str = "",
+    pushed_attestation: str = "",
 ) -> str:
     # NEVER export BTH_LOG_MODE=1 on non-SLURM remote hosts (spec 261125 §7).
     cmd_parts = [*bth_cmd, "run", "--project-slug", project_slug]
@@ -428,16 +433,21 @@ def _build_remote_bth_run_shell(
         cmd_parts.extend(["--from-observation", from_observation])
     if allow_unbound_outputs:
         cmd_parts.append("--bth-allow-unbound-outputs")
+    if deciding_check_for:
+        cmd_parts.extend(["--deciding-check-for", deciding_check_for])
+    if allow_unpushed_reason:
+        cmd_parts.extend(["--bth-allow-unpushed-reason", allow_unpushed_reason])
     cmd_parts.append("--")
     cmd_parts.extend(remote_script_argv)
 
-    env_prefix = " ".join(
-        [
-            "BTH_REMOTE_LAUNCH=1",
-            f"BTH_RUN_ID={shlex.quote(run_id)}",
-            f"BTH_PROJECT_SLUG={shlex.quote(project_slug)}",
-        ]
-    )
+    env_items = [
+        "BTH_REMOTE_LAUNCH=1",
+        f"BTH_RUN_ID={shlex.quote(run_id)}",
+        f"BTH_PROJECT_SLUG={shlex.quote(project_slug)}",
+    ]
+    if pushed_attestation:
+        env_items.append(f"BTH_PUSHED_ATTESTATION={shlex.quote(pushed_attestation)}")
+    env_prefix = " ".join(env_items)
     return f"cd {shlex.quote(remote_worktree)} && {env_prefix} {shlex.join(cmd_parts)}"
 
 
@@ -465,8 +475,14 @@ def launch_remote_run(
     remote_worktree: str | None = None,
     push_bundle: bool = False,
     remote_bth: str | None = None,
+    deciding_check_for: str = "",
+    allow_unpushed_reason: str = "",
 ) -> dict[str, Any]:
-    """Execute `bth run` on ``remote_name`` via SSH, preserving local stub + bundle push-back."""
+    """Execute `bth run` on ``remote_name`` via SSH, preserving local stub + bundle push-back.
+
+    The pushed-branch gate (#4272, FR-8) is checked here, once, before the stub and any SSH call.
+    A refusal raises `UnpushedRunCodeError`; a sidecar that does not parse raises it too.
+    """
     if not script_path:
         raise RemoteLaunchError("script_path is required for remote run")
 
@@ -502,6 +518,57 @@ def launch_remote_run(
             "Remote launch requires declared outputs ([outputs] roots in sidecar, --output-paths, "
             "or BTH_OUTPUT_DIR); pass --bth-allow-unbound-outputs to override."
         )
+
+    # 2b. Pushed-branch gate (#4272, FR-8): the local check, once per launch. The adjacent sidecar
+    # is read here even under --no-sidecar, because the local sidecar resolution returns none then.
+    from bathos.pushed_gate import (
+        adjacent_sidecar,
+        decide_invocation,
+        encode_attestation,
+        entry_files,
+        load_config,
+        refusal_payload,
+    )
+
+    gate_entries = entry_files([script_path, *arg_list], effective_cwd)
+    if sidecar_path:
+        gate_sidecar: Path | None = Path(sidecar_path)
+        if not gate_sidecar.is_absolute():
+            gate_sidecar = effective_cwd / gate_sidecar
+    else:
+        gate_sidecar = adjacent_sidecar(gate_entries[0].path) if gate_entries else None
+    gate_parsed: Sidecar | None = None
+    if gate_sidecar is not None and gate_sidecar.is_file():
+        try:
+            gate_parsed = parse_sidecar(gate_sidecar)
+        except Exception as exc:  # noqa: BLE001 - any parse failure blocks the launch
+            raise UnpushedRunCodeError(
+                f"sidecar {gate_sidecar} does not parse: {exc}",
+                payload={
+                    "error_code": "sidecar_invalid",
+                    "error": f"sidecar {gate_sidecar} does not parse: {exc}",
+                    "resolution_hint": "Fix the sidecar TOML syntax, or pass --sidecar with a valid file.",
+                },
+            ) from exc
+    gate_config = load_config(gate_entries[0].path if gate_entries else effective_cwd)
+    gate = decide_invocation(
+        [dataclasses.replace(e, sidecar=gate_sidecar) for e in gate_entries],
+        cwd=effective_cwd,
+        config=gate_config,
+        sidecar_file=gate_sidecar if gate_sidecar is not None and gate_sidecar.is_file() else None,
+        sidecar=gate_parsed,
+        campaign=campaign_id or "",
+        deciding_check_for=deciding_check_for,
+        override_reason=allow_unpushed_reason,
+    )
+    advisories: list[dict[str, str]] = []
+    for line in gate.lines:
+        print(line, file=sys.stderr)
+        advisories.append({"code": "pushed_gate", "message": line})
+    if gate.refused:
+        payload = refusal_payload(gate.record or {})
+        raise UnpushedRunCodeError(payload["error"], payload=payload)
+    attestation = encode_attestation(gate.attested) if gate.attested else ""
 
     # 3. Mint run_id locally and emit run.remote_dispatched stub
     run_id = str(uuid7())
@@ -548,7 +615,12 @@ def launch_remote_run(
         seed=seed,
         # WP19: the remote host records its own prereg status; this local stub cannot check it.
         prereg_status="unverifiable",
-        metadata='{"prereg_anchor": {"status": "unverifiable", "reason": "remote_launch"}}',
+        metadata=json.dumps(
+            {
+                "prereg_anchor": {"status": "unverifiable", "reason": "remote_launch"},
+                **({"pushed_gate": gate.record} if gate.record is not None else {}),
+            }
+        ),
     )
     _emit_remote_dispatched_stub(
         run=stub_run,
@@ -607,6 +679,9 @@ def launch_remote_run(
         seed=seed,
         from_observation=from_observation,
         allow_unbound_outputs=allow_unbound_outputs,
+        deciding_check_for=deciding_check_for,
+        allow_unpushed_reason=allow_unpushed_reason,
+        pushed_attestation=attestation,
     )
     try:
         run_proc = subprocess.run(
@@ -730,6 +805,7 @@ def launch_remote_run(
         "local_sidecar_path": import_result.get("local_sidecar_path"),
         "local_worktree_root": import_result.get("local_worktree_root"),
         "outcome": outcome,
+        "advisories": advisories,
     }
 
 

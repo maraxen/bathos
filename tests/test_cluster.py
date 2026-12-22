@@ -298,6 +298,7 @@ def test_bth_submit_cli_missing_sidecar_fails_before_push_or_submit(tmp_path, mo
     mock_submit.assert_not_called()
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_bth_submit_enforces_requires_pass_sha256_pins(tmp_path, monkeypatch):
     """bth submit forwards requires_pass_sidecar_sha256 and requires_pass_script_sha256 pins."""
     from bathos.catalog import init_catalog, write_run

@@ -2000,32 +2000,56 @@ def run_script(
             from bathos.errors import RemoteLaunchError
 
             raise RemoteLaunchError("--heldout-fast-path cannot be combined with --bth-on-remote.")
+        from bathos.errors import PushedGateConfigError, UnpushedRunCodeError
         from bathos.remote_run import launch_remote_run
 
-        res = launch_remote_run(
-            script_path=argv[0] if argv else "",
-            args=argv[1:] if len(argv) > 1 else [],
-            remote_name=on_remote,
-            project_slug=project_slug,
-            catalog_dir=catalog_dir,
-            output_paths=output_paths,
-            tags=tags,
-            cwd=effective_cwd,
-            agent_mode=agent_mode,
-            no_sidecar=no_sidecar,
-            sidecar_path=sidecar_path,
-            allow_stale=allow_stale,
-            derived_from=derived_from,
-            campaign_id=campaign_id,
-            component_id=component_id,
-            component_sidecar_sha256=component_sidecar_sha256,
-            seed=seed,
-            from_observation=from_observation,
-            allow_unbound_outputs=allow_unbound_outputs,
-            remote_worktree=remote_worktree,
-            push_bundle=push_bundle,
-            remote_bth=remote_bth,
-        )
+        # The pushed-branch gate runs inside launch_remote_run, once per launch (#4272, FR-8).
+        try:
+            res = launch_remote_run(
+                script_path=argv[0] if argv else "",
+                args=argv[1:] if len(argv) > 1 else [],
+                remote_name=on_remote,
+                project_slug=project_slug,
+                catalog_dir=catalog_dir,
+                output_paths=output_paths,
+                tags=tags,
+                cwd=effective_cwd,
+                agent_mode=agent_mode,
+                no_sidecar=no_sidecar,
+                sidecar_path=sidecar_path,
+                allow_stale=allow_stale,
+                derived_from=derived_from,
+                campaign_id=campaign_id,
+                component_id=component_id,
+                component_sidecar_sha256=component_sidecar_sha256,
+                seed=seed,
+                from_observation=from_observation,
+                allow_unbound_outputs=allow_unbound_outputs,
+                remote_worktree=remote_worktree,
+                push_bundle=push_bundle,
+                remote_bth=remote_bth,
+                deciding_check_for=(deciding_check_for or "").strip(),
+                allow_unpushed_reason=allow_unpushed_reason,
+            )
+        except UnpushedRunCodeError as exc:
+            print(json.dumps(exc.payload or {"error": str(exc)}), file=sys.stderr)
+            return 1
+        except PushedGateConfigError as exc:
+            from bathos.errors import RESOLUTION_HINTS, BathosErrorCode
+
+            print(
+                json.dumps(
+                    {
+                        "error_code": BathosErrorCode.INVALID_PARAM.value,
+                        "error": str(exc),
+                        "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        for adv in res.get("advisories") or []:
+            _pushed_collect(adv)
         run_uuid_var.set(res["run_id"])
         run_outcome_var.set((res.get("outcome") or "", ""))
         return int(res["exit_code"])
@@ -2146,8 +2170,8 @@ def _pushed_gate_decide(
         override_reason=override_reason,
     )
     if cls.level == "none":
-        if not entries:
-            print(_PUSHED_NO_ENTRY_NOTICE, file=sys.stderr)
+        # Locally the arguments are already resolved, so no notice here (Condition B covers
+        # submitted command lines only).
         return None, False
 
     on_host = bool(os.environ.get("SLURM_JOB_ID", "").strip()) or (

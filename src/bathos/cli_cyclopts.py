@@ -1173,6 +1173,12 @@ def submit(
     bth_pristine: Annotated[
         bool, cyclopts.Parameter(name=("--bth-pristine", "--pristine"))
     ] = False,
+    bth_attest: Annotated[
+        list[str] | None, cyclopts.Parameter(name="--bth-attest")
+    ] = None,
+    bth_allow_unpushed_reason: Annotated[
+        str, cyclopts.Parameter(name="--bth-allow-unpushed-reason")
+    ] = "",
 ) -> None:
     """Submit a command to the cluster using a configured preset.
 
@@ -1190,6 +1196,8 @@ def submit(
     wait: Block until job reaches terminal state.
     then_pull: Pull results after job completes (implies --wait).
     then_sync: Run bth sync after pull (implies --then-pull --wait).
+    bth_attest: Repeatable. A script the gate should check and attest when it sits behind a wrapper.
+    bth_allow_unpushed_reason: Run the unpushed code once with this recorded reason (covers every entry).
     """
     import tomllib
     from pathlib import Path
@@ -1525,6 +1533,45 @@ def submit(
                 raise SystemExit(1)
             print(f"WARNING: {msg}", file=sys.stderr)
 
+    # 3-gate. Pushed-branch gate (#4272, FR-6): every submit, with or without --bth-pristine, before
+    # resolve_cluster_config, so before any push or cluster contact.
+    from bathos.errors import RESOLUTION_HINTS as _GATE_HINTS
+    from bathos.errors import BathosErrorCode as _GateCode
+    from bathos.errors import PushedGateConfigError
+    from bathos.pushed_gate import submit_gate
+
+    try:
+        gate = submit_gate(
+            tokenized_cmd,
+            cwd=Path.cwd(),
+            config_start=cfg_path.parent,
+            submit_sidecar=Path(sidecar) if sidecar else None,
+            submit_override=bth_allow_unpushed_reason.strip(),
+            submit_campaign=_extract_cmd_flag(tokenized_cmd, "--campaign-id"),
+            submit_deciding=_extract_cmd_flag(tokenized_cmd, "--deciding-check-for"),
+            attest_paths=list(bth_attest or []),
+        )
+    except PushedGateConfigError as exc:
+        print(
+            json.dumps(
+                {
+                    "error_code": _GateCode.INVALID_PARAM.value,
+                    "error": str(exc),
+                    "resolution_hint": _GATE_HINTS[_GateCode.INVALID_PARAM],
+                }
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+    for gate_line in gate.lines:
+        print(gate_line, file=sys.stderr)
+    if gate.refusal is not None:
+        print(f"BLOCKED [{gate.refusal['error_code']}]: {gate.refusal['error']}", file=sys.stderr)
+        for hint_line in str(gate.refusal.get("resolution_hint", "")).splitlines():
+            if hint_line:
+                print(f"  hint: {hint_line}", file=sys.stderr)
+        raise SystemExit(1)
+
     # 4. Resolve cluster config
     try:
         cluster = resolve_cluster_config(
@@ -1620,6 +1667,7 @@ def submit(
         require_capabilities=req_caps,
         require_commit=req_commit,
         pristine=bth_pristine,
+        attestation=gate.attestation,
     )
     try:
         result = submit_job(
