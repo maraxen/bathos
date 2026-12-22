@@ -745,6 +745,8 @@ def test_4122_declaration_parity_store_schema_and_runner_enforcement(
     # 2. bth run sets BTH_PARITY_STORE from declaration when unset and runs cleanly
     work = tmp_path / "work"
     work.mkdir()
+    # Its own git root, no commit or remote (#4272); the stores below stay outside it.
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
     cat_dir = tmp_path / "catalog"
     init_catalog(cat_dir)
     declared_store = tmp_path / "declared_store"

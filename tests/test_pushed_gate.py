@@ -1066,9 +1066,11 @@ def _app_bth_run_names() -> tuple[set[str], set[str]]:
 
 def test_c3_value_options_match_the_app_both_ways() -> None:
     app_values, _ = _app_bth_run_names()
-    # The gate gets one option the app does not declare (see _GATE_ONLY_VALUE_OPTS).
-    assert set(pg._BTH_RUN_VALUE_OPTS) == app_values, set(pg._BTH_RUN_VALUE_OPTS) ^ app_values
+    # `--bth-allow-unpushed-reason` is a real `bth run` option since the gate was wired into the
+    # run path (run_cli_tool), so the gate's set is the app's set with _GATE_ONLY_VALUE_OPTS added.
     assert set(pg._GATE_ONLY_VALUE_OPTS) == {"--bth-allow-unpushed-reason"}
+    gate_values = set(pg._BTH_RUN_VALUE_OPTS) | set(pg._GATE_ONLY_VALUE_OPTS)
+    assert gate_values == app_values, gate_values ^ app_values
 
 
 def test_c3_flag_options_match_the_app_both_ways() -> None:

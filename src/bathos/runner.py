@@ -889,6 +889,7 @@ def _resolve_run_epistemic_class(
 
 _INTERNAL_METADATA_KEYS = frozenset(
     {
+        "pushed_gate",
         "requires_waiver",
         "derived_from_observation",
         "holdout",
@@ -1979,6 +1980,7 @@ def run_script(
     pristine_root: str = "",
     pristine_share: Sequence[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -2057,10 +2059,159 @@ def run_script(
             pristine_root=pristine_root,
             pristine_share=pristine_share,
             heldout_fast_path=heldout_fast_path,
+            allow_unpushed_reason=allow_unpushed_reason,
         )
     # After the unit of work exits (the log-mode index is folded by then): non-blocking.
     _stepback_after_run(campaign_id, catalog_dir, effective_cwd)
     return exit_code
+
+
+# ── Pushed-branch gate (#4272, FR-5). The decision logic is in bathos.pushed_gate. ───────────
+
+_PUSHED_NO_ENTRY_NOTICE = (
+    "note: pushed-gate: this run has no entry file, so no script was checked against a pushed commit"
+)
+
+
+def _pushed_collect(advisory: dict) -> None:
+    """Append one gate advisory to the caller's list (the MCP `run` tool cannot see stderr)."""
+    collected = run_advisories_var.get(None)
+    if collected is not None:
+        collected.append(advisory)
+
+
+def _pushed_node_sha(script: Path | None, cwd: Path) -> tuple[str, str]:
+    """The sha this node runs and its source, `"git"` or `"claimed"` (FR-7, `head_match`)."""
+    if script is None:
+        return "", ""
+    sha = capture_run_git_state(script, cwd).sha or ""
+    if sha:
+        return sha, "git"
+    for d in (script.resolve().parent, *script.resolve().parents):
+        prov = d / ".myxcel_provenance.json"
+        if prov.is_file():
+            try:
+                claimed = str(json.loads(prov.read_text(encoding="utf-8")).get("git_sha") or "")
+            except (OSError, ValueError, AttributeError):
+                claimed = ""
+            return (claimed, "claimed") if claimed else ("", "")
+    return "", ""
+
+
+def _pushed_gate_decide(
+    *,
+    argv: list[str],
+    cwd: Path,
+    sidecar: Sidecar | None,
+    sidecar_file: Path | None,
+    campaign: str,
+    deciding_check_for: str,
+    override_reason: str,
+) -> tuple[dict | None, bool]:
+    """Apply the pushed-branch gate to one `bth run`, before any worktree, subprocess or run record.
+
+    Returns ``(record, failed)``. ``record`` is ``Run.metadata["pushed_gate"]`` (None for a `none`
+    run). ``failed`` means the run must stop with exit 1; the refusal or config error is printed first.
+    """
+    from bathos.errors import RESOLUTION_HINTS, BathosErrorCode, PushedGateConfigError
+    from bathos.pushed_gate import (
+        check,
+        classify,
+        emit_no_remote_notice,
+        entry_files,
+        gate_record,
+        load_config,
+        match_attestation,
+        refusal_payload,
+    )
+
+    entries = [dataclasses.replace(e, sidecar=sidecar_file) for e in entry_files(argv, cwd)]
+    try:
+        config = load_config(entries[0].path if entries else cwd)
+    except PushedGateConfigError as exc:
+        payload = {
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "error": str(exc),
+            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+        }
+        print(json.dumps(payload), file=sys.stderr)
+        _pushed_collect({"code": "pushed_gate_config_invalid", **payload})
+        return None, True
+    cls = classify(
+        sidecars=[sidecar] if sidecar is not None else [],
+        entries=[e.path for e in entries],
+        config=config,
+        campaign=campaign,
+        deciding_check_for=deciding_check_for,
+        override_reason=override_reason,
+    )
+    if cls.level == "none":
+        if not entries:
+            print(_PUSHED_NO_ENTRY_NOTICE, file=sys.stderr)
+        return None, False
+
+    on_host = bool(os.environ.get("SLURM_JOB_ID", "").strip()) or (
+        os.environ.get("BTH_REMOTE_LAUNCH", "") == "1"
+    )
+    if cls.exempt_reason or config.policy == "off":
+        record = gate_record(cls, config)
+    else:
+        value = os.environ.get("BTH_PUSHED_ATTESTATION", "")
+        attested = (
+            match_attestation(value, entries, cwd=cwd, level=cls.level, config=config)
+            if value and entries
+            else None
+        )
+        if attested is not None:
+            node_sha, node_src = _pushed_node_sha(entries[0].path, cwd)
+            record = gate_record(
+                cls, config, attested=attested, node_sha=node_sha, node_sha_source=node_src
+            )
+        else:
+            result = check(
+                entries,
+                cwd=cwd,
+                config=config,
+                level=cls.level,
+                on_host=on_host,
+                sidecar=sidecar_file,
+            )
+            record = gate_record(cls, config, result=result)
+
+    status = str(record["status"])
+    if status == "refused":
+        payload = refusal_payload(record)
+        event("run.preflight_unpushed_refused", error_code=payload["error_code"], pushed_gate=record)
+        print(json.dumps(payload), file=sys.stderr)
+        _pushed_collect(
+            {
+                "code": BathosErrorCode.UNPUSHED_RUN_CODE.value,
+                "message": payload["error"],
+                "resolution_hint": payload["resolution_hint"],
+                "pushed_gate": record,
+            }
+        )
+        return record, True
+
+    event("run.pushed_gate", pushed_gate=record)
+    kinds = ", ".join(sorted({str(p.get("kind", "")) for p in record["problems"]}))
+    line_printed = False
+    if status == "warned":
+        line_printed = True
+        code = "pushed_gate_warn" if cls.level == "finding" else "pushed_gate_advisory"
+        _advise(
+            code,
+            f"pushed-gate: {kinds or 'problem'}; running anyway (policy = {config.policy})",
+            pushed_gate=record,
+        )
+    elif status == "no_remote" and config.no_remote == "warn":
+        # One stderr line per process; the advisory is appended on every run (FR-10).
+        line_printed = True
+        emit_no_remote_notice()
+        _pushed_collect({"code": "pushed_gate_no_remote", "message": "pushed-gate: no_remote"})
+    if not entries and not line_printed:
+        print(_PUSHED_NO_ENTRY_NOTICE, file=sys.stderr)
+    return record, False
 
 
 def _run_script_impl(
@@ -2090,6 +2241,7 @@ def _run_script_impl(
     pristine_root: str = "",
     pristine_share: Sequence[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2456,6 +2608,20 @@ def _run_script_impl(
             )
         return 1
 
+    # #4272 / FR-5: the pushed-branch gate runs after the dirty-tree refusal and before the pristine
+    # worktree, subprocess, run record or refs/bathos/runs ref exist. It records its decision.
+    pushed_record, pushed_failed = _pushed_gate_decide(
+        argv=argv,
+        cwd=cwd,
+        sidecar=sidecar,
+        sidecar_file=bundle.path if bundle is not None and bundle.found else None,
+        campaign=campaign_id or "",
+        deciding_check_for=(deciding_check_for or "").strip(),
+        override_reason=allow_unpushed_reason,
+    )
+    if pushed_failed:
+        return 1
+
     pristine_ctx: PristineContext | None = None
     exec_root = durable_root
     run_id_pre: str | None = None
@@ -2515,6 +2681,7 @@ def _run_script_impl(
             run_id_pre=run_id_pre,
             preflight_ignore_failures=preflight_ignore_failures,
             heldout_fast_path=heldout_fast_path,
+            pushed_gate_record=pushed_record,
         )
     finally:
         if pristine_ctx is not None:
@@ -2555,6 +2722,7 @@ def _run_script_body(
     run_id_pre: str | None,
     preflight_ignore_failures: list[tuple[Path, str]],
     heldout_fast_path: bool = False,
+    pushed_gate_record: dict | None = None,
 ) -> int:
     # Git provenance (hash/branch/dirty and the lock file's git_sha) comes from the checkout
     # the executed script lives in, not necessarily the run's cwd (backlog #5609).
@@ -3243,6 +3411,8 @@ def _run_script_body(
         os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("BTH_AGENT_SESSION") or None
     )
     initial_meta: dict[str, object] = {"bathos": bathos_id}
+    if pushed_gate_record is not None:
+        initial_meta["pushed_gate"] = pushed_gate_record
     if pristine_ctx is not None:
         initial_meta["pristine_worktree"] = True
         initial_meta["pristine_exec_root"] = str(cwd)
@@ -4422,7 +4592,7 @@ def _run_script_body(
     # Unconditionally strip runner-owned keys from script-emitted metadata so a script cannot
     # spoof unvalidated `probe_records`, `probe_ingest_error`, or `anti_dilution` via $BTH_RESULTS_PATH.
     metadata = _without_metadata_keys(
-        metadata, "probe_records", "probe_ingest_error", "anti_dilution"
+        metadata, "probe_records", "probe_ingest_error", "anti_dilution", "pushed_gate"
     )
     from bathos.errors import ProbeIngestError
     from bathos.probe_ingest import ingest_probe_records
@@ -4695,6 +4865,10 @@ def _run_script_body(
         metadata = _with_metadata_key(metadata, "port_provenance", port_prov_meta)
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
+    if pushed_gate_record is not None:
+        metadata = _with_metadata_key(
+            metadata, "pushed_gate", pushed_gate_record, preserve_non_dict=True
+        )
     if pristine_ctx is not None:
         metadata = _with_metadata_key(metadata, "pristine_worktree", True)
         metadata = _with_metadata_key(metadata, "pristine_exec_root", str(cwd))

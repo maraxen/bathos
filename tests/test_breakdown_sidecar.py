@@ -395,6 +395,7 @@ def test_uncovered_aggregate_warns_on_stderr_in_non_enforced_dir(tmp_path, tmp_c
     assert runs[0].outcome == "pass"  # advisory only
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_covered_aggregate_is_silent(tmp_path, tmp_catalog, capsys):
     _run(
         tmp_path,
@@ -463,10 +464,13 @@ def test_crashed_run_keeps_label_recovery_without_summary_columns(tmp_path, tmp_
 # ── MCP run tool ─────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_tool_returns_warnings(tmp_path, tmp_catalog, monkeypatch):
     from bathos import mcp as mcp_module
     from bathos.runner import run_script as real_run_script
 
+    # outputs/ must be ignored in this repository, or the run adds an outputs_unignored advisory.
+    (tmp_path / ".gitignore").write_text("outputs/\n", encoding="utf-8")
     init_catalog(tmp_catalog)
     scripts = tmp_path / "scripts" / "explore"
     scripts.mkdir(parents=True)
@@ -486,16 +490,21 @@ def test_run_tool_returns_warnings(tmp_path, tmp_catalog, monkeypatch):
             catalog_dir=str(tmp_catalog),
         )
     assert result["success"] is True
-    codes = [w["code"] for w in result["warnings"]]
+    # The pushed-branch gate's no_remote advisory (no remote in this repo) is not a breakdown warning.
+    warnings = [w for w in result["warnings"] if w["code"] != "pushed_gate_no_remote"]
+    codes = [w["code"] for w in warnings]
     assert codes == ["aggregate_uncovered"]
-    assert result["warnings"][0]["column"] == "e_max"
+    assert warnings[0]["column"] == "e_max"
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_tool_warnings_empty_and_not_leaked(tmp_path, tmp_catalog, monkeypatch):
     from bathos import mcp as mcp_module
     from bathos.runner import run_script as real_run_script
     from bathos.telemetry import run_advisories_var
 
+    # outputs/ must be ignored in this repository, or the run adds an outputs_unignored advisory.
+    (tmp_path / ".gitignore").write_text("outputs/\n", encoding="utf-8")
     init_catalog(tmp_catalog)
     scripts = tmp_path / "scripts" / "explore"
     scripts.mkdir(parents=True)
@@ -514,5 +523,6 @@ def test_run_tool_warnings_empty_and_not_leaked(tmp_path, tmp_catalog, monkeypat
             project_slug="testproj",
             catalog_dir=str(tmp_catalog),
         )
-    assert result["warnings"] == []
+    breakdown = [w for w in result["warnings"] if w["code"] != "pushed_gate_no_remote"]
+    assert breakdown == []
     assert run_advisories_var.get(None) is None

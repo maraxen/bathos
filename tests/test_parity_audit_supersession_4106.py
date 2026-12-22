@@ -658,14 +658,21 @@ def test_run_superseded_in_one_cell_but_cited_in_counted_cell_fails_closed(tmp_p
 
 
 def test_bth_run_store_mismatch_warning_fires_cleanly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Each script directory is its own git root with no commit or remote (#4272). The parity stores
+    # live under tmp_path/ext, outside those roots, because the store refuses a path inside a .git root.
+    ext = tmp_path / "ext"
+    ext.mkdir()
     # 1. BTH_PARITY_STORE unset (cwd resolves to no store) while script writes cell evidence to another store
     sub1 = tmp_path / "unset_vs_evidence"
     sub1.mkdir()
+    subprocess.run(["git", "init", "-q", str(sub1)], check=True)
     cat1 = sub1 / "catalog"
     init_catalog(cat1)
-    other_store = sub1 / "other_parity_store"
+    other_store = ext / "other_parity_store"
     other_store.mkdir()
 
     monkeypatch.delenv("BTH_PARITY_STORE", raising=False)
@@ -728,8 +735,9 @@ def test_bth_run_store_mismatch_warning_fires_cleanly(
     # 2. BTH_PARITY_STORE points to store_a while script's sidecar declaration resolves to store_b
     sub2 = tmp_path / "env_vs_decl"
     sub2.mkdir()
-    store_a = sub2 / "store_a"
-    store_b = sub2 / "store_b"
+    subprocess.run(["git", "init", "-q", str(sub2)], check=True)
+    store_a = ext / "store_a"
+    store_b = ext / "store_b"
     store_a.mkdir()
     store_b.mkdir()
     decl_repo = sub2 / "decl_repo"

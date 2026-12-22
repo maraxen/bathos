@@ -5182,6 +5182,7 @@ def run_tool(
     pristine_root: str = "",
     pristine_share: list[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
 ) -> dict:
     """Run a script and record provenance.
 
@@ -5381,6 +5382,8 @@ def run_tool(
         extra_run_kwargs["pristine_share"] = list(pristine_share)
     if heldout_fast_path:
         extra_run_kwargs["heldout_fast_path"] = True
+    if allow_unpushed_reason:
+        extra_run_kwargs["allow_unpushed_reason"] = allow_unpushed_reason
     try:
         exit_code = run_script(
             argv=argv,
@@ -5463,15 +5466,27 @@ def run_tool(
             BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED.value,
             BathosErrorCode.CAPABILITY_SKEW.value,
             BathosErrorCode.DIRTY_WORKING_TREE.value,
+            BathosErrorCode.UNPUSHED_RUN_CODE.value,
         }
+        cfg_adv = next(
+            (a for a in advisories if a.get("code") == "pushed_gate_config_invalid"), None
+        )
         ep_adv = next((a for a in advisories if a.get("code") in refusal_codes), None)
-        if ep_adv is not None:
+        if cfg_adv is not None:
+            # #4272: a malformed [run.pushed] table is invalid_param, not a gate refusal code.
+            response["ok"] = False
+            response["error_code"] = BathosErrorCode.INVALID_PARAM.value
+            response["error"] = cfg_adv.get("error", "")
+            response["resolution_hint"] = cfg_adv.get("resolution_hint", "")
+        elif ep_adv is not None:
             response["ok"] = False
             response["error_code"] = ep_adv["code"]
             response["error"] = ep_adv.get("message", "Gate refused run")
             response["resolution_hint"] = ep_adv.get("resolution_hint", "")
             if "cleanliness" in ep_adv:
                 response["cleanliness"] = ep_adv["cleanliness"]
+            if "pushed_gate" in ep_adv:
+                response["pushed_gate"] = ep_adv["pushed_gate"]
         elif outcome_pair is not None and outcome_pair[1]:
             with contextlib.suppress(Exception):
                 parsed_reason = json.loads(outcome_pair[1])
@@ -5531,6 +5546,7 @@ def run_cli_tool(
     bth_pristine_root: str = "",
     bth_pristine_share: list[str] | None = None,
     heldout_fast_path: bool = False,
+    bth_allow_unpushed_reason: str = "",
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -5582,6 +5598,7 @@ def run_cli_tool(
         pristine_root=bth_pristine_root,
         pristine_share=bth_pristine_share,
         heldout_fast_path=heldout_fast_path,
+        allow_unpushed_reason=bth_allow_unpushed_reason,
     )
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
@@ -7552,6 +7569,7 @@ async def mcp_run_tool(
     pristine_root: str = "",
     pristine_share: list[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -7585,6 +7603,7 @@ async def mcp_run_tool(
         pristine_root=pristine_root,
         pristine_share=pristine_share,
         heldout_fast_path=heldout_fast_path,
+        allow_unpushed_reason=allow_unpushed_reason,
     )
 
 
