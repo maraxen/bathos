@@ -1540,3 +1540,267 @@ def test_s5_decode_has_a_size_cap() -> None:
     raw = b'{"v":1,"entries":{},"pad":"' + b"x" * (3 << 20) + b'"}'
     value = "v1:" + base64.urlsafe_b64encode(zlib.compress(raw)).decode().rstrip("=")
     assert decode_attestation(value) is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Recheck round (report dsp_3144742749796e03.3). One group per finding number.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# ── 1: submit splitter: substitutions, nesting, redirections, subshells ─────
+
+SUBMIT_TABLE = [
+    # (command, script, sidecar); script None = unresolved (see the unresolved test)
+    ("bth run new.py", "new.py", ""),
+    ("bth run new.py --sidecar v.bth.toml", "new.py", "v.bth.toml"),
+    ("bth run --sidecar v.bth.toml new.py --n 3", "new.py", "v.bth.toml"),
+    ("bth run --project_slug foo x.py", "x.py", ""),
+    ("bth run --script-path x.py a --bth-seed 4", "x.py", ""),
+    ("bth run --empty-tags x.py", "x.py", ""),
+    ("bth run --no-coverage-validation x.py", "x.py", ""),
+    ("bth run x.py --no-bth-pristine --sidecar s.bth.toml", "x.py", "s.bth.toml"),
+    ("bth run -- new.py --sidecar wrong.toml", "new.py", ""),
+    ("bth run --campaign-id c1 --deciding-check-for chk new.py", "new.py", ""),
+    ("(cd . && bth run new.py)", "new.py", ""),
+    ("bth run new.py>log", "new.py", ""),
+    ("bth run new.py 2>&1", "new.py", ""),
+    ("bth run new.py 2>/dev/null | cat", "new.py", ""),
+    ("echo $'it\\'s' && bth run a.py", "a.py", ""),
+    ('bth run "new file.py"', "new file.py", ""),
+    ("bth run ./scripts/x.py --tags t1 --tags t2", "./scripts/x.py", ""),
+    ("bth run --output-paths out_$(date +%F) new.py", "new.py", ""),
+    ("bth run --tags $(hostname) new.py", "new.py", ""),
+    ("bth run --bth-seed $(( SLURM_ARRAY_TASK_ID + 1 )) new.py", "new.py", ""),
+    ("bth run new.py --seed $((1+2)) --sidecar v.bth.toml", "new.py", "v.bth.toml"),
+    ('bth run new.py --tags "$(date +%F) x"', "new.py", ""),
+    ("bth run new.py --tags `hostname`", "new.py", ""),
+    ("bth run ${SCRIPT_DIR}/new.py", None, ""),
+    ("bth run $(echo new.py)", None, ""),
+    ('bth run "$(printf new.py)"', None, ""),
+    ('bth run new.py --tags "unterminated', None, ""),
+    ("bth run $(new.py", None, ""),
+]
+
+UNRESOLVED_CASES = [c for c, script, _ in SUBMIT_TABLE if script is None]
+
+
+def _bth_run_segments(command: str):
+    return [s for s in pg.parse_submit_command([command]) if s.is_bth_run]
+
+
+@pytest.mark.parametrize(("command", "script", "sidecar"), SUBMIT_TABLE)
+def test_submit_table_script_and_sidecar(command: str, script, sidecar: str) -> None:
+    segs = _bth_run_segments(command)
+    assert len(segs) == 1, segs
+    seg = segs[0]
+    got = seg.argv[0] if seg.argv else None
+    assert got == script
+    assert seg.sidecar == sidecar
+
+
+@pytest.mark.parametrize("command", UNRESOLVED_CASES)
+def test_submit_unknown_or_unterminated_construct_is_flagged(command: str) -> None:
+    """The script cannot be read, so the segment says why. It is never silently dropped."""
+    segs = _bth_run_segments(command)
+    assert len(segs) == 1, segs
+    assert segs[0].unresolved != ""
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (
+            "bth run new.py && bth run b.py --sidecar s.bth.toml",
+            [("new.py", ""), ("b.py", "s.bth.toml")],
+        ),
+        ("bth run new.py; bth run b.py", [("new.py", ""), ("b.py", "")]),
+        ("echo $(bth run inner.py) ; bth run outer.py", [("inner.py", ""), ("outer.py", "")]),
+    ],
+)
+def test_submit_every_bth_run_is_a_segment(command: str, expected) -> None:
+    got = [(s.argv[0] if s.argv else None, s.sidecar) for s in _bth_run_segments(command)]
+    assert got == expected
+
+
+def _bash_bth_calls(command: str) -> list[list[str]]:
+    """The argv of each `bth` call that bash itself makes, through a stub `bth` function."""
+    stub = 'bth() { printf "%s\\0" "$@"; printf "\\036"; }\n'
+    proc = subprocess.run(
+        ["bash", "-c", stub + command], capture_output=True, text=True, check=True
+    )
+    calls: list[list[str]] = []
+    for record in proc.stdout.split("\x1e"):
+        parts = record.split("\0")
+        if parts and parts[-1] == "":
+            parts = parts[:-1]
+        if parts:
+            calls.append(parts)
+    return calls
+
+
+BASH_ORACLE_CASES = [
+    "bth run new.py",
+    "bth run new.py --sidecar v.bth.toml",
+    "bth run --project_slug foo x.py",
+    "bth run --script-path x.py a --bth-seed 4",
+    "bth run --empty-tags x.py",
+    "bth run x.py --no-bth-pristine --sidecar s.bth.toml",
+    "bth run -- new.py --sidecar wrong.toml",
+    "bth run --campaign-id c1 --deciding-check-for chk new.py",
+    "(cd . && bth run new.py)",
+    "bth run new.py 2>&1",
+    "bth run new.py 2>/dev/null | cat",
+    'bth run "new file.py"',
+]
+
+
+@pytest.mark.parametrize("command", BASH_ORACLE_CASES)
+def test_submit_inner_argv_matches_bash_and_cyclopts(command: str) -> None:
+    """Oracle: bash runs the command against a stub `bth`; the real cyclopts app binds the
+    arguments it received. The gate's inner argv and sidecar must match that binding."""
+    from bathos.cli_cyclopts import app
+
+    oracle = []
+    for call in _bash_bth_calls(command):
+        if not call or call[0] != "run":
+            continue
+        _cmd, bound, _ign = app.parse_args(call, exit_on_error=False, print_error=False)
+        args = dict(bound.arguments)
+        script = args.get("script_path")
+        argv = ((script,) if script else ()) + tuple(args.get("args", ()))
+        oracle.append((argv, args.get("sidecar") or "", bool(args.get("no_sidecar", False))))
+    got = [(s.argv, s.sidecar, s.no_sidecar) for s in _bth_run_segments(command)]
+    assert got == oracle
+
+
+def test_submit_campaign_flag_is_passed_to_the_script() -> None:
+    """Debt 4299: `--campaign` is not a bth run option, so it stays in the script's argv."""
+    (seg,) = _bth_run_segments("bth run x.py --campaign c1")
+    assert seg.campaign == ""
+    assert seg.argv == ("x.py", "--campaign", "c1")
+
+
+# ── 2: -m runs seed the closure with the package __init__ files ────────────
+
+
+def test_dash_m_package_init_imports_are_checked(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path / "proj",
+        {
+            "pkg/__init__.py": "from . import core\n",
+            "pkg/run.py": "x = 1\n",
+            "pkg/core.py": "y = 1\n",
+        },
+    )
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "pkg" / "core.py", "y = 2\n")
+    ents = entry_files(["python", "-m", "pkg.run"], repo)
+    res = check(ents, cwd=repo, config=CFG, level="finding", on_host=False)
+    assert res.status == "refused"
+    assert "modified" in statuses(res)
+
+
+def test_dash_m_package_init_imports_change_the_digest(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path / "proj",
+        {
+            "pkg/__init__.py": "from . import core\n",
+            "pkg/run.py": "x = 1\n",
+            "pkg/core.py": "y = 1\n",
+        },
+    )
+    (ent,) = [e for e in entry_files(["python", "-m", "pkg.run"], repo) if e.via_module]
+    before = entry_digest(ent, cwd=repo, config=CFG)
+    write(repo / "pkg" / "core.py", "y = 2\n")
+    assert entry_digest(ent, cwd=repo, config=CFG) != before
+
+
+# ── 3 and 8: -m searches cwd, cwd/src, base, base/src, repo top; every match ─
+
+
+def test_dash_m_found_under_project_src_from_a_subdirectory(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path / "proj",
+        {"src/pkg/__init__.py": "", "src/pkg/run.py": "x = 1\n", "scripts/cfg.py": "c = 1\n"},
+    )
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "src" / "pkg" / "run.py", "x = 2\n")
+    ents = entry_files(["python", "-m", "pkg.run", "cfg.py"], repo / "scripts")
+    mods = [e.path for e in ents if e.via_module]
+    assert repo.resolve() / "src" / "pkg" / "run.py" in mods
+    res = check(ents, cwd=repo / "scripts", config=CFG, level="finding", on_host=False)
+    assert res.status == "refused"
+    assert "modified" in statuses(res)
+
+
+def test_dash_m_every_match_is_checked_not_the_first(tmp_path: Path) -> None:
+    """A stray namespace directory at cwd does not hide the regular package under src/."""
+    repo = make_repo(
+        tmp_path / "proj",
+        {"src/pkg/__init__.py": "", "src/pkg/run.py": "x = 1\n", "pkg/run.py": "stray = 1\n"},
+    )
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "src" / "pkg" / "run.py", "x = 2\n")
+    ents = entry_files(["python", "-m", "pkg.run"], repo)
+    assert repo.resolve() / "src" / "pkg" / "run.py" in [e.path for e in ents]
+    res = check(ents, cwd=repo, config=CFG, level="finding", on_host=False)
+    assert res.status == "refused"
+
+
+# ── 4: remediation for a no-entry run is one sequence that ends in passed ───
+
+
+def test_no_entry_hints_run_in_order_end_in_passed(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"scripts/run.py": "x = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "scripts" / "more.py", "y = 1\n")
+    commit_all(repo)  # an unpushed commit
+    write(repo / "scripts" / "run.py", "x = 2\n")  # and a dirty tracked file
+    res = check([], cwd=repo, config=CFG, level="finding", on_host=False)
+    assert res.status == "refused"
+    assert {"head_not_pushed", "dirty_tree"} <= statuses(res)
+    # The hint a user sees: refusal_payload's resolution_hint (duplicate lines removed).
+    record = gate_record(
+        Classification(level="finding", triggers=("stage",), exempt_reason=""), CFG, result=res
+    )
+    _run_hint_commands(refusal_payload(record)["resolution_hint"], tmp_path)
+    assert check([], cwd=repo, config=CFG, level="finding", on_host=False).status == "passed"
+
+
+# ── 5: no_remote = refuse, outside git, no entry: refused ──────────────────
+
+
+def test_no_entry_outside_git_refuses_under_no_remote_refuse(tmp_path: Path) -> None:
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    res = check(
+        [], cwd=loose, config=PushedGateConfig(no_remote="refuse"), level="finding", on_host=False
+    )
+    assert res.status == "refused"
+    assert "no_remote" in statuses(res)
+
+
+# ── 6: the package init chain follows the dotted name, not the first gap ───
+
+
+def test_dash_m_init_above_a_package_without_init_is_checked(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "proj", {"a/__init__.py": "x = 1\n", "a/b/run.py": "y = 1\n"})
+    add_origin(repo, tmp_path / "origin.git")
+    write(repo / "a" / "__init__.py", "x = 2\n")
+    ents = entry_files(["python", "-m", "a.b.run"], repo)
+    res = check(ents, cwd=repo, config=CFG, level="finding", on_host=False)
+    assert res.status == "refused"
+    assert "modified" in statuses(res)
+
+
+# ── 9: an import of a symlink is followed from each directory it is reached from ─
+# (in test_code_closure.py)
+
+
+# ── 12: classify takes the Entry objects that entry_files returns ───────────
+
+
+def test_classify_accepts_entries_with_finding_dirs(tmp_path: Path) -> None:
+    (tmp_path / ".bth.toml").write_text("[run.pushed]\n", encoding="utf-8")
+    cfg = PushedGateConfig(finding_dirs=("scripts",), project_dir=tmp_path)
+    ents = [Entry(tmp_path / "scripts" / "a.py")]
+    assert classify(sidecars=[], entries=ents, config=cfg).triggers == ("finding_dir",)

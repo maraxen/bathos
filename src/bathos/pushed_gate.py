@@ -25,7 +25,7 @@ import sys
 import tomllib
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
@@ -273,12 +273,15 @@ def load_config(start: Path) -> PushedGateConfig:
 class Entry:
     """One entry file of an invocation and the sidecar its run will use.
 
-    ``via_module`` marks a file found through `-m`: its closure roots start at the cwd.
+    ``via_module`` marks a file found through `-m`. ``package_depth`` is how many package
+    directories enclose it, taken from the dotted name, so its `__init__.py` chain is walked up
+    to the search root and not up to the first gap (recheck 6).
     """
 
     path: Path
     sidecar: Path | None = None
     via_module: bool = False
+    package_depth: int = 0
 
 
 def _is_file(path: Path) -> bool:
@@ -304,37 +307,70 @@ def _is_harness_adapter(path: Path) -> bool:
     return True
 
 
-def _module_file(name: str, cwd: Path) -> Path | None:
-    """The local file a `-m` module resolves to: under ``cwd``, ``cwd/src`` or a discovered
-    source root. A package gives its ``__main__.py``."""
-    parts = name.split(".") if name else []
-    if not parts or not all(parts) or parts[0] == "bathos":
-        return None
-    roots: list[Path] = [cwd, cwd / "src"]
+def _repo_top(cwd: Path) -> Path | None:
+    """The nearest directory at or above ``cwd`` that holds a `.git` entry (no git call)."""
+    here = cwd.resolve()
+    for d in (here, *here.parents):
+        try:
+            if (d / ".git").exists():
+                return d
+        except (OSError, ValueError):
+            return d
+    return None
+
+
+def _search_roots(cwd: Path) -> list[Path]:
+    """Where a `-m` module may live (recheck 3, 8): cwd, cwd/src, the project base and its src,
+    the repository top and its src, and any discovered source root. Each one that exists."""
+    base = _base_dir(cwd / "_probe.py")
+    top = _repo_top(cwd)
+    roots = [cwd, cwd / "src", base, base / "src"]
+    if top is not None:
+        roots += [top, top / "src"]
     try:
         discovered, _names = _discover_python_source_roots(cwd)
     except OSError:
         discovered = []
     roots.extend(Path(d) for d in discovered)
+    out: list[Path] = []
     for root in roots:
+        if root.is_dir() and root not in out:
+            out.append(root)
+    return out
+
+
+def _module_files(name: str, cwd: Path) -> list[tuple[Path, int]]:
+    """Every local file the `-m` name resolves to, one per search root that has it, as
+    (file, package depth). A package gives its `__main__.py`, whose depth counts the package."""
+    parts = name.split(".") if name else []
+    if not parts or not all(parts) or parts[0] == "bathos":
+        return []
+    found: list[tuple[Path, int]] = []
+    for root in _search_roots(cwd):
         base = root.joinpath(*parts)
-        for cand in (base / "__main__.py", base.with_suffix(".py")):
+        for cand, depth in (
+            (base / "__main__.py", len(parts)),
+            (base.with_suffix(".py"), len(parts) - 1),
+        ):
             if _is_file(cand):
-                return cand.resolve()
-    return None
+                hit = (cand.resolve(), depth)
+                if all(hit[0] != path for path, _d in found):
+                    found.append(hit)
+                break
+    return found
 
 
-def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
-    """The script `_find_script_path` would return, and the `-m` module file met before it.
+def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, list[tuple[Path, int]]]:
+    """The script `_find_script_path` would return, and the `-m` module files met before it.
 
     Mirrors `runner._find_script_path` without importing `runner` (which imports duckdb).
-    Differences, each pinned in test_pushed_gate: `python3.<n>` counts as `python3` (also after
-    `uv run`); `-m` yields a module, never the script; the harness adapter rule is in
+    Differences, each pinned by test_pushed_gate: `python3.<n>` counts as `python3` (also after
+    `uv run`); `-m` yields modules, never the script; the harness adapter rule is in
     `entry_files`. `-m` is read in every spelling: `-m pkg`, `-mpkg`, `-um pkg`, `--module pkg`,
-    `--module=pkg`.
+    `--module=pkg`. Only the first `-m` is used.
     """
     if not argv:
-        return None, None
+        return None, []
     wrapped = _strip_wrapper_prefix(argv)
     if wrapped is not None:
         return _scan_script(wrapped, cwd)
@@ -343,10 +379,11 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
     if not _INTERPRETER_RE.fullmatch(first):
         candidate = cwd / argv[0] if not Path(argv[0]).is_absolute() else Path(argv[0])
         if _is_file(candidate) and candidate.suffix == ".py":
-            return candidate.resolve(), None
-        return None, None
+            return candidate.resolve(), []
+        return None, []
 
-    module: Path | None = None
+    modules: list[tuple[Path, int]] = []
+    module_seen = False
     i = 1
     while i < len(argv):
         arg = argv[i]
@@ -354,17 +391,18 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
             i += 1
             continue
         if arg in _PY_VALUE_FLAGS:
-            if arg == "-m" and i + 1 < len(argv) and module is None:
-                module = _module_file(argv[i + 1], cwd)
+            if arg == "-m" and i + 1 < len(argv) and not module_seen:
+                modules, module_seen = _module_files(argv[i + 1], cwd), True
             i += 2
             continue
         if arg == "--module" or arg.startswith("--module="):
-            value = (
-                arg.split("=", 1)[1] if "=" in arg else (argv[i + 1] if i + 1 < len(argv) else "")
-            )
-            if module is None:
-                module = _module_file(value, cwd)
-            i += 1 if "=" in arg else 2
+            if arg == "--module":
+                value, step = (argv[i + 1] if i + 1 < len(argv) else ""), 2
+            else:
+                value, step = arg.split("=", 1)[1], 1
+            if not module_seen:
+                modules, module_seen = _module_files(value, cwd), True
+            i += step
             continue
         if re.fullmatch(r"-[A-Za-z][^=]*", arg) and "m" in arg[1:]:
             letters = arg[1:]
@@ -372,13 +410,11 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
             if not any(c in "cWX" for c in letters[:k]):
                 # `-mpkg` carries the module; `-um` takes it from the next argument.
                 if k == len(letters) - 1:
-                    value = argv[i + 1] if i + 1 < len(argv) else ""
-                    step = 2
+                    value, step = (argv[i + 1] if i + 1 < len(argv) else ""), 2
                 else:
-                    value = letters[k + 1 :]
-                    step = 1
-                if module is None:
-                    module = _module_file(value, cwd)
+                    value, step = letters[k + 1 :], 1
+                if not module_seen:
+                    modules, module_seen = _module_files(value, cwd), True
                 i += step
                 continue
         if arg.startswith("-"):
@@ -386,16 +422,17 @@ def _scan_script(argv: list[str], cwd: Path) -> tuple[Path | None, Path | None]:
             continue
         candidate = cwd / arg if not Path(arg).is_absolute() else Path(arg)
         if _is_file(candidate) and candidate.suffix == ".py":
-            return candidate.resolve(), module
-        return None, module
-    return None, module
+            return candidate.resolve(), modules
+        return None, modules
+    return None, modules
 
 
 def entry_files(argv: Sequence[str], cwd: Path) -> list[Entry]:
     """The entry files of one invocation, in order, without duplicates (BLOCKER 2 rules 1-3).
 
     1. The script `_find_script_path` would return.
-    2. A `-m` module met before any script, when it resolves to a local file (``via_module``).
+    2. Each `-m` module the scan meets before any script, resolved under the search roots
+       (`_search_roots`); each match is an entry with ``via_module`` set.
     3. With neither, every argv token that names an existing file with a script suffix.
 
     Files under the running package's `harness_adapters/` are never entry files; the rest of
@@ -403,14 +440,13 @@ def entry_files(argv: Sequence[str], cwd: Path) -> list[Entry]:
     """
     cwd = Path(cwd)
     tokens = [str(a) for a in argv]
-    script, module = _scan_script(tokens, cwd)
+    script, modules = _scan_script(tokens, cwd)
     if script is not None and _is_harness_adapter(script):
         return _rule_three(tokens, cwd, skip_adapter=True)
     found: list[Entry] = []
     if script is not None:
         found.append(Entry(script))
-    if module is not None:
-        found.append(Entry(module, via_module=True))
+    found.extend(Entry(path, via_module=True, package_depth=depth) for path, depth in modules)
     return _dedupe_entries(found) if found else _rule_three(tokens, cwd, skip_adapter=False)
 
 
@@ -427,7 +463,10 @@ def _rule_three(tokens: Sequence[str], cwd: Path, *, skip_adapter: bool) -> list
 
 def _names_adapter(token: str, cwd: Path) -> bool:
     p = cwd / token if not Path(token).is_absolute() else Path(token)
-    return _is_file(p) and _is_harness_adapter(p)
+    try:
+        return p.exists() and _is_harness_adapter(p)
+    except OSError:
+        return False
 
 
 def _dedupe_entries(entries: Sequence[Entry]) -> list[Entry]:
@@ -437,22 +476,6 @@ def _dedupe_entries(entries: Sequence[Entry]) -> list[Entry]:
         if entry.path not in seen:
             seen.add(entry.path)
             out.append(entry)
-    return out
-
-
-def _names_adapter(token: str, cwd: Path) -> bool:
-    p = cwd / token if not Path(token).is_absolute() else Path(token)
-    try:
-        return p.exists() and _is_harness_adapter(p)
-    except OSError:
-        return False
-
-
-def _dedupe(paths: Sequence[Path]) -> list[Path]:
-    out: list[Path] = []
-    for p in paths:
-        if p not in out:
-            out.append(p)
     return out
 
 
@@ -467,6 +490,10 @@ class Segment:
     cyclopts binds them, with every `bth run` option removed. Options are read from anywhere
     before the first `--` (``sidecar``, ``no_sidecar``, ``campaign``, ``deciding_check_for``,
     ``allow_unpushed_reason``). For other commands ``argv`` is the segment's own tokens.
+
+    A non-empty ``unresolved`` says why the script cannot be read (an unknown or unterminated
+    shell construct, or unparseable quoting). Then ``argv`` is empty and the segment is handled
+    as a `bth run` with no entry file: checked, noted, no attestation (spec, submit rules).
     """
 
     argv: tuple[str, ...]
@@ -476,10 +503,113 @@ class Segment:
     campaign: str = ""
     deciding_check_for: str = ""
     allow_unpushed_reason: str = ""
+    unresolved: str = ""
 
 
 def _is_single_string(command: Sequence[str]) -> bool:
     return len(command) == 1 and any(ch in command[0] for ch in (" ", "\t", "\n", ";", "&", "|"))
+
+
+def _match_bt(text: str, i: int) -> int:
+    """Index just past the backtick that closes a `...` body that starts at ``i``."""
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            return i + 1
+        i += 1
+    raise ValueError("unterminated backtick")
+
+
+def _match_dq(text: str, i: int) -> int:
+    """Index just past the double quote that closes a "..." body that starts at ``i``."""
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1
+        if ch == "$" and i + 1 < n and text[i + 1] in "({":
+            i = _match_close(text, i + 2, ")" if text[i + 1] == "(" else "}") + 1
+            continue
+        if ch == "`":
+            i = _match_bt(text, i + 1)
+            continue
+        i += 1
+    raise ValueError("unterminated double quote")
+
+
+def _match_close(text: str, i: int, close: str) -> int:
+    """Index of the ``close`` that ends a `$(...)` or `${...}` body starting at ``i``. Quotes,
+    backslashes, nested substitutions and, for `$(`, plain parentheses are skipped over."""
+    n = len(text)
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unterminated single quote")
+            i = j + 1
+            continue
+        if ch == '"':
+            i = _match_dq(text, i + 1)
+            continue
+        if ch == "`":
+            i = _match_bt(text, i + 1)
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] in "({":
+            i = _match_close(text, i + 2, ")" if text[i + 1] == "(" else "}") + 1
+            continue
+        if ch == "(" and close == ")":
+            depth += 1
+        elif ch == close:
+            if depth == 0:
+                return i
+            depth -= 1
+        i += 1
+    raise ValueError(f"unterminated {close}")
+
+
+def _substitution_bodies(text: str, *, in_dq: bool = False) -> list[str]:
+    """The bodies of the outermost `$(...)` and backtick substitutions in ``text``."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            j = text.find("'", i + 1)
+            if j < 0:
+                break
+            i = j + 1
+            continue
+        try:
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                end = _match_close(text, i + 2, ")")
+                out.append(text[i + 2 : end])
+                i = end + 1
+                continue
+            if ch == "`":
+                end = _match_bt(text, i + 1)
+                out.append(text[i + 1 : end - 1])
+                i = end
+                continue
+        except ValueError:
+            break
+        i += 1
+    return out
 
 
 def _ansi_c(text: str, i: int) -> tuple[str, int]:
@@ -494,12 +624,14 @@ def _ansi_c(text: str, i: int) -> tuple[str, int]:
         else:
             buf.append(text[j])
             j += 1
+    if j >= n:
+        raise ValueError("unterminated $'")
     raw = "".join(buf)
     try:
         value = codecs.decode(raw, "unicode_escape")
     except (UnicodeDecodeError, ValueError):
         value = raw
-    return shlex.quote(value), min(j + 1, n)
+    return shlex.quote(value), j + 1
 
 
 def _skip_redirect(text: str, i: int, cur: list[str]) -> int:
@@ -528,100 +660,132 @@ def _skip_redirect(text: str, i: int, cur: list[str]) -> int:
     return i
 
 
-def _split_raw(text: str) -> list[str]:
-    """Split a shell line into command segments.
+def _split_raw(text: str) -> list[tuple[str, str, list[str]]]:
+    """Split a shell line into ``(segment text, unresolved reason, nested texts)``.
 
-    Breaks at unquoted newlines, `;`, `&&`, `||`, `|`, `&`, `(` and `)`. Backslash-newline
-    continuations and unquoted `#` comments are removed; redirections (`>`, `>>`, `2>&1`,
-    `&>`, `<`) are removed with their targets; `$'...'` words are decoded. Other quotes are
-    kept for `shlex`.
+    Breaks at unquoted newlines, `;`, `&&`, `||`, `|`, `&`, `(` and `)`. A `$(...)`, `$((...))`,
+    `${...}` or backtick word stays one word (quoted for shlex). Its body is a nested text when
+    it mentions `bth`, so a `bth run` inside it is parsed as a segment of its own (recheck 1).
+    Redirections are removed with their targets, `$'...'` is decoded, and a construct that does
+    not close ends the line: that segment carries the reason.
     """
-    segments: list[str] = []
+    out: list[tuple[str, str, list[str]]] = []
     cur: list[str] = []
+    nested: list[str] = []
     i = 0
     n = len(text)
-    quote = ""
     word_start = True
-    while i < n:
-        ch = text[i]
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = ""
-            elif ch == "\\" and quote == '"' and i + 1 < n:
-                cur.append(text[i + 1])
-                i += 1
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and text[i + 1] == "'":
-            piece, i = _ansi_c(text, i)
-            cur.append(piece)
-            word_start = False
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-            word_start = False
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            if text[i + 1] == "\n":
+    reason = ""
+    try:
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch == "$" and nxt == "'":
+                piece, i = _ansi_c(text, i)
+                cur.append(piece)
+                word_start = False
+                continue
+            if ch == "$" and nxt in ("(", "{"):
+                end = _match_close(text, i + 2, ")" if nxt == "(" else "}")
+                if nxt == "(" and "bth" in text[i + 2 : end]:
+                    nested.append(text[i + 2 : end])
+                cur.append(shlex.quote(text[i : end + 1]))
+                word_start = False
+                i = end + 1
+                continue
+            if ch == "`":
+                end = _match_bt(text, i + 1)
+                if "bth" in text[i + 1 : end - 1]:
+                    nested.append(text[i + 1 : end - 1])
+                cur.append(shlex.quote(text[i:end]))
+                word_start = False
+                i = end
+                continue
+            if ch == '"':
+                end = _match_dq(text, i + 1)
+                raw = text[i:end]
+                nested.extend(b for b in _substitution_bodies(raw, in_dq=True) if "bth" in b)
+                cur.append(raw)
+                word_start = False
+                i = end
+                continue
+            if ch == "'":
+                j = text.find("'", i + 1)
+                if j < 0:
+                    raise ValueError("unterminated single quote")
+                cur.append(text[i : j + 1])
+                word_start = False
+                i = j + 1
+                continue
+            if ch == "\\" and nxt:
+                if nxt != "\n":
+                    cur.append(ch)
+                    cur.append(nxt)
+                    word_start = False
                 i += 2
                 continue
+            if ch == "#" and word_start:
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if ch in "<>" or (ch == "&" and nxt == ">"):
+                i = _skip_redirect(text, i, cur)
+                word_start = False
+                continue
+            if ch in "\n;()&|":
+                out.append(("".join(cur), "", nested))
+                cur, nested, word_start = [], [], True
+                i += 2 if ch in "&|" and nxt == ch else 1
+                continue
             cur.append(ch)
-            cur.append(text[i + 1])
-            word_start = False
-            i += 2
-            continue
-        if ch == "#" and word_start:
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if ch in "<>" or (ch == "&" and i + 1 < n and text[i + 1] == ">"):
-            i = _skip_redirect(text, i, cur)
-            word_start = False
-            continue
-        if ch in "\n;()":
-            segments.append("".join(cur))
-            cur = []
-            word_start = True
+            word_start = ch in " \t"
             i += 1
-            continue
-        if ch in "&|":
-            doubled = i + 1 < n and text[i + 1] == ch
-            segments.append("".join(cur))
-            cur = []
-            word_start = True
-            i += 2 if doubled else 1
-            continue
-        cur.append(ch)
-        word_start = ch in " \t"
-        i += 1
-    segments.append("".join(cur))
-    return [s for s in (seg.strip() for seg in segments) if s]
+    except ValueError as exc:
+        reason = str(exc)
+    out.append(("".join(cur), reason, nested))
+    return [(seg, why, nest) for seg, why, nest in out if seg.strip() or why]
 
 
-def _tokens_of(text: str) -> list[str]:
+def _tokens_of_or_none(text: str) -> list[str] | None:
     try:
         return shlex.split(text, comments=False)
     except ValueError:
-        # Unbalanced quotes: keep the raw segment as one token, so nothing is dropped silently.
-        return [text]
+        return None
+
+
+def _segment_of(seg_text: str, reason: str) -> Segment:
+    mentions_bth = re.search(r"\bbth\b", seg_text) is not None
+    if reason:
+        if mentions_bth:
+            return Segment(argv=(), is_bth_run=True, unresolved=reason)
+        return Segment(argv=(seg_text,), is_bth_run=False)
+    tokens = _tokens_of_or_none(seg_text)
+    if tokens is None:
+        if mentions_bth:
+            return Segment(argv=(), is_bth_run=True, unresolved="unparseable quoting")
+        return Segment(argv=(seg_text,), is_bth_run=False)
+    if _find_bth_run_idx(tokens) is not None:
+        return _bth_run_segment(tokens)
+    return Segment(argv=tuple(tokens), is_bth_run=False)
+
+
+def _segments_of(text: str) -> list[Segment]:
+    out: list[Segment] = []
+    for seg_text, reason, nested in _split_raw(text):
+        for body in nested:
+            out.extend(_segments_of(body))
+        out.append(_segment_of(seg_text, reason))
+    return out
 
 
 def _bth_run_segment(tokens: list[str]) -> Segment:
     run_idx = _find_bth_run_idx(tokens)
     assert run_idx is not None
     rest = tokens[run_idx + 1 :]
-    opts: dict[str, str | bool] = {
-        "sidecar": "",
-        "no_sidecar": False,
-        "campaign": "",
-        "deciding": "",
-        "allow": "",
-    }
+    sidecar = campaign = deciding = allow = ""
+    no_sidecar = False
     inner: list[str] = []
-    started = False  # an unknown option before the script is skipped, after it is an argument
+    started = False  # an unknown option before the script is skipped; after it, an argument
     i = 0
     while i < len(rest):
         tok = rest[i]
@@ -634,6 +798,7 @@ def _bth_run_segment(tokens: list[str]) -> Segment:
             i += 1
             continue
         name, has_eq, inline = tok.partition("=")
+        name = name.replace("_", "-")  # the app accepts either spelling (recheck 7)
         if name in _BTH_RUN_VALUE_OPTS or name in _GATE_ONLY_VALUE_OPTS:
             if has_eq:
                 value, i = inline, i + 1
@@ -643,30 +808,40 @@ def _bth_run_segment(tokens: list[str]) -> Segment:
                 inner.append(value)
                 started = True
             elif name == "--sidecar":
-                opts["sidecar"] = value
+                sidecar = value
             elif name == "--campaign-id":
-                opts["campaign"] = value
+                campaign = value
             elif name == "--deciding-check-for":
-                opts["deciding"] = value
+                deciding = value
             elif name == "--bth-allow-unpushed-reason":
-                opts["allow"] = value
+                allow = value
             continue
         if name in _BTH_RUN_FLAG_OPTS:
-            if name == "--no-sidecar":
-                opts["no_sidecar"] = True
+            no_sidecar = no_sidecar or name == "--no-sidecar"
+            i += 1
+            continue
+        # The app drops these from the script's argv too: list companions and negations (recheck 11).
+        negated = name.startswith("--no-") and "--" + name[len("--no-") :] in _BTH_RUN_FLAG_OPTS
+        if name.startswith(("--empty-", "--no-no-")) or negated:
             i += 1
             continue
         if started:
             inner.append(tok)
         i += 1
+    argv: tuple[str, ...] = tuple(inner)
+    unresolved = ""
+    if inner and any(mark in inner[0] for mark in ("$(", "`", "${")):
+        argv = ()
+        unresolved = "unknown construct in the script path"
     return Segment(
-        argv=tuple(inner),
+        argv=argv,
         is_bth_run=True,
-        sidecar=str(opts["sidecar"]),
-        no_sidecar=bool(opts["no_sidecar"]),
-        campaign=str(opts["campaign"]),
-        deciding_check_for=str(opts["deciding"]),
-        allow_unpushed_reason=str(opts["allow"]),
+        sidecar=sidecar,
+        no_sidecar=no_sidecar,
+        campaign=campaign,
+        deciding_check_for=deciding,
+        allow_unpushed_reason=allow,
+        unresolved=unresolved,
     )
 
 
@@ -674,22 +849,18 @@ def parse_submit_command(command: Sequence[str]) -> list[Segment]:
     """Split a `bth submit` command into segments.
 
     A token-list command is one segment. A single-string command is split on its raw text (see
-    `_split_raw`). A segment whose tokens hold a `bth run` becomes a `bth run` segment whose
-    argv is the inner argv.
+    `_split_raw`); a `bth run` inside a `$(...)` or backtick is a segment too. A segment whose
+    tokens hold a `bth run` becomes a `bth run` segment whose argv is the inner argv. A `bth run`
+    whose script cannot be read carries ``unresolved`` (recheck 1).
     """
     if _is_single_string(command):
-        token_lists = [_tokens_of(seg) for seg in _split_raw(command[0])]
-    else:
-        token_lists = [list(command)] if command else []
-    out: list[Segment] = []
-    for toks in token_lists:
-        if not toks:
-            continue
-        if _find_bth_run_idx(toks) is not None:
-            out.append(_bth_run_segment(toks))
-        else:
-            out.append(Segment(argv=tuple(toks), is_bth_run=False))
-    return out
+        return _segments_of(command[0])
+    if not command:
+        return []
+    tokens = list(command)
+    if _find_bth_run_idx(tokens) is not None:
+        return [_bth_run_segment(tokens)]
+    return [Segment(argv=tuple(tokens), is_bth_run=False)]
 
 
 # ── The decision table (FR-1, BLOCKER 3) ────────────────────────────────────
@@ -719,13 +890,14 @@ def _spike(sc: Sidecar) -> bool:
     return bool(sc.stage_name_declared) and sc.stage_name_raw == "spike"
 
 
-def _in_finding_dir(entries: Sequence[Path], config: PushedGateConfig) -> bool:
+def _in_finding_dir(entries: Sequence[Entry | Path], config: PushedGateConfig) -> bool:
     if not config.finding_dirs or config.project_dir is None:
         return False
     root = config.project_dir.resolve()
     for entry in entries:
         try:
-            rel = Path(entry).resolve().relative_to(root).as_posix()
+            path = entry.path if isinstance(entry, Entry) else Path(entry)
+            rel = path.resolve().relative_to(root).as_posix()
         except ValueError:
             continue
         for prefix in config.finding_dirs:
@@ -892,9 +1064,9 @@ def _toplevel(directory: Path) -> tuple[str, str]:
     raise _GitError((err or out).decode(errors="replace").strip() or f"git rc={rc}")
 
 
-def _remote_refs(root: Path, remote: str) -> list[tuple[str, bool]]:
-    pattern = "refs/remotes/" + (f"{remote}/" if remote else "")
-    rc, out, err = _git(root, ["for-each-ref", "--format=%(refname)%00%(symref)", pattern])
+def _remote_refs(root: Path) -> list[tuple[str, bool]]:
+    """Every remote-tracking ref of ``root``, as (name, is_symref)."""
+    rc, out, err = _git(root, ["for-each-ref", "--format=%(refname)%00%(symref)", "refs/remotes/"])
     if rc != 0:
         raise _GitError(err.decode(errors="replace").strip() or f"for-each-ref rc={rc}")
     return _parse_refs(out)
@@ -925,22 +1097,32 @@ def _publish_hint(
     branch: str,
     *,
     dirty: bool = False,
+    fetch: bool = False,
+    unshallow: bool = False,
 ) -> str:
-    """Commands that publish ``rels`` (or the tracked changes) and push. Each line runs from any
-    directory: the repository is given with `git -C`, every path is shell-quoted."""
+    """One repository's publish sequence, in the order it must run (recheck 4): stage the listed
+    files, commit (all tracked changes when ``dirty``), push, then fetch or unshallow when needed.
+    Each line runs from any directory: `git -C` names the repository and every path is quoted."""
     repo = shlex.quote(top)
     lines: list[str] = []
     if rels:
         lines.append(f"git -C {repo} add -- " + " ".join(shlex.quote(r) for r in rels))
-        lines.append(f"git -C {repo} commit -m 'bth: commit run code'")
     if dirty:
         lines.append(f"git -C {repo} commit -a -m 'bth: commit tracked changes'")
+    elif rels:
+        lines.append(f"git -C {repo} commit -m 'bth: commit run code'")
     if branch:
         lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {shlex.quote(branch)}")
     else:
         name = f"bth-run-$(git -C {repo} rev-parse --short HEAD)"
         lines.append(f"git -C {repo} branch {name}")
         lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {name}")
+    if fetch:
+        lines.append(f"git -C {repo} fetch {shlex.quote(remote)}")
+    if unshallow:
+        lines.append(
+            f"git -C {repo} fetch --unshallow  # shallow clone: HEAD may be pushed but not fetched"
+        )
     return "\n".join(lines)
 
 
@@ -1029,6 +1211,14 @@ def _hash_paths(root: Path, paths: Sequence[str]) -> list[str]:
     return digests
 
 
+_PUBLISH_KINDS = frozenset({"untracked", "modified", "head_not_pushed", "dirty_tree"})
+
+
+def _is_shallow(root: Path) -> bool:
+    rc, out, _ = _git(root, ["rev-parse", "--is-shallow-repository"])
+    return rc == 0 and os.fsdecode(out).strip() == "true"
+
+
 def _check_group(
     top: str,
     files: Sequence[Path],
@@ -1038,7 +1228,8 @@ def _check_group(
     step7: bool,
 ) -> _GroupOutcome:
     """Steps 3 to 7 for one repository (FR-2, FR-12, FR-13). ``step7`` is set for the cwd's
-    repository of a run with no entry file."""
+    repository of a run with no entry file. Every problem that needs a publish sequence shares
+    one block (recheck 4), so following the hints in order ends in a passed check."""
     root = Path(top)
     out = _GroupOutcome(top=top)
     problems = out.problems
@@ -1048,10 +1239,11 @@ def _check_group(
     rc, br_out, _ = _git(root, ["symbolic-ref", "-q", "--short", "HEAD"])
     branch = os.fsdecode(br_out).strip() if rc == 0 else ""
     # "Pushed" means any remote's tracking ref; config.remote only narrows step 5 (C1).
-    shared = [name for name, sym in _remote_refs(root, "") if not sym]
+    shared = [name for name, sym in _remote_refs(root) if not sym]
     remote = _remote_name(config, shared[0] if shared else "")
     no_remote = (not head) or (not shared)
     out.head, out.branch, out.no_remote = head, branch, no_remote
+    to_add: list[str] = []
 
     if no_remote:
         if on_host:
@@ -1074,14 +1266,15 @@ def _check_group(
                 )
             )
     else:
-        _check_files(root, top, files, head, branch, remote, problems)
-        out.remote_ref, step5 = _check_head_pushed(root, top, head, branch, remote, config)
+        to_add = _check_files(root, top, files, head, problems)
+        out.remote_ref, step5 = _check_head_pushed(root, top, head, branch, config)
         problems.extend(step5)
 
     if head:  # Step 6: a submodule's HEAD must match each superproject's gitlink.
         problems.extend(_gitlink_walk(root, head))
 
     # Step 7: a run with no entry file must have no tracked changes.
+    dirty = False
     if step7 and not no_remote:
         out.step7_ran = True
         # --no-optional-locks: a read-only status that never refreshes the index.
@@ -1090,16 +1283,25 @@ def _check_group(
         )
         if rc != 0:
             raise _GitError(serr.decode(errors="replace").strip() or f"status rc={rc}")
-        dirty = os.fsdecode(sout).strip()
-        if dirty:
-            problems.append(
-                Problem(
-                    kind="dirty_tree",
-                    repo=top,
-                    detail=dirty,
-                    hint=_publish_hint(top, [], remote, branch, dirty=True),
-                )
-            )
+        dirty_text = os.fsdecode(sout).strip()
+        if dirty_text:
+            dirty = True
+            problems.append(Problem(kind="dirty_tree", repo=top, detail=dirty_text))
+
+    needs_block = [i for i, p in enumerate(problems) if p.kind in _PUBLISH_KINDS and not p.hint]
+    if needs_block:
+        not_pushed = any(p.kind == "head_not_pushed" for p in problems)
+        block = _publish_hint(
+            top,
+            to_add,
+            remote,
+            branch,
+            dirty=dirty,
+            fetch=bool(branch) and not_pushed,
+            unshallow=not_pushed and _is_shallow(root),
+        )
+        for i in needs_block:
+            problems[i] = replace(problems[i], hint=block)
     return out
 
 
@@ -1108,13 +1310,12 @@ def _check_files(
     top: str,
     files: Sequence[Path],
     head: str,
-    branch: str,
-    remote: str,
     problems: list[Problem],
-) -> None:
-    """Step 4: each file's bytes must equal HEAD's blob for that path."""
+) -> list[str]:
+    """Step 4: each file's bytes must equal HEAD's blob for that path. Returns the repository
+    paths to stage; the group's publish block carries the commands for them."""
     if not files:
-        return
+        return []
     rels = [os.path.relpath(f, root).replace(os.sep, "/") for f in files]
     rc, lout, lerr = _git(root, ["ls-tree", "-z", head, "--", *rels])
     if rc != 0:
@@ -1127,28 +1328,25 @@ def _check_files(
             tracked[path] = parts[2]
     digests = _hash_paths(root, [str(f) for f in files])
     to_add: list[str] = []
-    pending: list[tuple[str, Path, str, bool]] = []
     for f, rel, digest in zip(files, rels, digests, strict=True):
         if rel not in tracked:
-            ignored = _git(root, ["check-ignore", "-q", "--", rel])[0] == 0
-            pending.append(("untracked", f, rel, ignored))
-            if not ignored:
+            if _git(root, ["check-ignore", "-q", "--", rel])[0] == 0:
+                hint = (
+                    f"{shlex.quote(rel)} is git-ignored. Add it with `git add -f -- {shlex.quote(rel)}` "
+                    "only if it is source; otherwise pass --bth-allow-unpushed-reason '<why>' or set "
+                    "check_imports = false under [run.pushed] (a generated module such as _version.py "
+                    "should not be force-added)"
+                )
+                problems.append(
+                    Problem(kind="untracked", path=str(f), repo=top, detail=rel, hint=hint)
+                )
+            else:
                 to_add.append(rel)
+                problems.append(Problem(kind="untracked", path=str(f), repo=top, detail=rel))
         elif tracked[rel] != digest:
-            pending.append(("modified", f, rel, False))
             to_add.append(rel)
-    publish = _publish_hint(top, to_add, remote, branch) if to_add else ""
-    for kind, f, rel, ignored in pending:
-        if ignored:
-            hint = (
-                f"{shlex.quote(rel)} is git-ignored. Add it with `git add -f -- {shlex.quote(rel)}` "
-                "only if it is source; otherwise pass --bth-allow-unpushed-reason '<why>' or set "
-                "check_imports = false under [run.pushed] (a generated module such as _version.py "
-                "should not be force-added)"
-            )
-        else:
-            hint = publish
-        problems.append(Problem(kind=kind, path=str(f), repo=top, detail=rel, hint=hint))
+            problems.append(Problem(kind="modified", path=str(f), repo=top, detail=rel))
+    return to_add
 
 
 def _check_head_pushed(
@@ -1156,7 +1354,6 @@ def _check_head_pushed(
     top: str,
     head: str,
     branch: str,
-    remote: str,
     config: PushedGateConfig,
 ) -> tuple[str, list[Problem]]:
     """Step 5: HEAD must be contained in a pushed remote-tracking ref (of ``config.remote`` when
@@ -1170,20 +1367,7 @@ def _check_head_pushed(
     containing = [name for name, sym in _parse_refs(cout) if not sym]
     if containing:
         return containing[0], []
-    hint = _publish_hint(top, [], remote, branch)
-    if branch:
-        hint += f"\ngit -C {shlex.quote(top)} fetch {shlex.quote(remote)}"
-    rc_s, sh_out, _ = _git(root, ["rev-parse", "--is-shallow-repository"])
-    if rc_s == 0 and os.fsdecode(sh_out).strip() == "true":
-        hint += f"\ngit -C {shlex.quote(top)} fetch --unshallow  # shallow clone: HEAD may be pushed but not fetched"
-    return "", [
-        Problem(
-            kind="head_not_pushed",
-            repo=top,
-            detail=branch or f"detached at {head}",
-            hint=hint,
-        )
-    ]
+    return "", [Problem(kind="head_not_pushed", repo=top, detail=branch or f"detached at {head}")]
 
 
 def _outside_problem(path: Path, on_host: bool) -> Problem:
@@ -1271,8 +1455,8 @@ def check(
         own.add(ep)
         if entry.sidecar is not None and _is_file(entry.sidecar):
             own.add(entry.sidecar.resolve())
-        if entry.via_module:
-            imported.update(_package_inits(ep))
+        inits = _package_inits(entry) if entry.via_module else []
+        imported.update(inits)
         if not config.check_imports:
             continue
         repo_top = None
@@ -1283,7 +1467,7 @@ def check(
             problems.append(Problem(kind="git_error", path=str(ep), detail=str(exc)))
         base = _base_dir(ep)
         closure = compute_closure(
-            [ep], roots=_closure_roots(entry, cwd, base, repo_top), follow_imports=True
+            [ep, *inits], roots=_closure_roots(entry, cwd, base, repo_top), follow_imports=True
         )
         imported.update(closure.files)
         dynamic.update(closure.dynamic_sites)
@@ -1330,6 +1514,11 @@ def check(
                 hint="this host has no git repository for the run; submit it with bth submit "
                 "so its attestation carries the check",
             )
+        )
+
+    if cwd_outside and not on_host and config.no_remote == "refuse":
+        problems.append(
+            Problem(kind="no_remote", path=str(cwd), detail="outside_repo", hint=_NO_REMOTE_HINT)
         )
 
     # 4. Per-repository checks.
@@ -1388,37 +1577,40 @@ def _base_dir(script: Path) -> Path:
 # ── Attestation (FR-7; the digest is computed without git) ──────────────────
 
 
-def _package_inits(module_file: Path) -> list[Path]:
-    """The `__init__.py` files a `-m` run executes: those of the module's package and each
-    ancestor package, while they exist (C5)."""
+def _package_inits(entry: Entry) -> list[Path]:
+    """The `__init__.py` files a `-m` run executes: one per package directory that encloses the
+    module, walked by the dotted name's depth (recheck 2, 6), not up to the first gap."""
     out: list[Path] = []
-    d = module_file.parent
-    while _is_file(d / "__init__.py"):
-        out.append((d / "__init__.py").resolve())
+    d = entry.path.parent
+    for _ in range(entry.package_depth):
+        init = d / "__init__.py"
+        if _is_file(init):
+            out.append(init.resolve())
         d = d.parent
     return out
 
 
 def entry_digest(entry: Entry, *, cwd: Path, config: PushedGateConfig) -> tuple[str, str]:
-    """(entry relpath, SHA-256) over the entry, its effective sidecar, its package inits (for a
-    `-m` run) and its closure under the base.
+    """(entry relpath, SHA-256) over the entry, its effective sidecar, its `-m` package inits and
+    its closure under the base.
 
     The digest is SHA-256 over, for each digest file in sorted relpath order,
-    ``relpath + "\\0" + sha256(bytes) + "\\n"`` (relpath as bytes, so any filename is
-    covered). Relpaths are relative to the base. The closure is included only when
-    ``config.check_imports`` is true, so both sides must share the config.
+    ``relpath + "\\0" + sha256(bytes) + "\\n"`` (relpath as bytes, so any filename is covered).
+    Relpaths are relative to the base. The closure is included only when ``config.check_imports``
+    is true, so both sides must share the config. The closure is seeded with the same inits as
+    `check` (recheck 2).
     """
     ep = entry.path.resolve()
     base = _base_dir(ep)
     files: dict[Path, None] = {ep: None}
     if entry.sidecar is not None and _is_file(entry.sidecar):
         files[entry.sidecar.resolve()] = None
-    if entry.via_module:
-        for init in _package_inits(ep):
-            if init.is_relative_to(base):
-                files[init] = None
+    inits = _package_inits(entry) if entry.via_module else []
+    for init in inits:
+        if init.is_relative_to(base):
+            files[init] = None
     if config.check_imports:
-        closure = compute_closure([ep], roots=_closure_roots(entry, cwd, base, None))
+        closure = compute_closure([ep, *inits], roots=_closure_roots(entry, cwd, base, None))
         for f in closure.files:
             if f.is_relative_to(base):
                 files[f] = None

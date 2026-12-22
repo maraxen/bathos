@@ -198,3 +198,17 @@ def test_deeply_nested_source_is_a_parse_error(tmp_path: Path) -> None:
     entry = _write(tmp_path / "run.py", src)
     res = compute_closure([entry], roots=[tmp_path])
     assert str(entry.resolve()) in res.parse_errors
+
+
+def test_symlink_is_scanned_from_each_directory_it_is_reached_from(tmp_path: Path) -> None:
+    """Recheck 9: real/a.py does `from . import b`. Reached first through the real directory,
+    then through the symlink pkg/a.py, the closure must still scan it from pkg/ and find pkg/b.py."""
+    root = tmp_path / "src"
+    _write(root / "real" / "a.py", "from . import b\n")
+    _write(root / "real" / "b.py", "x = 1\n")
+    _write(root / "pkg" / "b.py", "y = 1\n")
+    (root / "pkg" / "a.py").symlink_to(root / "real" / "a.py")
+    entry = _write(root / "t.py", "import real.a\nimport pkg.a\n")
+    res = compute_closure([entry], roots=[root])
+    assert (root / "pkg" / "b.py").resolve() in res.files
+    assert (root / "real" / "b.py").resolve() in res.files

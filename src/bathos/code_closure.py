@@ -117,7 +117,10 @@ class _Walker:
     def __init__(self, roots: Sequence[Path], follow_imports: bool) -> None:
         self.roots = [r.resolve() for r in roots if r.is_dir()]
         self.follow = follow_imports
-        self.seen: set[Path] = set()
+        self.seen: set[Path] = set()  # resolved files in the closure
+        # A file is scanned once per directory it is reached from (recheck 9): a symlink's
+        # relative imports resolve from the link's own directory too.
+        self.visited: set[tuple[Path, Path]] = set()
         self.queue: list[Path] = []
         self.external: set[Path] = set()
         self.dynamic: set[str] = set()
@@ -131,8 +134,14 @@ class _Walker:
             resolved = unresolved.resolve()
         except (OSError, RuntimeError):
             resolved = unresolved
-        if resolved in self.seen:
+        try:
+            link_dir = unresolved.parent.resolve()
+        except (OSError, RuntimeError):
+            link_dir = unresolved.parent
+        key = (resolved, link_dir)
+        if key in self.visited:
             return
+        self.visited.add(key)
         self.seen.add(resolved)
         self.queue.append(unresolved)
         if not entry and self.roots and not any(resolved.is_relative_to(r) for r in self.roots):
