@@ -225,11 +225,7 @@ def test_failing_cell_owns_matrix_and_spotlight_ids(tmp_path: Path) -> None:
     md = render_report_markdown(mutated)
     assert md.index("## Cell Spotlight") < md.index("## Cell Verdict Matrix")
     fail_row = next(line for line in md.splitlines() if line.startswith(f"| `{cell_id}`"))
-    pass_rows = [
-        line
-        for line in md.splitlines()
-        if line.startswith("| `") and "**pass**" in line
-    ]
+    pass_rows = [line for line in md.splitlines() if line.startswith("| `") and "**pass**" in line]
     if pass_rows:
         assert md.index(fail_row) < md.index(pass_rows[0])
 
@@ -241,7 +237,9 @@ def test_generated_chrome_lint_on_rendered_report(tmp_path: Path) -> None:
     html_chrome = _live_generated_chrome_from_html(html_doc)
     md_chrome = _live_generated_chrome_from_markdown(md)
     assert any("L3 cryptographic verification" in item for item in html_chrome)
-    assert any(item.startswith("Comparison Report") or item == "Comparison Report" for item in html_chrome)
+    assert any(
+        item.startswith("Comparison Report") or item == "Comparison Report" for item in html_chrome
+    )
     assert any("Cell Spotlight" in item for item in md_chrome)
     _lint_chrome(html_chrome, checks_pending=False)
     _lint_chrome(html_chrome, checks_pending=True)
@@ -278,7 +276,9 @@ def test_xss_urls_nav_separators_and_csp_script_hash(tmp_path: Path) -> None:
         "//evil",
     ):
         probe = json.loads(json.dumps(rep))
-        probe_refs = [dict(r) if isinstance(r, dict) else r for r in (probe.get("references") or [])]
+        probe_refs = [
+            dict(r) if isinstance(r, dict) else r for r in (probe.get("references") or [])
+        ]
         if probe_refs and isinstance(probe_refs[0], dict):
             ident = dict(probe_refs[0].get("identity") or {})
             ident["repo"] = bad
@@ -575,9 +575,7 @@ def test_show_verify_include_t3_and_portable_context(
         "run_records": run_records,
         "validity_records": validity_records,
         "run_supersession_edges": [],
-        "withheld": [
-            {"sha256": "c" * 64, "section": "inputs", "reason": "licence restricted"}
-        ],
+        "withheld": [{"sha256": "c" * 64, "section": "inputs", "reason": "licence restricted"}],
         "weights": {"included": False},
     }
     pm_path = rep_path.with_name("portable_manifest.json")
@@ -609,3 +607,43 @@ def test_show_verify_include_t3_and_portable_context(
     assert verified["store_verified"] is True
     assert L3_BANNER_STORE_VERIFIED in verified["markdown"]
     assert verified["verification_banner"] == L3_BANNER_STORE_VERIFIED
+
+
+def test_arrays_withheld_overlay_matches_bundle_and_canonical_keys() -> None:
+    """Arrays members are keyed bundle_sha256 + canonical_digest, as the real bundle writes them."""
+    bundle_a = "b" * 64
+    canon_a = "c" * 64
+    bundle_b = "d" * 64
+    canon_b = "e" * 64
+    manifest = {
+        "arrays": [
+            {
+                "side": "ours",
+                "name": "x",
+                "canonical_digest": canon_a,
+                "dtype": "float64",
+                "shape": [2],
+                "bundle_sha256": bundle_a,
+                "status": "present",
+            },
+            {
+                "side": "ours",
+                "name": "y",
+                "canonical_digest": canon_b,
+                "dtype": "float64",
+                "shape": [3],
+                "bundle_sha256": bundle_b,
+                "status": "present",
+            },
+        ]
+    }
+    out = _summarize_t3_members(
+        manifest, withheld_reasons={bundle_a: "licence restricted", canon_b: "other"}
+    )
+    assert out["withheld"] == 2
+    assert out["present"] == 0
+    rows = {m["full_id"]: m for m in out["members"]}
+    assert rows[bundle_a]["status"] == "withheld"
+    assert rows[bundle_a]["reason"] == "licence restricted"
+    assert rows[bundle_b]["status"] == "withheld"
+    assert all(m["id"] for m in out["members"]), "array rows need a non-empty id"

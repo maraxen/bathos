@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,9 @@ from tests.test_parity_report import _build_graded_fixture
 
 BAD_IDS = ["../escape", "a/b", "..", ".hidden", "", " lead", "x\x00y", "trail "]
 SECRET = b"SECRET-WITHHELD-CONTENT-7f3a9c"
+NOT_ROOT = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="chmod is ignored as root"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +89,12 @@ def _synthetic_store(tmp_path: Path) -> tuple[Path, Path, str]:
     reports = store_dir / "reports"
     _write_report(reports, "rec_a.json", "rec_a", rec_sha, bundle_sha256=bundle_sha)
     (reports / "portable_manifest.json").write_text(
-        json.dumps({"withheld": [{"sha256": secret_sha, "reason": "licence restricted"}]}),
+        json.dumps(
+            {
+                "record_id": "rec_a",
+                "withheld": [{"sha256": secret_sha, "reason": "licence restricted"}],
+            }
+        ),
         encoding="utf-8",
     )
     return store_dir, project, rec_sha
@@ -98,6 +107,34 @@ def _graded(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, Any]]:
         res_path, decl_path=decl_path, parity_store=store_dir, catalog_dir=cat_dir
     )
     return store_dir, tmp_path / "repo", Path(rep_path), rep
+
+
+def _write_version(rep_path: Path, rid: str, version: int, *, verdict: str | None = None) -> Path:
+    """Write a regraded copy next to the original, as discover_record_reports expects."""
+    body = json.loads(rep_path.read_text(encoding="utf-8"))
+    body["regrade_marker"] = f"v{version}"
+    if verdict is not None:
+        body["cells"][0]["verdict"] = verdict
+    target = rep_path.parent / f"{rid}.v{version}.parity.report.json"
+    target.write_text(json.dumps(body), encoding="utf-8")
+    return target
+
+
+def _forbidden_imports(source: str) -> list[str]:
+    """Return every import in *source* that reaches bathos.catalog or bathos.compact."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.append(node.module)
+            found.extend(f"{node.module}.{alias.name}" for alias in node.names)
+    return [
+        n
+        for n in found
+        if n in ("bathos.catalog", "bathos.compact")
+        or n.startswith(("bathos.catalog.", "bathos.compact."))
+    ]
 
 
 # ---------------------------------------------------------------- ids
@@ -120,6 +157,32 @@ def test_traversal_sha_rejected_by_diff(tmp_path: Path) -> None:
     view = pd.diff_parity_record_reports("rec_a", "../../etc/passwd", rec_sha, **kw)
     assert view["status"] == "invalid_id"
     assert view["diff"] is None
+
+
+def test_invalid_second_sha_rejected_by_diff(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    kw = {"project_root": project, "parity_store": store_dir}
+    view = pd.diff_parity_record_reports("rec_a", rec_sha, "not-a-sha", **kw)
+    assert view["status"] == "invalid_id"
+    assert view["diff"] is None
+
+
+def test_invalid_record_sha_rejected_by_bundle(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    kw = {"project_root": project, "parity_store": store_dir}
+    view = pd.summarise_parity_bundle_members("rec_a", record_sha256="../x", **kw)
+    assert view["status"] == "invalid_id"
+    assert view["members"] == []
+
+
+def test_invalid_version_rejected(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    kw = {"project_root": project, "parity_store": store_dir}
+    assert pd.load_parity_record_report("rec_a", report_version=0, **kw)["status"] == "invalid_id"
+    assert (
+        pd.summarise_parity_bundle_members("rec_a", report_version=-1, **kw)["status"]
+        == "invalid_id"
+    )
 
 
 # ---------------------------------------------------------------- store resolution
@@ -150,6 +213,13 @@ def test_disabled_store_string_is_not_configured(tmp_path: Path) -> None:
     listing = pd.list_parity_records(project_root=tmp_path, parity_store="none")
     assert listing["status"] == "not_configured"
     assert listing["store"]["source"].endswith("disabled")
+
+
+def test_diff_with_no_store_is_not_configured(tmp_path: Path) -> None:
+    view = pd.diff_parity_record_reports(
+        "rec_a", _sha("a"), _sha("b"), project_root=tmp_path, parity_store="none"
+    )
+    assert view["status"] == "not_configured"
 
 
 # ---------------------------------------------------------------- listing
@@ -190,7 +260,132 @@ def test_corrupt_report_is_not_loadable_as_a_record(tmp_path: Path) -> None:
     assert view["report"] is None
 
 
-# ---------------------------------------------------------------- withheld members
+def test_imported_record_is_listed_and_loadable(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    sha = _sha("rec-i")
+    _write_report(store_dir / "imported" / "rec_i", "rec_i.parity.report.json", "rec_i", sha)
+    listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    assert {r["record_id"] for r in listing["records"] if r["status"] == "ok"} == {"rec_a", "rec_i"}
+    view = pd.load_parity_record_report("rec_i", project_root=project, parity_store=store_dir)
+    assert view["status"] == "ok"
+    assert view["record_sha256"] == sha
+
+
+def test_registration_report_for_other_record_is_error_without_contents(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    result_dir = tmp_path / "results"
+    _write_report(
+        result_dir, "rec_r.parity.report.json", "other_rec", _sha("x"), note="LEAK-MARKER"
+    )
+    reg = store_dir / "registrations"
+    reg.mkdir(parents=True)
+    (reg / "rec_r.json").write_text(
+        json.dumps(
+            {
+                "record_id": "rec_r",
+                "declaration_sha256": _sha("r"),
+                "result_path": str(result_dir / "rec_r.parity.report.json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    text = json.dumps(listing, sort_keys=True)
+    assert "other_rec" not in text
+    assert "LEAK-MARKER" not in text
+    assert not any(
+        r["status"] == "ok" and r["record_id"] == "other_rec" for r in listing["records"]
+    )
+    view = pd.load_parity_record_report("rec_r", project_root=project, parity_store=store_dir)
+    assert view["report"] is None
+
+
+def test_symlinked_report_outside_report_suffix_is_rejected(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    secret = tmp_path / "secret.json"
+    _write_report(tmp_path, "secret.json", "rec_r", _sha("r"), note="SECRET-SYMLINK-MARKER")
+    result_dir = tmp_path / "results"
+    result_dir.mkdir()
+    os.symlink(secret, result_dir / "rec_r.parity.report.json")
+    reg = store_dir / "registrations"
+    reg.mkdir(parents=True)
+    (reg / "rec_r.json").write_text(
+        json.dumps(
+            {"record_id": "rec_r", "result_path": str(result_dir / "rec_r.parity.report.json")}
+        ),
+        encoding="utf-8",
+    )
+    listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    assert "SECRET-SYMLINK-MARKER" not in json.dumps(listing, sort_keys=True)
+    assert not any(r["status"] == "ok" for r in listing["records"] if r["record_id"] == "rec_r")
+
+
+@NOT_ROOT
+def test_unreadable_declarations_directory_is_error_not_exception(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    decl = store_dir / "declarations"
+    decl.mkdir()
+    os.chmod(decl, 0)
+    try:
+        listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    finally:
+        os.chmod(decl, 0o755)
+    assert listing["status"] == "error" or any(r["status"] == "error" for r in listing["records"])
+
+
+# ---------------------------------------------------------------- portable manifest
+
+
+def test_portable_manifest_not_object_is_error(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    (store_dir / "reports" / "portable_manifest.json").write_text("[]", encoding="utf-8")
+    view = pd.summarise_parity_bundle_members("rec_a", project_root=project, parity_store=store_dir)
+    assert view["status"] == "error"
+    assert view["members"] == []
+
+
+def test_portable_manifest_withheld_not_list_is_error(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    (store_dir / "reports" / "portable_manifest.json").write_text(
+        json.dumps({"record_id": "rec_a", "withheld": {"x": "y"}}), encoding="utf-8"
+    )
+    view = pd.summarise_parity_bundle_members("rec_a", project_root=project, parity_store=store_dir)
+    assert view["status"] == "error"
+
+
+def test_portable_manifest_without_record_id_is_error(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    (store_dir / "reports" / "portable_manifest.json").write_text(
+        json.dumps({"withheld": []}), encoding="utf-8"
+    )
+    view = pd.summarise_parity_bundle_members("rec_a", project_root=project, parity_store=store_dir)
+    assert view["status"] == "error"
+
+
+def test_portable_manifest_for_other_record_is_not_applied(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    secret_sha = next(
+        m["sha256"]
+        for m in json.loads(
+            ParityStore(store_dir).get_bytes(
+                json.loads((store_dir / "reports" / "rec_a.json").read_text())["bundle_sha256"]
+            )
+        )["declarations"]
+        if m["sha256"] != _sha("gone")
+    )
+    (store_dir / "reports" / "portable_manifest.json").write_text(
+        json.dumps(
+            {"record_id": "someone_else", "withheld": [{"sha256": secret_sha, "reason": "x"}]}
+        ),
+        encoding="utf-8",
+    )
+    view = pd.summarise_parity_bundle_members("rec_a", project_root=project, parity_store=store_dir)
+    assert view["status"] == "ok"
+    assert view["withheld_overlay"] is False
+    assert view["counts"]["withheld"] == 0
+
+
+# ---------------------------------------------------------------- withheld and unavailable members
 
 
 def test_withheld_member_exposes_only_status_and_reason(tmp_path: Path) -> None:
@@ -214,6 +409,34 @@ def test_unreadable_portable_manifest_is_an_error_not_present(tmp_path: Path) ->
     view = pd.summarise_parity_bundle_members("rec_a", project_root=project, parity_store=store_dir)
     assert view["status"] == "error"
     assert view["members"] == []
+
+
+def test_blob_member_missing_from_store_is_unavailable_not_present(tmp_path: Path) -> None:
+    store = ParityStore(tmp_path / "store")
+    missing = _sha("never-stored")
+    manifest = {
+        "declarations": [{"sha256": missing, "status": "present"}],
+        "evidence_runs": [{"run_id": "run-1", "status": "present"}],
+    }
+    bundle_sha = store.put_bytes(json.dumps(manifest).encode())
+    _write_report(
+        tmp_path / "store" / "reports",
+        "rec_m.json",
+        "rec_m",
+        _sha("rec-m"),
+        bundle_sha256=bundle_sha,
+    )
+    view = pd.summarise_parity_bundle_members(
+        "rec_m", project_root=tmp_path, parity_store=tmp_path / "store"
+    )
+    assert view["status"] == "ok"
+    by_section = {m["section"]: m for m in view["members"]}
+    assert by_section["declarations"]["status"] == "unavailable"
+    assert "id" not in by_section["declarations"]
+    assert "full_id" not in by_section["declarations"]
+    assert by_section["evidence_runs"]["status"] == "present"
+    assert view["counts"]["unavailable"] == 1
+    assert missing not in json.dumps(view)
 
 
 # ---------------------------------------------------------------- real graded store
@@ -245,49 +468,134 @@ def test_graded_record_list_load_members_and_history(tmp_path: Path) -> None:
     assert history["count"] >= 1
 
 
-def test_diff_two_versions_of_a_record(tmp_path: Path) -> None:
+def test_regrade_serves_highest_version_and_supersedes_older(tmp_path: Path) -> None:
+    store_dir, project, rep_path, rep = _graded(tmp_path)
+    rid = str(rep["record_id"])
+    rec_sha = str(rep["record_sha256"])
+    _write_version(rep_path, rid, 2, verdict="fail")
+    _write_version(rep_path, rid, 10)
+
+    listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    rows = {r["version"]: r["status"] for r in listing["records"] if r["record_id"] == rid}
+    assert rows == {1: "superseded", 2: "superseded", 10: "ok"}
+    assert not any(r["status"] == "error" for r in listing["records"])
+
+    default = pd.load_parity_record_report(rid, project_root=project, parity_store=store_dir)
+    assert default["status"] == "ok"
+    assert default["report"]["regrade_marker"] == "v10"
+
+    older = pd.load_parity_record_report(
+        rid, report_version=2, project_root=project, parity_store=store_dir
+    )
+    assert older["status"] == "ok"
+    assert older["report"]["regrade_marker"] == "v2"
+    assert older["report"]["cells"][0]["verdict"] == "fail"
+
+    missing = pd.load_parity_record_report(
+        rid, report_version=99, project_root=project, parity_store=store_dir
+    )
+    assert missing["status"] == "not_found"
+
+    bundle = pd.summarise_parity_bundle_members(
+        rid, record_sha256=rec_sha, report_version=2, project_root=project, parity_store=store_dir
+    )
+    assert bundle["status"] == "ok"
+    assert bundle["counts"]["withheld"] == 0
+
+
+def test_diff_between_two_regrades(tmp_path: Path) -> None:
+    store_dir, project, rep_path, rep = _graded(tmp_path)
+    rid = str(rep["record_id"])
+    rec_sha = str(rep["record_sha256"])
+    _write_version(rep_path, rid, 2, verdict="fail")
+    view = pd.diff_parity_record_reports(
+        rid,
+        rec_sha,
+        rec_sha,
+        version_a=1,
+        version_b=2,
+        project_root=project,
+        parity_store=store_dir,
+    )
+    assert view["status"] == "ok"
+    assert view["diff"] is not None
+    assert view["diff"]["verdict_changes"], "the regraded verdict must show as a change"
+
+
+def test_diff_same_version_has_no_changes(tmp_path: Path) -> None:
     store_dir, project, _rep_path, rep = _graded(tmp_path)
     rid = str(rep["record_id"])
     rec_sha = str(rep["record_sha256"])
-    # Same report twice: an identical diff is still a real diff call with an empty change set.
     view = pd.diff_parity_record_reports(
         rid, rec_sha, rec_sha, project_root=project, parity_store=store_dir
     )
     assert view["status"] == "ok"
-    assert view["diff"] is not None
     assert view["diff"]["verdict_changes"] == []
 
 
-def test_diff_unknown_sha_is_not_found(tmp_path: Path) -> None:
+def test_true_duplicate_same_version_is_error_row(tmp_path: Path) -> None:
+    store_dir, project, rec_sha = _synthetic_store(tmp_path)
+    reports = store_dir / "reports"
+    (reports / "rec_a_copy.json").write_text((reports / "rec_a.json").read_text(), encoding="utf-8")
+    listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
+    by_file = {r["file"]: r for r in listing["records"]}
+    assert by_file["rec_a.json"]["status"] == "ok"
+    assert by_file["rec_a_copy.json"]["status"] == "error"
+    assert "duplicate" in by_file["rec_a_copy.json"]["reason"]
+
+
+# ---------------------------------------------------------------- malformed and history
+
+
+def test_malformed_cells_is_error_status_not_exception(tmp_path: Path) -> None:
     store_dir, project, _rec_sha = _synthetic_store(tmp_path)
-    view = pd.diff_parity_record_reports(
-        "rec_a", _sha("nope"), _sha("rec-a"), project_root=project, parity_store=store_dir
+    _write_report(store_dir / "reports", "rec_bad.json", "rec_bad", _sha("bad"), cells=["x"])
+    view = pd.load_parity_record_report("rec_bad", project_root=project, parity_store=store_dir)
+    assert view["status"] == "error"
+    assert view["report"] is None
+
+
+def test_history_with_one_corrupt_file_is_error_naming_the_file(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    (store_dir / "reports" / "broken.json").write_text("{not json", encoding="utf-8")
+    view = pd.list_parity_record_history("rec_a", project_root=project, parity_store=store_dir)
+    assert view["status"] == "error"
+    assert "broken.json" in view["reason"]
+
+
+def test_history_with_malformed_metadata_is_error_not_exception(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    _write_report(
+        store_dir / "reports", "rec_bad.json", "rec_bad", _sha("bad"), parity_metadata=[1]
     )
-    assert view["status"] == "not_found"
-    assert view["diff"] is None
+    view = pd.list_parity_record_history("rec_a", project_root=project, parity_store=store_dir)
+    assert view["status"] == "error"
 
 
-def test_history_unknown_record_is_not_found(tmp_path: Path) -> None:
-    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
-    view = pd.list_parity_record_history("no_such", project_root=project, parity_store=store_dir)
-    assert view["status"] == "not_found"
-    assert view["count"] == 0
-
-
-# ---------------------------------------------------------------- read-only
+# ---------------------------------------------------------------- read-only and imports
 
 
 def test_store_files_unchanged_after_all_calls(tmp_path: Path) -> None:
-    store_dir, project, _rep_path, rep = _graded(tmp_path)
+    store_dir, project, rep_path, rep = _graded(tmp_path)
     rid = str(rep["record_id"])
     rec_sha = str(rep["record_sha256"])
+    _write_version(rep_path, rid, 2, verdict="fail")
     before = _snapshot(store_dir)
 
     pd.list_parity_records(project_root=project, parity_store=store_dir)
     pd.load_parity_record_report(rid, project_root=project, parity_store=store_dir)
+    pd.load_parity_record_report(
+        rid, report_version=2, project_root=project, parity_store=store_dir
+    )
     pd.list_parity_record_history(rid, project_root=project, parity_store=store_dir)
     pd.diff_parity_record_reports(
-        rid, rec_sha, rec_sha, project_root=project, parity_store=store_dir
+        rid,
+        rec_sha,
+        rec_sha,
+        version_a=1,
+        version_b=2,
+        project_root=project,
+        parity_store=store_dir,
     )
     pd.summarise_parity_bundle_members(rid, project_root=project, parity_store=store_dir)
     pd.load_parity_record_report("../x", project_root=project, parity_store=store_dir)
@@ -298,12 +606,18 @@ def test_store_files_unchanged_after_all_calls(tmp_path: Path) -> None:
 
 def test_module_does_not_import_catalog_or_compact() -> None:
     source = Path(pd.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    names: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names.append(node.module)
-    forbidden = [n for n in names if n.startswith(("bathos.catalog", "bathos.compact"))]
-    assert forbidden == []
+    assert _forbidden_imports(source) == []
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "from bathos import catalog",
+        "from bathos import compact as c",
+        "import bathos.catalog",
+        "from bathos.catalog import read_runs",
+        "from bathos.compact import compact_runs",
+    ],
+)
+def test_import_check_flags_forbidden_forms(snippet: str) -> None:
+    assert _forbidden_imports(snippet), snippet

@@ -3,15 +3,20 @@
 The explorer reads a parity store and returns plain typed dicts. Nothing here writes,
 and nothing here imports ``bathos.catalog`` or ``bathos.compact``. Request values are never
 turned into paths: each id is validated and then looked up in an index built from the
-store's own registration and report files. Parsing, upgrades, history, diffs and bundle
-summaries come from the existing ``bathos.parity`` modules.
+store's own declaration, registration, import and report files. Parsing, upgrades,
+history, diffs and bundle summaries come from the existing ``bathos.parity`` modules.
 
-Withheld (WP58) bundle members expose only their ``status`` and ``reason``. Their bytes
-are never read.
+Several report versions of one record can share a ``record_sha256`` after a regrade. The
+highest version is served as ``ok``; older ones are listed as ``superseded``.
+
+Withheld (WP58) bundle members expose only their ``section``, ``status`` and ``reason``.
+Their bytes are never read. A present member whose blob is not in the store is reported
+as ``unavailable``, with no ids.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
@@ -26,7 +31,6 @@ from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
     _default_report_path,
-    _load_withheld_reasons_from_portable,
     _summarize_t3_members,
     verify_report_tier_chain_in_memory,
 )
@@ -44,9 +48,25 @@ MAX_LISTED_RECORDS = 1000
 _REPORTS_DIR = "reports"
 _REGISTRATIONS_DIR = "registrations"
 _DECLARATIONS_DIR = "declarations"
+_IMPORTED_DIR = "imported"
 _PORTABLE_MANIFEST = "portable_manifest.json"
+_REPORT_SUFFIX = ".parity.report.json"
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
-_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, ParityStoreError)
+_VERSION_RE = re.compile(r"\.v(\d+)\.parity\.report\.json$")
+_READ_ERRORS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    RuntimeError,
+    AttributeError,
+    ParityStoreError,
+)
+# Sections whose manifest sha is the address of a blob in the store.
+_BLOB_SECTIONS = frozenset(
+    {"declarations", "inputs", "arrays", "sealed_dumps", "env_blobs", "metric_artifacts"}
+)
+_COUNT_KEYS = ("present", "absent", "withheld", "metadata_only", "unavailable")
 
 
 class ParityStoreInfo(TypedDict):
@@ -57,10 +77,11 @@ class ParityStoreInfo(TypedDict):
 
 
 class ParityRecordRow(TypedDict):
-    status: str  # "ok" | "error" | "no_report"
+    status: str  # "ok" | "superseded" | "error" | "no_report"
     record_id: str
     record_sha256: str
     file: str
+    version: int
     schema_status: str
     tool: str
     reason: str
@@ -86,6 +107,7 @@ class ParityReportView(TypedDict):
     store: ParityStoreInfo
     record_id: str
     record_sha256: str
+    version: int
     file: str
     report: dict[str, Any] | None
     tier_chain: TierChainState | None
@@ -107,6 +129,8 @@ class ParityDiffView(TypedDict):
     record_id: str
     record_sha256_a: str
     record_sha256_b: str
+    version_a: int
+    version_b: int
     diff: dict[str, Any] | None
     reason: str
 
@@ -124,6 +148,7 @@ class ParityBundleView(TypedDict):
     store: ParityStoreInfo
     record_id: str
     record_sha256: str
+    version: int
     bundle_sha256: str
     withheld_overlay: bool
     counts: dict[str, int]
@@ -153,7 +178,15 @@ def _open_store(
             "not_configured",
             "no parity store configured",
         )
-    return ParityStore(res.path), _info(True, res.source, str(res.path), trace), "ok", ""
+    store = ParityStore(res.path)
+    if store.root.exists() and not os.access(store.root, os.R_OK | os.X_OK):
+        return (
+            None,
+            _info(True, res.source, str(res.path), trace),
+            "error",
+            "store directory is unreadable",
+        )
+    return store, _info(True, res.source, str(res.path), trace), "ok", ""
 
 
 def _check_sha(value: Any, field: str) -> str:
@@ -162,8 +195,17 @@ def _check_sha(value: Any, field: str) -> str:
     return value
 
 
-def _is_sha(value: str) -> bool:
-    return bool(_SHA_RE.fullmatch(value))
+def _check_version(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("Invalid version: expected a positive integer")
+    return value
+
+
+def _version_from_name(name: str) -> int:
+    match = _VERSION_RE.search(name)
+    return int(match.group(1)) if match else 1
 
 
 def _row(
@@ -172,6 +214,7 @@ def _row(
     file: str,
     record_id: str = "",
     record_sha256: str = "",
+    version: int = 0,
     schema_status: str = "",
     tool: str = "",
     reason: str = "",
@@ -181,23 +224,55 @@ def _row(
         record_id=record_id,
         record_sha256=record_sha256,
         file=file,
+        version=version,
         schema_status=schema_status,
         tool=tool,
         reason=reason,
     )
 
 
-def _read_report_row(path: Path) -> tuple[ParityRecordRow, tuple[str, str] | None]:
-    """Parse one candidate report. Returns the listing row and its ``(id, sha)`` key if usable."""
+def _glob(directory: Path, pattern: str, rows: list[ParityRecordRow], label: str) -> list[Path]:
+    """Sorted glob. An unreadable directory becomes one error row, not an exception.
+
+    ``Path.glob`` swallows permission errors and yields nothing, so readability is checked first.
+    """
+    if not os.access(directory, os.R_OK | os.X_OK):
+        rows.append(_row("error", file=label, reason="store directory is unreadable"))
+        return []
+    try:
+        return sorted(directory.glob(pattern))
+    except OSError:
+        rows.append(_row("error", file=label, reason="store directory is unreadable"))
+        return []
+
+
+def _read_report(
+    path: Path, expected_rid: str, version: int
+) -> tuple[ParityRecordRow, tuple[str, str] | None]:
+    """Parse one candidate report. Returns its row and ``(record_id, sha)`` if usable.
+
+    Error reasons are fixed strings or exception text that names no file contents.
+    """
+    if expected_rid and not path.name.endswith(_REPORT_SUFFIX):
+        return _row(
+            "error", file=path.name, version=version, reason="not a parity report file"
+        ), None
     try:
         obj = _parse_json_obj(path.read_bytes(), source=path.name)
         view, meta = _upgrade_if_needed(obj, own_version=STANDARD_VERSION)
         if view.get("schema_version") != REPORT_SCHEMA_VERSION:
             raise ValueError("not a parity_report.v1 document")
-        rid = validate_safe_store_segment(str(view.get("record_id") or ""), "record_id")
+        try:
+            rid = validate_safe_store_segment(str(view.get("record_id") or ""), "record_id")
+        except ValueError:
+            raise ValueError("report has an invalid record_id") from None
         rsha = _check_sha(view.get("record_sha256"), "record_sha256")
     except _READ_ERRORS as exc:
-        return _row("error", file=path.name, reason=str(exc)), None
+        return _row("error", file=path.name, version=version, reason=str(exc)), None
+    if expected_rid and rid != expected_rid:
+        return _row(
+            "error", file=path.name, version=version, reason="report belongs to a different record"
+        ), None
     tool_obj = view.get("tool")
     tool_name = str(tool_obj.get("name") or "") if isinstance(tool_obj, dict) else ""
     row = _row(
@@ -205,6 +280,7 @@ def _read_report_row(path: Path) -> tuple[ParityRecordRow, tuple[str, str] | Non
         file=path.name,
         record_id=rid,
         record_sha256=rsha,
+        version=version,
         schema_status=str(meta.get("status") or ""),
         tool=tool_name,
     )
@@ -213,48 +289,55 @@ def _read_report_row(path: Path) -> tuple[ParityRecordRow, tuple[str, str] | Non
 
 def _build_index(
     store: ParityStore,
-) -> tuple[list[ParityRecordRow], dict[tuple[str, str], Path]]:
-    """Index the store's report files: one row per usable report, one error row per bad file.
+) -> tuple[list[ParityRecordRow], dict[tuple[str, str], list[tuple[int, Path]]]]:
+    """Index report files. Returns ``(rows, versions)``; versions are ascending by version.
 
-    Candidates come from ``declarations/<rid>/*.json`` (the declaration's ``source_path`` and
-    its report versions), ``registrations/*.json`` (the declaration's report versions and the
-    report beside each registered result), and ``reports/*.json``. A declared or registered
-    record with no report on disk yields a ``no_report`` row.
+    Candidates come from ``declarations/<rid>/*.json`` (the declaration's report versions),
+    ``registrations/*.json`` (versions beside the declaration and the report beside the
+    registered result), ``imported/<rid>/*.parity.report.json``, and ``reports/*.json``.
+    A declared or registered record with no report yields a ``no_report`` row.
     """
     rows: list[ParityRecordRow] = []
-    candidates: dict[str, Path] = {}
+    cands: dict[str, tuple[Path, int, str]] = {}
     known: dict[str, str] = {}
+
+    def add(path: Path, version: int, expected_rid: str) -> None:
+        cands.setdefault(str(path), (path, version, expected_rid))
 
     decl_root = store.root / _DECLARATIONS_DIR
     if decl_root.is_dir():
-        for rec_dir in sorted(decl_root.iterdir()):
+        for rec_dir in _glob(decl_root, "*", rows, _DECLARATIONS_DIR):
             if not rec_dir.is_dir():
                 continue
             try:
                 rid = validate_safe_store_segment(rec_dir.name, "record_id")
-            except ValueError as exc:
-                rows.append(_row("error", file=rec_dir.name, reason=str(exc)))
+            except ValueError:
+                rows.append(
+                    _row("error", file=_DECLARATIONS_DIR, reason="invalid record_id directory")
+                )
                 continue
-            for meta_file in sorted(rec_dir.glob("*.json")):
+            for meta_file in _glob(rec_dir, "*.json", rows, rec_dir.name):
                 if meta_file.name == "first.json":
                     continue
                 try:
                     meta = _parse_json_obj(meta_file.read_bytes(), source=meta_file.name)
                     dsha = str(meta.get("declaration_sha256") or meta_file.stem).lower()
                     src = meta.get("source_path")
-                    if src and Path(str(src)).is_file():
-                        for _version, found in discover_record_reports(Path(str(src)), rid):
-                            candidates.setdefault(str(found.resolve()), found.resolve())
-                except _READ_ERRORS as exc:
-                    rows.append(
-                        _row("error", file=meta_file.name, reason=f"unreadable declaration: {exc}")
+                    found = (
+                        discover_record_reports(Path(str(src)), rid)
+                        if src and Path(str(src)).is_file()
+                        else []
                     )
+                except _READ_ERRORS:
+                    rows.append(_row("error", file=meta_file.name, reason="unreadable declaration"))
                     continue
+                for version, path in found:
+                    add(path.resolve(), version, rid)
                 known.setdefault(rid, dsha)
 
     reg_root = store.root / _REGISTRATIONS_DIR
     if reg_root.is_dir():
-        for reg_file in sorted(reg_root.glob("*.json")):
+        for reg_file in _glob(reg_root, "*.json", rows, _REGISTRATIONS_DIR):
             try:
                 meta = _parse_json_obj(reg_file.read_bytes(), source=reg_file.name)
                 rid = validate_safe_store_segment(
@@ -262,45 +345,80 @@ def _build_index(
                 )
                 known[rid] = str(meta.get("declaration_sha256") or known.get(rid, "")).lower()
                 decl = meta.get("decl_path")
-                if decl and Path(str(decl)).is_file():
-                    for _version, found in discover_record_reports(Path(str(decl)), rid):
-                        candidates.setdefault(str(found.resolve()), found.resolve())
-                res = meta.get("result_path")
-                if res:
-                    beside = _default_report_path(Path(str(res)), rid)
-                    candidates.setdefault(str(beside), beside)
-            except _READ_ERRORS as exc:
-                rows.append(
-                    _row("error", file=reg_file.name, reason=f"unreadable registration: {exc}")
+                found = (
+                    discover_record_reports(Path(str(decl)), rid)
+                    if decl and Path(str(decl)).is_file()
+                    else []
                 )
+                res = meta.get("result_path")
+                beside = _default_report_path(Path(str(res)), rid) if res else None
+            except _READ_ERRORS:
+                rows.append(_row("error", file=reg_file.name, reason="unreadable registration"))
+                continue
+            for version, path in found:
+                add(path.resolve(), version, rid)
+            if beside is not None:
+                add(beside, _version_from_name(beside.name), rid)
+
+    imp_root = store.root / _IMPORTED_DIR
+    if imp_root.is_dir():
+        for rec_dir in _glob(imp_root, "*", rows, _IMPORTED_DIR):
+            if not rec_dir.is_dir():
+                continue
+            try:
+                rid = validate_safe_store_segment(rec_dir.name, "record_id")
+            except ValueError:
+                rows.append(_row("error", file=_IMPORTED_DIR, reason="invalid record_id directory"))
+                continue
+            for path in _glob(rec_dir, f"*{_REPORT_SUFFIX}", rows, rec_dir.name):
+                add(path.resolve(), _version_from_name(path.name), rid)
 
     reports_dir = store.root / _REPORTS_DIR
     if reports_dir.is_dir():
-        for path in sorted(reports_dir.glob("*.json")):
+        for path in _glob(reports_dir, "*.json", rows, _REPORTS_DIR):
             if path.name == _PORTABLE_MANIFEST:
                 continue
-            candidates.setdefault(str(path.resolve()), path.resolve())
+            add(path.resolve(), _version_from_name(path.name), "")
 
-    reports: dict[tuple[str, str], Path] = {}
-    for key_str in sorted(candidates):
-        path = candidates[key_str]
+    entries: list[tuple[Path, ParityRecordRow, tuple[str, str]]] = []
+    for key_str in sorted(cands):
+        path, version, expected = cands[key_str]
         if not path.is_file():
             continue
-        row, key = _read_report_row(path)
-        if key is not None and key in reports:
-            row = _row(
-                "error",
-                file=path.name,
-                record_id=key[0],
-                record_sha256=key[1],
-                reason="duplicate report for this record and declaration",
-            )
-            key = None
-        if key is not None:
-            reports[key] = path
-        rows.append(row)
+        row, key = _read_report(path, expected, version)
+        if key is None:
+            rows.append(row)
+        else:
+            entries.append((path, row, key))
 
-    have = {rid for rid, _sha in reports}
+    seen: set[tuple[str, str, int]] = set()
+    groups: dict[tuple[str, str], list[tuple[int, Path, ParityRecordRow]]] = {}
+    for path, row, (rid, rsha) in entries:
+        triple = (rid, rsha, row["version"])
+        if triple in seen:
+            rows.append(
+                _row(
+                    "error",
+                    file=row["file"],
+                    record_id=rid,
+                    record_sha256=rsha,
+                    version=row["version"],
+                    reason="duplicate report for this record, declaration and version",
+                )
+            )
+            continue
+        seen.add(triple)
+        groups.setdefault((rid, rsha), []).append((row["version"], path, row))
+
+    versions: dict[tuple[str, str], list[tuple[int, Path]]] = {}
+    for key, members in groups.items():
+        members.sort(key=lambda m: (m[0], m[1].name))
+        versions[key] = [(v, p) for v, p, _r in members]
+        for idx, (_v, _p, row) in enumerate(members):
+            row["status"] = "ok" if idx == len(members) - 1 else "superseded"
+            rows.append(row)
+
+    have = {rid for rid, _sha in versions}
     for rid, dsha in sorted(known.items()):
         if rid not in have:
             rows.append(
@@ -308,35 +426,44 @@ def _build_index(
                     "no_report",
                     file="",
                     record_id=rid,
-                    record_sha256=dsha if _is_sha(dsha) else "",
+                    record_sha256=dsha if _SHA_RE.fullmatch(dsha) else "",
                     reason="declared or registered, but no report file was found",
                 )
             )
 
-    rows.sort(key=lambda r: (r["record_id"], r["record_sha256"], r["file"], r["status"]))
-    return rows, reports
+    rows.sort(
+        key=lambda r: (r["record_id"], r["record_sha256"], r["version"], r["file"], r["status"])
+    )
+    return rows, versions
 
 
 def _select(
-    reports: dict[tuple[str, str], Path], record_id: str, record_sha256: str | None
-) -> tuple[str, Path | None, str]:
-    """Pick one report. Returns ``(status, path, reason)``."""
+    versions: dict[tuple[str, str], list[tuple[int, Path]]],
+    record_id: str,
+    record_sha256: str | None,
+    version: int | None,
+) -> tuple[str, tuple[int, Path] | None, str]:
+    """Pick one report version. Returns ``(status, (version, path) or None, reason)``."""
     if record_sha256 is None:
-        keys = sorted(k for k in reports if k[0] == record_id)
-        if not keys:
+        shas = sorted({sha for rid, sha in versions if rid == record_id})
+        if not shas:
             return "not_found", None, f"no report for record {record_id!r}"
-        if len(keys) > 1:
-            shas = ", ".join(k[1] for k in keys)
+        if len(shas) > 1:
             return (
                 "ambiguous",
                 None,
-                f"record has several report versions; pass record_sha256 ({shas})",
+                "several declarations; pass record_sha256 (" + ", ".join(shas) + ")",
             )
-        return "ok", reports[keys[0]], ""
-    key = (record_id, record_sha256)
-    if key not in reports:
+        record_sha256 = shas[0]
+    entries = versions.get((record_id, record_sha256))
+    if not entries:
         return "not_found", None, f"no report for record {record_id!r} with that record_sha256"
-    return "ok", reports[key], ""
+    if version is None:
+        return "ok", entries[-1], ""
+    for entry in entries:
+        if entry[0] == version:
+            return "ok", entry, ""
+    return "not_found", None, f"no version {version} of that report"
 
 
 def list_parity_records(
@@ -350,7 +477,7 @@ def list_parity_records(
         return ParityRecordListing(
             status=status, store=info, records=[], total=0, shown=0, truncated=False, reason=reason
         )
-    rows, _reports = _build_index(store)
+    rows, _versions = _build_index(store)
     shown = rows[:MAX_LISTED_RECORDS]
     return ParityRecordListing(
         status="ok",
@@ -367,63 +494,75 @@ def load_parity_record_report(
     record_id: str,
     *,
     record_sha256: str | None = None,
+    report_version: int | None = None,
     project_root: Path | str | None = None,
     parity_store: Path | str | None = None,
 ) -> ParityReportView:
-    """Load one record's report JSON. ``tier_chain`` states whether T0-T2 verified in memory.
+    """Load one record's report. Without ``report_version`` the highest version is served.
 
-    T3 and the store are never checked here: spec 2.2 forbids implying that they were.
+    ``tier_chain`` states whether T0-T2 verified in memory. T3 and the store are never
+    checked here: spec 2.2 forbids implying that they were.
     """
     try:
         rid = validate_safe_store_segment(record_id, "record_id")
         want = _check_sha(record_sha256, "record_sha256") if record_sha256 is not None else None
+        ver = _check_version(report_version)
     except ValueError as exc:
         return ParityReportView(
             status="invalid_id",
             store=_info(False, "", "", []),
             record_id=str(record_id),
             record_sha256=str(record_sha256 or ""),
+            version=0,
             file="",
             report=None,
             tier_chain=None,
             reason=str(exc),
         )
     store, info, status, reason = _open_store(project_root, parity_store)
-    empty = ParityReportView(
+    view = ParityReportView(
         status=status,
         store=info,
         record_id=rid,
         record_sha256=want or "",
+        version=0,
         file="",
         report=None,
         tier_chain=None,
         reason=reason,
     )
     if store is None:
-        return empty
-    _rows, reports = _build_index(store)
-    sel_status, path, sel_reason = _select(reports, rid, want)
-    if path is None:
-        empty["status"] = sel_status
-        empty["reason"] = sel_reason
-        return empty
+        return view
+    _rows, versions = _build_index(store)
+    sel_status, chosen, sel_reason = _select(versions, rid, want, ver)
+    if chosen is None:
+        view["status"] = sel_status
+        view["reason"] = sel_reason
+        return view
+    chosen_version, path = chosen
     try:
         report = _parse_json_obj(path.read_bytes(), source=path.name)
-    except _READ_ERRORS as exc:
-        empty["status"] = "error"
-        empty["reason"] = str(exc)
-        return empty
+    except _READ_ERRORS:
+        view["status"] = "error"
+        view["reason"] = "report could not be read"
+        return view
+    cells = report.get("cells")
+    if not isinstance(cells, list) or not all(isinstance(c, dict) for c in cells):
+        view["status"] = "error"
+        view["reason"] = "malformed report: cells must be a list of objects"
+        return view
     try:
         verify_report_tier_chain_in_memory(report)
         tier = TierChainState(verified=True, reason="")
     except _READ_ERRORS as exc:
         tier = TierChainState(verified=False, reason=str(exc))
-    empty["status"] = "ok"
-    empty["record_sha256"] = str(report.get("record_sha256") or "")
-    empty["file"] = path.name
-    empty["report"] = report
-    empty["tier_chain"] = tier
-    return empty
+    view["status"] = "ok"
+    view["record_sha256"] = str(report.get("record_sha256") or "")
+    view["version"] = chosen_version
+    view["file"] = path.name
+    view["report"] = report
+    view["tier_chain"] = tier
+    return view
 
 
 def list_parity_record_history(
@@ -471,14 +610,22 @@ def diff_parity_record_reports(
     record_sha256_a: str,
     record_sha256_b: str,
     *,
+    version_a: int | None = None,
+    version_b: int | None = None,
     project_root: Path | str | None = None,
     parity_store: Path | str | None = None,
 ) -> ParityDiffView:
-    """Diff two report versions of one record with ``diff_parity_report_files``."""
+    """Diff two report versions of one record with ``diff_parity_report_files``.
+
+    Omitted versions mean the highest version of that declaration. Pass two versions of
+    one declaration to compare regrades.
+    """
     try:
         rid = validate_safe_store_segment(record_id, "record_id")
         sha_a = _check_sha(record_sha256_a, "record_sha256_a")
         sha_b = _check_sha(record_sha256_b, "record_sha256_b")
+        ver_a = _check_version(version_a)
+        ver_b = _check_version(version_b)
     except ValueError as exc:
         return ParityDiffView(
             status="invalid_id",
@@ -486,61 +633,98 @@ def diff_parity_record_reports(
             record_id=str(record_id),
             record_sha256_a=str(record_sha256_a),
             record_sha256_b=str(record_sha256_b),
+            version_a=0,
+            version_b=0,
             diff=None,
             reason=str(exc),
         )
     store, info, status, reason = _open_store(project_root, parity_store)
-    base = ParityDiffView(
+    view = ParityDiffView(
         status=status,
         store=info,
         record_id=rid,
         record_sha256_a=sha_a,
         record_sha256_b=sha_b,
+        version_a=0,
+        version_b=0,
         diff=None,
         reason=reason,
     )
     if store is None:
-        return base
-    _rows, reports = _build_index(store)
-    st_a, path_a, why_a = _select(reports, rid, sha_a)
-    st_b, path_b, why_b = _select(reports, rid, sha_b)
-    if path_a is None or path_b is None:
-        base["status"] = st_a if path_a is None else st_b
-        base["reason"] = why_a if path_a is None else why_b
-        return base
+        return view
+    _rows, versions = _build_index(store)
+    st_a, chosen_a, why_a = _select(versions, rid, sha_a, ver_a)
+    st_b, chosen_b, why_b = _select(versions, rid, sha_b, ver_b)
+    if chosen_a is None or chosen_b is None:
+        view["status"] = st_a if chosen_a is None else st_b
+        view["reason"] = why_a if chosen_a is None else why_b
+        return view
+    view["version_a"], path_a = chosen_a
+    view["version_b"], path_b = chosen_b
     try:
         diff = diff_parity_report_files(path_a, path_b)
     except _READ_ERRORS as exc:
-        base["status"] = "error"
-        base["reason"] = str(exc)
-        return base
-    base["status"] = "ok"
-    base["diff"] = diff
-    return base
+        view["status"] = "error"
+        view["reason"] = str(exc)
+        return view
+    view["status"] = "ok"
+    view["diff"] = diff
+    return view
+
+
+def _portable_overlay(path: Path, record_id: str) -> tuple[dict[str, str], bool]:
+    """Read the withheld overlay from a portable manifest beside a report.
+
+    Raises ``ValueError`` when the manifest is malformed. Returns ``({}, False)`` when it
+    belongs to another record, so its withheld list is not applied.
+    """
+    obj = _parse_json_obj(path.read_bytes(), source=_PORTABLE_MANIFEST)
+    withheld = obj.get("withheld")
+    if not isinstance(withheld, list):
+        raise ValueError("portable manifest withheld must be a list")
+    owner = obj.get("record_id")
+    if not isinstance(owner, str) or not owner:
+        raise ValueError("portable manifest has no record_id")
+    overlay: dict[str, str] = {}
+    for item in withheld:
+        if not isinstance(item, dict):
+            raise ValueError("portable manifest withheld entry must be an object")
+        sha = item.get("sha256")
+        reason = item.get("reason")
+        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha.strip().lower()):
+            raise ValueError("portable manifest withheld entry has no valid sha256")
+        if not isinstance(reason, str):
+            raise ValueError("portable manifest withheld entry has no reason")
+        overlay[sha.strip().lower()] = reason
+    if owner != record_id:
+        return {}, False
+    return overlay, True
 
 
 def summarise_parity_bundle_members(
     record_id: str,
     *,
     record_sha256: str | None = None,
+    report_version: int | None = None,
     project_root: Path | str | None = None,
     parity_store: Path | str | None = None,
 ) -> ParityBundleView:
     """Summarise the T3 bundle members of one report, overlaying WP58 withheld reasons.
 
-    Withheld members carry only ``section``, ``status`` and ``reason``. A portable manifest
-    beside the report supplies the withheld list. If it is present but unreadable, the
-    view is an error rather than a list that shows withheld members as present.
+    A portable manifest beside the report supplies the withheld list. It must be valid and
+    belong to this record; otherwise the view is an error, or the overlay is not applied.
     """
     try:
         rid = validate_safe_store_segment(record_id, "record_id")
         want = _check_sha(record_sha256, "record_sha256") if record_sha256 is not None else None
+        ver = _check_version(report_version)
     except ValueError as exc:
         return ParityBundleView(
             status="invalid_id",
             store=_info(False, "", "", []),
             record_id=str(record_id),
             record_sha256=str(record_sha256 or ""),
+            version=0,
             bundle_sha256="",
             withheld_overlay=False,
             counts={},
@@ -553,6 +737,7 @@ def summarise_parity_bundle_members(
         store=info,
         record_id=rid,
         record_sha256=want or "",
+        version=0,
         bundle_sha256="",
         withheld_overlay=False,
         counts={},
@@ -561,51 +746,66 @@ def summarise_parity_bundle_members(
     )
     if store is None:
         return view
-    _rows, reports = _build_index(store)
-    sel_status, path, sel_reason = _select(reports, rid, want)
-    if path is None:
+    _rows, versions = _build_index(store)
+    sel_status, chosen, sel_reason = _select(versions, rid, want, ver)
+    if chosen is None:
         view["status"] = sel_status
         view["reason"] = sel_reason
         return view
+    chosen_version, path = chosen
     overlay_path = path.with_name(_PORTABLE_MANIFEST)
     try:
         report = _parse_json_obj(path.read_bytes(), source=path.name)
         bundle_sha = _check_sha(report.get("bundle_sha256"), "bundle_sha256")
-        manifest = _parse_json_obj(store.get_bytes(bundle_sha), source=f"bundle {bundle_sha[:12]}")
+        manifest = _parse_json_obj(store.get_bytes(bundle_sha), source="bundle manifest")
         overlay: dict[str, str] = {}
+        applied = False
         if overlay_path.is_file():
-            overlay = _load_withheld_reasons_from_portable(overlay_path)
+            overlay, applied = _portable_overlay(overlay_path, rid)
         summary = _summarize_t3_members(manifest, withheld_reasons=overlay)
-    except _READ_ERRORS as exc:
+    except _READ_ERRORS:
         view["status"] = "error"
-        view["reason"] = str(exc)
+        view["reason"] = "bundle or portable manifest could not be read"
         return view
 
     members: list[ParityBundleMember] = []
     for raw in summary["members"]:
+        section = str(raw["section"])
         if raw["status"] == "withheld":
-            withheld: ParityBundleMember = {"section": str(raw["section"]), "status": "withheld"}
+            withheld: ParityBundleMember = {"section": section, "status": "withheld"}
             if raw.get("reason"):
                 withheld["reason"] = str(raw["reason"])
             members.append(withheld)
             continue
+        full = str(raw["full_id"])
+        if (
+            raw["status"] == "present"
+            and section in _BLOB_SECTIONS
+            and (not _SHA_RE.fullmatch(full) or not store.has(full))
+        ):
+            members.append(
+                {"section": section, "status": "unavailable", "reason": "blob not in store"}
+            )
+            continue
         member: ParityBundleMember = {
-            "section": str(raw["section"]),
+            "section": section,
             "status": str(raw["status"]),
             "id": str(raw["id"]),
-            "full_id": str(raw["full_id"]),
+            "full_id": full,
         }
         if raw.get("reason"):
             member["reason"] = str(raw["reason"])
         members.append(member)
 
+    counts = dict.fromkeys(_COUNT_KEYS, 0)
+    for member in members:
+        counts[member["status"]] = counts.get(member["status"], 0) + 1
     view["status"] = "ok"
     view["record_sha256"] = str(report.get("record_sha256") or "")
+    view["version"] = chosen_version
     view["bundle_sha256"] = bundle_sha
-    view["withheld_overlay"] = overlay_path.is_file()
-    view["counts"] = {
-        k: int(summary[k]) for k in ("present", "absent", "withheld", "metadata_only")
-    }
+    view["withheld_overlay"] = applied
+    view["counts"] = counts
     view["members"] = members
     return view
 

@@ -2084,22 +2084,31 @@ def _summarize_t3_members(
             status = str(item.get("status") or "absent")
             if status not in counts:
                 status = "absent" if status in ("", "unknown") else status
-            ident = (
-                item.get("sha256")
-                or item.get("run_id")
-                or item.get("judgement_id")
-                or item.get("dump_sha256")
-                or item.get("canonical_digest")
-                or item.get("use_id")
-                or ""
-            )
+            if section == "arrays":
+                # Arrays are addressed by bundle_sha256; verify_parity_report also matches canonical_digest.
+                ident = item.get("bundle_sha256") or item.get("canonical_digest") or ""
+                sha_keys = [
+                    str(item.get("bundle_sha256") or "").strip().lower(),
+                    str(item.get("canonical_digest") or "").strip().lower(),
+                ]
+            else:
+                ident = (
+                    item.get("sha256")
+                    or item.get("run_id")
+                    or item.get("judgement_id")
+                    or item.get("dump_sha256")
+                    or item.get("canonical_digest")
+                    or item.get("use_id")
+                    or ""
+                )
+                sha_keys = [str(item.get("sha256") or str(ident)).strip().lower()]
             ident_s = str(ident)
-            sha_key = str(item.get("sha256") or ident_s).strip().lower()
             reason = str(item["reason"]) if item.get("reason") else ""
-            if overlay and status == "present" and sha_key in overlay:
+            hit = next((k for k in sha_keys if k and k in overlay), "") if overlay else ""
+            if status == "present" and hit:
                 status = "withheld"
-                if overlay[sha_key]:
-                    reason = overlay[sha_key]
+                if overlay[hit]:
+                    reason = overlay[hit]
             if status in counts:
                 counts[status] += 1
             members.append(
@@ -2458,7 +2467,9 @@ def _l3_verification_banner(
     store_verified: bool,
     verified_info: Mapping[str, Any] | None = None,
 ) -> str:
-    verified_ok = bool(verified_info.get("verified")) if isinstance(verified_info, Mapping) else False
+    verified_ok = (
+        bool(verified_info.get("verified")) if isinstance(verified_info, Mapping) else False
+    )
     if store_verified and (t3_manifest is not None or verified_ok):
         return L3_BANNER_STORE_VERIFIED
     if t3_manifest is not None:
@@ -2467,11 +2478,13 @@ def _l3_verification_banner(
 
 
 def _verdict_pill_html(verdict: str, esc: Callable[[Any], str]) -> str:
-    spec = _VERDICT_PILLS.get(str(verdict), {"fg": "#111", "bg": "#fff", "glyph": "·", "label": str(verdict)})
+    spec = _VERDICT_PILLS.get(
+        str(verdict), {"fg": "#111", "bg": "#fff", "glyph": "·", "label": str(verdict)}
+    )
     return (
         f'<span class="bth-pill" data-bth-verdict="{esc(verdict)}" '
         f'style="color:{spec["fg"]};background:{spec["bg"]};border:1px solid {spec["fg"]}">'
-        f'{esc(spec["glyph"])} {esc(spec["label"])}</span>'
+        f"{esc(spec['glyph'])} {esc(spec['label'])}</span>"
     )
 
 
@@ -2481,7 +2494,7 @@ def _short_hash_pill_html(full: str, esc: Callable[[Any], str], *, label: str) -
         f'<span class="bth-hash-pill" title="{esc(full)}">'
         f'<button type="button" data-bth-sha-toggle="1" data-bth-full-sha="{esc(full)}">'
         f"{esc(label)} {esc(short)}</button>"
-        f'<code data-bth-full-sha-box hidden>{esc(full)}</code></span>'
+        f"<code data-bth-full-sha-box hidden>{esc(full)}</code></span>"
     )
 
 
@@ -3288,7 +3301,7 @@ def render_report_html(
         matrix_body = (
             "".join(problem_rows)
             + f'<tr><td colspan="13"><details><summary>Passing cells ({len(passing_rows)})</summary>'
-            + '<table><tbody>'
+            + "<table><tbody>"
             + "".join(passing_rows)
             + "</tbody></table></details></td></tr>"
         )
@@ -3300,7 +3313,10 @@ def render_report_html(
         spotlight_html = "<p>All cells pass.</p>"
     else:
         spot_items: list[str] = []
-        for group_name, group in (("Blocking problems", blocking), ("Non-passing exceptions", exceptions)):
+        for group_name, group in (
+            ("Blocking problems", blocking),
+            ("Non-passing exceptions", exceptions),
+        ):
             if not group:
                 continue
             spot_items.append(f"<li><strong>{_e(group_name)}</strong><ul>")
@@ -3402,12 +3418,15 @@ def render_report_html(
         prov_html = f"<p>{_e(prov_obj)}</p>"
 
     tols = [t for t in (report.get("tolerances") or ()) if isinstance(t, Mapping)]
-    tol_items = "".join(
-        f'<li id="{_e(_bth_anchor("tol", str(t.get("id") or idx)))}" data-bth-entity="tolerance" '
-        f'data-bth-id="{_e(t.get("id") or idx)}"><code>{_e(t.get("id"))}</code> '
-        f"basis={_e(t.get('basis'))} atol={_e(t.get('atol'))} rtol={_e(t.get('rtol'))}</li>"
-        for idx, t in enumerate(tols)
-    ) or "<li>No tolerances declared.</li>"
+    tol_items = (
+        "".join(
+            f'<li id="{_e(_bth_anchor("tol", str(t.get("id") or idx)))}" data-bth-entity="tolerance" '
+            f'data-bth-id="{_e(t.get("id") or idx)}"><code>{_e(t.get("id"))}</code> '
+            f"basis={_e(t.get('basis'))} atol={_e(t.get('atol'))} rtol={_e(t.get('rtol'))}</li>"
+            for idx, t in enumerate(tols)
+        )
+        or "<li>No tolerances declared.</li>"
+    )
 
     disc = report.get("discrepancies")
     disc_entries = []
@@ -3463,9 +3482,7 @@ def render_report_html(
         if not isinstance(item, Mapping):
             continue
         aid = str(item.get("entry_id") or item.get("amendment_id") or item.get("id") or idx)
-        jdg = str(
-            item.get("judgement_id") or item.get("amendment_judgement_id") or ""
-        ).strip()
+        jdg = str(item.get("judgement_id") or item.get("amendment_judgement_id") or "").strip()
         jdg_html = (
             f' <span id="{_e(_bth_anchor("jdg", jdg))}">judgement {_e(jdg)}</span>' if jdg else ""
         )
@@ -3512,14 +3529,17 @@ def render_report_html(
     )
     raw_env = report.get("environment")
     env = raw_env if isinstance(raw_env, Mapping) else {}
-    run_items = "".join(
-        f'<li id="{_e(_bth_anchor("run", str(run.get("run_id") or idx)))}" data-bth-entity="evidence-run" '
-        f'data-bth-id="{_e(run.get("run_id") or idx)}"><code>{_e(run.get("run_id"))}</code> '
-        f"status={_e(run.get('status'))} outcome={_e(run.get('outcome'))} "
-        f"validity={_e(run.get('validity_state'))} dirty={_e(run.get('git_dirty'))}</li>"
-        for idx, run in enumerate(env.get("evidence_runs") or ())
-        if isinstance(run, Mapping)
-    ) or "<li>No evidence runs.</li>"
+    run_items = (
+        "".join(
+            f'<li id="{_e(_bth_anchor("run", str(run.get("run_id") or idx)))}" data-bth-entity="evidence-run" '
+            f'data-bth-id="{_e(run.get("run_id") or idx)}"><code>{_e(run.get("run_id"))}</code> '
+            f"status={_e(run.get('status'))} outcome={_e(run.get('outcome'))} "
+            f"validity={_e(run.get('validity_state'))} dirty={_e(run.get('git_dirty'))}</li>"
+            for idx, run in enumerate(env.get("evidence_runs") or ())
+            if isinstance(run, Mapping)
+        )
+        or "<li>No evidence runs.</li>"
+    )
 
     t3_summary = _t3_members_for_render(report, t3_manifest, withheld_reasons=withheld_reasons)
     if isinstance(t3_summary, Mapping):
@@ -3588,7 +3608,11 @@ def render_report_html(
             v = str(c.get("verdict") or "")
             verdict_counts[v] = verdict_counts.get(v, 0) + 1
     anchors = {
-        "cells": {str(c.get("cell_id")): _bth_anchor("cell", str(c.get("cell_id"))) for c in cells if isinstance(c, Mapping)},
+        "cells": {
+            str(c.get("cell_id")): _bth_anchor("cell", str(c.get("cell_id")))
+            for c in cells
+            if isinstance(c, Mapping)
+        },
         "tolerances": {
             str(t.get("id") or idx): _bth_anchor("tol", str(t.get("id") or idx))
             for idx, t in enumerate(tols)
@@ -3996,8 +4020,7 @@ def _contain_catalog_dir(path: Path, root: Path) -> Path:
         except ValueError:
             continue
     raise ParityReportVerifyError(
-        f"catalog_dir {resolved} is outside project_root {root.resolve()} "
-        f"and allowed catalog roots"
+        f"catalog_dir {resolved} is outside project_root {root.resolve()} and allowed catalog roots"
     )
 
 
@@ -4177,7 +4200,9 @@ def show_parity_report(
         cells = [c for c in cells if str(c.get("cell_id")) == str(cell_id)]
     if only_problems:
         cells = [c for c in cells if str(c.get("verdict")) in _PROBLEM_VERDICTS]
-    blocking, exceptions = _problem_cells(cells if (cell_id or only_problems) else report.get("cells") or ())
+    blocking, exceptions = _problem_cells(
+        cells if (cell_id or only_problems) else report.get("cells") or ()
+    )
 
     badge = report.get("badge") if isinstance(report.get("badge"), Mapping) else {}
     banner = _l3_verification_banner(
