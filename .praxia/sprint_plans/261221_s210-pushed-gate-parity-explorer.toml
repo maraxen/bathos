@@ -1,0 +1,372 @@
+# Sprint 210, composed 2026-12-21 against origin/main 202e6fbc.
+[sprint]
+sprint_id = "261221_s210-pushed-gate-parity-explorer"
+sprint_num = 210
+name = "Pushed-code gate, parity explorer and release checks"
+description = "Finish Sprint 209 Wave 4 (debts 4272 Phase 1 and 4253 Phase 2) plus a small verification and CI pack"
+max_fix_retries = 1
+worktree_shadow_mode = false
+context = """
+This sprint ABSORBS Sprint 209 Wave 4. Do not run both.
+
+PRECONDITION for a2, a3 and b2 only (owner action): merge GitHub PR 280 first. It edits cli_cyclopts.py,
+mcp.py, errors.py and tests/test_cli_flag_contracts.py, which those tracks also edit. After the merge,
+merge origin/main into the track's branch. a1, b1, c1 and c2 touch none of those files and may run before it;
+a2 re-checks the spec's citations into those files after the merge.
+
+WORKTREES: session isolation only lets agents write and run git under .claude/worktrees, so this sprint
+uses s210-gate (a tracks), s210-viz (b) and s210-pack (c) there, each branched from origin/main.
+The older s209-w4* worktrees under /home/marielle/worktrees/bathos are not used.
+
+ORDER: strictly sequential. a1 is a hard gate: a2 and a3 may not start until spec r1 has a passing review.
+If a1 does not converge after two review rounds, park the a tracks for the owner and continue with b and c.
+While PR 280 is unmerged, run the tracks that do not need it, in the listed order.
+SPEC APPROVAL: spec reviewers cannot write files. They return a verdict; the orchestrator writes it to the
+spec's revision log and commits it before a2 starts.
+Deliver as three pull requests, merged by the owner in the order a (gate), b (explorer), c (pack). They share
+CHANGELOG.md, cli_cyclopts.py and generated files. After each merge, merge origin/main into the remaining
+branches and rerun the regeneration commands; never resolve a generated file by hand.
+Backlog 7149 has no track of its own; c1 covers it.
+Debts 4272 and 4253 stay OPEN when this sprint ends: later phases remain. They are linked to backlog 7335 and 7336
+(the remaining phases), not to 7331 and 7332, because debt triage resolves a debt once its linked item completes.
+Models: Haiku implements, Sonnet reviews and does the spec rounds. Opus only if the spec review
+leaves an unresolved architectural choice.
+
+ASSUMPTIONS
+  verified on 202e6fbc:
+  - gate insertion point is between should_refuse_dirty (runner.py:2416) and
+    prepare_pristine_worktree (runner.py:2465); no pushed_gate, code_closure or stranded module exists
+  - viz/server.py has one route, GET /; create_app takes no parity arguments
+  - conclude flag is --outcome-label (outcome_label parameter, mcp.py campaign_conclude_tool)
+  - version is 0.24.0 in pyproject.toml, __init__.py, uv.lock and plugin/.mcp.json; tests cover all but uv.lock
+  unverified:
+  - debt 3947 is fixed by GitHub PR 185 (track c1 tests it)
+  - backlog 7149 is fixed; tests/test_discriminability_ingest.py appears to cover it (track c1 checks)
+  - every line number quoted in spec r0; its review lists several corrections
+
+DEFERRED
+  - 4272 Phase 2 (bth stranded sweep, review BLOCKER 1) and Phase 3 (hooks, BLOCKERs 4 and 5): separate slices
+  - 4147 Phase 2 and 4154: follow PR 280, and would collide with track a in the same files
+  - audit debts 4200 to 4219 other than one flag from 4218: marked "synthesis, not verified"; verify first
+  - 7024, 6515, 7328: need an owner decision or their own spec
+"""
+
+[[tracks]]
+id = "a1"
+is_research = true
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7331"
+phase_name = "Spec r1 for the pushed-branch gate, Phase 1 scope"
+return_key = "spec_4272_r1"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-gate   Branch: feat/s210-pushed-gate-4272
+
+STEP 0: confirm this branch is based on origin/main. This track does not need GitHub PR 280.
+
+Write the spec only. No source changes in this track.
+1. Read r0 and its review:
+   /home/marielle/.gemini/antigravity-cli/brain/0790e2e6-5071-4f31-af10-f7ebd11fa5da/spec_4272_unpushed_stranded_gate.md
+   /home/marielle/.gemini/antigravity-cli/brain/0790e2e6-5071-4f31-af10-f7ebd11fa5da/review_4272_spec_r0.md
+2. Write r1 (file it with the praxia docs tool, workspace = the path above) at .praxia/docs/specs/261221_pushed-branch-provenance-gate-4272.md, Phase 1 only. Re-check every cited line against the code.
+3. Resolve these review findings, each with a named section and an acceptance criterion:
+   - BLOCKER 2: bth submit checks unconditionally before push_project, not only under --bth-pristine.
+     SLURM and --bth-on-remote runs skip only on an attestation that matches HEAD.
+   - BLOCKER 3: one finding predicate. OutputsBlock has no .artifacts; deciding_check_for is a run_script
+     argument, not a sidecar field; declared outputs do not turn exploratory runs into findings.
+     State explicitly whether the original incident (scripts/analysis/wave1_stack_g0_masks.py) is refused
+     by default, and by which trigger.
+   - MAJOR: stage "smoke" is not exempt; unborn HEAD follows no_remote; submodule paths do not false-fail;
+     run_cli_tool annotations stay plain str or are assigned after the def.
+   - TEST RISK: metadata is written only through _with_metadata_key; the no-remote warning does not break
+     stderr snapshot tests.
+4. Record BLOCKERs 1, 4 and 5 under "Deferred phases" so they are not lost.
+5. List assumptions, each tagged verified (with file:line) or unverified. Commit the spec.
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+This review runs in sequence: spec-challenger first, then spec-defender on the challenger's findings.
+VERIFY
+1. .praxia/docs/specs/261221_pushed-branch-provenance-gate-4272.md exists and the diff contains no source changes.
+2. BLOCKERs 2 and 3 and each listed MAJOR are resolved by design text, not just acknowledged.
+3. Sample ten cited lines against the code; all match.
+4. Trace four paths through the design: local run, bth submit, compute-node run, --bth-on-remote.
+   Each either checks, or skips on a matching attestation. No path is silently unchecked.
+5. BLOCKERs 1, 4 and 5 are recorded as deferred.
+Return APPROVE or REVISE with your findings. Do not edit the spec; the orchestrator records the verdict.
+"""
+
+[[tracks]]
+id = "a2"
+is_research = false
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7331"
+phase_name = "Gate core: closure, config, classifier, reachability"
+return_key = "gate_core"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-gate   Branch: feat/s210-pushed-gate-4272
+
+STEP 0: confirm `git log origin/main` contains the squash merge of GitHub PR 280 and that this
+branch is based on it. If not, STOP and report "base missing PR 280". Do not merge it yourself.
+
+STEP 1: read .praxia/docs/specs/261221_pushed-branch-provenance-gate-4272.md. If its revision log has no APPROVE for r1, STOP and report "spec not approved".
+2. Add src/bathos/code_closure.py: stdlib-only local import closure. It must not import duckdb or bathos.parity.
+3. Add src/bathos/pushed_gate.py: [run.pushed] config, finding classifier, offline reachability check
+   against non-symref refs/remotes, and remediation text. No network calls.
+4. Add the error code, its RESOLUTION_HINTS entry and its EXCEPTION_TO_CODE entry in errors.py.
+5. Write tests first, in tests/test_code_closure.py and tests/test_pushed_gate.py, on temporary git repos:
+   pushed, unpushed, detached HEAD, dirty import, untracked sidecar, no remote, unborn HEAD, submodule,
+   shallow clone, unknown config key.
+Do not wire anything into runner.py, cli_cyclopts.py, mcp.py or remote_run.py; that is track a3.
+GATE: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_code_closure.py tests/test_pushed_gate.py tests/test_errors.py -q
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+VERIFY
+1. GATE passes: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_code_closure.py tests/test_pushed_gate.py tests/test_errors.py -q
+2. Each listed repo state has a test that fails if the check is removed.
+3. Neither new module imports duckdb or bathos.parity, or runs a git command that contacts a remote.
+4. The classifier matches the r1 predicate exactly, including the non-finding exploratory case.
+5. runner.py, cli_cyclopts.py, mcp.py and remote_run.py are unchanged.
+"""
+
+[[tracks]]
+id = "a3"
+is_research = false
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7331"
+phase_name = "Gate wiring: run, submit, remote, MCP"
+return_key = "gate_wiring"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-gate   Branch: feat/s210-pushed-gate-4272
+
+STEP 0: confirm `git log origin/main` contains the squash merge of GitHub PR 280 and that this
+branch is based on it. If not, STOP and report "base missing PR 280". Do not merge it yourself.
+
+Depends on track a2 being committed on this branch. Follow .praxia/docs/specs/261221_pushed-branch-provenance-gate-4272.md.
+1. runner.py: call the gate after should_refuse_dirty and before prepare_pristine_worktree. Refusal returns
+   before any subprocess, worktree or run ref is created.
+2. cli_cyclopts.py: bth submit calls it unconditionally before push_project and passes the attestation on.
+3. remote_run.py: check locally before upload and pass the attestation.
+4. mcp.py: mirror the parameters on run_tool, run_cli_tool and mcp_run_tool; add the code to refusal_codes.
+5. Record the decision in Run.metadata through _with_metadata_key for every outcome, including exemptions.
+6. Add tests/test_pushed_gate_wiring.py, and a CHANGELOG entry under Unreleased.
+7. Document the policy and the exemption flag briefly in agent_assets/skills/using-bathos/SKILL.md, then
+   make the same edit in its mirror
+   agent_assets/using_bathos/SKILL.md. Regenerate from this worktree's own venv, never by hand:
+   uv sync --all-extras --dev --reinstall-package bathos
+   uv run cisternal assets snapshot --out src/bathos/agent_plugin.json
+   uv run bth plugin repo-bundle
+GATE: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_pushed_gate_wiring.py tests/test_pushed_gate.py tests/test_pristine.py tests/test_remote_run.py tests/test_mcp_wire_completeness.py tests/test_cli_flag_contracts.py tests/test_agent_plugin.py tests/test_using_bathos_skill.py -q
+Run tests/test_runner.py and tests/test_cluster_workflow.py as separate single-file runs.
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+VERIFY
+1. GATE passes: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_pushed_gate_wiring.py tests/test_pushed_gate.py tests/test_pristine.py tests/test_remote_run.py tests/test_mcp_wire_completeness.py tests/test_cli_flag_contracts.py tests/test_agent_plugin.py tests/test_using_bathos_skill.py -q
+   Also run, one file at a time: tests/test_runner.py and tests/test_cluster_workflow.py.
+2. A finding run on an unpushed commit is refused and leaves no subprocess, worktree or refs/bathos/runs entry.
+3. A plain bth submit (no --bth-pristine) is refused in the same state, before any project push.
+4. A compute-node or remote run with a missing or mismatched attestation is NOT skipped.
+5. With --bth-pristine, the remediation text names the real branch, not a detached HEAD.
+6. Exploratory runs and repositories with no remote keep their previous exit codes.
+"""
+
+[[tracks]]
+id = "b1"
+is_research = false
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7332"
+phase_name = "Parity explorer data module"
+return_key = "viz_parity_data"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-viz   Branch: feat/s210-viz-parity-4253
+
+STEP 0: confirm this branch is based on origin/main. This track does not need GitHub PR 280.
+
+Spec: /home/marielle/.gemini/antigravity-cli/brain/0790e2e6-5071-4f31-af10-f7ebd11fa5da/spec_parity_report_agentic_ui_ux.md, section 6 Phase 2 (approved). File it with the praxia
+docs tool (workspace = the path above) as
+.praxia/docs/specs/261221_parity-report-agentic-ui-ux-4253.md and commit it first.
+This work timed out as one large dispatch before. Do ONLY the data module here.
+1. Add src/bathos/viz/parity_data.py: resolve the store with resolve_parity_store, list records (at most
+   1000, with the total), load one record's report, list its history, diff two reports with
+   diff_parity_report_files, and summarise bundle members.
+2. Validate record ids with validate_safe_store_segment before building any path.
+3. Withheld members expose status and reason only, never bytes. An unreadable record becomes an error row.
+4. Do not import catalog.py or compact.py. Do not touch server.py or cli_cyclopts.py.
+5. Tests first, in tests/test_viz_parity_data.py.
+GATE: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_viz_parity_data.py -q
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+VERIFY
+1. GATE passes: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_viz_parity_data.py -q
+2. Tests cover path traversal ids, 1001 records, a withheld member, a corrupt report and no configured store.
+3. The module writes nothing and imports neither catalog.py nor compact.py.
+4. Only parity_data.py, its test and the spec copy changed.
+"""
+
+[[tracks]]
+id = "b2"
+is_research = false
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7332"
+phase_name = "Parity explorer routes and bth view --parity-store"
+return_key = "viz_parity_routes"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-viz   Branch: feat/s210-viz-parity-4253
+
+STEP 0: confirm `git log origin/main` contains the squash merge of GitHub PR 280 and that this
+branch is based on it. If not, STOP and report "base missing PR 280". Do not merge it yourself.
+
+Depends on track b1. Spec: .praxia/docs/specs/261221_parity-report-agentic-ui-ux-4253.md
+1. viz/server.py: add read-only GET routes /parity, /parity/records/<id>, /parity/records/<id>/history,
+   /parity/records/<id>/diff/<a>..<b> and /runs/<run_id>. New create_app and run_server parameters are
+   optional, so existing callers and GET / are unchanged.
+2. Reuse render_report_html for a record page. Escape everything else through Jinja autoescape.
+3. cli_cyclopts.py: add --parity-store to view. No store configured gives an explanatory page, not a crash.
+4. Check that new templates ship in the wheel (tests/test_viz_packaging.py).
+5. Tests first, in tests/test_viz_parity.py. Add a CHANGELOG entry under Unreleased.
+GATE: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_viz_parity.py tests/test_viz_parity_data.py tests/test_viz_server.py tests/test_viz_packaging.py tests/test_cli_flag_contracts.py tests/test_mcp_wire_completeness.py -q
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+VERIFY
+1. GATE passes: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_viz_parity.py tests/test_viz_parity_data.py tests/test_viz_server.py tests/test_viz_packaging.py tests/test_cli_flag_contracts.py tests/test_mcp_wire_completeness.py -q
+2. Withheld members' bytes cannot be fetched through any route.
+3. Unknown ids give 404, unsafe ids 400 or 404; a record id containing markup is escaped.
+4. The list shows a banner when more than 1000 records exist.
+5. create_app(runs) with no new arguments serves the same GET / as before.
+6. Start the app on a fixture store and load each route once; report the status codes.
+"""
+
+[[tracks]]
+id = "c1"
+is_research = false
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7333"
+phase_name = "Verify two bugs that may already be fixed (3947, 7149)"
+return_key = "verify_3947_7149"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-pack   Branch: feat/s210-verify-and-ci-pack
+
+STEP 0: confirm this branch is based on origin/main. This track does not need GitHub PR 280.
+
+These are checks, not planned fixes. Backlog 7149 is handled in this same track.
+1. Debt 3947: add a regression test in tests/test_claim_register_arrow_timestamp.py that builds one campaign
+   whose cool shards mix string and timestamp[us, tz=UTC] columns, then calls campaign_review_tool and
+   campaign-scoped postmortem_scaffold_tool. Both must succeed.
+2. Look at the remaining pa.concat_tables call at ledger.py:180. Say whether the same mix can reach it.
+3. Backlog 7149: compare its text with tests/test_discriminability_ingest.py. If no test goes from a sidecar's
+   [experiment] claim_discriminates through bth run to a covered Union Gate at conclude, add one.
+4. If a test is red, fix the cause only if it is under about 30 lines; otherwise commit nothing red and report.
+5. Report "propose close" or "still broken" for each item. Do not close either one.
+GATE: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_claim_register_arrow_timestamp.py tests/test_discriminability_ingest.py -q
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+VERIFY
+1. GATE passes: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_claim_register_arrow_timestamp.py tests/test_discriminability_ingest.py -q
+2. The 3947 fixture really holds two different Arrow types on disk; print both schemas.
+3. The test fails when timestamp normalisation is bypassed.
+4. The 7149 test starts from a sidecar file, not from a hand-built Run.
+5. Each close proposal rests on a green test.
+"""
+
+[[tracks]]
+id = "c2"
+is_research = false
+worktree = false
+skip_worktree = false
+
+[[tracks.items]]
+backlog_id = "7334"
+phase_name = "Release and changelog checks, and the wrong conclude flag"
+return_key = "ci_and_flag_pack"
+fixer_prompt = """
+task_id: 261221_s210_pushed_gate_parity_explorer
+Workspace: /home/marielle/projects/bathos/.claude/worktrees/s210-pack   Branch: feat/s210-verify-and-ci-pack
+
+STEP 0: confirm this branch is based on origin/main. This track does not need GitHub PR 280.
+
+1. tests/test_version_consistency.py: also assert the bathos stanza in uv.lock equals pyproject.toml.
+   plugin/.mcp.json is already covered by tests/test_agent_plugin.py; do not duplicate it.
+2. Add scripts/ci/check_changelog.py (stdlib only): compare CHANGELOG.md with the merge base and fail when lines
+   are added outside Unreleased, unless the same diff changes the version in pyproject.toml. Run it in the
+   test.yml preflight job on pull_request only. Do not change workflow permissions.
+3. Tests in tests/test_check_changelog.py: ordinary entry passes, entry in a released section fails, release
+   commit passes, no changelog change passes.
+4. Replace the wrong conclude flag --outcome with --outcome-label in README.md:92 and in
+   agent_assets/skills/bathos-campaigns/SKILL.md lines 57, 58 and 312. Check the other flags on that list
+   against campaign_conclude_tool and report mismatches without fixing them.
+5. Regenerate src/bathos/agent_plugin.json and plugin/ from this worktree's own venv, never by hand:
+   uv sync --all-extras --dev --reinstall-package bathos
+   uv run cisternal assets snapshot --out src/bathos/agent_plugin.json
+   uv run bth plugin repo-bundle
+GATE: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_version_consistency.py tests/test_check_changelog.py tests/test_agent_plugin.py -q
+
+RULES: one commit per logical change; stage files by name. Never stage .praxia/*.jsonl,
+.praxia/dispatch/, .praxia/patches/ or .praxia/loop_metrics/. Never push to main, force-push or merge.
+Never run the whole test suite locally; run only the files named under GATE.
+"""
+reviewer_prompt = """
+Read the diff and run the checks yourself; do not rely on the implementer's summary.
+VERIFY
+1. GATE passes: uv run ruff check src tests && uv run ty check src && python3 scripts/ci/shard_tests.py --verify-partition --total 6 && uv run pytest tests/test_version_consistency.py tests/test_check_changelog.py tests/test_agent_plugin.py -q
+2. Changing only the uv.lock version makes the version test fail (restore it afterwards).
+3. The changelog script passes on the real release commit e35adc16 against its parent.
+4. No "conclude ... --outcome " remains in README.md, agent_assets/, plugin/ or
+   src/bathos/agent_plugin.json.
+5. The workflow step runs only on pull requests and permissions are unchanged.
+"""
+
+[orchestration]
+sequential = ["a1", "a2", "a3", "b1", "b2", "c1", "c2"]
+concurrent = []
