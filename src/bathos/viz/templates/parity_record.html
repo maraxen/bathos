@@ -2,10 +2,29 @@
 {% block body %}
 <h1>Record <span class="mono">{{ record_id }}</span></h1>
 {% include "_parity_store.html" %}
+{% if error_rows %}
+<h2>Unreadable files for this record</h2>
+<ul>
+  {% for r in error_rows %}
+  <li class="banner banner-bad"><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if unattributed %}
+<h2>Unreadable files that cannot be tied to a record</h2>
+<p>These files may or may not belong to this record. Their contents could not be read far enough to name a record.</p>
+<ul>
+  {% for r in unattributed %}
+  <li><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
 {% if view.status == "ok" %}
   <p class="mono">Report version {{ view.version }} · file {{ view.file }} · record sha256 {{ view.record_sha256 }}</p>
   {% if superseded %}
-  <p class="banner" role="status">SUPERSEDED: this is report version {{ view.version }}. The latest version is {{ latest }}.</p>
+  <p class="banner" role="status">SUPERSEDED: this is report version {{ view.version }}. The {{ "newest readable" if latest_reason else "latest" }} version is {{ latest }}.{% if latest_reason %} Note: {{ latest_reason }}.{% endif %}</p>
+  {% elif latest_reason %}
+  <p class="banner banner-bad" role="status">NEWEST READABLE: report version {{ view.version }} is the newest readable version, not labelled LATEST because {{ latest_reason }}.</p>
   {% else %}
   <p class="banner banner-ok" role="status">LATEST: report version {{ view.version }} is the newest version of this declaration.</p>
   {% endif %}
@@ -20,7 +39,7 @@
   <h2>Versions</h2>
   <ul>
     {% for v in versions %}
-    <li><a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ view.record_sha256 }}&amp;report_version={{ v.version }}">version {{ v.version }}</a> · <span class="state-tag">{{ "LATEST" if v.version == latest else "SUPERSEDED" }}</span></li>
+    <li><a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ view.record_sha256 }}&amp;report_version={{ v.version }}">version {{ v.version }}</a> · <span class="state-tag">{% if v.status == "ok" %}{{ "NEWEST READABLE" if v.reason else "LATEST" }}{% else %}SUPERSEDED{% endif %}</span></li>
     {% endfor %}
   </ul>
   {% for d in diff_pairs %}

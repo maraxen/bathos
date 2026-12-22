@@ -13,7 +13,7 @@
     <tbody>
     {% for r in listing.records %}
       <tr>
-        <td><span class="state-tag">{{ labels[r.status] or r.status }}</span></td>
+        <td><span class="state-tag">{{ "NEWEST READABLE" if r.status == "ok" and r.reason else (labels[r.status] or r.status) }}</span></td>
         <td>
           {% if r.status in ["ok", "superseded"] %}
           <a href="/parity/records/{{ r.record_id|urlencode }}?record_sha256={{ r.record_sha256 }}&amp;report_version={{ r.version }}">{{ r.record_id }}</a>

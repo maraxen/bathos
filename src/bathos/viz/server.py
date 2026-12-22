@@ -170,6 +170,13 @@ def _run_banners(
     return banners, verdicts
 
 
+def _version_state(row: pd.ParityRecordRow) -> str:
+    """LATEST only for the newest readable version with nothing unreadable above it."""
+    if row["status"] != "ok":
+        return "SUPERSEDED"
+    return "NEWEST READABLE" if row["reason"] else "LATEST"
+
+
 def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[str, Any]]:
     """Report versions of one record, grouped by record_sha256, with verdicts and diff links."""
     qid = quote(record_id)
@@ -180,14 +187,14 @@ def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[
     groups: list[dict[str, Any]] = []
     for sha in sorted(by_sha):
         versions = sorted(by_sha[sha], key=lambda r: r["version"])
-        latest = versions[-1]["version"]
         groups.append(
             {
                 "sha": sha,
                 "versions": [
                     {
                         "version": v["version"],
-                        "state": "LATEST" if v["version"] == latest else "SUPERSEDED",
+                        "state": _version_state(v),
+                        "note": v["reason"] if v["status"] == "ok" else "",
                         "verdicts": v["verdicts"],
                         "file": v["file"],
                         "href": f"/parity/records/{qid}?"
@@ -312,13 +319,15 @@ def _register_parity_routes(
                 title=f"Record {record_id}",
                 record_id=record_id,
                 view=view,
-                rows=rows + unattributed,
+                rows=[r for r in rows if r["status"] != "error"],
+                error_rows=[r for r in rows if r["status"] == "error"],
+                unattributed=unattributed,
                 store=view["store"],
                 store_status="error" if view["status"] == "error" else "ok",
                 store_reason=view["reason"] if view["status"] == "error" else "",
                 hint="",
             )
-        return _record_ok_page(record_id, view, rows, root, parity_store)
+        return _record_ok_page(record_id, view, rows, root, parity_store, unattributed)
 
     def _record_ok_page(
         record_id: str,
@@ -326,13 +335,17 @@ def _register_parity_routes(
         rows: list[pd.ParityRecordRow],
         project_root: Path | None,
         store_arg: str | None,
+        unattributed: list[pd.ParityRecordRow],
     ) -> HTMLResponse:
         sha = view["record_sha256"]
         versions = sorted(
             (r for r in rows if r["record_sha256"] == sha and r["status"] in ("ok", "superseded")),
             key=lambda r: r["version"],
         )
-        latest = versions[-1]["version"] if versions else view["version"]
+        ok_rows = [r for r in versions if r["status"] == "ok"]
+        latest_row = ok_rows[-1] if ok_rows else None
+        latest = latest_row["version"] if latest_row else view["version"]
+        latest_reason = latest_row["reason"] if latest_row else ""
         members = pd.summarise_parity_bundle_members(
             record_id,
             record_sha256=sha,
@@ -380,6 +393,9 @@ def _register_parity_routes(
             versions=versions,
             latest=latest,
             superseded=view["version"] != latest,
+            latest_reason=latest_reason,
+            error_rows=[r for r in rows if r["status"] == "error"],
+            unattributed=unattributed,
             tier=view["tier_chain"],
             members=members,
             has_body=body_html is not None,
@@ -406,7 +422,8 @@ def _register_parity_routes(
         rows_view = pd.list_parity_record_rows(
             record_id, project_root=root, parity_store=parity_store
         )
-        groups = _report_groups(record_id, rows_view["rows"]) if rows_view["status"] == "ok" else []
+        rows = rows_view["rows"]
+        groups = _report_groups(record_id, rows) if rows_view["status"] == "ok" else []
         return _page(
             "parity_history.html",
             _status_code(history["status"]),
@@ -414,11 +431,11 @@ def _register_parity_routes(
             record_id=record_id,
             history=history,
             report_groups=groups,
+            error_rows=[r for r in rows if r["status"] == "error"],
+            unattributed=rows_view["unattributed"],
             store=history["store"],
-            store_status=history["status"]
-            if history["status"] in ("error", "not_configured")
-            else "ok",
-            store_reason=history["reason"] if history["status"] == "error" else "",
+            store_status="not_configured" if history["status"] == "not_configured" else "ok",
+            store_reason="",
             hint=_NO_STORE_HINT if history["status"] == "not_configured" else "",
         )
 

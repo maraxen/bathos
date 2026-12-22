@@ -641,3 +641,120 @@ def test_bth_view_passes_the_store_flag_resolved_against_cwd(
     monkeypatch.setattr("bathos.viz.server.run_server", lambda *_a, **kw: captured.update(kw))
     view(no_open=True, parity_store="../../store")
     assert captured["parity_store"] == str(store_dir.resolve())
+
+
+# ------------------------------------------------------------------ round 3 (dsp_dc66cf25ece23d64.3)
+
+
+def test_unreadable_newer_version_is_not_labelled_latest(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    (rep_path.parent / f"{rid}.v2.parity.report.json").write_text("{not json", encoding="utf-8")
+    page = client.get(f"/parity/records/{rid}", params={"record_sha256": sha})
+    assert page.status_code == 200
+    assert "LATEST: report version 1" not in page.text
+    assert "NEWEST READABLE" in page.text
+    assert "version 2 could not be read" in page.text
+    assert f"{rid}.v2.parity.report.json" in page.text
+    history = client.get(f"/parity/records/{rid}/history")
+    assert "LATEST" not in history.text
+    assert "NEWEST READABLE" in history.text
+    assert "could not be read" in history.text
+    listing = client.get("/parity").text
+    assert "NEWEST READABLE" in listing
+    assert "LATEST" not in listing
+
+
+def test_unreadable_older_version_keeps_latest_on_the_newer_one(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    rep_path.write_text("{not json", encoding="utf-8")
+    page = client.get(f"/parity/records/{rid}", params={"record_sha256": sha})
+    assert page.status_code == 200
+    assert "LATEST: report version 2" in page.text
+    assert "NEWEST READABLE" not in page.text
+    assert rep_path.name in page.text
+    assert "ERROR" in page.text
+
+
+def test_unattributed_unreadable_files_have_their_own_heading(tmp_path: Path) -> None:
+    client, rid, _sha_, _rep, store_dir = _graded_client(tmp_path)
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "stray.json").write_text("{not json", encoding="utf-8")
+    text = client.get(f"/parity/records/{rid}").text
+    assert "cannot be tied to a record" in text
+    assert "may or may not belong to this record" in text
+    assert "stray.json" in text
+
+
+def test_history_shows_unreadable_file_reasons(tmp_path: Path) -> None:
+    client, rid, _sha_, rep_path, store_dir = _graded_client(tmp_path)
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "stray.json").write_text("{not json", encoding="utf-8")
+    rep_path.write_text("{not json", encoding="utf-8")
+    text = client.get(f"/parity/records/{rid}/history").text
+    assert rep_path.name in text
+    assert "stray.json" in text
+    assert "cannot be tied to a record" in text
+
+
+def test_history_shows_report_versions_next_to_a_declaration_error(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, store_dir = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "broken.json").write_text("{not json", encoding="utf-8")
+    response = client.get(f"/parity/records/{rid}/history")
+    assert response.status_code == 200
+    assert "broken.json" in response.text
+    assert f"/parity/records/{rid}?record_sha256={sha}&amp;report_version=2" in response.text
+    assert "Report versions" in response.text
+
+
+def test_history_state_distinguishes_superseded_from_latest(tmp_path: Path) -> None:
+    client, rid, _sha_, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2, verdict="fail")
+    text = client.get(f"/parity/records/{rid}/history").text
+    assert "SUPERSEDED" in text
+    assert "LATEST" in text
+
+
+def test_bundle_reason_with_lone_surrogate_is_utf8_clean(tmp_path: Path) -> None:
+    store_dir, project, _rec_sha = _synthetic_store(tmp_path)
+    secret_sha = ParityStore(store_dir).put_bytes(SECRET)
+    (store_dir / "reports" / "portable_manifest.json").write_text(
+        json.dumps(
+            {
+                "record_id": "rec_a",
+                "withheld": [{"sha256": secret_sha, "reason": "bad\ud800reason"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    view = pd.summarise_parity_bundle_members("rec_a", project_root=project, parity_store=store_dir)
+    reasons = [m["reason"] for m in view["members"] if m["status"] == "withheld"]
+    assert reasons
+    reasons[0].encode("utf-8")
+    client = TestClient(
+        create_app([_run()], workspace_root=project, parity_store=str(store_dir)),
+        raise_server_exceptions=False,
+    )
+    assert client.get("/parity/records/rec_a").status_code == 200
+
+
+def test_store_path_under_an_overlong_name_is_an_error_page(tmp_path: Path) -> None:
+    client = TestClient(
+        create_app([_run()], workspace_root=tmp_path, parity_store=str(tmp_path / ("a" * 300))),
+        raise_server_exceptions=False,
+    )
+    response = client.get("/parity")
+    assert response.status_code == 200
+    assert "cannot access store directory" in response.text
+
+
+def test_store_that_is_a_file_says_not_a_directory(tmp_path: Path) -> None:
+    afile = tmp_path / "store.txt"
+    afile.write_text("not a store", encoding="utf-8")
+    client = TestClient(create_app([_run()], workspace_root=tmp_path, parity_store=str(afile)))
+    response = client.get("/parity")
+    assert response.status_code == 200
+    assert "not a directory" in response.text

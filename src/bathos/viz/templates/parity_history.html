@@ -3,7 +3,7 @@
 <h1>History of <span class="mono">{{ record_id }}</span></h1>
 <p><a href="/parity/records/{{ record_id|urlencode }}">Back to the record</a></p>
 {% include "_parity_store.html" %}
-{% if store_status == "ok" %}
+{% if store_status != "not_configured" %}
   {% if history.status == "ok" %}
   <h2>Declarations</h2>
   <p>{{ history.count }} declaration(s) in the store, oldest first.</p>
@@ -19,8 +19,26 @@
     </dl>
   </details>
   {% endfor %}
-  {% else %}
-  <p class="banner banner-bad" role="alert">{{ history.status|upper|replace("_", " ") }}: {{ history.reason }}</p>
+  {% elif history.status != "not_configured" %}
+  <p class="banner banner-bad" role="alert">Declarations could not be read. {{ history.status|upper|replace("_", " ") }}: {{ history.reason }}</p>
+  {% endif %}
+
+  {% if error_rows %}
+  <h2>Unreadable files for this record</h2>
+  <ul>
+    {% for r in error_rows %}
+    <li class="banner banner-bad"><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if unattributed %}
+  <h2>Unreadable files that cannot be tied to a record</h2>
+  <p>These files may or may not belong to this record.</p>
+  <ul>
+    {% for r in unattributed %}
+    <li><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}</li>
+    {% endfor %}
+  </ul>
   {% endif %}
 
   <h2>Report versions</h2>
@@ -32,7 +50,7 @@
     {% for v in g.versions %}
       <tr>
         <td><a href="{{ v.href }}">version {{ v.version }}</a></td>
-        <td><span class="state-tag">{{ v.state }}</span></td>
+        <td><span class="state-tag">{{ v.state }}</span>{% if v.note %}<br>{{ v.note }}{% endif %}</td>
         <td>{{ v.verdicts or "—" }}</td>
         <td class="mono">{{ v.file }}</td>
       </tr>

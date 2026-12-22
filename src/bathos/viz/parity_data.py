@@ -221,19 +221,41 @@ def store_source_label(source: str) -> str:
 def resolve_store_argument(value: str | None) -> str | None:
     """Resolve a ``--parity-store`` value against the current directory, as ``bth view`` does.
 
-    ``None`` stays ``None``; ``"none"`` and the empty string are returned unchanged so they
-    keep disabling the store. Any other value becomes an absolute path.
+    ``None`` stays ``None``. ``"none"`` is returned unchanged and disables the store. An empty
+    value is returned unchanged too, but it is not a disable: the data layer treats it as not
+    given and resolves the store from BTH_PARITY_STORE and the config files. Any other value
+    becomes an absolute path.
     """
     if value is None:
         return None
     text = str(value).strip()
-    if text == "" or text.lower() == "none":
+    if text.lower() == "none":
+        return text
+    if text == "":
         return text
     return str(Path(text).expanduser().resolve())
 
 
 def _info(configured: bool, source: str, path: str, trace: list[str]) -> ParityStoreInfo:
     return ParityStoreInfo(configured=configured, source=source, path=path, trace=trace)
+
+
+def _store_dir_problem(path: Path, source: str) -> str | None:
+    """Why a configured store directory cannot be used, or None when it can.
+
+    An OS error from the check (an inaccessible parent, an overlong name) is reported as
+    text, not raised, so a bad setting gives an error page rather than a server error.
+    """
+    setting = store_source_label(source)
+    try:
+        if path.is_dir():
+            return None
+        if path.exists():
+            return f"not a directory: {path} (set by {setting})"
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        return f"cannot access store directory {path}: {reason} (set by {setting})"
+    return f"store directory does not exist: {path} (set by {setting})"
 
 
 def _open_store(
@@ -254,13 +276,9 @@ def _open_store(
             "not_configured",
             "no parity store configured",
         )
-    if not res.path.is_dir():
-        return (
-            None,
-            _info(True, res.source, str(res.path), trace),
-            "error",
-            f"store directory does not exist: {res.path} (set by {store_source_label(res.source)})",
-        )
+    problem = _store_dir_problem(res.path, res.source)
+    if problem is not None:
+        return None, _info(True, res.source, str(res.path), trace), "error", problem
     store = ParityStore(res.path)
     if store.root.exists() and not os.access(store.root, os.R_OK | os.X_OK):
         return (
@@ -392,6 +410,30 @@ def _read_report(
         verdicts=_verdict_text(view),
     )
     return row, (rid, rsha)
+
+
+def _unreadable_newer(
+    rows: list[ParityRecordRow], record_id: str, newest_readable: int
+) -> list[ParityRecordRow]:
+    """Unreadable files tied to this record whose version is higher than the newest readable
+    one, or unknown (version 0). Their existence means the newest readable version is not
+    known to be the newest."""
+    return [
+        r
+        for r in rows
+        if r["status"] == "error"
+        and r["record_id"] == record_id
+        and (r["version"] == 0 or r["version"] > newest_readable)
+    ]
+
+
+def _newest_readable_note(blocking: list[ParityRecordRow]) -> str:
+    """Say what is known when a newer version could not be read."""
+    named = [
+        f"version {v}" if v else "an unidentified version"
+        for v in sorted({r["version"] for r in blocking})
+    ]
+    return "newest readable version; " + ", ".join(named) + " could not be read"
 
 
 def _same_content(a: Path, b: Path) -> bool:
@@ -534,8 +576,11 @@ def _build_index(
     for key, members in groups.items():
         members.sort(key=lambda m: (m[0], m[1].name))
         versions[key] = [(v, p) for v, p, _r in members]
+        blocking = _unreadable_newer(rows, key[0], members[-1][0])
         for idx, (_v, _p, row) in enumerate(members):
             row["status"] = "ok" if idx == len(members) - 1 else "superseded"
+            if idx == len(members) - 1 and blocking:
+                row["reason"] = _newest_readable_note(blocking)
             rows.append(row)
 
     have = {rid for rid, _sha in versions}
