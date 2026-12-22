@@ -48,6 +48,8 @@ Copy this file to `PORT_PLAN.md` beside the port and commit it as each stage is 
 - Input coverage:
 - Hardware, commit and clean tree the fixtures were made with:
 - Reference against itself, on each machine (variation found):
+- Known-answer cases, the source of each answer, and the result:
+- Shown that a partial, resumed, duplicated or smoke-test run cannot pass as complete:
 - Planted defect, and whether it was caught:
 - Inputs that fall inside each tolerance or exception (count):
 - Metrics and tolerances, with reasons and judgement ids, set on (date, commit):

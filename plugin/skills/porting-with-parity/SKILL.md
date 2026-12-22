@@ -74,6 +74,8 @@ In either case:
 
 - Cover ordinary, boundary and awkward inputs for every variant from stage 2, at realistic sizes. Check that **each tolerance or exception is really exercised** by some input.
 - **Run the reference against itself first,** repeatedly and on each machine you will use. A tolerance tighter than its own variation will fail for reasons unrelated to the port. Handle randomness with a declared strategy, not a wider tolerance.
+- **Include at least one case whose answer is known independently,** such as an analytic result, a hand calculation or a published value. An error that affects every reference run the same way passes every comparison of the reference with itself.
+- **Test the script that makes the fixtures:** a partial, resumed, duplicated or smoke-test run must not be able to pass as a complete set.
 - Capture values for each component probed on its own, not only the final output.
 - Plant a deliberate defect in a copy of the reference and confirm that the harness catches it. This tests the harness only; it is not the negative control of stage 6.
 - Choose metrics and tolerances **before** the port produces any numbers, and record each as a judgement (`choose_metric`, `set_tolerance`; see **parity-report**). For a paper claim, base tolerances on a measured float32/float64 floor or a published precision; an owner-stated tolerance is not accepted at the submission bar. Do not invent the user's rulings.
