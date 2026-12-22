@@ -43,6 +43,7 @@ from bathos.authoring.models import (
     AddendumPayload,
     ClaimPayload,
     EscalationPacketPayload,
+    ParityDeclarationPayload,
     VerdictPayload,
 )
 from bathos.blast_radius import _UNBOUNDED_SCAN_LIMIT
@@ -14178,6 +14179,154 @@ if __name__ == "__main__":
     app.run()
 
 
+def parity_dialogue_plan_tool(
+    declaration_path: str = "",
+    record_id: str = "",
+    tier: str = "auto",
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Read-only declare-time dialogue plan: elicitation tier, facets, exceptions."""
+    from bathos.parity.dialogue import plan_parity_dialogue
+
+    _ = project_root
+    plan = plan_parity_dialogue(
+        declaration_path or None,
+        record_id=record_id,
+        tier=tier,
+        parity_store=parity_store or None,
+    )
+    return plan.as_envelope()
+
+
+def parity_author_declaration_tool(
+    payload: ParityDeclarationPayload | dict,
+    target: str,
+    *,
+    force: bool = False,
+    draft: bool = False,
+    workspace_root: str = "",
+    actor: str = "mcp",
+    reason: str = "",
+) -> dict:
+    """Author a parity declaration through the render/re-parse/validate write gate."""
+    from bathos.authoring.write import author_parity_declaration
+
+    ws = _resolve_live_workspace_root(workspace_root or None)
+    path = Path(target)
+    if not path.is_absolute():
+        path = (ws / path).resolve()
+    result = author_parity_declaration(
+        payload,
+        path,
+        force=force,
+        actor=actor,
+        reason=reason,
+        workspace_root=ws,
+        draft=draft,
+    )
+    return result.as_envelope()
+
+
+@cisternal.tool(registry="bathos", name="parity_dialogue_plan")
+@traced_tool
+async def mcp_parity_dialogue_plan_tool(
+    declaration_path: str = "",
+    record_id: str = "",
+    tier: str = "auto",
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """Read-only plan for `bth parity dialogue`: tier F0/F1/F2, facets, exceptions."""
+    return parity_dialogue_plan_tool(
+        declaration_path=declaration_path,
+        record_id=record_id,
+        tier=tier,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+@cisternal.tool(registry="bathos", name="parity_author_declaration")
+@traced_tool
+@require_write_token
+async def mcp_parity_author_declaration_tool(
+    payload: dict,
+    target: str,
+    force: bool = False,
+    draft: bool = False,
+    workspace_root: str = "",
+    reason: str = "",
+    token: str = "",  # noqa: ARG001 — consumed by @require_write_token
+) -> dict:
+    """Author a parity declaration from a structured payload. Requires token= except over stdio."""
+    return parity_author_declaration_tool(
+        payload=payload,
+        target=target,
+        force=force,
+        draft=draft,
+        workspace_root=workspace_root,
+        actor="mcp",
+        reason=reason,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli",
+    name="parity_dialogue_plan",
+    cli_group="parity",
+    cli_name="dialogue-plan",
+)
+def parity_dialogue_plan_cli_tool(
+    declaration_path: str = "",
+    record_id: str = "",
+    tier: str = "auto",
+    parity_store: str = "",
+    project_root: str = "",
+) -> dict:
+    """CLI mirror of the read-only parity dialogue plan."""
+    return parity_dialogue_plan_tool(
+        declaration_path=declaration_path,
+        record_id=record_id,
+        tier=tier,
+        parity_store=parity_store,
+        project_root=project_root,
+    )
+
+
+@cisternal.tool(
+    registry="bathos-cli",
+    name="parity_author_declaration",
+    cli_group="parity",
+    cli_name="author-declaration",
+)
+def parity_author_declaration_cli_tool(
+    target: str,
+    from_json: str = "",
+    force: bool = False,
+    draft: bool = False,
+    workspace_root: str = "",
+    reason: str = "",
+) -> dict:
+    """CLI mirror of parity_author_declaration; reads a JSON payload from --from-json."""
+    if not from_json:
+        return {"ok": False, "error": "--from-json is required (a file path, or '-' for stdin)"}
+    try:
+        raw = sys.stdin.read() if from_json == "-" else Path(from_json).read_text()
+        payload = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return parity_author_declaration_tool(
+        payload=payload,
+        target=target,
+        force=force,
+        draft=draft,
+        workspace_root=workspace_root,
+        actor="cli",
+        reason=reason,
+    )
+
+
 @cisternal.tool(registry="bathos", name="judgement_record")
 @traced_tool
 @require_write_token
@@ -15560,6 +15709,8 @@ _WIRED = wire(
         "observe",
         "appraise",
         "parity_register",
+        "parity_dialogue_plan",
+        "parity_author_declaration",
         "parity_where_registered",
         "parity_amend",
         "parity_checklist_import",
