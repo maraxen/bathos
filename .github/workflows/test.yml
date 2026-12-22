@@ -37,6 +37,9 @@ jobs:
           enable-cache: true
       - name: Set up Python
         run: uv python install 3.13
+      - name: Check uv.lock is current
+        # Must run before `uv sync`, which rewrites a stale lock and hides the problem.
+        run: uv lock --check
       - name: Install dependencies
         # --all-extras, not plain --dev: stats and viz tests require optional extras.
         run: uv sync --all-extras --dev
