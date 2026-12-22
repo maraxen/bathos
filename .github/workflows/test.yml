@@ -40,6 +40,11 @@ jobs:
       - name: Install dependencies
         # --all-extras, not plain --dev: stats and viz tests require optional extras.
         run: uv sync --all-extras --dev
+      - name: Check CHANGELOG placement
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/ci/check_changelog.py --base "origin/$BASE_REF"
       - name: Lint with ruff
         run: uv run ruff check src tests
       # Keep reporting subsequent preflight failures in the same run rather than
