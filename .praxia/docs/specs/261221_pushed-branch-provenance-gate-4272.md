@@ -11,7 +11,7 @@ backlog_ids: '7331'
 
 ## Goal
 
-bathos refuses to run code that will produce a finding when that code is not on a pushed branch. It serves a researcher whose order-critical script can otherwise survive only in a local `refs/bathos/runs/*` snapshot (debt #4272, backlog #7331). The owner ruling is "refuse unpushed, configurable", refined by the two owner decisions under "Design decisions". Line numbers below are from `202e6fbc`.
+bathos refuses to run code that will produce a finding when that code is not on a pushed branch. It serves a researcher whose order-critical script can otherwise survive only in a local `refs/bathos/runs/*` snapshot (debt #4272, backlog #7331). The owner ruling is "refuse unpushed, configurable", refined by the owner decisions under "Design decisions". Line numbers below are from `202e6fbc`.
 
 GitHub PR 280 is open and edits `cli_cyclopts.py`, `mcp.py` and `errors.py`. Locate every change in those three files by symbol name, and re-check the line numbers after PR 280 merges.
 
@@ -39,7 +39,8 @@ GitHub PR 280 is open and edits `cli_cyclopts.py`, `mcp.py` and `errors.py`. Loc
 - FR-7: A compute-node or remote run skips the check only when an attestation matches its file contents, class and settings.
 - FR-8: `bth run --bth-on-remote` checks on the local machine inside `launch_remote_run`, before any stub record or SSH call.
 - FR-9: A project configures the gate under `[run.pushed]`, and an unknown key there stops the run.
-- FR-10: bathos records every finding and advisory gate decision, including exemptions.
+- FR-10: bathos records every finding and advisory gate decision, and `bth run` prints one stderr line when such a run proceeds under `no_remote = "warn"`.
+  Exemptions are recorded too. The line and its rules are in "Test risk: metadata stays out of assertions, and the gate adds at most one stderr line".
 - FR-11: Refusals and the override reach the CLI and MCP surfaces with a stable error code and copy-pasteable commands.
 - FR-12: bathos checks a file inside a submodule against the submodule's own commit and remotes.
 - FR-13: bathos warns and records, but never refuses, an advisory run.
@@ -95,10 +96,12 @@ Testable criterion: `test_classify_table` has one case per row of these tables, 
 One function, `entry_files`, finds the entry files for `bth run`, submit and launch:
 
 1. The script found by `_find_script_path` (`runner.py:595-681`).
-2. A `-m <mod>` before the first positional token that resolves to a local file adds that module file (`bathos` excluded).
+2. A `-m <mod>` met by the scan `_find_script_path` uses (wrappers stripped, `uv`, `run` and `python` passed through, value flags consumed), before any script, that resolves to a local file adds that module file (`bathos` excluded).
 3. With neither, every argv token that names an existing file ending in `.py`, `.sh`, `.bash`, `.slurm`, `.R` or `.jl`.
 
 Files under the running package's `bathos/harness_adapters/` are never entry files. If `_find_script_path` returns one, treat the result as `None` and apply rule 3 to the rest of argv, resolved against the run's cwd. A harness run therefore checks the harness file in `harness_argv`; `harness_run.py` is unchanged. A non-Python entry has no auto-bound sidecar.
+
+The sidecar of a `bth run` invocation is `--sidecar`, else the file adjacent to the `_find_script_path` result, else none (`runner.py:2204-2238`). Every `Entry` of the invocation carries it; a `-m` module never adds its own adjacent file. `bth run` and launch classify and check once per invocation.
 
 The checked files are the entry files, each invocation's effective sidecar (FR-6) and, when `check_imports` is true, the import closure. Symlinks are resolved before files are grouped or hashed, because `ls-tree` holds a link's own blob while `hash-object` follows it. These steps are the pushed check only; the attestation digest is computed separately, without git (FR-7).
 
@@ -125,7 +128,7 @@ The outcome is the first that applies:
 
 `policy = off` makes no git call and records `off` at either level. An exempt run records `exempt` and is not checked.
 
-Remediation depends on the problem. `untracked` or `modified` prints `git add -- <files>`, `git commit` and `git push -u <remote> <branch>`. For an ignored file the hint also names `--bth-allow-unpushed-reason` and `check_imports = false`, since a generated module such as `_version.py` should not be force-added. `head_not_pushed` on a branch prints the push and `git fetch <remote>`; a detached `HEAD` prints `git branch <new-branch> <sha>` first. `outside_repo` says to move the script into a repository, commit and push. Every refusal names `--bth-allow-unpushed-reason`.
+Remediation depends on the problem. `untracked` or `modified` prints `git add -- <files>`, `git commit` and `git push -u <remote> <branch>`. For an ignored file the hint also names `--bth-allow-unpushed-reason` and `check_imports = false`, since a generated module such as `_version.py` should not be force-added. `head_not_pushed` on a branch prints the push and `git fetch <remote>`; a detached `HEAD` prints `git branch <new-branch> <sha>` first. `outside_repo` says to move the script into a repository, commit and push. Every refusal except `attestation_conflict` names `--bth-allow-unpushed-reason`.
 
 ### MAJOR: smoke, unborn HEAD, submodules and MCP annotations
 
@@ -138,15 +141,18 @@ Remediation depends on the problem. `untracked` or `modified` prints `git add --
 
 In `submit()` (`src/bathos/cli_cyclopts.py`) the check runs immediately before `resolve_cluster_config` (line 1527), so before `ensure_remote_catalog_dir` and `push_project` (line 1563). It is outside `if bth_pristine:` (line 1440) and runs with `--no-push-first` too.
 
-- It classifies every entry: all `pairs`, all `existing_py`, `entry_files` of the tokenized command (including `-m` modules), and each `--bth-attest PATH` (new, repeatable, for scripts hidden behind a wrapper).
+- `parse_submit_command` splits the command into segments. A token-list command is one segment. A single-string command (`cluster.py:254-256`) is split on the raw string at unquoted newlines, `&&`, `||`, `;`, `|` and `&`. Backslash-newline continuations are removed first, the `&` of a redirection (`2>&1`, `>&`, `&>`) is not an operator, and empty segments are dropped.
+- A segment is a `bth run` segment when `_find_bth_run_idx` (`cluster.py:97`) matches its tokens. Its inner argv starts at the first token after `run` that is `python*`, `uv` or an existing code file (`--script-path=X` counts as `X`), or after the first `--` if that comes first. `--sidecar` and `--no-sidecar` are read from the tokens after `run` and before the first `--`.
+- It classifies each `bth run` segment once, as that invocation: the entries are `entry_files` of the inner argv, and each gets the resulting level and status. In any other segment it classifies each entry script on its own: every `.py` token with an adjacent sidecar (`pairs`), all `existing_py`, `entry_files` of the segment and each `-m` module. Each `--bth-attest PATH` (new, repeatable, for scripts hidden behind a wrapper) is classified on its own.
 - It reads `--campaign`, `--campaign-id`, `--deciding-check-for` and `--bth-allow-unpushed-reason` from `tokenized_cmd`, not `command`, so single-string commands are seen. A campaign or deciding-check value counts for every entry, whether or not it resolves.
-- `submit()` also takes `--bth-allow-unpushed-reason`, which covers every entry. An override inside the command counts only when the command is a single `bth run` invocation with no shell operator (`&&`, `||`, `;`, `|`, `&`, newline). Otherwise submit ignores it and prints a note, so one invocation's override never exempts another's script.
-- An entry's effective sidecar is the one the node will use: the inner `--sidecar`; else `submit --sidecar` when `build_submit_command` injects it (`cluster.py:117-134`) or the tokens hold no `bth run`; else the adjacent file. A `--bth-attest` entry uses the adjacent file. The digest uses the effective sidecar. Classification reads the effective sidecar and also `submit --sidecar`.
+- `submit()` also takes `--bth-allow-unpushed-reason`, which covers every entry. An override inside the command counts only when `parse_submit_command` returns exactly one segment and it is a `bth run` segment. Otherwise submit ignores it and prints a note, so one invocation's override never exempts another's script.
+- An entry's effective sidecar is the one the node will use. In a `bth run` segment it is the invocation's sidecar: the segment's `--sidecar`; else `submit --sidecar` when `build_submit_command` injects it (`cluster.py:117-134`: the first `bth run` of a token-list command with neither `--sidecar` nor `--no-sidecar`); else the file adjacent to the script. `--no-sidecar` stops only the injection. In other segments it is `submit --sidecar` when the command holds no `bth run`, else the adjacent file. A `--bth-attest` entry uses the adjacent file. The digest uses the effective sidecar. Classification reads it and also `submit --sidecar`.
 - It parses each sidecar itself. A sidecar that exists and does not parse blocks the submit with `sidecar_invalid`. The existing `parsed_sidecar` is set to `None` under a broad `except` that only warns, so the gate must not reuse it.
 - A refusal prints `BLOCKED [unpushed_run_code]: ...` with the remediation and exits 1. A `warned` result prints one `WARNING: pushed-gate:` line to stderr and submits. A `no_remote` result prints one `note:` line to stderr.
 - When the tokens hold no `bth run` and either name no code file or name a non-`.py` one, submit notes that the node may not be able to accept an attestation, and that an override must then go on the inner `bth run`.
+- A `bth run` segment with no entry file is still classified and checked, with `entries=[]`. It yields no attestation, and submit notes that the node checks alone, refuses where git cannot answer, and that an override must go on the inner `bth run`.
 - When `BTH_PUSHED_POLICY` made a finding entry `warned` or `off`, submit notes that the variable is not forwarded and the node may refuse.
-- If one relpath gets two different digests (the same script with two sidecars), neither is attested. When either is a finding and `policy = refuse`, the submit is blocked with problem `attestation_conflict`; otherwise it notes the omission. Two results with the same digest merge into one entry with the stronger `level` and the less permissive `status`, in the order `warned`, `off`, `no_remote`, `exempt`, `passed`.
+- If one relpath gets two different digests (the same script with two sidecars), neither is attested. When either is a finding and `policy = refuse`, the submit is blocked with problem `attestation_conflict`; otherwise it notes the omission. Two results with the same digest merge into one entry with the stronger `level` and the less permissive `status`, in the order `warned`, `off`, `no_remote`, `exempt`, `passed`. An override does not clear `attestation_conflict`. Its message and `resolution_hint` say to submit the two invocations separately, replacing the generic hint.
 
 An attestation is emitted when at least one entry has `level` other than `none`. Other submits keep a byte-identical command. The value is `v1:` followed by base64url of zlib-compressed JSON:
 
@@ -156,7 +162,7 @@ An attestation is emitted when at least one entry has `level` other than `none`.
   "head_sha": "<40 hex or empty>"}}}
 ```
 
-- There is one entry per entry script whose `level` is not `none`. Its digest is SHA-256 over, for each digest file in sorted relpath order, `relpath + "\0" + sha256(bytes) + "\n"`.
+- There is one entry per entry script whose `level` is not `none`; the scripts of one `bth run` segment share its level and status. Its digest is SHA-256 over, for each digest file in sorted relpath order, `relpath + "\0" + sha256(bytes) + "\n"`.
 - Both sides compute the digest with no git call. The base directory is that of the nearest `.bth.toml` above the script; else the nearest ancestor holding `.git` or `.myxcel_provenance.json`; else the script's directory.
 - The closure roots are derived from the base: the entry's directory, `_discover_python_source_roots(base)`, the base, `base/src` and `base/scripts`; for `-m`, the cwd first.
 - The digest files are the entry, its effective sidecar, and every closure file under the base. Closure files outside the base take part in the pushed check only. `myxcel push` copies the project directory, so relpaths agree.
@@ -176,9 +182,9 @@ The commit is recorded, not compared. `head_sha` in the record is the attested, 
 
 A skip records the carried `status` with `checked_by = "attestation"` and never upgrades it. When entries differ, the record takes the first of `warned`, `no_remote`, `off`, `exempt`, `passed` that occurs. The variable stays in the child environment; a nested `bth run` can reuse it only for an identical attested script.
 
-Otherwise the run is not skipped and checks locally. A run with `SLURM_JOB_ID` set or `BTH_REMOTE_LAUNCH=1` does not apply `no_remote` here: `outside_repo`, no commit and no remote-tracking ref are all `unverifiable`, a problem that refuses or warns by the outcome table. There is no unconditional SLURM bypass.
+Otherwise the run is not skipped and checks locally. A run with `SLURM_JOB_ID` set or `BTH_REMOTE_LAUNCH=1` does not apply `no_remote` here: `outside_repo`, a run with no entry file whose cwd is in no repository, no commit and no remote-tracking ref are all `unverifiable`, a problem that refuses or warns by the outcome table. There is no unconditional SLURM bypass.
 
-Testable criteria: `test_submit_refuses_unpushed_without_pristine`, `test_submit_sidecar_binds_entry` (outside enforced directories, `--sidecar X` with stage validation, for token-list, single-string and no-`bth run` commands; when pushed, the digest includes X), `test_submit_same_script_two_sidecars_blocks`, `test_submit_same_digest_keeps_weaker_status`, `test_submit_inner_override_not_shared` (`a.py` with the flag `&&` `b.py`), `test_submit_wrapper_prints_note`, `test_attestation_per_entry_status` (spike, validation and non-finding), `test_attestation_weaker_entry_not_skipped` (advisory entry, and `warned` entry under `refuse`), `test_node_attestation_skip_and_mismatch` (missing, changed file), `test_node_sha_differs_skips` (copy without `.git`), `test_slurm_without_attestation_no_git_refused`.
+Testable criteria: `test_submit_refuses_unpushed_without_pristine`, `test_submit_sidecar_binds_entry` (outside enforced directories, `--sidecar X` with stage validation; unpushed, refused for token-list, single-string and no-`bth run` commands; pushed, the digest includes X for token-list and no-`bth run` commands, and the adjacent sidecar, if any, for a single-string `bth run`), `test_submit_same_script_two_sidecars_blocks` (the override does not clear it and the message does not name the flag), `test_submit_dash_m_round_trip` (with and without a `.py` argument, with `pkg/run.bth.toml` present, also through `uv run python -m`), `test_submit_pytest_argument_no_false_conflict`, `test_submit_multiline_segments` (including a backslash continuation and `2>&1`), `test_submit_no_entry_file_checks_and_notes`, `test_slurm_no_entry_file_no_git_refused`, `test_submit_same_digest_keeps_weaker_status`, `test_submit_inner_override_not_shared` (`a.py` with the flag `&&` `b.py`), `test_submit_wrapper_prints_note`, `test_attestation_per_entry_status` (spike, validation and non-finding), `test_attestation_weaker_entry_not_skipped` (advisory entry, and `warned` entry under `refuse`), `test_node_attestation_skip_and_mismatch` (missing, changed file), `test_node_sha_differs_skips` (copy without `.git`), `test_slurm_without_attestation_no_git_refused`.
 
 ### The path table leaves no path silently unchecked
 
@@ -200,7 +206,7 @@ Where a row says refused, an advisory run warns and runs.
 
 `run_tool` calls `launch_remote_run` directly (`mcp.py` around line 5249), so a check in `run_script` alone would miss it. `launch_remote_run` gains `deciding_check_for` and `allow_unpushed_reason`, which `run_script` and `run_tool` pass. A raw campaign string counts, as in submit. `_build_remote_bth_run_shell` appends `--deciding-check-for` and `--bth-allow-unpushed-reason` to the remote `bth run`, each only when non-empty; a remote bathos without this gate rejects the override flag as unknown.
 
-`_resolve_local_sidecar` returns no sidecar under `--no-sidecar` (`remote_run.py:202-212`), so the launch gate resolves and parses the adjacent sidecar itself. The launch result carries an `advisories` list, which the `run_tool` remote branch returns as `warnings` in place of its fixed `[]`; `run_script` passes `warned` items to `_advise` and collects the rest without printing. A refusal raises `UnpushedRunCodeError`; `run_script` prints the JSON and returns 1, and `run_tool` returns `ok=False`.
+`_resolve_local_sidecar` returns no sidecar under `--no-sidecar` (`remote_run.py:202-212`), so the launch gate resolves and parses the adjacent sidecar itself. `launch_remote_run` prints the launch's stderr line itself, because the CLI reaches it through `run_tool` without `run_script`. Its result carries an `advisories` list; the `run_tool` remote branch returns it as `warnings` in place of its fixed `[]`, and `run_script` only collects it. Both treat a missing list as empty. A refusal raises `UnpushedRunCodeError`; `run_script` prints the JSON and returns 1, and `run_tool` returns `ok=False`.
 
 With or without `--push-bundle`, the remote skips on a matching attestation and otherwise checks its own refs.
 
@@ -232,7 +238,7 @@ compute_closure(entries: Sequence[Path], *, roots: Sequence[Path], follow_import
 
 The table is read from the nearest `.bth.toml` above the first entry file, or above the cwd with none. `BTH_PUSHED_POLICY` overrides `policy`; an invalid value stops the run. An unknown key or wrong type raises `PushedGateConfigError` (`invalid_param`), including for `level = none` runs. A `.bth.toml` that is not valid TOML is skipped with an advisory, as the runner already tolerates one (`runner.py:2095-2104`). `load_run_pristine_config` reads only known `[run]` keys (`pristine.py:87-133`), so the new sub-table does not break it.
 
-### Test risk: metadata and warnings stay out of existing assertions
+### Test risk: metadata stays out of assertions, and the gate adds at most one stderr line
 
 A refused run returns before any `Run` exists, so it is recorded only in the `run.preflight_unpushed_refused` event and the advisory list.
 
@@ -244,19 +250,30 @@ The record is written only through `_with_metadata_key`:
 - again beside the `bathos` identity merge after the script's result replaces metadata (`runner.py:4697`), with `preserve_non_dict=True`;
 - `"pushed_gate"` joins `_without_metadata_keys` at `runner.py:4424`, so a script cannot forge it, and `_INTERNAL_METADATA_KEYS` (`runner.py:890`).
 
-Warnings appear by status, the same for both levels:
+The final status of the record decides what is printed, the same for both levels:
 
 | Status on `bth run` | stderr | advisory list (`run_advisories_var`) |
 |---|---|---|
-| `warned` | `WARNING: pushed-gate: ...` through `_advise` | code `pushed_gate_warn` (finding) or `pushed_gate_advisory` |
-| `no_remote` under `no_remote = warn` | nothing | code `pushed_gate_no_remote` |
-| `passed`, `exempt`, `off` | nothing | nothing |
+| `warned` | one line, `WARNING: pushed-gate: ...`, through `_advise` | code `pushed_gate_warn` (finding) or `pushed_gate_advisory` |
+| `no_remote` under `no_remote = "warn"` | the one line below | code `pushed_gate_no_remote` |
+| `no_remote` under `no_remote = "off"`; `passed`, `exempt`, `off` | nothing | nothing |
 
-A legacy-outcome test that runs outside git would now be `warned` and print a line. A static search found one file that asserts on such output, `tests/test_breakdown_sidecar.py`: with the shared fixture its runs are `no_remote` (no stderr line), and its two exact `warnings` assertions filter out `pushed_gate_no_remote`.
+The `no_remote` line is this constant, whatever the cause (no commit, no remote-tracking ref, or no entry file and a cwd outside git):
+
+```text
+note: pushed-gate: no remote-tracking ref confirms this code is pushed (no_remote = "warn"); running anyway
+```
+
+- It goes to `sys.stderr` with `print`, once per process however many groups are `no_remote`, when the gate lets the run continue. It never goes to stdout, so the JSON result of `bth run` stays parseable.
+- It does not go through `_advise`, which prefixes `WARNING:` (`runner.py:176-182`). The advisory is appended separately.
+- A run that skips on an attestation and records `no_remote` prints it too, under the consumer's `no_remote = "warn"`.
+- For `--bth-on-remote`, `launch_remote_run` prints it. The remote `bth run` is a separate process and applies the same rules to its own stderr.
+
+A static search of `tests/` for exact stderr assertions and for parsing of combined output found one test that must change. `test_runner_remote_strict_output_binding_and_sidecar_cache` in `tests/test_outputs_remote_binding.py` runs an advisory sidecar with `BTH_REMOTE_LAUNCH=1` and parses `cli_ok.output` (stdout plus stderr) as JSON; the `warned` line breaks it, not the `no_remote` line. It must parse `cli_ok.stdout`. The `"WARNING" not in` assertion in `tests/test_breakdown_sidecar.py` survives the `note:` prefix, while its two exact `warnings` assertions filter out `pushed_gate_no_remote`. The search only pairs a run and an assertion inside one test function.
 
 SLURM tests whose sidecars have `[outcomes]` and no stage (`tests/test_runner_slurm_ingest.py`, `tests/test_runner.py:2729`) become advisory, so they warn and still run.
 
-Testable criteria: `test_no_remote_warning_silent_on_stderr`, `test_metadata_survives_nondict_result`, `test_non_finding_run_adds_no_metadata`, `test_advisory_unpushed_warns_and_runs`, `test_advisory_outside_git_warns`, `test_advisory_under_policy_off_records_only`.
+Testable criteria: `test_no_remote_prints_one_stderr_line` (exactly the line above, once; nothing on stdout; nothing under `no_remote = "off"`), `test_attested_no_remote_prints_one_stderr_line`, `test_on_remote_no_remote_prints_one_stderr_line`, `test_on_remote_warned_prints_one_stderr_line`, `test_metadata_survives_nondict_result`, `test_non_finding_run_adds_no_metadata`, `test_advisory_unpushed_warns_and_runs`, `test_advisory_outside_git_warns`, `test_advisory_under_policy_off_records_only`.
 
 ### Errors reach MCP with their own codes
 
@@ -277,12 +294,15 @@ class PushedGateConfig: policy: str; no_remote: str; remote: str; finding_dirs: 
                         check_imports: bool; policy_source: str; project_dir: Path | None
                         advisories: tuple[str, ...]
 def load_config(start: Path) -> PushedGateConfig          # raises PushedGateConfigError
+class Segment:          argv: tuple[str, ...]; is_bth_run: bool; sidecar: str; no_sidecar: bool
+def parse_submit_command(command: Sequence[str]) -> list[Segment]   # argv: inner argv, else the segment's tokens
 class Classification:   level: Literal["finding", "advisory", "none"]
                         triggers: tuple[str, ...]; exempt_reason: str   # "" = not exempt
 def classify(*, sidecars: Sequence[Sidecar], entries: Sequence[Path], config: PushedGateConfig,
              campaign: str = "", deciding_check_for: str = "",
              override_reason: str = "") -> Classification
-# submit calls classify and check once per entry script; bth run calls them once per invocation
+# submit calls classify and check once per bth run segment (entries may be empty)
+# and once per entry script elsewhere; bth run calls them once per invocation
 class Problem:          kind: str; path: str; repo: str; detail: str
     # untracked modified outside_repo head_not_pushed gitlink_mismatch dirty_tree
     # no_remote unverifiable git_error attestation_conflict
@@ -299,7 +319,12 @@ def encode_attestation(entries: Mapping[str, Attested]) -> str
 def decode_attestation(value: str) -> dict[str, Attested] | None     # None if malformed or v != 1
 def match_attestation(value: str, entries: Sequence[Entry], *, cwd: Path, level: str,
                       config: PushedGateConfig) -> dict[str, Attested] | None
-def refusal_payload(result: CheckResult) -> dict   # error_code, error, resolution_hint, pushed_gate
+def gate_record(classification: Classification, config: PushedGateConfig, *,
+                result: CheckResult | None = None,          # a local check
+                attested: Mapping[str, Attested] | None = None,   # a skip
+                node_sha: str = "", node_sha_source: str = "") -> dict   # the metadata["pushed_gate"] fields
+# neither result nor attested: an exempt run, or policy = off
+def refusal_payload(record: dict) -> dict   # error_code, error, resolution_hint, pushed_gate
 
 # src/bathos/errors.py
 class UnpushedRunCodeError(BathosError):  payload: dict   # refusal_payload()
@@ -331,6 +356,13 @@ class PushedGateConfigError(BathosError)
 | `run_tool(on_remote=...)` unpushed | `ok=False`, no stub record | `test_run_tool_on_remote_refuses_without_stub` |
 | `run_tool` refusal | `error_code = "unpushed_run_code"` | `test_mcp_refusal_envelope` |
 | Override reason given | runs, status `exempt` | `test_override_flag_records_exempt` |
+| Submit of `bth run -- python -m pkg.run`, pushed | node digests match the attested ones | `test_submit_dash_m_round_trip` |
+| Submit of `bth run -- uv run pytest tests/x.py` with `tests/x.bth.toml` | no `attestation_conflict` | `test_submit_pytest_argument_no_false_conflict` |
+| Submit of a multi-line string | one segment per command | `test_submit_multiline_segments` |
+| Submit of `bth run` with no entry file | checked once, note printed, no attestation | `test_submit_no_entry_file_checks_and_notes` |
+| Compute host, no entry file, no git | refused `unverifiable` | `test_slurm_no_entry_file_no_git_refused` |
+| Record for a local check, a skip and an exempt run | same fields | `test_gate_record_fields` |
+| `no_remote = "warn"`, run proceeds | one stderr line | `test_no_remote_prints_one_stderr_line` |
 
 Gate test repositories that need a remote use a local bare `origin` and set `GIT_CONFIG_GLOBAL=/dev/null`.
 
@@ -342,10 +374,12 @@ Gate test repositories that need a remote use a local bare `origin` and set `GIT
 - [FR-4] `uv run pytest tests/test_pushed_gate.py -k "no_remote or unborn or outside_git"`
 - [FR-5] `uv run pytest tests/test_pushed_gate_wiring.py -k "local_run_refuses_unpushed or pristine_keeps_branch"`
 - [FR-6] `uv run pytest tests/test_pushed_gate_wiring.py -k "submit"`
+- [FR-6] `uv run pytest tests/test_pushed_gate.py -k "parse_submit"`
 - [FR-7] `uv run pytest tests/test_pushed_gate_wiring.py -k "attestation or slurm or digest_equal or node_sha"`
 - [FR-8] `uv run pytest tests/test_pushed_gate_wiring.py -k "on_remote"`
 - [FR-9] `uv run pytest tests/test_pushed_gate.py -k "config"`
-- [FR-10] `uv run pytest tests/test_pushed_gate_wiring.py -k "metadata or silent_on_stderr"`
+- [FR-10] `uv run pytest tests/test_pushed_gate_wiring.py -k "metadata or stderr_line"`
+- [FR-10] `uv run pytest tests/test_pushed_gate.py -k "gate_record"`
 - [FR-11] `uv run pytest tests/test_pushed_gate_wiring.py -k "mcp_refusal_envelope or override_flag or run_cli_tool_new_params"`
 - [FR-11] `uv run pytest tests/test_errors.py tests/test_mcp_wire_completeness.py tests/test_cli_flag_contracts.py`
 - [FR-12] `uv run pytest tests/test_pushed_gate.py -k "submodule"`
@@ -366,13 +400,14 @@ Gate test repositories that need a remote use a local bare `origin` and set `GIT
 | A9 | myxcel push excludes .git and writes .myxcel_provenance.json with git_sha | no | unverified | deferred: sibling repo, exclude layering not traced to the end; if .git is copied the live sha is used, and if the file is absent the node fails closed |
 | A10 | launch_remote_run is called directly by run_tool as well as run_script | yes | verified | read: src/bathos/mcp.py:5249; read: src/bathos/runner.py:2003 |
 | A11 | env K=V applies to only the first command of a compound single string | yes | verified | read: src/bathos/cluster.py:266-269 |
-| A12 | The existing tests that the gate would change are the ones listed in Task 4 | yes | unverified | deferred: static search of test functions and their helpers in tests/, plus reading some of them; no test was run, so the full suite on a remote host settles it |
+| A12 | The existing tests that the gate would change are the ones listed in Task 4 | yes | unverified | deferred: static search of tests/, which pairs a run and an assertion only inside one test function, plus reading some tests; no test was run, so the full suite on a remote host settles it |
 | A13 | Importing bathos does not import duckdb | yes | verified | read: src/bathos/__init__.py:5-33 |
 | A14 | hash-object applies the same clean filters git used at commit (autocrlf, LFS), so clean files do not report modified | no | unverified | deferred: not probed; a false refusal is visible and overridable |
 | A15 | Two submit tests with finding sidecars run in a directory outside git and expect success, so owner decision 2 refuses them until they use the fixture | yes | verified | read: tests/test_bth_submit.py:440-510; read: tests/test_bth_submit.py:632-680 |
 | A16 | GitState.sha is None unless the hash is 40 hex characters | no | unverified | deferred: read in the installed cisternal provenance/channels.py line 82, outside this workspace |
 | A17 | Campaign tests that run python -c with no cwd would be judged against the checkout the suite runs in | yes | verified | read: tests/stepback/test_lifecycle_seams.py:179-187 |
 | A18 | Under the default config the existing dirty-tree policy does not refuse a run in a new repository with no commit and untracked files, so the test fixture needs no commit | yes | verified | read: src/bathos/pristine.py:31; read: src/bathos/pristine.py:236-250 |
+| A19 | A CLI bth run with --bth-on-remote reaches launch_remote_run through run_tool, not run_script | yes | verified | read: src/bathos/mcp.py:5249 |
 
 ## Prior art
 
@@ -405,10 +440,12 @@ Queries:
 - **D5. HEAD itself must be pushed.** Identical file content on an older pushed commit is not accepted by the check; attestation matching is by content.
 - **D6. One override flag.** There is no `--bth-pushed-policy`; a one-off exemption must carry a reason.
 
-### Owner decisions (2026-12-21)
+### Owner decisions (2026-12-21 and 2026-12-22)
 
 - **D7. Owner decision 1, advisory runs.** `[benchmark]` and `[validation]` sidecars, and experiment sidecars with `[outcomes]` but no `stage_name`, warn and are recorded when unpushed, and still run, also under `policy = "refuse"`. A finding trigger still makes the run a full finding. `[debug]` is unchanged.
-- **D8. Owner decision 2, scripts outside git.** A finding run whose entry script is outside any git repository is refused (`outside_repo`), overridable with a reason. A repository with no remote or an unborn `HEAD` follows `no_remote`. One exception comes from the attestation design, not the owner's wording: on a compute or remote host such a repository is `unverifiable`, and a finding run with no matching attestation is refused.
+- **D8. Owner decision 2, scripts outside git.** A finding run whose entry script is outside any git repository is refused (`outside_repo`), overridable with a reason. A repository with no remote or an unborn `HEAD` follows `no_remote`. On a compute or remote host, a finding run with no matching attestation is refused when git there cannot confirm the push; this covers a repository with no commit or no remote-tracking ref, and a run with no entry file outside git. The owner confirmed this host rule on 2026-12-22.
+- **D9. Owner answer, one stderr line.** `bth run` prints one line to stderr when a finding or advisory run proceeds under `no_remote = "warn"` (2026-12-22).
+- **D10. Owner answer, one extra review pass.** One more review pass of this spec is allowed, limited to the r3 changes (2026-12-22).
 
 ### Open questions
 
@@ -451,27 +488,27 @@ Queries:
 
 1. Implement the contract, including a test that importing the module loads neither `duckdb` nor `bathos.parity`.
 
-### Task 2: config, entry files, classifier, errors, test fixtures (FR-1, FR-9)
+### Task 2: config, entry files, classifier, errors, test fixtures (FR-1, FR-6, FR-9)
 
 **Files**: `src/bathos/pushed_gate.py`, `src/bathos/errors.py`, `tests/conftest.py`, `tests/test_pushed_gate.py`
 **Gate**: `uv run pytest tests/test_pushed_gate.py tests/test_errors.py`
-**Scope estimate**: ~300 LOC
+**Scope estimate**: ~370 LOC
 
-1. Implement `load_config`, `entry_files`, `classify` and the two exceptions, with their codes.
+1. Implement `load_config`, `entry_files`, `parse_submit_command` (with `test_parse_submit_segments`), `classify` and the two exceptions, with their codes.
 2. In `tests/conftest.py`, add an autouse `delenv` of `SLURM_JOB_ID`, `BTH_REMOTE_LAUNCH`, `BTH_PUSHED_ATTESTATION` and `BTH_PUSHED_POLICY` (tests that set them still win).
 3. Add the opt-in fixture `no_remote_repo`: `git init -q tmp_path` (no remote, no commit), `monkeypatch.chdir(tmp_path)`, return `tmp_path`.
 
-### Task 3: check, submodules, remediation, digest, attestation (FR-2, FR-4, FR-12, FR-13)
+### Task 3: check, submodules, remediation, digest, attestation (FR-2, FR-4, FR-10, FR-12, FR-13)
 
 **Files**: `src/bathos/pushed_gate.py`, `tests/test_pushed_gate.py`
 **Gate**: `uv run pytest tests/test_pushed_gate.py`
 **Scope estimate**: ~400 LOC
 
-1. After Tasks 1 and 2, implement `check`, `entry_digest`, attestation encode, decode and match, and `refusal_payload`.
+1. After Tasks 1 and 2, implement `check`, `entry_digest`, attestation encode, decode and match, `gate_record` and `refusal_payload`.
 
 ### Task 4: move existing tests onto the fixture (FR-4, FR-10, FR-13)
 
-**Files**: `tests/runlog/test_breakdown_fix_run_campaign.py`, `tests/stepback/test_lifecycle_seams.py`, `tests/test_breakdown_gate.py`, `tests/test_breakdown_sidecar.py`, `tests/test_bth_submit.py`, `tests/test_campaigns.py`, `tests/test_catalog_sync_review_fixes.py`, `tests/test_cluster.py`, `tests/test_cool_campaigns.py`, `tests/test_exit_shim.py`, `tests/test_explore_s4.py`, `tests/test_parity_6928_capability_skew.py`, `tests/test_parity_audit_supersession_4106.py`, `tests/test_probe_ingest_wp28.py`, `tests/test_runner.py`, `tests/test_s206_audit_store_integrity.py`, `tests/test_sidecar_runner_hardening.py`, `tests/test_validity_gates.py`
+**Files**: `tests/runlog/test_breakdown_fix_run_campaign.py`, `tests/stepback/test_lifecycle_seams.py`, `tests/test_breakdown_gate.py`, `tests/test_breakdown_sidecar.py`, `tests/test_bth_submit.py`, `tests/test_campaigns.py`, `tests/test_catalog_sync_review_fixes.py`, `tests/test_closing.py`, `tests/test_cluster.py`, `tests/test_cool_campaigns.py`, `tests/test_exit_shim.py`, `tests/test_explore_s4.py`, `tests/test_outputs_remote_binding.py`, `tests/test_parity_6928_capability_skew.py`, `tests/test_parity_audit_supersession_4106.py`, `tests/test_probe_ingest_wp28.py`, `tests/test_runner.py`, `tests/test_s206_audit_store_integrity.py`, `tests/test_sidecar_runner_hardening.py`, `tests/test_validity_gates.py`
 **Gate**: `uv run pytest` on the listed files, on a remote host, passes before Task 5 starts
 **Scope estimate**: ~80 LOC
 
@@ -482,6 +519,10 @@ Do this after Task 2. The fixture changes no behaviour until the gate is wired. 
 | Finding script in a directory outside git | `test_breakdown_fix_run_campaign`, `test_breakdown_gate`, `test_bth_submit` (validation prerequisite found, submit provenance), `test_cluster` (sha256 pins), `test_campaigns` (union gate), `test_exit_shim` (parity, non-Python), `test_explore_s4`, `test_parity_6928` (single-string wrap, checks 1 and 2), `test_parity_audit_supersession_4106` (store mismatch), `test_probe_ingest_wp28`, `test_runner` (parity regime), `test_s206` (4122), `test_sidecar_runner_hardening` (STAT-005), `test_validity_gates` | use the fixture; a script under another root needs `git init` there |
 | Campaign run of `python -c` with no `cwd`, judged against the suite's checkout | `test_runner` campaign tests, `test_lifecycle_seams`, `test_cool_campaigns`, `test_catalog_sync_review_fixes` | use the fixture, which changes into `tmp_path` |
 | Exact `warnings` or no-`WARNING` assertions on a legacy-outcome run | `test_breakdown_sidecar` | use the fixture; filter out `pushed_gate_no_remote` |
+| Campaign dry run in a project outside git | `test_closing` | `git init -q` in `proj_dir` right after `_init_project_env`, in `test_manifest_campaign_inherited_by_groups_and_dry_run` only |
+| `bth run` JSON parsed from stdout plus stderr on a run the gate warns about | `test_outputs_remote_binding` | `json.loads(cli_ok.stdout)` |
+
+Fix any remaining failure of these kinds the same way.
 
 ### Task 5: local run, records, MCP and CLI (FR-5, FR-7, FR-10, FR-11, FR-13)
 
@@ -489,7 +530,7 @@ Do this after Task 2. The fixture changes no behaviour until the gate is wired. 
 **Gate**: `uv run pytest tests/test_pushed_gate_wiring.py tests/test_mcp_wire_completeness.py tests/test_cli_flag_contracts.py`
 **Scope estimate**: ~350 LOC
 
-1. Wire the check and the attestation consumer at the FR-5 point.
+1. Wire the check and the attestation consumer at the FR-5 point, with the two stderr lines.
 2. Write the metadata at both sites and add the parameters and refusal code.
 
 ### Task 6: submit, remote launch and docs (FR-6, FR-7, FR-8)
@@ -498,7 +539,7 @@ Do this after Task 2. The fixture changes no behaviour until the gate is wired. 
 **Gate**: `uv run pytest tests/test_pushed_gate_wiring.py tests/test_cluster.py tests/test_remote_run.py tests/test_agent_plugin.py`
 **Scope estimate**: ~350 LOC
 
-1. Add the submit gate, `--bth-attest`, the command prefix and the launch gate, forward the two flags, and catch both exceptions in `run_script`.
+1. Add the submit gate on `parse_submit_command`, `--bth-attest`, the command prefix and the launch gate with its stderr line, forward the two flags, and catch both exceptions in `run_script`.
 2. Update the skill and changelog, then regenerate the plugin bundle (`uv run cisternal assets snapshot --out src/bathos/agent_plugin.json`, `uv run bth plugin repo-bundle`) and commit the output.
 
 All tasks land in one pull request. After Task 6, run the full suite on a remote host, inside and outside a SLURM job, not locally.
@@ -523,3 +564,4 @@ flowchart TD
 - r0: Initial draft (external), reviewed with verdict REVISE_BEFORE_IMPL.
 - r1: Phase 1 only. Resolves review BLOCKERs 2 and 3, the Phase 1 MAJORs and the test risks; defers BLOCKERs 1, 4 and 5. Corrects three r0 claims: the incident sidecar has no `[outputs]` table; a refused run has no `Run.metadata`; namespace-package files already resolve by path, so no closure extension is needed for them. Status: pending review.
 - r2: Applies round 1 review and the two owner decisions of 2026-12-21. C1 effective sidecar (BLOCKER 2). C2 digest-only matching, sha recorded (BLOCKER 2, D2). The defender's `.hash` is not applied: `GitState.sha` exists (cisternal `provenance/channels.py`) and `.hash` can be the non-sha strings `nogit` or `unknown`. C3 both flags forwarded (path table). C4 settled by owner decision 2 (FR-4, pushed check step 2). C5 per-group checks and gitlink walk (steps 3-6). C6 per-entry attestation (BLOCKER 2). C7 `entry_files`, `-m`, wrapper note (pushed check, BLOCKER 2). C8 adapters excluded (pushed check). C9 env cleanup (Task 2). C10 "Interfaces shared by the tasks". C12 ignored-file hint, Deferred row. C13 tasks split (2, 3). Owner decision 1: advisory class (FR-13, decision table, outcome table, attestation). Owner decision 2: `outside_repo` (FR-4, path table, Task 4). C11 (owner questions Q1, Q3) settled by the two owner decisions. Q1-Q3 removed. Status: pending review.
+- r3: Applies round 2 review and the owner answers of 2026-12-22. C7 and C14 `-m` scan, invocation sidecar, submit segments (pushed check, BLOCKER 2, interfaces), with two additions to the proposed text: backslash continuations and redirection `&`. C15 no-entry segment (BLOCKER 2). C16 host `unverifiable` list and D8. C17 corrected test. C18 no override for `attestation_conflict` (BLOCKER 2, remediation). C19 `test_closing` (Task 4). C20 `gate_record` and `refusal_payload(record)` (interfaces, Task 3). Answer 1: D8. Answer 2: FR-10, "Test risk" section, D9, matrix, acceptance, Tasks 4 to 6; the launch now prints its own line, and `test_outputs_remote_binding` joins Task 4. Answer 3: D10. Status: pending review.
