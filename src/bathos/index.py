@@ -724,40 +724,86 @@ def record_acknowledgment(
     return ack_id
 
 
-def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
-    from bathos.validity import (
-        VALIDITY_CACHE_DDL,
-        ensure_validity_cache,
-        validity_cache_db_path,
-    )
+def _attach_current_validity_cache(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> bool:
+    """Expose the cache file as `validity_cache` on `con`, only if it is current.
 
-    with contextlib.suppress(Exception):
-        ensure_validity_cache(catalog_dir, con)
+    The meta row is checked on the ATTACHed file itself, so a file replaced between
+    the rebuild and the ATTACH cannot slip through.
+    """
+    from bathos.validity import ensure_validity_cache, validity_cache_db_path
 
-    vcache_path = validity_cache_db_path(catalog_dir)
-    if vcache_path.is_file():
-        try:
-            escaped_vc = str(vcache_path).replace("'", "''")
-            con.execute(f"ATTACH '{escaped_vc}' AS vcache (READ_ONLY)")
+    attached = False
+    try:
+        expected = ensure_validity_cache(catalog_dir, con)
+        vcache_path = validity_cache_db_path(catalog_dir)
+        if not vcache_path.is_file():
+            return False
+        escaped_vc = str(vcache_path).replace("'", "''")
+        con.execute(f"ATTACH '{escaped_vc}' AS vcache (READ_ONLY)")
+        attached = True
+        meta = con.execute(
+            "SELECT inputs_hash FROM vcache.validity_cache_meta WHERE singleton = 1"
+        ).fetchone()
+        if meta and meta[0] == expected:
             con.execute("CREATE TEMP VIEW validity_cache AS SELECT * FROM vcache.validity_cache")
-            con.execute(
-                """
-                CREATE TEMP VIEW runs_current AS
-                SELECT r.*
-                FROM runs r
-                LEFT JOIN vcache.validity_cache vc ON r.id = vc.run_id
-                WHERE COALESCE(vc.validity_state, 'current') NOT IN ('void', 'affected', 'superseded', 'archived')
-                """
-            )
-            return
-        except Exception as exc:
-            logger.debug("Could not attach validity cache %s: %s", vcache_path, exc)
+            return True
+    except Exception as exc:
+        logger.debug("Validity cache of %s is not usable: %s", catalog_dir, exc)
+    if attached:
+        con.execute("DETACH vcache")
+    return False
 
-    # Fallback if vcache not attached or error
-    with contextlib.suppress(Exception):
-        con.execute(f"CREATE TEMP VIEW validity_cache AS {_empty_select(VALIDITY_CACHE_DDL)}")
-    with contextlib.suppress(Exception):
-        con.execute("CREATE TEMP VIEW runs_current AS SELECT * FROM runs")
+
+def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
+    """Add `validity_cache` and `runs_current` to a read connection.
+
+    A cache that is missing or stale is never read as "nothing is hidden": the
+    validity is then resolved in memory, and if that fails too, `runs_current`
+    raises and `validity_unavailable_reason` says why.
+    """
+    from bathos.validity import load_validity_into_temp_table
+
+    has_runs = con.execute(
+        "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'runs'"
+    ).fetchone()
+    try:
+        if not _attach_current_validity_cache(con, catalog_dir):
+            load_validity_into_temp_table(con, catalog_dir)
+    except Exception as exc:
+        reason = (
+            f"validity could not be computed: {exc} "
+            "(--include-superseded lists every run, unchecked)"
+        )
+        logger.warning("%s: %s", catalog_dir, reason)
+        con.execute("DROP TABLE IF EXISTS validity_cache")
+        con.execute("CREATE TEMP TABLE validity_unavailable (reason TEXT)")
+        con.execute("INSERT INTO validity_unavailable VALUES (?)", [reason])
+        if has_runs and has_runs[0]:
+            escaped = reason.replace("'", "''")
+            con.execute(f"CREATE TEMP VIEW runs_current AS SELECT * FROM runs WHERE error('{escaped}')")
+        return
+
+    if has_runs and has_runs[0]:
+        con.execute(
+            """
+            CREATE TEMP VIEW runs_current AS
+            SELECT r.*
+            FROM runs r
+            LEFT JOIN validity_cache vc ON r.id = vc.run_id
+            WHERE COALESCE(vc.validity_state, 'current') NOT IN ('void', 'affected', 'superseded', 'archived')
+            """
+        )
+
+
+def validity_unavailable_reason(con: duckdb.DuckDBPyConnection) -> str | None:
+    """Why this connection could not compute validity, or None if it did."""
+    found = con.execute(
+        "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'validity_unavailable'"
+    ).fetchone()
+    if not found or not found[0]:
+        return None
+    row = con.execute("SELECT reason FROM validity_unavailable").fetchone()
+    return row[0] if row else None
 
 
 def connect_read(

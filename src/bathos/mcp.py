@@ -886,22 +886,56 @@ def _get_project_slug(
 # ============================================================================
 
 
-def _get_hidden_count(cat_dir: Path) -> int:
+def _get_hidden_count(cat_dir: Path) -> tuple[int | None, str | None]:
+    """``(count, None)``, or ``(None, why)`` when validity could not be computed."""
     try:
-        from bathos.index import connect_read
+        from bathos.index import connect_read, validity_unavailable_reason
 
         con = connect_read(cat_dir, read_only=True)
-        tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
-        if "validity_cache" in tables:
+        try:
+            reason = validity_unavailable_reason(con)
+            if reason:
+                return None, reason
+            tables = {
+                r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+            }
+            if "validity_cache" not in tables:
+                return 0, None
             row = con.execute(
                 "SELECT count(*) FROM validity_cache WHERE validity_state IN ('void', 'affected', 'superseded', 'archived')"
             ).fetchone()
+            return int(row[0]) if row else 0, None
+        finally:
             con.close()
-            return int(row[0]) if row else 0
-        con.close()
     except Exception as exc:
-        logger.debug("Could not count hidden runs in %s: %s", cat_dir, exc)
-    return 0
+        logger.warning("Could not count hidden runs in %s: %s", cat_dir, exc)
+        return None, f"validity could not be computed: {exc}"
+
+
+def _listing_validity(runs: list, cat_dir: Path, include_superseded: bool) -> dict:
+    """Validity of the listed runs; empty only when the caller asked for everything anyway."""
+    from bathos.validity import resolve_validity
+
+    try:
+        return resolve_validity([r.id for r in runs], cat_dir)
+    except Exception as exc:
+        if not include_superseded:
+            raise
+        logger.warning("validity could not be computed: %s", exc)
+        return {}
+
+
+def _hidden_fields(cat_dir: Path, include_superseded: bool) -> dict:
+    """`hidden_count` and, when there is something to say, `notice`."""
+    hidden_count, unavailable = _get_hidden_count(cat_dir)
+    res: dict = {"hidden_count": hidden_count}
+    if unavailable:
+        res["notice"] = f"{unavailable}; nothing was checked for superseded, void or archived runs"
+    elif hidden_count and not include_superseded:
+        res["notice"] = (
+            f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
+        )
+    return res
 
 
 @cisternal.tool(registry="bathos-cli", name="list_runs", cli_name="ls")
@@ -930,7 +964,7 @@ def list_runs_tool(
         more matching runs exist than were returned)
     """
     from bathos.cli_common import parse_since
-    from bathos.validity import compute_distance_from_present, resolve_validity
+    from bathos.validity import compute_distance_from_present
 
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
     if project or since or status:
@@ -947,7 +981,9 @@ def list_runs_tool(
     truncated = len(runs) > limit
     runs = runs[:limit]
 
-    v_map = resolve_validity([r.id for r in runs], cat_dir)
+    v_map = _listing_validity(runs, cat_dir, include_superseded)
+    hidden = _hidden_fields(cat_dir, include_superseded)
+    unchecked = "unknown" if hidden["hidden_count"] is None else "current"
     runs_json = [
         {
             "id": r.id,
@@ -962,27 +998,19 @@ def list_runs_tool(
             "version_source": v_map[r.id].version_source
             if r.id in v_map
             else (r.toolchain_version_source or "unknown"),
-            "validity_state": v_map[r.id].state if r.id in v_map else "current",
+            "validity_state": v_map[r.id].state if r.id in v_map else unchecked,
             "estimand_marker": v_map[r.id].estimand_marker if r.id in v_map else None,
             "distance": compute_distance_from_present(r, v_map[r.id]) if r.id in v_map else None,
         }
         for r in runs
     ]
-    hidden_count = _get_hidden_count(cat_dir)
-    notice = (
-        f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
-        if (hidden_count > 0 and not include_superseded)
-        else None
-    )
     res = {
         "runs": runs_json,
         "count": len(runs_json),
         "limit": limit,
         "truncated": truncated,
-        "hidden_count": hidden_count,
+        **hidden,
     }
-    if notice:
-        res["notice"] = notice
     return res
 
 
@@ -1029,7 +1057,7 @@ def find_runs_tool(
     """
     from bathos.cli_common import parse_since
     from bathos.query import _filter_runs_by_output_file
-    from bathos.validity import compute_distance_from_present, resolve_validity
+    from bathos.validity import compute_distance_from_present
 
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
     runs = find_runs(
@@ -1043,7 +1071,9 @@ def find_runs_tool(
     )
     if output_file:
         runs = _filter_runs_by_output_file(runs, pattern=output_file)
-    v_map = resolve_validity([r.id for r in runs], cat_dir)
+    v_map = _listing_validity(runs, cat_dir, include_superseded)
+    hidden = _hidden_fields(cat_dir, include_superseded)
+    unchecked = "unknown" if hidden["hidden_count"] is None else "current"
     runs_json = [
         {
             "id": r.id,
@@ -1059,22 +1089,13 @@ def find_runs_tool(
             "version_source": v_map[r.id].version_source
             if r.id in v_map
             else (r.toolchain_version_source or "unknown"),
-            "validity_state": v_map[r.id].state if r.id in v_map else "current",
+            "validity_state": v_map[r.id].state if r.id in v_map else unchecked,
             "estimand_marker": v_map[r.id].estimand_marker if r.id in v_map else None,
             "distance": compute_distance_from_present(r, v_map[r.id]) if r.id in v_map else None,
         }
         for r in runs
     ]
-    hidden_count = _get_hidden_count(cat_dir)
-    notice = (
-        f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
-        if (hidden_count > 0 and not include_superseded)
-        else None
-    )
-    res = {"runs": runs_json, "count": len(runs_json), "hidden_count": hidden_count}
-    if notice:
-        res["notice"] = notice
-    return res
+    return {"runs": runs_json, "count": len(runs_json), **hidden}
 
 
 @cisternal.tool(registry="bathos-cli", name="get_run", cli_name="show")
@@ -1342,11 +1363,18 @@ def run_sql_tool(
     except RuntimeError as e:
         return {"error": str(e)}
     rows_json = [list(row) for row in rows]
-    hidden_count = _get_hidden_count(cat_dir)
-    res = {"rows": rows_json, "count": len(rows_json), "hidden_count": hidden_count, "notice": None}
+    hidden_count, unavailable = _get_hidden_count(cat_dir)
+    res: dict = {
+        "rows": rows_json,
+        "count": len(rows_json),
+        "hidden_count": hidden_count,
+        "notice": None,
+    }
     from bathos.query import _RAW_RUNS_RE
 
-    if _RAW_RUNS_RE.search(sql) and hidden_count > 0 and not (include_superseded or allow_hidden):
+    if unavailable:
+        res["notice"] = f"{unavailable}; nothing was checked for superseded, void or archived runs"
+    elif _RAW_RUNS_RE.search(sql) and hidden_count and not (include_superseded or allow_hidden):
         res["notice"] = (
             f"Query targets unmuted history via table 'runs' ({hidden_count} void/affected/superseded/archived runs present). "
             "Query 'runs_current' for current results, or pass --include-superseded (alias: --allow-hidden) to suppress this notice."

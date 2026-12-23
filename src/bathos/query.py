@@ -18,7 +18,7 @@ import duckdb
 import pyarrow.parquet as pq
 
 from bathos.catalog import read_runs
-from bathos.index import catalog_readable, connect_read
+from bathos.index import catalog_readable, connect_read, validity_unavailable_reason
 from bathos.schema import Run
 from bathos.telemetry import event
 
@@ -987,6 +987,14 @@ def run_sql(
     if catalog_dir is not None and _RAW_RUNS_RE.search(sql) and not (include_superseded or allow_hidden):
         try:
             chk_con = _open(True)
+            unavailable = validity_unavailable_reason(chk_con)
+            if unavailable:
+                import sys
+
+                print(
+                    f"Notice: {unavailable}; 'runs' was not checked for hidden results.",
+                    file=sys.stderr,
+                )
             tables = {
                 r[0]
                 for r in chk_con.execute(
