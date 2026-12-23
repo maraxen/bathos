@@ -79,7 +79,7 @@ def read_run_events(con: Any, run_id: str) -> list[dict]:
 
 
 def _run_events_in_remote_or_imported_root(catalog_dir: Path, events: list[dict]) -> bool:
-    """True if the run's events originate only from ``imported`` or ``remote-*`` roots (not local project roots).
+    """True if the run's events originate only from ``imported``, ``machine-mirror`` or ``remote-*`` roots (not local project roots).
 
     Prevents same-cluster shared-FS runs (whose ``run.started`` sits in a local ``project`` root) from being
     misclassified as imported even when ``hostname != socket.gethostname()``.
@@ -95,13 +95,18 @@ def _run_events_in_remote_or_imported_root(catalog_dir: Path, events: list[dict]
     for root_kind, _root_id, log_dir in discover_roots(catalog_dir):
         if not log_dir.is_dir():
             continue
-        is_remote_root = root_kind == "imported" or root_kind.startswith("remote-")
+        is_remote_root = root_kind in ("imported", "machine-mirror") or root_kind.startswith(
+            "remote-"
+        )
         for seg in sorted(log_dir.glob("*.jsonl")):
             try:
-                text = seg.read_text(encoding="utf-8", errors="replace")
+                raw = seg.read_bytes()
             except OSError:
                 continue
-            for line in text.splitlines():
+            # Parsing is slow, and a machine mirror can hold gigabytes of other runs' events.
+            if not any(eid.encode() in raw for eid in eids):
+                continue
+            for line in raw.decode("utf-8", errors="replace").splitlines():
                 if not line.strip():
                     continue
                 try:

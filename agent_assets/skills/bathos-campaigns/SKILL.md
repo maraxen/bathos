@@ -54,8 +54,8 @@ bth campaign conclude <campaign-id>
 Marks campaign closed; queries still work but status is `concluded`. If a claim is registered (see Claim-Tier below), this is also where the Union Gate evaluates.
 
 **Flags:**
-- `--outcome` — required; specifies the campaign outcome (e.g., `pass`, `fail`, `inconclusive`)
-- `--negative-check TEXT` — required when `--outcome` is negative-sounding and a claim is registered (see **bathos-rigor-gates** for the detection vocabulary)
+- `--outcome-label` — required; specifies the campaign outcome (e.g., `pass`, `fail`, `inconclusive`)
+- `--negative-check TEXT` — required when `--outcome-label` is negative-sounding and a claim is registered (see **bathos-rigor-gates** for the detection vocabulary)
 - `--abort-if-below-threshold` — halts the conclude operation if metric thresholds are not met
 - `--ack-suspect "<reason>"` — required if any member run has `validity_state="suspect"` (OD-5)
 - `--ack-unverifiable "<reason>"` — required if any member run has `validity_state="unverifiable"` (OD-5)
@@ -309,7 +309,7 @@ bth claim register .bth/claims/<campaign-name>.claim.toml --campaign-id <campaig
 #    (see "Signal discrimination and probe design" below for how to design those runs)
 
 # 5. Conclude — the Union Gate checks clause coverage
-bth campaign conclude <campaign-id> --outcome pass
+bth campaign conclude <campaign-id> --outcome-label pass
 ```
 
 `bth claim scaffold` and `bth claim validate` are also exposed as MCP tools (`claim_scaffold`, `claim_validate`) — see **bathos-mcp**.

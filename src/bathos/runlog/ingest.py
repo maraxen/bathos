@@ -372,6 +372,23 @@ def remote_root_id(main_root: Path, remote: str) -> str:
     return f"{main_root}::{remote}"
 
 
+def _mirror_dirs(mirror: Path) -> list[tuple[str, Path]]:
+    """``(<project_id> or _null/<slug>, directory)`` for each log directory in a mirror."""
+    if not mirror.is_dir():
+        return []
+    dirs: list[tuple[str, Path]] = []
+    for entry in sorted(mirror.iterdir()):
+        if not entry.is_dir():
+            continue
+        if entry.name == "_null":
+            dirs.extend(
+                (f"_null/{sub.name}", sub) for sub in sorted(entry.iterdir()) if sub.is_dir()
+            )
+        else:
+            dirs.append((entry.name, entry))
+    return dirs
+
+
 def discover_roots(catalog_dir: Path | None = None) -> list[tuple[str, str, Path]]:
     """Every `(root_kind, root_id, log_dir)` this wave enumerates -- the
     registered project roots, the mirror, the fallback, unaffiliated, each
@@ -422,17 +439,18 @@ def discover_roots(catalog_dir: Path | None = None) -> list[tuple[str, str, Path
                         ("imported", remote_root_id(resolved, host_entry.name), host_entry)
                     )
 
-    mirror_root_dir = Path.home() / ".bth" / "log-mirror"
-    if mirror_root_dir.is_dir():
-        for entry in sorted(mirror_root_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            if entry.name == "_null":
-                for sub in sorted(entry.iterdir()):
-                    if sub.is_dir():
-                        roots.append(("mirror", f"_null/{sub.name}", sub))
-            else:
-                roots.append(("mirror", entry.name, entry))
+    roots.extend(
+        ("mirror", sub_id, path) for sub_id, path in _mirror_dirs(Path.home() / ".bth" / "log-mirror")
+    )
+
+    # Whole mirrors pulled from other machines by `bth sync --machine` (spec 261223).
+    machines_dir = Path.home() / ".bth" / "log-remote"
+    if machines_dir.is_dir():
+        for machine_dir in sorted(machines_dir.iterdir()):
+            roots.extend(
+                ("machine-mirror", f"{machine_dir.name}::{sub_id}", path)
+                for sub_id, path in _mirror_dirs(machine_dir)
+            )
 
     fallback_root_dir = Path.home() / ".bth" / "log" / "fallback"
     if fallback_root_dir.is_dir():
@@ -532,6 +550,44 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _save_missing_hashes(con: duckdb.DuckDBPyConnection, existing: dict[str, str]) -> None:
+    """Store the hash of events indexed before hashes were kept, so it is computed only once."""
+    eids = [
+        r[0]
+        for r in con.execute(
+            "SELECT eid FROM events WHERE envelope_sha256 IS NULL OR envelope_sha256 = ''"
+        ).fetchall()
+    ]
+    if eids:
+        con.execute(
+            "UPDATE events SET envelope_sha256 = h.sha "
+            "FROM (SELECT unnest(?::VARCHAR[]) AS eid, unnest(?::VARCHAR[]) AS sha) h "
+            "WHERE events.eid = h.eid",
+            [eids, [existing[eid] for eid in eids]],
+        )
+
+
+def _is_same_legacy_record(
+    con: duckdb.DuckDBPyConnection, obj: dict, pending: dict[str, dict]
+) -> bool:
+    """True when *obj* re-imports a legacy record that is already held, from another location.
+
+    An import eid is derived from the source record, so two machines that each migrated a copy of one
+    catalog write it twice, differing only in where. Live events have no such excuse.
+    """
+    if obj.get("origin") != "migration":
+        return False
+    held = pending.get(obj["eid"])
+    if held is None:
+        row = con.execute(
+            "SELECT kind, entity, data, origin FROM events WHERE eid = ?", [obj["eid"]]
+        ).fetchone()
+        if row is None or row[3] != "migration":
+            return False
+        held = {"kind": row[0], "entity": json.loads(row[1]), "data": json.loads(row[2])}
+    return all(held[key] == obj[key] for key in ("kind", "entity", "data"))
+
+
 def _load_existing_events(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
     existing: dict[str, str] = {}
     rows = con.execute(
@@ -597,15 +653,22 @@ def _load_watermarks(con: duckdb.DuckDBPyConnection) -> dict[tuple[str, str, str
     return wm
 
 
-def _upsert_watermark(
-    con: duckdb.DuckDBPyConnection, root_kind: str, root_id: str, path: str, size: int, offset: int
+def _save_watermarks(
+    con: duckdb.DuckDBPyConnection, moved: dict[tuple[str, str, str], tuple[int, int]]
 ) -> None:
+    """Upsert ``(root_kind, root_id, path) -> (size, byte_offset)`` in one statement."""
+    if not moved:
+        return
     con.execute(
         "INSERT INTO ingest_watermarks (root_kind, root_id, path, size, byte_offset) "
-        "VALUES (?, ?, ?, ?, ?) "
+        "SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), "
+        "unnest(?::BIGINT[]), unnest(?::BIGINT[]) "
         "ON CONFLICT (root_kind, root_id, path) DO UPDATE SET "
         "size = EXCLUDED.size, byte_offset = EXCLUDED.byte_offset",
-        [root_kind, root_id, path, size, offset],
+        [
+            *([key[i] for key in moved] for i in range(3)),
+            *([value[i] for value in moved.values()] for i in range(2)),
+        ],
     )
 
 
@@ -1725,10 +1788,13 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
         # fold into a throwaway copy, so the commit is the only visible effect.
         con.execute("BEGIN")
         in_txn = True
+        _save_missing_hashes(con, existing)
         # Event rows are collected here and bulk-inserted once after the
-        # segment loop; nothing in that loop reads `events` back (duplicate
-        # eids are caught by the in-memory `existing` map).
+        # segment loop; duplicate eids are caught by the in-memory `existing`
+        # map, and `pending_imports` stands in for legacy rows not inserted yet.
         pending_event_rows: list[list] = []
+        pending_imports: dict[str, dict] = {}
+        moved_watermarks: dict[tuple[str, str, str], tuple[int, int]] = {}
 
         for root_kind, root_id, log_dir in roots:
             if not log_dir.is_dir():
@@ -1791,7 +1857,9 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                     eid = obj["eid"]
                     prior = existing.get(eid)
                     if prior is not None:
-                        if prior == candidate_sha:
+                        if prior == candidate_sha or _is_same_legacy_record(
+                            con, obj, pending_imports
+                        ):
                             skipped += 1
                         else:
                             _insert_quarantine(con, str(seg), byte_offset, "eid_conflict", raw)
@@ -1799,6 +1867,8 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                         continue
                     pending_event_rows.append(_event_row(obj))
                     existing[eid] = candidate_sha
+                    if obj.get("origin") == "migration":
+                        pending_imports[eid] = obj
                     new_events += 1
 
                     kind = obj["kind"]
@@ -1843,8 +1913,9 @@ def fold_roots_into(db_path: Path, roots: list[tuple[str, str, Path]]) -> Ingest
                         affected_appraisal_ids.add(entity[0])
                 if new_offset != prev_offset:
                     watermarks[wm_key] = new_offset
-                    _upsert_watermark(con, root_kind, root_id, seg.name, size, new_offset)
+                    moved_watermarks[wm_key] = (size, new_offset)
 
+        _save_watermarks(con, moved_watermarks)
         # Every event is now in `events`; the refold section below only ever
         # writes derived tables, so one lookup cache is valid for all of it.
         _bulk_insert_events(con, pending_event_rows)

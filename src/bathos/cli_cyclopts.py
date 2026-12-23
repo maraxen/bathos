@@ -3601,10 +3601,18 @@ def parity_sync_cmd(
             f"  pulled evidence: {res.pulled_evidence}, blobs pulled: {len(res.pulled_blobs)}, "
             f"missing blobs: {len(res.missing_blobs)}, files transferred: {res.transferred_files}"
         )
+        for chain, ahead in res.remote_ahead.items():
+            noun, verb = ("entry", "is") if ahead == 1 else ("entries", "are")
+            print(
+                f"Warning: {ahead} {chain} {noun} on {res.remote} {verb} not in the local store. "
+                "bth does not pull ledger entries, and appending here would make the copies diverge: "
+                f"append on {res.remote} only.",
+                file=sys.stderr,
+            )
     if not res.ok:
         if not json_out:
             print(
-                f"Error: missing required CAS blob(s) after pull: {', '.join(res.missing_required_blobs)}",
+                f"Error: missing required CAS blob(s) after sync: {', '.join(res.missing_required_blobs)}",
                 file=sys.stderr,
             )
         raise SystemExit(1)

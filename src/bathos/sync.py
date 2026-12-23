@@ -10,7 +10,10 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from collections.abc import Callable
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,12 @@ logger = logging.getLogger(__name__)
 
 _SYNC_TIMEOUT_S = 120  # rsync kill switch: fail if no completion within 2 minutes
 _RSYNC_STALL_SECONDS = 30  # Stall detection: no progress for N seconds
+_PROGRESS_EVENT_INTERVAL_S = 1.0  # rsync reports per file; telemetry does not need every line
+_PIPE_CLOSE_GRACE_S = 5.0
+_OUTPUT_TAIL_LINES = 200
+
+# "   1,234 100%    1.23MB/s    0:00:01 (xfr#1, to-chk=0/1)"
+_PROGRESS2_RE = re.compile(r"\s*([\d,]+)\s+(\d+)%\s+([\d.]+\S*)\s+\S+(?:\s+\(xfr#(\d+),.*\))?")
 
 
 def _popen_rsync_watchdog(cmd: list[str]) -> tuple[subprocess.Popen, threading.Event]:
@@ -32,6 +41,7 @@ def _popen_rsync_watchdog(cmd: list[str]) -> tuple[subprocess.Popen, threading.E
         stderr=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        errors="replace",  # file names need not be UTF-8; a decode error would stop the reader
     )
     fired = threading.Event()
 
@@ -46,6 +56,105 @@ def _popen_rsync_watchdog(cmd: list[str]) -> tuple[subprocess.Popen, threading.E
 
     threading.Thread(target=watchdog, daemon=True).start()
     return proc, fired
+
+
+@dataclass(frozen=True)
+class RsyncProgress:
+    """One ``--info=progress2`` line. ``files`` is rsync's running ``xfr#`` count, when printed."""
+
+    bytes_transferred: int
+    pct: int
+    rate: str
+    files: int | None
+
+
+@dataclass(frozen=True)
+class RsyncOutput:
+    """What a finished rsync said, with the progress lines folded into totals."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    bytes_transferred: int
+    files_transferred: int
+
+
+def _parse_progress2(line: str) -> RsyncProgress | None:
+    m = _PROGRESS2_RE.match(line)
+    if m is None:
+        return None
+    return RsyncProgress(
+        bytes_transferred=int(m.group(1).replace(",", "")),
+        pct=int(m.group(2)),
+        rate=m.group(3),
+        files=int(m.group(4)) if m.group(4) is not None else None,
+    )
+
+
+def _parse_transferred_count(rsync_output: str) -> int | None:
+    """The file count in rsync's ``--stats`` summary, or None when there is no summary."""
+    m = re.search(r"^Number of (?:regular )?files transferred: ([\d,.]+)", rsync_output, re.MULTILINE)
+    return int(re.sub(r"\D", "", m.group(1))) if m else None
+
+
+def _communicate_rsync(
+    proc: subprocess.Popen, on_progress: Callable[[RsyncProgress], None] | None = None
+) -> RsyncOutput:
+    """Wait for *proc* while reading stdout and stderr at the same time.
+
+    Reading one pipe to its end before the other deadlocks: rsync prints progress2 on stdout, and
+    once that pipe is full it stops and never closes stderr. After the process exits the readers get
+    a bounded grace period, because the ssh child of a killed rsync can keep both pipes open.
+    """
+    lock = threading.Lock()
+    latest = RsyncProgress(0, 0, "", 0)
+    tails: dict[str, deque[str]] = {
+        "stdout": deque(maxlen=_OUTPUT_TAIL_LINES),
+        "stderr": deque(maxlen=_OUTPUT_TAIL_LINES),
+    }
+
+    def read(name: str, pipe: Any) -> None:
+        nonlocal latest
+        for line in iter(pipe.readline, ""):
+            progress = _parse_progress2(line)
+            if progress is None:
+                tails[name].append(line)
+                continue
+            with lock:
+                if progress.files is None:
+                    progress = replace(progress, files=latest.files)
+                latest = progress
+            if on_progress is not None:
+                on_progress(progress)
+
+    readers = [
+        # The copied context keeps run and request ids on events sent from the callback.
+        threading.Thread(target=copy_context().run, args=(read, name, pipe), daemon=True)
+        for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr))
+        if pipe is not None
+    ]
+    for reader in readers:
+        reader.start()
+    exit_code = proc.wait()
+    deadline = time.monotonic() + _PIPE_CLOSE_GRACE_S
+    for reader in readers:
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    stdout = "".join(list(tails["stdout"]))
+    counted = _parse_transferred_count(stdout)
+    with lock:
+        return RsyncOutput(
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr="".join(list(tails["stderr"])),
+            bytes_transferred=latest.bytes_transferred,
+            # Not every rsync version prints a file counter in its progress lines.
+            files_transferred=counted if counted is not None else latest.files or 0,
+        )
+
+
+def _rsync_failure(output: RsyncOutput) -> str:
+    detail = output.stderr.strip()
+    return f"rsync failed with exit code {output.exit_code}" + (f": {detail}" if detail else "")
 
 
 @dataclass
@@ -99,8 +208,8 @@ def _sync_shadow_dir(
     )
     try:
         proc, fired = _popen_rsync_watchdog(cmd)
-        _out, err = proc.communicate()
-        code = proc.returncode
+        out = _communicate_rsync(proc)
+        code, err = out.exit_code, out.stderr
     except Exception as e:  # noqa: BLE001 - best effort, reported below
         code, err, fired = -1, str(e), None
     event("sync.rsync_end", exit_code=code, duration_ms=0, bytes_transferred=0, files_transferred=0)
@@ -160,8 +269,8 @@ def sync_catalog(
         remote_runs = f"{host}:{remote_cat}/runs/"
         filtered = 0
 
-    if not pull:
-        local_runs.mkdir(parents=True, exist_ok=True)
+    # Both directions: rsync creates only the last level of a missing destination path.
+    local_runs.mkdir(parents=True, exist_ok=True)
 
     if pull:
         src = remote_runs
@@ -174,14 +283,15 @@ def sync_catalog(
     # BatchMode=yes: never prompt for a password — fail immediately instead
     ssh_opts = "ssh -o ConnectTimeout=10 -o BatchMode=yes"
 
-    # Build rsync command with --info=progress2 for streaming progress
+    # Build rsync command with --info=progress2 for streaming progress. No --partial: it saves a
+    # cut-off file under its final name, and --ignore-existing then never completes it.
     cmd = [
         "rsync",
         "-az",
-        "--partial",
         f"-e{ssh_opts}",
         "--ignore-existing",
         "--info=progress2",
+        "--stats",
         src,
         dst,
     ]
@@ -205,9 +315,7 @@ def sync_catalog(
     last_progress_ts_ref = [last_progress_ts]  # mutable container for thread sharing
     total_bytes = 0
     total_files = 0
-    progress2_seen = False
     proc = None
-    stdout_output = ""
     _watchdog_fired = threading.Event()
 
     try:
@@ -225,56 +333,28 @@ def sync_catalog(
         stall_thread = threading.Thread(target=stall_monitor, daemon=True)
         stall_thread.start()
 
-        # Stream-read stderr for progress2 format and stdout for completion info
-        if proc.stderr is not None:
-            for line in iter(proc.stderr.readline, ""):
-                if not line:
-                    break
-                line = line.strip()
+        last_event_ts = float("-inf")
 
-                # Parse progress2 format: "   1,234 100%    1.23MB/s    0:00:01 (xfr#1, to-chk=0/1)"
-                m = re.match(
-                    r"\s*([\d,]+)\s+(\d+)%\s+([\d.]+\S*)\s+\S+(?:\s+\(xfr#(\d+),.*\))?",
-                    line,
-                )
-                if m:
-                    bytes_str = m.group(1).replace(",", "")
-                    pct_str = m.group(2)
-                    rate_str = m.group(3)
-                    xfr_str = m.group(4)
+        def on_progress(progress: RsyncProgress) -> None:
+            nonlocal last_event_ts
+            now = time.monotonic()
+            with last_progress_ts_lock:
+                last_progress_ts_ref[0] = now
+                if now - last_event_ts < _PROGRESS_EVENT_INTERVAL_S:
+                    return
+                last_event_ts = now
+            event(
+                "sync.rsync_progress",
+                bytes_transferred=progress.bytes_transferred,
+                pct=progress.pct,
+                xfer_rate=progress.rate,
+            )
 
-                    try:
-                        bytes_xfr = int(bytes_str)
-                        pct = int(pct_str)
-                        total_bytes = bytes_xfr
-                        progress2_seen = True
-                        # "xfr#N" is rsync's own running count of files transferred
-                        # so far in this session -- the true file count. Bytes are
-                        # per-file progress, not a transfer total, and must not be
-                        # used as a stand-in for "how many files transferred"
-                        # (#1945: that conflation is why `transferred` under-/
-                        # over-reported, including showing 0 after a real transfer).
-                        if xfr_str is not None:
-                            total_files = int(xfr_str)
-                        with last_progress_ts_lock:
-                            last_progress_ts_ref[0] = time.monotonic()
-
-                        event(
-                            "sync.rsync_progress",
-                            bytes_transferred=bytes_xfr,
-                            pct=pct,
-                            xfer_rate=rate_str,
-                        )
-                    except (ValueError, IndexError):
-                        pass
-
-        # Read any remaining stdout (e.g., final stats)
-        remaining_stdout = proc.stdout.read() if proc.stdout is not None else ""
-        if remaining_stdout:
-            stdout_output = remaining_stdout
-
-        # Wait for process to complete
-        exit_code = proc.wait()
+        output = _communicate_rsync(proc, on_progress)
+        exit_code = output.exit_code
+        total_bytes = output.bytes_transferred
+        # rsync's own file count, never bytes (#1945).
+        total_files = output.files_transferred
 
         # Check if watchdog killed the process
         if _watchdog_fired.is_set():
@@ -312,12 +392,6 @@ def sync_catalog(
     duration_s = time.time() - start_time
     duration_ms = duration_s * 1000
 
-    # File count from rsync's own "xfr#N" progress2 counter if we saw any
-    # progress2 output; otherwise fall back to parsing `--stats`-style totals
-    # from stdout (e.g. when nothing hit stderr, as some mocked/older rsync
-    # builds do). Bytes are never used as a substitute file count (#1945).
-    transferred = total_files if progress2_seen else _parse_transferred_count(stdout_output)
-
     # Emit telemetry: sync.rsync_end
     event(
         "sync.rsync_end",
@@ -328,7 +402,7 @@ def sync_catalog(
     )
 
     if exit_code != 0:
-        raise RuntimeError(f"rsync failed with exit code {exit_code}")
+        raise RuntimeError(_rsync_failure(output))
 
     local_campaigns = catalog_dir / "campaigns"
     local_campaigns.mkdir(parents=True, exist_ok=True)
@@ -358,17 +432,8 @@ def sync_catalog(
     )
     camp_proc, camp_watchdog_fired = _popen_rsync_watchdog(camp_cmd)
 
-    def _drain(pipe):
-        if pipe is not None:
-            pipe.read()
-
-    drain_err = threading.Thread(target=_drain, args=(camp_proc.stderr,), daemon=True)
-    drain_out = threading.Thread(target=_drain, args=(camp_proc.stdout,), daemon=True)
-    drain_err.start()
-    drain_out.start()
-    drain_err.join()
-    drain_out.join()
-    camp_exit = camp_proc.wait()
+    camp_output = _communicate_rsync(camp_proc)
+    camp_exit = camp_output.exit_code
     if camp_watchdog_fired.is_set() or camp_exit == -9:
         raise RuntimeError(f"rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
     event(
@@ -379,7 +444,7 @@ def sync_catalog(
         files_transferred=0,
     )
     if camp_exit != 0:
-        raise RuntimeError(f"rsync failed with exit code {camp_exit}")
+        raise RuntimeError(_rsync_failure(camp_output))
 
     _sync_shadow_dir(host, remote_cat, catalog_dir, pull, ssh_opts, remote_name, direction)
 
@@ -418,7 +483,7 @@ def sync_catalog(
                     )
 
     return SyncResult(
-        transferred=transferred,
+        transferred=total_files,
         duration_s=duration_s,
         remote=remote_name,
         filtered=filtered,
@@ -542,24 +607,6 @@ def pull_cluster_log(
             result.pulled.append(label)
 
     return result
-
-
-def _parse_transferred_count(rsync_output: str) -> int:
-    """
-    Parse number of transferred files from rsync output.
-
-    Returns 0 if count cannot be determined.
-    """
-    for line in rsync_output.split("\n"):
-        if "files transferred" in line:
-            # Extract number from lines like "Number of regular files transferred: 42"
-            parts = line.split(":")
-            if len(parts) > 1:
-                try:
-                    return int(parts[-1].strip().split()[0])
-                except (ValueError, IndexError):
-                    pass
-    return 0
 
 
 # ---------------------------------------------------------------------------
