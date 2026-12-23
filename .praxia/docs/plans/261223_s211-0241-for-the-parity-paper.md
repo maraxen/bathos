@@ -56,7 +56,22 @@ The criteria are committed before the trial starts. It uses the installed releas
 4. **Many agents:** several worktrees share one catalog.
 5. **Planted faults, all of which must be caught:** a failed run, cells never run, a script outside the implementation's repository, an edited report, a refused import, a missing ledger, a changed or leaking spec, an audit without `--spec`, unpushed code, a missing output.
 
-A fault that is missed, or a correct run that is refused, blocks 0.24.1. Such fixes go into rc2 and the affected part is repeated. Annoyances are filed for 0.24.2.
+6. **Faults reported by the paper session (2026-12-23, seen on 0.23.1, not yet reproduced here).** Wanted: a refusal or a visible warning.
+   - a reference file changed after its run and then sealed;
+   - a tolerance whose `applies_to` names no component;
+   - two sidecar outcomes true at once, the milder one listed first;
+   - a negative control naming a function that does not exist (debt 4326);
+   - harness and port in two repositories: different commits, a dirty port checkout, a non-editable install (debt 4325);
+   - one planned cell never run while all others pass;
+   - no `reference_members` where the limit gate needs them;
+   - constant and all-zero outputs, with and without `allow_constant`;
+   - a second ingest of one record, and an imported pass over a local failure;
+   - a cell that picks the port's rows by matching the reference. bathos may be unable to see this. If so, say it in the skill and the paper; it does not block.
+7. **Control:** a faultless port must pass.
+
+Before the trial starts, each fault is run once on the candidate's code. Any that is neither refused nor warned about is fixed or put to the owner. The paper session offers to run the candidate on made-up arrays through its expaloma package; the owner decides.
+
+A fault that is missed (unless noted above), or a correct run that is refused, blocks 0.24.1. Such fixes go into rc2 and the affected part is repeated. Annoyances are filed for 0.24.2.
 
 ## Releases during the campaign
 | Class | Example | Action |
