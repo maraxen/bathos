@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up, and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1. An event lost at the very end of a file is not detected yet.
+- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up, and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk`: upgrade it; nothing is lost.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
 ### Fixed

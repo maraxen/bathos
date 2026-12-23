@@ -65,19 +65,23 @@ After pulling, write `~/.bth/log-remote/<machine>/receipt.json` atomically:
 ```json
 {"v": 1, "machine": "engaging", "listed_at": "...", "completed_at": "...",
  "segments": {"<project_id>/<segment>.jsonl":
-   {"remote_bytes": 18231, "local_bytes": 18231, "events": 42, "last_seq": 42, "gap": false,
-    "sha256": "...", "mtime_ns": 0}},
+   {"remote_bytes": 18231, "local_bytes": 18231, "complete_bytes": 18231, "events": 42,
+    "last_seq": 42, "gap": false, "mtime_ns": 0}},
  "problems": [{"segment": "...", "problem": "gap"}]}
 ```
 
-`failed_at` and `error` are written before the pull and removed only after indexing, so a sync that is
-killed at any point reads as unfinished.
+`failed_at` and `error` are written before the pull and removed after it, so a pull that is killed reads as
+unfinished. Whether the received files are indexed is read from the index itself, not from the receipt.
 
 A segment is **received** when `local_bytes >= remote_bytes` as listed. Files still being written may
 be longer by the time they are copied; that is fine, and ingest already ignores an unfinished last line.
-If a segment that was received before gets shorter, or its already-received bytes change, sync reports
-it and keeps the old copy's hash in the receipt. A problem stays reported until the receipt is deleted,
-even if the file is later removed from the machine.
+
+No received copy is lost. Each local segment is hard-linked aside before the pull, and the pulled file is
+accepted only if it continues that copy. Otherwise the copy goes back and the segment is reported as
+shorter or changed. This does not depend on the receipt.
+
+A problem stays reported for as long as it is true, even if the file is later removed from the machine.
+There is no command to accept one: the 3,455 segments on Engaging have none. Add one if that changes.
 
 ### 3. Make lost tails visible
 
@@ -92,7 +96,6 @@ that dies has no successor; a started run with no finish event is the signal the
 ```
 engaging: synced 2h ago, 412 segments, 1 problem
   <project_id>/node1234.881.1.jsonl: events missing inside it
-  to accept these as they are, delete ~/.bth/log-remote/engaging/receipt.json and sync again
   2 lines received but not indexed (damaged or conflicting): see `bth verify`
   3 runs started over 7 days ago with no finish event: ...
 ```
@@ -128,7 +131,7 @@ and is left for later. Pre-seeding from earlier per-project pulls was dropped: t
 | The mirror holds every project on the machine | verified, `runlog/writer.py:30-40` |
 | Fallback writes go to the mirror too | verified, `runlog/writer.py:262` |
 | Pull is incremental, resumable and never deletes | verified in myxcel source, `rsync.py:1497` |
-| Ingest accepts an extra envelope field | verified, `runlog/ingest.py:516` |
+| Ingest accepts an extra envelope field | verified, `_validate_envelope` in `runlog/ingest.py` |
 | Old `bth` versions ignore `prev` when reading | unverified; same validator, check the oldest supported release |
 | myxcel permits the parent `~/.bth/log-mirror/`, not only one project under it | verified by dry run on Engaging, 2026-12-23 (4 s) |
 | Compute nodes write to the `~/.bth` that is pulled | verified for the 4 nodes seen in naurmalade's log |

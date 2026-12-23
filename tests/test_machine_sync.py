@@ -16,10 +16,10 @@ import duckdb
 import pytest
 
 from bathos.errors import MachineSyncError
-from bathos.machine_sync import machine_root, machine_status, sync_machine
+from bathos.machine_sync import _machine_lock, machine_root, machine_status, sync_machine
 from bathos.query import get_run, run_sql
 from bathos.runlog.envelope import build_envelope, uuid7
-from bathos.runlog.ingest import index_db_path
+from bathos.runlog.ingest import index_db_path, run_ingest
 
 pytestmark = pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
 
@@ -210,13 +210,17 @@ def test_a_segment_that_shrinks_on_the_remote_keeps_the_received_copy(
     assert (machine_root("box") / PROJECT_A / path.name).read_bytes() == full
 
 
-def test_a_segment_rewritten_on_the_remote_is_reported(cluster: Path, catalog: Path) -> None:
+def test_a_segment_rewritten_on_the_remote_keeps_the_received_copy(
+    cluster: Path, catalog: Path
+) -> None:
     path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
     sync_machine("box", catalog)
-    path.write_bytes(path.read_bytes().replace(b"completed", b"completeD") + b"\n")
+    path.write_bytes(full.replace(b"completed", b"completeD") + b"\n")
     result = sync_machine("box", catalog)
     assert [p["problem"] for p in result["problems"]] == ["rewritten"]
     assert not machine_status(catalog)["validation_ok"]
+    assert (machine_root("box") / PROJECT_A / path.name).read_bytes() == full
 
 
 def test_a_gap_in_sequence_numbers_is_reported(cluster: Path, catalog: Path) -> None:
@@ -494,3 +498,131 @@ def test_requested_run_with_indexing_off_is_not_called_unrecorded(
     message = sync_machine("box", catalog, run_ids=["run-a"])["message"]
     assert "not indexed" in message
     assert "not recorded" not in message
+    assert not machine_status(catalog)["validation_ok"]
+
+    monkeypatch.delenv("BTH_NO_INGEST")
+    run_ingest(catalog)
+    assert machine_status(catalog)["validation_ok"], "any later indexing settles it"
+
+
+def test_status_never_suggests_deleting_the_receipt(cluster: Path, catalog: Path) -> None:
+    """Without the receipt, the next pull would overwrite the longer copy that was kept."""
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    path.write_bytes(path.read_bytes().splitlines(keepends=True)[0])
+    sync_machine("box", catalog)
+    message = machine_status(catalog)["message"]
+    assert "longer copy was kept" in message
+    assert "delete" not in message
+
+
+@pytest.mark.parametrize("name", ["../../../victim.jsonl", "/etc/victim.jsonl"])
+def test_a_listed_name_outside_the_mirror_is_refused(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    monkeypatch.setattr("bathos.machine_sync._LIST_COMMAND", f"echo '5 {name}'")
+    with pytest.raises(MachineSyncError, match="outside its log"):
+        sync_machine("box", catalog)
+
+
+def test_status_refuses_an_unsafe_machine_name(catalog: Path) -> None:
+    with pytest.raises(MachineSyncError, match="not a valid machine name"):
+        machine_status(catalog, machine="../..")
+
+
+@pytest.mark.parametrize("regrown", [False, True])
+def test_the_longer_copy_survives_without_a_receipt(
+    cluster: Path, catalog: Path, regrown: bool
+) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    sync_machine("box", catalog)
+    (machine_root("box") / "receipt.json").unlink()
+    path.write_bytes(full.splitlines(keepends=True)[0] + (b"x" * 2000 if regrown else b""))
+
+    result = sync_machine("box", catalog)
+
+    assert [p["problem"] for p in result["problems"]] == ["rewritten" if regrown else "shrunk"]
+    assert (machine_root("box") / PROJECT_A / path.name).read_bytes() == full
+    assert list(machine_root("box").rglob("*.kept")) == []
+
+
+def test_bytes_delivered_by_a_failed_pull_are_not_overwritten(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.cluster as cluster_mod
+
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    first_line = full.splitlines(keepends=True)[0]
+    path.write_bytes(first_line)
+    sync_machine("box", catalog)
+    path.write_bytes(full)
+    real_pull = cluster_mod.pull_path
+
+    def delivers_then_fails(remote: str, src: str, dst: str) -> None:
+        real_pull(remote, src, dst)
+        raise RuntimeError("connection reset")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster_mod, "pull_path", delivers_then_fails)
+        with pytest.raises(MachineSyncError):
+            sync_machine("box", catalog)
+    path.write_bytes(first_line)
+
+    result = sync_machine("box", catalog)
+
+    assert [p["problem"] for p in result["problems"]] == ["shrunk"]
+    run = get_run("run-a", catalog)
+    assert run is not None and run.status == "completed"
+
+
+def test_bytes_that_never_arrived_stay_reported(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.cluster as cluster_mod
+
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    first_line = path.read_bytes().splitlines(keepends=True)[0]
+    real_pull = cluster_mod.pull_path
+
+    def truncated_first(remote: str, src: str, dst: str) -> None:
+        path.write_bytes(first_line)
+        real_pull(remote, src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster_mod, "pull_path", truncated_first)
+        assert [p["problem"] for p in sync_machine("box", catalog)["problems"]] == ["short"]
+    assert [p["problem"] for p in sync_machine("box", catalog)["problems"]] == ["short"]
+
+
+def test_a_newer_file_beside_a_leftover_copy_is_not_replaced(cluster: Path, catalog: Path) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    sync_machine("box", catalog)
+    local = machine_root("box") / PROJECT_A / path.name
+    local.with_name(f"{local.name}.kept").write_bytes(full.splitlines(keepends=True)[0])
+    path.unlink()
+    assert sync_machine("box", catalog)["validation_ok"]
+    assert local.read_bytes() == full
+
+
+def test_a_second_sync_of_the_same_machine_is_refused(cluster: Path, catalog: Path) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    with _machine_lock("box"), pytest.raises(MachineSyncError, match="another sync"):
+        sync_machine("box", catalog)
+
+
+def test_an_unfinished_sync_does_not_say_all_received(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+
+    def broken(*_args: str) -> None:
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr("bathos.cluster.pull_path", broken)
+    with pytest.raises(MachineSyncError):
+        sync_machine("box", catalog)
+    assert "all received" not in machine_status(catalog)["message"]

@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 import re
 import subprocess
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import duckdb
@@ -48,6 +47,11 @@ def machine_root(machine: str) -> Path:
     return machines_root() / machine
 
 
+def _check_machine_name(machine: str) -> None:
+    if not _MACHINE_NAME_RE.fullmatch(machine):
+        raise MachineSyncError(f"not a valid machine name: {machine!r}")
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -74,6 +78,9 @@ def _list_remote_segments(machine: str) -> dict[str, int]:
     for line in proc.stdout.splitlines():
         size, sep, name = line.partition(" ")
         if sep and size.isdigit():
+            path = PurePosixPath(name)
+            if path.is_absolute() or ".." in path.parts:
+                raise MachineSyncError(f"{machine} listed a file outside its log: {name!r}")
             listed[name] = int(size)
     return listed
 
@@ -134,6 +141,9 @@ def _inspect_segment(
     path: Path, remote_bytes: int, prior: dict[str, Any] | None
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return ``(receipt entry, problem)`` for one listed segment after the pull."""
+    if prior is not None:
+        # The most ever seen there, so bytes that were never received stay reported.
+        remote_bytes = max(remote_bytes, prior["remote_bytes"])
     try:
         stat = path.stat()
     except FileNotFoundError:
@@ -147,19 +157,13 @@ def _inspect_segment(
         entry = {**prior, "remote_bytes": remote_bytes}
     else:
         content = path.read_bytes()
-        if (
-            prior is not None
-            and hashlib.sha256(content[: prior["local_bytes"]]).hexdigest() != prior["sha256"]
-        ):
-            # Keeping the earlier entry keeps this reported until someone resolves it.
-            return prior, "rewritten"
         complete = content[: content.rfind(b"\n") + 1]
         last_seq, gap = _last_seq(complete)
         entry = {
             "remote_bytes": remote_bytes,
             "local_bytes": len(content),
+            "complete_bytes": len(complete),
             "mtime_ns": stat.st_mtime_ns,
-            "sha256": hashlib.sha256(content).hexdigest(),
             "events": complete.count(b"\n"),
             "last_seq": last_seq,
             "gap": gap,
@@ -171,34 +175,49 @@ def _inspect_segment(
     return entry, None
 
 
-def _put_back(kept: Path) -> None:
-    """Restore a segment set aside by `_pull`, unless what is there now is at least as long."""
+def _settle(kept: Path) -> str | None:
+    """Choose between a copy set aside before a pull and what the pull left in its place.
+
+    Segments are append-only, so a pulled file is accepted only if it continues the copy we held.
+    Otherwise that copy goes back, and the reason is returned.
+    """
     segment = kept.with_name(kept.name.removesuffix(_KEPT_SUFFIX))
-    if not segment.exists() or segment.stat().st_size < kept.stat().st_size:
+    problem: str | None = None
+    if not segment.exists():
         os.replace(kept, segment)
+    elif not segment.samefile(kept):
+        held, pulled = kept.read_bytes(), segment.read_bytes()
+        if not pulled.startswith(held):
+            problem = "shrunk" if held.startswith(pulled) else "rewritten"
+            os.replace(kept, segment)
     kept.unlink(missing_ok=True)
+    return problem
 
 
-def _pull(machine: str, listed: dict[str, int], prior: dict[str, dict[str, Any]]) -> set[str]:
-    """Pull the mirror. Returns segments that are now shorter there; their local copy is kept."""
+def _pull(machine: str) -> dict[str, str]:
+    """Pull the mirror. No received copy is lost; returns the segments whose old copy was put back."""
     from bathos import cluster
 
     root = machine_root(machine)
-    for kept in root.rglob(f"*{_KEPT_SUFFIX}"):  # left by a sync that was killed
-        _put_back(kept)
-    shrunk = {
-        name
-        for name, size in listed.items()
-        if name in prior and size < prior[name]["local_bytes"] and (root / name).is_file()
-    }
-    for name in shrunk:
-        os.link(root / name, root / f"{name}{_KEPT_SUFFIX}")
+    for kept in list(root.rglob(f"*{_KEPT_SUFFIX}")):  # left by a sync that was killed
+        _settle(kept)
+    # Hard links, so this copies no data. rsync replaces a file rather than writing into it.
+    aside = []
+    for segment in list(root.rglob("*.jsonl")):
+        if segment.is_file() and not segment.is_symlink():
+            kept = segment.with_name(f"{segment.name}{_KEPT_SUFFIX}")
+            os.link(segment, kept)
+            aside.append(kept)
+    problems: dict[str, str] = {}
     try:
         cluster.pull_path(machine, _REMOTE_MIRROR, f"{root}/")
     finally:
-        for name in shrunk:
-            _put_back(root / f"{name}{_KEPT_SUFFIX}")
-    return shrunk
+        for kept in aside:
+            problem = _settle(kept)
+            if problem is not None:
+                name = kept.relative_to(root).as_posix().removesuffix(_KEPT_SUFFIX)
+                problems[name] = problem
+    return problems
 
 
 def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()) -> dict[str, Any]:
@@ -211,8 +230,7 @@ def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()
     from bathos.runlog.ingest import run_ingest
     from bathos.runlog.mode import is_log_mode
 
-    if not _MACHINE_NAME_RE.fullmatch(machine):
-        raise MachineSyncError(f"not a valid machine name: {machine!r}")
+    _check_machine_name(machine)
     if not is_log_mode(catalog_dir):
         raise MachineSyncError(
             "machine sync needs the run log to be switched on: run `bth migrate --to-log`"
@@ -233,7 +251,7 @@ def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()
         unfinished = {**receipt, "failed_at": started_at, "error": "stopped, or still running"}
         _write_receipt(machine, unfinished)
         try:
-            shrunk = _pull(machine, listed, prior)
+            put_back = _pull(machine)
         except Exception as exc:
             _write_receipt(machine, {**unfinished, "error": str(exc).strip() or repr(exc)})
             raise MachineSyncError(f"pull from {machine} did not finish: {exc}") from exc
@@ -244,26 +262,24 @@ def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()
             p for p in receipt["problems"] if p["segment"] not in listed
         ]
         for name, remote_bytes in sorted(listed.items()):
-            if name in shrunk:
-                problem: str | None = "shrunk"
-            else:
-                entry, problem = _inspect_segment(
-                    machine_root(machine) / name, remote_bytes, prior.get(name)
-                )
-                if entry is not None:
-                    segments[name] = entry
+            entry, problem = _inspect_segment(
+                machine_root(machine) / name, remote_bytes, prior.get(name)
+            )
+            if entry is not None:
+                segments[name] = entry
+            problem = put_back.get(name, problem)
             if problem is not None:
                 problems.append({"segment": name, "problem": problem})
-        received = {
-            "v": RECEIPT_VERSION,
-            "machine": machine,
-            "listed_at": started_at,
-            "completed_at": _now().isoformat(),
-            "segments": segments,
-            "problems": problems,
-        }
         _write_receipt(
-            machine, {**received, "failed_at": started_at, "error": "received but not indexed"}
+            machine,
+            {
+                "v": RECEIPT_VERSION,
+                "machine": machine,
+                "listed_at": started_at,
+                "completed_at": _now().isoformat(),
+                "segments": segments,
+                "problems": problems,
+            },
         )
         try:
             report = run_ingest(catalog_dir)
@@ -271,7 +287,6 @@ def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()
             raise MachineSyncError(
                 f"received everything from {machine}, but indexing it failed: {exc!r}"
             ) from exc
-        _write_receipt(machine, received)
 
     runs: dict[str, str | None] = {}
     found_lines: list[str] = []
@@ -307,7 +322,7 @@ def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()
         "indexed": report.ran,
         "problems": problems,
         "runs": runs,
-        "validation_ok": not problems and not absent,
+        "validation_ok": status["validation_ok"] and not absent,
         "message": "\n".join(lines),
     }
 
@@ -350,6 +365,27 @@ def _unindexed_lines(catalog_dir: Path, machine: str) -> int:
     return row[0] if row else 0
 
 
+def _unindexed_segments(catalog_dir: Path, machine: str, segments: dict[str, Any]) -> int:
+    """How many received segments hold complete lines that ingest has not read yet."""
+    from bathos.index import connect_read
+
+    con = connect_read(catalog_dir, read_only=True, missing="empty")
+    try:
+        rows = con.execute(
+            "SELECT root_id || '/' || path, byte_offset FROM ingest_watermarks "
+            "WHERE root_kind = 'machine-mirror'"
+        ).fetchall()
+    except duckdb.CatalogException:  # nothing indexed yet
+        rows = []
+    finally:
+        con.close()
+    read_to = dict(rows)
+    return sum(
+        read_to.get(f"{machine}::{name}", 0) < entry["complete_bytes"]
+        for name, entry in segments.items()
+    )
+
+
 def _lost_segments(machine: str, segments: dict[str, Any]) -> list[str]:
     root = machine_root(machine)
     lost = []
@@ -383,13 +419,15 @@ _PROBLEM_TEXT = {
     "short": "received only in part",
     "gap": "events missing inside it",
     "shrunk": "now shorter on the machine; the longer copy was kept here",
-    "rewritten": "received content changed on the machine; new events in it may not be indexed",
+    "rewritten": "changed on the machine; the copy received first was kept here",
     "lost": "received earlier, but no longer whole here",
 }
 
 
 def machine_status(catalog_dir: Path, *, machine: str = "") -> dict[str, Any]:
     """Report every synced machine from its receipt. Reads local files only."""
+    if machine:
+        _check_machine_name(machine)
     names = (
         [machine]
         if machine
@@ -408,6 +446,7 @@ def machine_status(catalog_dir: Path, *, machine: str = "") -> dict[str, Any]:
             if segment not in known
         ]
         unindexed = _unindexed_lines(catalog_dir, name)
+        pending = _unindexed_segments(catalog_dir, name, receipt["segments"])
         error = receipt.get("error")
         unfinished = _unfinished_runs(catalog_dir, receipt["segments"])
         machines.append(
@@ -419,19 +458,22 @@ def machine_status(catalog_dir: Path, *, machine: str = "") -> dict[str, Any]:
                 "error": error,
                 "unfinished_runs": unfinished,
                 "unindexed_lines": unindexed,
+                "unindexed_segments": pending,
             }
         )
         completed = receipt["completed_at"]
         synced = f"synced {_age(completed)}" if completed else "never fully synced"
-        received = "all received" if not problems else f"{_count(len(problems), 'problem')}"
+        if problems:
+            received = _count(len(problems), "problem")
+        else:
+            received = "all received" if not error else "unfinished"
         lines.append(f"{name}: {synced}, {_count(len(receipt['segments']), 'segment')}, {received}")
         if error:
             lines.append(f"  last sync did not finish ({_age(receipt['failed_at'])}): {error}")
         lines.extend(f"  {p['segment']}: {_PROBLEM_TEXT[p['problem']]}" for p in problems)
-        if problems:
+        if pending:
             lines.append(
-                f"  to accept these as they are, delete {machine_root(name) / RECEIPT_FILENAME} "
-                "and sync again"
+                f"  {_count(pending, 'segment')} received but not indexed yet: sync again to index"
             )
         if unindexed:
             lines.append(
@@ -448,6 +490,8 @@ def machine_status(catalog_dir: Path, *, machine: str = "") -> dict[str, Any]:
         lines.append("no machine synced yet: run `bth sync --machine <name>`")
     return {
         "machines": machines,
-        "validation_ok": all(not m["problems"] and not m["error"] for m in machines),
+        "validation_ok": all(
+            not (m["problems"] or m["error"] or m["unindexed_segments"]) for m in machines
+        ),
         "message": "\n".join(lines),
     }
