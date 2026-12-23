@@ -346,6 +346,20 @@ class BlastRadiusReport:
     warnings: list[str] = field(default_factory=list)
     #: Standalone parity record IDs implicated by ``parity_setting`` anchors (#7096 P5).
     affected_records: list[str] = field(default_factory=list)
+    #: ``--commit`` / ``--commit-range`` only: runs bathos cannot rule out. A changed file
+    #: that could be imported is not named by the run, and the run does not provably
+    #: contain the fix. Neither affected nor clean.
+    unknown: list[BlastRadiusMatch] = field(default_factory=list)
+    #: Members of ``unknown`` from another project, which are not written to the ledger.
+    unrecorded_run_ids: list[str] = field(default_factory=list)
+
+    @property
+    def unknown_run_ids(self) -> list[str]:
+        return [m.run_id for m in self.unknown]
+
+    @property
+    def unknown_count(self) -> int:
+        return len(self.unknown)
 
     @property
     def unverifiable_run_ids(self) -> list[str]:
@@ -600,6 +614,11 @@ def _via(sources: dict[str, list[str]], matched_files: list[str]) -> str:
             if label not in labels:
                 labels.append(label)
     return ", ".join(labels)
+
+
+def _shorten(files: list[str], limit: int = 5) -> str:
+    more = f" and {len(files) - limit} more" if len(files) > limit else ""
+    return ", ".join(files[:limit]) + more
 
 
 def _cool_tier_runs(catalog_dir: Path, project: str | None) -> list[Run]:
@@ -2045,6 +2064,63 @@ def _assess_import_closure_run(
     return "unaffected", None
 
 
+#: Changed files with these suffixes cannot be imported. Anything else might be.
+_NOT_IMPORTABLE_SUFFIXES = frozenset(
+    {".md", ".rst", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf"}
+)
+
+
+class _UnnamedImports:
+    """Decides which runs may have imported a changed file that they do not name."""
+
+    def __init__(self, project_root: Path, changed_files: list[str], fix_tip: str) -> None:
+        self.project_root = project_root
+        self.fix_tip = fix_tip
+        self.importable = [
+            f for f in changed_files if Path(f).suffix.lower() not in _NOT_IMPORTABLE_SUFFIXES
+        ]
+        self._contains_fix: dict[str, bool] = {}
+        self._in_repo: dict[str, bool] = {}
+        self._slug = None
+        with contextlib.suppress(OSError, ValueError):
+            doc = tomllib.loads((project_root / ".bth.toml").read_text(encoding="utf-8"))
+            self._slug = doc.get("project", {}).get("slug")
+
+    def missed(self, run: Run, named: list[str], status: str) -> list[str]:
+        """Changed files *run* may have imported without bathos knowing. Empty when the run
+        verifiably ran code that already contained the fix."""
+        unnamed = [f for f in self.importable if f not in named]
+        if not unnamed:
+            return []
+        if not run.git_dirty and status not in ("DIRTY_RUN", "UNKNOWN_CODE"):
+            sha = run.git_hash
+            if sha not in self._contains_fix:
+                self._contains_fix[sha] = (
+                    _is_ancestor(self.fix_tip, sha, self.project_root) is True
+                    if sha and sha not in ("unknown", "nogit")
+                    else False
+                )
+            if self._contains_fix[sha]:
+                return []
+        return unnamed
+
+    def is_this_projects(self, run: Run) -> bool:
+        """False for a run of another project: its commit is not in this repository."""
+        if self._slug and run.project_slug == self._slug:
+            return True
+        sha = run.git_hash or ""
+        if sha not in self._in_repo:
+            self._in_repo[sha] = bool(_HEX_DIGEST_RE.fullmatch(sha)) and (
+                subprocess.run(
+                    ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                    cwd=self.project_root,
+                    capture_output=True,
+                ).returncode
+                == 0
+            )
+        return self._in_repo[sha]
+
+
 def assess_blast_radius(
     catalog_dir: Path | str,
     project_root: Path | str,
@@ -2353,6 +2429,35 @@ def assess_blast_radius(
     unaffected_run_ids: list[str] = []
     instrument_pkg_recorded_count = 0
     affected_records_set: set[str] = set()
+    unknown: list[BlastRadiusMatch] = []
+    unrecorded: list[str] = []
+    imports = None
+    if anchor_kind in ("commit", "commit_range"):
+        fix_tip = commit or (commit_range or "").partition("..")[2] or "HEAD"
+        imports = _UnnamedImports(project_root, changed_files, fix_tip)
+
+    def _no_match(run: Run, named: list[str], campaign_id: str) -> None:
+        """A run the file match did not implicate: unaffected, unless it may import it."""
+        status = check_results[run.id].status if run.id in check_results else "OK"
+        missed = imports.missed(run, named, status) if imports is not None else []
+        if not missed:
+            unaffected_run_ids.append(run.id)
+            return
+        unknown.append(
+            BlastRadiusMatch(
+                run_id=run.id,
+                git_hash=run.git_hash,
+                command=run.command,
+                campaign_id=campaign_id,
+                matched_files=[],
+                reason=(
+                    f"changed file(s) {_shorten(missed)} are not named by this run, and bathos "
+                    "cannot rule out that it imports them"
+                ),
+            )
+        )
+        if imports is not None and not imports.is_this_projects(run):
+            unrecorded.append(run.id)
 
     # Resolve affected standalone parity records + runs for parity_setting anchors (#7096 P5)
     matched_parity_run_ids: dict[str, str] = {}
@@ -2629,7 +2734,7 @@ def assess_blast_radius(
         sources = _run_match_sources(run, changed_files, ctx)
         matched_files = list(sources)
         if not matched_files:
-            unaffected_run_ids.append(run.id)
+            _no_match(run, [], camp_id)
             continue
         matched_anywhere.update(matched_files)
         touch = f"touches {matched_files} via {_via(sources, matched_files)}"
@@ -2695,7 +2800,20 @@ def assess_blast_radius(
                 )
             )
         else:
-            unaffected_run_ids.append(run.id)
+            _no_match(run, matched_files, camp_id)
+
+    if unknown and imports is not None:
+        missed_files = [f for f in imports.importable if f not in matched_anywhere]
+        warnings.append(
+            f"{len(unknown)} run(s) are unknown, not unaffected: "
+            f"{_shorten(missed_files or imports.importable)} changed, their recorded command "
+            "does not name it, and bathos records no imports."
+        )
+    if unrecorded:
+        warnings.append(
+            f"{len(unrecorded)} of the unknown run(s) belong to another project (their commit "
+            "is not in this repository). They are listed here but not written to the ledger."
+        )
 
     if anchor_kind == "file":
         for path in dict.fromkeys(changed_files):
@@ -2763,6 +2881,8 @@ def assess_blast_radius(
         unaffected_run_ids=unaffected_run_ids,
         warnings=warnings,
         affected_records=sorted(affected_records_set),
+        unknown=unknown,
+        unrecorded_run_ids=unrecorded,
     )
 
 
@@ -2809,6 +2929,35 @@ def flag_blast_radius(
         return _flag_blast_radius_impl(report, catalog_dir)
 
 
+def _latest_run_states(
+    con: duckdb.DuckDBPyConnection,
+) -> dict[str, tuple[str, str | None, str | None]]:
+    """`run id -> (state, anchor_kind, anchor_value)` of each run's latest ledger record."""
+    rows = con.execute(
+        "SELECT entity_id, to_state, anchor_kind, anchor_value FROM blast_radius_ledger "
+        "WHERE entity_type = 'run' "
+        "QUALIFY row_number() OVER (PARTITION BY entity_id ORDER BY amended_at DESC) = 1"
+    ).fetchall()
+    return {
+        entity_id: (state or "unverifiable", kind, value) for entity_id, state, kind, value in rows
+    }
+
+
+def _latest_run_states_log_mode(
+    catalog_dir: Path | str,
+) -> dict[str, tuple[str, str | None, str | None]]:
+    """`_latest_run_states` over the log-mode index."""
+    con = connect_read(Path(catalog_dir), read_only=True, wire_validity=False, missing="empty")
+    try:
+        return _latest_run_states(con)
+    except duckdb.Error as exc:
+        if _LEDGER.is_missing_table_error(exc):
+            return {}
+        raise
+    finally:
+        con.close()
+
+
 def _flag_blast_radius_impl(
     report: BlastRadiusReport, catalog_dir: Path | str
 ) -> list[BlastRadiusRecord]:
@@ -2833,71 +2982,84 @@ def _flag_blast_radius_impl(
     existence (a `_connect()` side effect -- see the get_run() comment below)
     is unchanged from before this connection was shared.
     """
-    from bathos.runlog.emit import current_mode, in_unit_of_work
+    from bathos.runlog.emit import current_mode, in_unit_of_work, unit_of_work
     from bathos.runlog.mode import is_log_mode
 
     log_mode = current_mode() if in_unit_of_work() else is_log_mode(Path(catalog_dir))
     records: list[BlastRadiusRecord] = []
-    batch_run_states: dict[str, str] = {}
+    prior: dict[str, tuple[str, str | None, str | None]] | None = None
+    unrecorded = set(report.unrecorded_run_ids)
     con: duckdb.DuckDBPyConnection | None = None
-    try:
-        for match, to_state in [
-            *((m, "affected") for m in report.affected),
-            *((m, "unverifiable") for m in report.unverifiable),
-        ]:
-            shadow_verdict_json = None
-            if to_state == "affected":
-                try:
-                    run = get_run(match.run_id, Path(catalog_dir))
-                except duckdb.Error:
-                    run = None
-                if run is not None:
-                    shadow_verdict_json = json.dumps(compute_shadow_auto_clear_verdict(run))
+    # One unit of work for the whole batch: log mode refreshes its index once, not per record.
+    unit = unit_of_work(Path(catalog_dir)) if log_mode else contextlib.nullcontext()
+    with unit:
+        try:
+            for match, to_state in [
+                *((m, "affected") for m in report.affected),
+                *((m, "unverifiable") for m in report.unverifiable),
+                *((m, "unknown") for m in report.unknown if m.run_id not in unrecorded),
+            ]:
+                shadow_verdict_json = None
+                if to_state == "affected":
+                    try:
+                        run = get_run(match.run_id, Path(catalog_dir))
+                    except duckdb.Error:
+                        run = None
+                    if run is not None:
+                        shadow_verdict_json = json.dumps(compute_shadow_auto_clear_verdict(run))
 
-            if log_mode:
-                from_state = batch_run_states.get(match.run_id)
-                if from_state is None:
-                    from_state = fold_blast_radius_state(catalog_dir, "run", match.run_id)
-                batch_run_states[match.run_id] = to_state
-            else:
-                if con is None:
-                    con = _connect(catalog_dir)
-                from_state = _fold_state_using_conn(con, "run", match.run_id)
+                if prior is None:
+                    if log_mode:
+                        prior = _latest_run_states_log_mode(catalog_dir)
+                    else:
+                        if con is None:
+                            con = _connect(catalog_dir)
+                        prior = _latest_run_states(con)
+                from_state, last_kind, last_value = prior.get(match.run_id, ("clean", None, None))
+                anchor = (report.anchor_kind, report.anchor_value)
 
-            record = BlastRadiusRecord(
-                entity_type="run",
-                entity_id=match.run_id,
-                to_state=to_state,
-                from_state=from_state,
-                anchor_kind=report.anchor_kind,
-                anchor_value=report.anchor_value,
-                matched_files=json.dumps(match.matched_files),
-                shadow_verdict=shadow_verdict_json,
-                match_reason=match.reason,
-            )
-            records.append(append_ledger_record(record, catalog_dir, con=con))
-        for rec_id in getattr(report, "affected_records", ()) or ():
-            if log_mode:
-                rec_from_state = fold_blast_radius_state(catalog_dir, "parity_record", rec_id)
-            else:
-                if con is None:
-                    con = _connect(catalog_dir)
-                rec_from_state = _fold_state_using_conn(con, "parity_record", rec_id)
-            prec_record = BlastRadiusRecord(
-                entity_type="parity_record",
-                entity_id=rec_id,
-                to_state="affected",
-                from_state=rec_from_state,
-                anchor_kind=report.anchor_kind,
-                anchor_value=report.anchor_value,
-                matched_files="[]",
-                shadow_verdict=None,
-                match_reason=f"parity_setting anchor {report.anchor_value!r} implicates parity_record {rec_id!r}",
-            )
-            records.append(append_ledger_record(prec_record, catalog_dir, con=con))
-    finally:
-        if con is not None:
-            con.close()
+                # `unknown` never replaces a stronger flag, and saying it twice adds nothing.
+                if to_state == "unknown" and (
+                    from_state in ("affected", "unverifiable")
+                    or (from_state == "unknown" and (last_kind, last_value) == anchor)
+                ):
+                    continue
+                prior[match.run_id] = (to_state, *anchor)
+
+                record = BlastRadiusRecord(
+                    entity_type="run",
+                    entity_id=match.run_id,
+                    to_state=to_state,
+                    from_state=from_state,
+                    anchor_kind=report.anchor_kind,
+                    anchor_value=report.anchor_value,
+                    matched_files=json.dumps(match.matched_files),
+                    shadow_verdict=shadow_verdict_json,
+                    match_reason=match.reason,
+                )
+                records.append(append_ledger_record(record, catalog_dir, con=con))
+            for rec_id in getattr(report, "affected_records", ()) or ():
+                if log_mode:
+                    rec_from_state = fold_blast_radius_state(catalog_dir, "parity_record", rec_id)
+                else:
+                    if con is None:
+                        con = _connect(catalog_dir)
+                    rec_from_state = _fold_state_using_conn(con, "parity_record", rec_id)
+                prec_record = BlastRadiusRecord(
+                    entity_type="parity_record",
+                    entity_id=rec_id,
+                    to_state="affected",
+                    from_state=rec_from_state,
+                    anchor_kind=report.anchor_kind,
+                    anchor_value=report.anchor_value,
+                    matched_files="[]",
+                    shadow_verdict=None,
+                    match_reason=f"parity_setting anchor {report.anchor_value!r} implicates parity_record {rec_id!r}",
+                )
+                records.append(append_ledger_record(prec_record, catalog_dir, con=con))
+        finally:
+            if con is not None:
+                con.close()
     return records
 
 
@@ -2957,16 +3119,24 @@ def propagate_to_campaigns(
     for m in report.unverifiable:
         if m.campaign_id:
             by_campaign.setdefault(m.campaign_id, []).append((m, "unverifiable"))
+    skipped = set(report.unrecorded_run_ids)
+    for m in report.unknown:
+        if m.campaign_id and m.run_id not in skipped:
+            by_campaign.setdefault(m.campaign_id, []).append((m, "unknown"))
 
     records: list[BlastRadiusRecord] = []
     for campaign_id, entries in by_campaign.items():
-        to_state = "affected" if any(s == "affected" for _, s in entries) else "unverifiable"
+        states = {s for _, s in entries}
+        to_state = next(s for s in ("affected", "unverifiable", "unknown") if s in states)
+        current = fold_blast_radius_state(catalog_dir, "campaign", campaign_id)
+        if to_state == "unknown" and current in ("affected", "unverifiable"):
+            continue
         matched_files = sorted({f for m, _ in entries for f in m.matched_files})
         record = BlastRadiusRecord(
             entity_type="campaign",
             entity_id=campaign_id,
             to_state=to_state,
-            from_state=fold_blast_radius_state(catalog_dir, "campaign", campaign_id),
+            from_state=current,
             anchor_kind=report.anchor_kind,
             anchor_value=report.anchor_value,
             matched_files=json.dumps(matched_files),
@@ -3052,6 +3222,11 @@ def propagate_to_claims(
     for m in report.unverifiable:
         if m.campaign_id:
             by_campaign.setdefault(m.campaign_id, set()).add(m.run_id)
+    proven = {cid: set(ids) for cid, ids in by_campaign.items()}
+    skipped = set(report.unrecorded_run_ids)
+    for m in report.unknown:
+        if m.campaign_id and m.run_id not in skipped:
+            by_campaign.setdefault(m.campaign_id, set()).add(m.run_id)
 
     if not by_campaign:
         return []
@@ -3068,7 +3243,7 @@ def propagate_to_claims(
     # is still open raised "Connection Error: Can't open a connection to same database
     # file with a different configuration than existing connections" (caught by this
     # module's own tests).
-    to_write: list[tuple[str, list[str]]] = []
+    to_write: list[tuple[str, list[str], str]] = []
     try:
         for campaign_id, run_ids in by_campaign.items():
             try:
@@ -3081,24 +3256,34 @@ def propagate_to_claims(
                 continue
             if claim is None:
                 continue
-            implicated = _clauses_backed_by_runs(db, claim, run_ids)
+            to_state = "affected"
+            implicated = _clauses_backed_by_runs(db, claim, proven.get(campaign_id, set()))
+            if not implicated:
+                to_state = "unknown"
+                implicated = _clauses_backed_by_runs(db, claim, run_ids)
             if not implicated:
                 continue
-            to_write.append((campaign_id, implicated))
+            to_write.append((campaign_id, implicated, to_state))
     finally:
         db.close()
 
     records: list[BlastRadiusRecord] = []
-    for campaign_id, implicated in to_write:
+    for campaign_id, implicated, to_state in to_write:
+        current = fold_blast_radius_state(catalog_dir, "claim", campaign_id)
+        if to_state == "unknown" and current in ("affected", "unverifiable"):
+            continue
         record = BlastRadiusRecord(
             entity_type="claim",
             entity_id=campaign_id,
-            to_state="affected",
-            from_state=fold_blast_radius_state(catalog_dir, "claim", campaign_id),
+            to_state=to_state,
+            from_state=current,
             anchor_kind=report.anchor_kind,
             anchor_value=report.anchor_value,
             matched_clauses=json.dumps(sorted(implicated)),
-            match_reason=f"union-gate clause(s) {sorted(implicated)} backed by an affected run",
+            match_reason=(
+                f"union-gate clause(s) {sorted(implicated)} backed by an "
+                f"{'affected' if to_state == 'affected' else 'unknown'} run"
+            ),
         )
         records.append(append_ledger_record(record, catalog_dir))
     return records
@@ -3198,6 +3383,7 @@ def record_shadow_trigger(
         matched_files=json.dumps(sorted({f for m in all_matches for f in m.matched_files})),
         match_reason=(
             f"keyword={keyword}; {len(report.affected)} affected, "
+            f"{len(report.unknown)} unknown, "
             f"{len(report.unverifiable)} unverifiable run(s) would have been flagged: "
             f"{[m.run_id for m in all_matches]}"
         ),

@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -22,12 +23,15 @@ from types import SimpleNamespace
 import duckdb
 import pytest
 
+from bathos import config as bathos_config
 from bathos import validity
 from bathos.index import connect_read
 from bathos.mcp import find_runs_tool, list_runs_tool, run_sql_tool
 from bathos.query import find_runs, list_runs, run_sql
+from bathos.runlog import project_id
 from bathos.runlog.emit import emit_event, run_event_data, unit_of_work
 from bathos.runlog.ingest import ingest_after_write
+from bathos.runlog.writer import reset_writers_for_test
 from bathos.runner import run_script
 from bathos.schema import Run
 from bathos.supersession import add_supersession_edge
@@ -60,14 +64,61 @@ def _run(repo: Path, cat_dir: Path, script: Path) -> str:
     return new_id
 
 
-def _catalog(tmp_path, monkeypatch, *, log: bool, n: int = 3):
-    repo, cat_dir, script, _ = _setup_project(tmp_path, monkeypatch, log_mode=log)
-    ids = [_run(repo, cat_dir, script) for _ in range(n)]
-    if not log:
-        from bathos.compact import compact
+# Building a catalog (three real `bth run`s) is most of this file's run time, so it is
+# built once per storage mode. Events record absolute roots, so each test gets the
+# snapshot restored at the path it was built at rather than a copy elsewhere.
+_TEMPLATES: dict[bool, tuple[Path, Path, list[str]]] = {}
 
-        compact(cat_dir)
-    return repo, cat_dir, script, ids
+
+def _forget_process_state() -> None:
+    reset_writers_for_test()
+    project_id._registered_this_process.clear()
+
+
+def _use_home(mp: pytest.MonkeyPatch, home: Path) -> None:
+    mp.setenv("HOME", str(home))
+    mp.setattr(bathos_config, "PROJECTS_REGISTRY", home / ".bth" / "projects.toml")
+
+
+def _build_template(base: Path, *, log: bool) -> tuple[Path, Path, list[str]]:
+    work = base / "work"
+    home = work / "home"
+    home.mkdir(parents=True)
+    with pytest.MonkeyPatch.context() as mp:
+        _use_home(mp, home)
+        repo, cat_dir, script, _ = _setup_project(work, mp, log_mode=log)
+        ids = [_run(repo, cat_dir, script) for _ in range(3)]
+        if not log:
+            from bathos.compact import compact
+
+            compact(cat_dir)
+    _forget_process_state()
+    shutil.copytree(work, base / "snapshot", symlinks=True)
+    return base, script.relative_to(work), ids
+
+
+@pytest.fixture
+def _catalog(tmp_path_factory, monkeypatch):
+    def restore(*, log: bool):
+        _forget_process_state()
+        if log not in _TEMPLATES:
+            base = tmp_path_factory.mktemp("log" if log else "legacy")
+            _TEMPLATES[log] = _build_template(base, log=log)
+        base, script, ids = _TEMPLATES[log]
+        work = base / "work"
+        shutil.rmtree(work)
+        shutil.copytree(base / "snapshot", work, symlinks=True)
+        repo, cat_dir = work / "ws", work / "catalog"
+        _use_home(monkeypatch, work / "home")
+        monkeypatch.chdir(repo)
+        monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(repo))
+        monkeypatch.setenv("BTH_PROJECT_ROOT", str(repo))
+        monkeypatch.setenv("BTH_CATALOG_DIR", str(cat_dir))
+        monkeypatch.setenv("BTH_PROJECT_SLUG", "testproj")
+        return repo, cat_dir, work / script, list(ids)
+
+    yield restore
+    _forget_process_state()
 
 
 def _current_ids(cat_dir: Path) -> set[str]:
@@ -98,8 +149,8 @@ def _emit(cat_dir: Path, kind: str, entity: str, data: dict) -> None:
     ingest_after_write(cat_dir)
 
 
-def test_each_new_supersession_is_hidden_at_once(tmp_path, monkeypatch, log_mode):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=log_mode)
+def test_each_new_supersession_is_hidden_at_once(_catalog, log_mode):
+    _, cat_dir, _, ids = _catalog(log=log_mode)
     _assert_hidden(cat_dir, set(), ids)  # builds the cache before any supersession
 
     add_supersession_edge("run", ids[0], "run", ids[2], "why", catalog_dir=cat_dir)
@@ -110,8 +161,8 @@ def test_each_new_supersession_is_hidden_at_once(tmp_path, monkeypatch, log_mode
 
 
 @pytest.mark.parametrize("ledger", ["blast_radius", "archived"])
-def test_ledger_hiding_reasons_are_picked_up_in_log_mode(tmp_path, monkeypatch, ledger):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_ledger_hiding_reasons_are_picked_up_in_log_mode(_catalog, ledger):
+    _, cat_dir, _, ids = _catalog(log=True)
     _assert_hidden(cat_dir, set(), ids)
 
     now = datetime.now(UTC).isoformat()
@@ -156,8 +207,8 @@ def test_ledger_hiding_reasons_are_picked_up_in_log_mode(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("env", ["BTH_NO_INGEST", "SLURM_JOB_ID"])
-def test_stale_cache_that_may_not_be_rewritten_still_hides(tmp_path, monkeypatch, env):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_stale_cache_that_may_not_be_rewritten_still_hides(_catalog, monkeypatch, env):
+    _, cat_dir, _, ids = _catalog(log=True)
     _assert_hidden(cat_dir, set(), ids)
     add_supersession_edge("run", ids[0], "run", ids[2], "why", catalog_dir=cat_dir)
     stale = validity_cache_db_path(cat_dir).read_bytes()
@@ -167,8 +218,8 @@ def test_stale_cache_that_may_not_be_rewritten_still_hides(tmp_path, monkeypatch
     assert validity_cache_db_path(cat_dir).read_bytes() == stale
 
 
-def test_missing_cache_under_slurm_still_hides(tmp_path, monkeypatch, log_mode):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=log_mode)
+def test_missing_cache_under_slurm_still_hides(_catalog, monkeypatch, log_mode):
+    _, cat_dir, _, ids = _catalog(log=log_mode)
     add_supersession_edge("run", ids[0], "run", ids[2], "why", catalog_dir=cat_dir)
     validity_cache_db_path(cat_dir).unlink(missing_ok=True)
 
@@ -177,8 +228,8 @@ def test_missing_cache_under_slurm_still_hides(tmp_path, monkeypatch, log_mode):
     assert not validity_cache_db_path(cat_dir).exists()
 
 
-def test_uncomputable_validity_is_reported_not_silent(tmp_path, monkeypatch):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_uncomputable_validity_is_reported_not_silent(_catalog, monkeypatch):
+    _, cat_dir, _, ids = _catalog(log=True)
     add_supersession_edge("run", ids[0], "run", ids[2], "why", catalog_dir=cat_dir)
     validity_cache_db_path(cat_dir).unlink(missing_ok=True)
 
@@ -210,8 +261,8 @@ def test_uncomputable_validity_is_reported_not_silent(tmp_path, monkeypatch):
     assert "validity could not be computed" in res["notice"]
 
 
-def test_reads_without_a_write_do_not_rebuild(tmp_path, monkeypatch):
-    repo, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_reads_without_a_write_do_not_rebuild(_catalog, tmp_path, monkeypatch):
+    repo, cat_dir, _, ids = _catalog(log=True)
     now = datetime.now(UTC)
     slugless = Run(
         id=str(uuid.uuid4()),
@@ -244,8 +295,10 @@ def test_reads_without_a_write_do_not_rebuild(tmp_path, monkeypatch):
     assert len(set(stamps)) == 1, stamps
 
 
-def test_new_defect_registry_is_applied_from_a_cwd_outside_the_project(tmp_path, monkeypatch):
-    repo, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_new_defect_registry_is_applied_from_a_cwd_outside_the_project(
+    _catalog, tmp_path, monkeypatch
+):
+    repo, cat_dir, _, ids = _catalog(log=True)
     _assert_hidden(cat_dir, set(), ids)
 
     instruments = repo / ".bth" / "instruments"
@@ -270,8 +323,8 @@ def test_new_defect_registry_is_applied_from_a_cwd_outside_the_project(tmp_path,
     assert states == [("unverifiable",)] * len(ids)
 
 
-def test_rebuild_keeps_the_other_tables_in_the_cache_file(tmp_path, monkeypatch):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_rebuild_keeps_the_other_tables_in_the_cache_file(_catalog):
+    _, cat_dir, _, ids = _catalog(log=True)
     _current_ids(cat_dir)
     with duckdb.connect(str(validity_cache_db_path(cat_dir))) as con:
         con.execute(
@@ -311,8 +364,8 @@ assert after == 3, after
 """
 
 
-def test_concurrent_readers_with_one_writer(tmp_path, monkeypatch):
-    repo, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_concurrent_readers_with_one_writer(_catalog):
+    repo, cat_dir, _, ids = _catalog(log=True)
     _current_ids(cat_dir)
     readers = [
         subprocess.Popen(
@@ -335,8 +388,8 @@ def test_concurrent_readers_with_one_writer(tmp_path, monkeypatch):
                 proc.kill()
 
 
-def test_supersede_event_goes_to_the_owning_projects_log(tmp_path, monkeypatch):
-    repo, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_supersede_event_goes_to_the_owning_projects_log(_catalog, monkeypatch):
+    repo, cat_dir, _, ids = _catalog(log=True)
     monkeypatch.delenv("BTH_WORKSPACE_ROOT")
 
     edge = add_supersession_edge("run", ids[0], "run", ids[2], "why", catalog_dir=cat_dir)
@@ -345,8 +398,8 @@ def test_supersede_event_goes_to_the_owning_projects_log(tmp_path, monkeypatch):
     assert edge.id in in_project
 
 
-def test_supersede_by_id_prefix_hides_the_run(tmp_path, monkeypatch, log_mode):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=log_mode)
+def test_supersede_by_id_prefix_hides_the_run(_catalog, log_mode):
+    _, cat_dir, _, ids = _catalog(log=log_mode)
 
     edge = add_supersession_edge("run", ids[0][:8], "run", ids[2][:8], "why", catalog_dir=cat_dir)
 
@@ -354,8 +407,8 @@ def test_supersede_by_id_prefix_hides_the_run(tmp_path, monkeypatch, log_mode):
     _assert_hidden(cat_dir, {ids[0]}, ids)
 
 
-def test_a_held_cache_lock_is_waited_for_once_per_command(tmp_path, monkeypatch):
-    _, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_a_held_cache_lock_is_waited_for_once_per_command(_catalog, monkeypatch):
+    _, cat_dir, _, ids = _catalog(log=True)
     _current_ids(cat_dir)
     add_supersession_edge("run", ids[0], "run", ids[2], "why", catalog_dir=cat_dir)
 
@@ -379,8 +432,8 @@ def test_a_held_cache_lock_is_waited_for_once_per_command(tmp_path, monkeypatch)
     assert 0 < clock[0] < 1.5 * validity._LOCK_WAIT_S
 
 
-def test_supersede_event_is_not_written_into_another_projects_log(tmp_path, monkeypatch):
-    repo, cat_dir, _, ids = _catalog(tmp_path, monkeypatch, log=True)
+def test_supersede_event_is_not_written_into_another_projects_log(_catalog, tmp_path, monkeypatch):
+    repo, cat_dir, _, ids = _catalog(log=True)
     monkeypatch.delenv("BTH_WORKSPACE_ROOT")
     monkeypatch.chdir(tmp_path)
     toml = repo / ".bth.toml"

@@ -28,6 +28,7 @@ from typing import Any
 import duckdb
 
 from bathos.config import default_catalog_dir
+from bathos.runlog.mode import is_log_mode
 from bathos.runlog.project_id import list_registered_roots
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.version_resolver import (
@@ -117,6 +118,11 @@ class ValidityResult:
     estimand_marker: str | None = None  # e.g. "aminx:pre-AMINX-2026-002" | "aminx:unknown"
 
 
+# Part of the inputs hash: bump it whenever the rules below change a verdict, so that a
+# cache written by other rules is never taken for current.
+RESOLVER_VERSION = 2
+
+
 def validity_cache_db_path(catalog_dir: Path | str | None = None) -> Path:
     if catalog_dir is None:
         env_cat = os.environ.get("BTH_CATALOG_DIR")
@@ -144,6 +150,19 @@ def resolve_evidence_tier(stage_name: str | None, epistemic_class: str | None) -
     )
 
 
+def _run_columns(con: duckdb.DuckDBPyConnection) -> str:
+    """The `runs` columns validity reads, as a select list.
+
+    All but `output_metadata`, which is by far the largest (gigabytes across a real
+    catalog) and which nothing here reads unless a defect predicate names it.
+    """
+    return ", ".join(
+        f'"{d[0]}"'
+        for d in con.execute("SELECT * FROM runs LIMIT 0").description
+        if d[0] != "output_metadata"
+    )
+
+
 def _validity_db_state(
     cd: Path, con: duckdb.DuckDBPyConnection | None
 ) -> tuple[list[str], list[str], bool]:
@@ -162,13 +181,22 @@ def _validity_db_state(
         tables = {
             r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
         }
+        # Legacy mode updates run rows in place (compact, reap, epistemic), and a defect
+        # predicate may name any column, so hash whole rows. Not `output_metadata`: it is
+        # gigabytes across a real catalog. In log mode every change is a new event.
+        runs_sql = "SELECT count(*) FROM runs"
+        if "runs" in tables and not is_log_mode(cd):
+            runs_sql = (
+                "SELECT count(*), sum(hash(t)::HUGEINT) FROM "
+                f"(SELECT {_run_columns(con)} FROM runs) AS t"  # noqa: S608 -- catalog columns
+            )
         queries = (
             ("events", "SELECT count(*), max(eid) FROM events"),
             (
                 "ingest_watermarks",
                 "SELECT root_kind, root_id, path, byte_offset FROM ingest_watermarks ORDER BY 1,2,3",
             ),
-            ("runs", "SELECT count(*) FROM runs"),
+            ("runs", runs_sql),
             ("blast_radius_ledger", "SELECT count(*), max(amended_at) FROM blast_radius_ledger"),
             ("archived_items", "SELECT count(*), max(recorded_at) FROM archived_items"),
             ("supersession_edges", "SELECT count(*), max(declared_at) FROM supersession_edges"),
@@ -211,6 +239,7 @@ def compute_validity_inputs_hash(
     """
     cd = Path(catalog_dir)
     hasher = hashlib.sha256()
+    hasher.update(f"resolver:{RESOLVER_VERSION}".encode())
 
     # 1. Database state
     db_state, main_roots, has_slugless_run = _validity_db_state(cd, con)
@@ -616,8 +645,9 @@ def _find_run_main_root(
             }
             if "events" in tables:
                 row = con.execute(
-                    "SELECT main_root FROM events WHERE entity_key = ? AND main_root IS NOT NULL LIMIT 1",
-                    [run_id],
+                    "SELECT main_root FROM events WHERE entity_key = ? AND main_root IS NOT NULL "
+                    "ORDER BY eid LIMIT 1",
+                    [json.dumps([run_id])],
                 ).fetchone()
                 if row and row[0]:
                     p = Path(row[0])
@@ -673,6 +703,65 @@ def _find_run_main_root(
                 return d
 
     return None
+
+
+def _registry_digests(root: Path) -> tuple[tuple[str, str], ...]:
+    """Name and sha256 of each defect registry file in the checkout at *root*."""
+    found = []
+    for path in sorted((root / ".bth" / "instruments").glob("*.toml")):
+        with contextlib.suppress(OSError):
+            found.append((path.name, hashlib.sha256(path.read_bytes()).hexdigest()))
+    return tuple(found)
+
+
+def _live_project_roots(con: duckdb.DuckDBPyConnection | None) -> dict[str, list[Path]]:
+    """Every live checkout of each project slug, in a fixed order.
+
+    A checkout with a defect registry sorts first, so the first one is what a run with
+    no recorded checkout of its own is checked against.
+    """
+    found: dict[str, set[Path]] = {}
+    if con is not None and con.execute(
+        "SELECT 1 FROM duckdb_tables() WHERE table_name = 'events' LIMIT 1"
+    ).fetchone():
+        for slug, root in con.execute(
+            "SELECT DISTINCT project, main_root FROM events "
+            "WHERE project IS NOT NULL AND main_root IS NOT NULL"
+        ).fetchall():
+            if slug and root and Path(root).is_dir():
+                found.setdefault(str(slug), set()).add(Path(root).resolve())
+    for root in list_registered_roots():
+        if root.is_dir() and (root / ".bth.toml").is_file():
+            with contextlib.suppress(Exception):
+                slug = tomllib.loads((root / ".bth.toml").read_text()).get("project", {}).get("slug")
+                if slug:
+                    found.setdefault(str(slug), set()).add(root.resolve())
+    return {
+        slug: sorted(roots, key=lambda r: (not _registry_digests(r), str(r)))
+        for slug, roots in found.items()
+    }
+
+
+def ignored_registry_notices(con: duckdb.DuckDBPyConnection | None) -> list[str]:
+    """One line for each project whose live checkouts hold different defect registries.
+
+    Read from the files on every call rather than stored with the cache, so a read served
+    from the cache says it too.
+    """
+    notices = []
+    for slug, roots in sorted(_live_project_roots(con).items()):
+        digests = {root: _registry_digests(root) for root in roots}
+        if len(set(digests.values())) < 2:
+            continue
+        listed = ", ".join(
+            f"{root} ({', '.join(n for n, _ in digests[root]) or 'no registry'})" for root in roots
+        )
+        notices.append(
+            f"project '{slug}' has checkouts with different defect registries: {listed}. "
+            "A run is checked only against the defect registry of the checkout it ran in "
+            f"(a run with no recorded checkout: {roots[0]}); the other registries are ignored for it."
+        )
+    return notices
 
 
 _DEFECT_STATE_PRIORITY: dict[str, int] = {
@@ -1033,13 +1122,7 @@ def resolve_validity(
         runs_by_id: dict[str, dict[str, Any]] = {}
         if "runs" in tables:
             # Query runs
-            # `output_metadata` is by far the largest column (gigabytes across a real catalog)
-            # and validity never reads it.
-            keep = ", ".join(
-                f'"{d[0]}"'
-                for d in con.execute("SELECT * FROM runs LIMIT 0").description
-                if d[0] != "output_metadata"
-            )
+            keep = _run_columns(con)
             cur = con.execute(f"SELECT {keep} FROM runs WHERE id IN (SELECT id FROM _vr_ids)")  # noqa: S608
             col_names = [desc[0] for desc in cur.description]
             for row in cur.fetchall():
@@ -1113,11 +1196,14 @@ def resolve_validity(
             cols = [c[1] for c in con.execute("PRAGMA table_info('supersession_edges')").fetchall()]
             if "entity_type" in cols:
                 rows = con.execute(
-                    "SELECT entity_id, superseded_by_id FROM supersession_edges WHERE entity_type = 'run'"
+                    "SELECT entity_id, superseded_by_id FROM supersession_edges "
+                    "WHERE entity_type = 'run' ORDER BY declared_at, superseded_by_id"
                 ).fetchall()
             else:
+                order = "declared_at, to_id" if "declared_at" in cols else "to_id"
                 rows = con.execute(
-                    "SELECT from_id, to_id FROM supersession_edges WHERE from_type = 'run'"
+                    "SELECT from_id, to_id FROM supersession_edges "  # noqa: S608 -- internal constant
+                    f"WHERE from_type = 'run' ORDER BY {order}"
                 ).fetchall()
             for f_id, t_id in rows:
                 superseded_map[f_id] = t_id
@@ -1146,41 +1232,28 @@ def resolve_validity(
                 missing_root_ids.append(r_id)
 
         if missing_root_ids:
-            slug_to_root: dict[str, Path | None] = {}
-            # 1. Query distinct project -> main_root from events table once
-            if con is not None and "events" in tables:
-                with contextlib.suppress(Exception):
-                    proj_rows = con.execute(
-                        "SELECT DISTINCT project, main_root FROM events "
-                        "WHERE project IS NOT NULL AND main_root IS NOT NULL"
-                    ).fetchall()
-                    for proj_s, mr in proj_rows:
-                        if proj_s and mr and proj_s not in slug_to_root:
-                            p = Path(mr)
-                            if p.is_dir():
-                                slug_to_root[str(proj_s)] = p
+            # The run's own checkout: the earliest event about it whose root still exists.
+            if "events" in tables:
+                # `entity_key` is the event's entity list as JSON, not a bare id.
+                keys = [json.dumps([r]) for r in missing_root_ids]
+                con.register(
+                    "_vr_keys",
+                    pa.table(
+                        {
+                            "id": pa.array(missing_root_ids, type=pa.string()),
+                            "key": pa.array(keys, type=pa.string()),
+                        }
+                    ),
+                )
+                for ek, mr in con.execute(
+                    "SELECT k.id, e.main_root FROM events e "
+                    "JOIN _vr_keys k ON e.entity_key = k.key "
+                    "WHERE e.main_root IS NOT NULL ORDER BY e.eid"
+                ).fetchall():
+                    if ek not in main_root_cache and Path(mr).is_dir():
+                        main_root_cache[ek] = Path(mr)
 
-                    if len(missing_root_ids) <= 256:
-                        placeholders = ", ".join(["?"] * len(missing_root_ids))
-                        event_rows = con.execute(
-                            f"SELECT entity_key, main_root FROM events WHERE entity_key IN ({placeholders}) AND main_root IS NOT NULL",
-                            missing_root_ids,
-                        ).fetchall()
-                        for ek, mr in event_rows:
-                            if mr:
-                                p = Path(mr)
-                                if p.is_dir():
-                                    main_root_cache[ek] = p
-
-            # 2. Populate slug_to_root from registered roots once
-            reg_roots = list_registered_roots()
-            for root in reg_roots:
-                if root.is_dir() and (root / ".bth.toml").is_file():
-                    with contextlib.suppress(Exception):
-                        doc = tomllib.loads((root / ".bth.toml").read_text())
-                        s_val = doc.get("project", {}).get("slug")
-                        if s_val and str(s_val) not in slug_to_root:
-                            slug_to_root[str(s_val)] = root
+            slug_roots = _live_project_roots(con)
 
             fallback_no_slug_root: Path | None = None
             computed_fallback = False
@@ -1190,7 +1263,7 @@ def resolve_validity(
                     continue
                 p_slug = runs_by_id.get(r_id, {}).get("project_slug")
                 if p_slug:
-                    main_root_cache[r_id] = slug_to_root.get(str(p_slug))
+                    main_root_cache[r_id] = next(iter(slug_roots.get(str(p_slug), [])), None)
                 else:
                     if not computed_fallback:
                         fallback_no_slug_root = _find_run_main_root(
@@ -1301,14 +1374,18 @@ def resolve_validity(
         exemptions: set[str] = set()
         br_state = None
         br_reason = None
+        br_unknown = None
         r_blast_records = blast_records.get(r_id, [])
         for rec in r_blast_records:
-            if rec.get("to_state") == "cleared":
+            if rec.get("to_state") == "unknown":
+                br_unknown = rec.get("match_reason") or "may import a changed file"
+            elif rec.get("to_state") == "cleared":
                 a_kind = rec.get("anchor_kind")
                 a_val = rec.get("anchor_value")
                 if a_kind == "dependency_range" and a_val:
                     exemptions.add(a_val)
                 else:
+                    br_unknown = None  # a dependency exemption says nothing about imports
                     br_state = "cleared"
                     br_reason = rec.get("reason")
             elif rec.get("to_state") in ("affected", "unverifiable"):
@@ -1497,7 +1574,21 @@ def resolve_validity(
             )
             continue
 
-        # Step 5: Default current
+        # Step 5: an `unknown` blast radius keeps a run from reading as current
+        if br_unknown is not None:
+            results[r_id] = ValidityResult(
+                run_id=r_id,
+                state="unverifiable",
+                reason=f"blast radius unknown: {br_unknown}",
+                replacement_id=None,
+                version_source=primary_version_source,
+                evidence_tier=evidence_tier,
+                is_hidden=False,
+                estimand_marker=estimand_marker,
+            )
+            continue
+
+        # Step 6: Default current
         results[r_id] = ValidityResult(
             run_id=r_id,
             state="current",

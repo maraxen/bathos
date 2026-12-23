@@ -935,7 +935,25 @@ def _hidden_fields(cat_dir: Path, include_superseded: bool) -> dict:
         res["notice"] = (
             f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
         )
+    ignored = _ignored_registry_notices(cat_dir)
+    if ignored:
+        res["notice"] = " ".join(filter(None, [res.get("notice"), *ignored]))
     return res
+
+
+def _ignored_registry_notices(cat_dir: Path) -> list[str]:
+    try:
+        from bathos.index import connect_read
+        from bathos.validity import ignored_registry_notices
+
+        con = connect_read(cat_dir, wire_validity=False)
+        try:
+            return ignored_registry_notices(con)
+        finally:
+            con.close()
+    except Exception as exc:
+        logger.warning("Could not compare defect registries in %s: %s", cat_dir, exc)
+        return []
 
 
 @cisternal.tool(registry="bathos-cli", name="list_runs", cli_name="ls")
@@ -3132,7 +3150,8 @@ def blast_radius_assess_tool(
 
     Returns:
         Dict with anchor_kind/anchor_value/changed_files/affected/unverifiable/
-        unverifiable_run_ids/unverifiable_count/unaffected_run_ids/warnings,
+        unverifiable_run_ids/unverifiable_count/unknown/unknown_run_ids/
+        unknown_count/unrecorded_run_ids/unaffected_run_ids/warnings,
         plus flagged_count/campaign_flagged_count/claim_flagged_count if flag=True.
         Or {"error": ...} if the anchor arguments are malformed.
     """
@@ -3200,6 +3219,8 @@ def blast_radius_assess_tool(
     result = dataclasses.asdict(report)
     result["unverifiable_run_ids"] = report.unverifiable_run_ids
     result["unverifiable_count"] = report.unverifiable_count
+    result["unknown_run_ids"] = report.unknown_run_ids
+    result["unknown_count"] = report.unknown_count
     if flag:
         from bathos.runlog.emit import unit_of_work
 
@@ -3284,7 +3305,8 @@ def get_blast_radius_status_tool(
 
     Returns:
         Dict with entity_type, entity_id, and status
-        (clean/affected/unverifiable/cleared).
+        (clean/affected/unverifiable/unknown/cleared). `clean` means nothing was
+        recorded. `unknown` with an `error` key means the ledger could not be read.
     """
     import duckdb
 

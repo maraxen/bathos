@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
+### Changed
+- **`bth blast-radius assess --commit` / `--commit-range` can now answer `unknown`** (and so can the MCP tool). A run used to be `unaffected` whenever no changed file appeared in its command, arguments, sidecar, manifest or metadata, although it might import that file. It is now `unknown`, with a warning, unless every changed file it does not name has a documentation or image suffix, or it was run clean from a commit that contains the fix. bathos still does not trace imports. An `unknown` run is not hidden, but reads as `unverifiable`: gates ask for `--ack-unverifiable`, and parity cells are flagged. So one assessment of a commit that changes a source or config file marks every earlier run of the project that does not name it. `unknown` never replaces an `affected` or `unverifiable` flag, a `dependency_range` clearance does not clear it, and assessing the same anchor again records nothing new. Runs of another project whose commit is not in the repository are listed as `unknown` but not written to the ledger. bathos 0.24.0 and earlier ignore `unknown` ledger records.
+
+### Fixed
+- **Log mode: superseded, voided and archived runs are hidden again** in `ls`, `find` and the MCP list tools (a stale validity cache was accepted). If validity cannot be computed, `ls`/`find` now fail and say so; `--include-superseded` lists everything, unchecked. Resolving validity for a whole catalog also uses less time and memory; the memory saving is lost when a defect registry names `output_metadata`.
+- **One verdict per run when two checkouts share a project slug.** In log mode a run is now checked against the defect registry of the checkout it ran in. Before, the lookup for that checkout never matched, so runs were checked against whichever checkout of the project came out first. `ls`, `find` and the MCP list tools say when checkouts hold different registries.
+- Legacy mode: the validity cache is rebuilt when a run row is updated in place. A change to `output_metadata` alone is still not noticed.
+- When a run has several supersessions, the one declared last wins. A chain (A to B to C) is still not followed.
+- `bth supersede add` accepts id prefixes (stored as full ids; before, a prefix hid nothing), and its event goes to the owning project's log when that project is present.
+- After upgrading, restart running `bth-mcp` servers: old and new processes rebuild each other's validity cache.
+
+
 ## [0.24.0] - 2026-12-21
 
 ### Added

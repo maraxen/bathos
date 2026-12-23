@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -754,6 +755,25 @@ def _attach_current_validity_cache(con: duckdb.DuckDBPyConnection, catalog_dir: 
     return False
 
 
+# Notices this process has already logged: one command wires several connections.
+_logged_notices: set[str] = set()
+
+
+def _warn_ignored_registries(con: duckdb.DuckDBPyConnection) -> None:
+    from bathos.validity import ignored_registry_notices
+
+    try:
+        notices = ignored_registry_notices(con)
+    except Exception as exc:
+        logger.warning("Could not compare defect registries: %s", exc)
+        return
+    for notice in notices:
+        if notice not in _logged_notices:
+            _logged_notices.add(notice)
+            # The CLI installs no log handler that reaches the terminal.
+            print(f"WARNING: {notice}", file=sys.stderr)
+
+
 def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
     """Add `validity_cache` and `runs_current` to a read connection.
 
@@ -782,6 +802,8 @@ def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: 
             escaped = reason.replace("'", "''")
             con.execute(f"CREATE TEMP VIEW runs_current AS SELECT * FROM runs WHERE error('{escaped}')")
         return
+
+    _warn_ignored_registries(con)
 
     if has_runs and has_runs[0]:
         con.execute(

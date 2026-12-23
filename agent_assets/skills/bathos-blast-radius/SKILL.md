@@ -99,12 +99,13 @@ bth blast-radius assess --commit abc1234 --no-flag             # report only, no
 ```
 
 Output is the full JSON report (`anchor_kind`, `anchor_value`, `changed_files`,
-`affected`, `unverifiable`, `unaffected_run_ids`) printed **before** any ledger
+`affected`, `unverifiable`, `unknown`, `unaffected_run_ids`) printed **before** any ledger
 write happens — report-then-flag is load-bearing, not incidental (it's the acceptance
 criterion that makes shadow-mode's "verdict logged, never applied" pattern trustworthy
 elsewhere in this feature too). Unless `--no-flag`, it then:
 
-1. Appends one `blast_radius_ledger` record per `affected`/`unverifiable` run
+1. Appends one `blast_radius_ledger` record per `affected`/`unverifiable`/`unknown` run
+   (`unknown` never replaces an `affected` or `unverifiable` state)
 2. Propagates to campaign-level records (any campaign with ≥1 affected/unverifiable
    member run — more-severe-state-wins: `affected` beats `unverifiable`)
 3. Propagates to claim-level records (any campaign with a *registered* claim whose
@@ -119,6 +120,13 @@ Flagged 1 run(s) in blast_radius_ledger.
 Flagged 1 campaign(s).
 Flagged 1 claim(s), implicated clauses: [['H1', 'H2']]
 ```
+
+**`unknown` (`--commit` / `--commit-range`).** A changed file that might be imported
+(anything without a documentation or image suffix) is not named by the run, and the run was
+not run clean from a commit containing the fix. bathos records no imports, so it cannot say.
+The run is not hidden, but reads as `unverifiable`, so gates ask for `--ack-unverifiable`.
+Runs of another project whose commit is not in this repository are listed as `unknown` but
+not written to the ledger. `clean` in `blast-status` means nothing was recorded.
 
 **Gotcha — claim-level `entity_id` is a `campaign_id`, not a separate claim id.**
 There's no standalone claim identifier anywhere in bathos; a claim is always
@@ -166,7 +174,7 @@ was built to avoid.
 ## Querying state
 
 ```bash
-bth query blast-status run <run_id>          # clean | affected | unverifiable | cleared
+bth query blast-status run <run_id>          # clean | affected | unverifiable | unknown | cleared
 bth query blast-status campaign <campaign_id>
 bth query blast-status claim <campaign_id>    # entity_id is the campaign_id
 ```
