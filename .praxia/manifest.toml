@@ -94,6 +94,10 @@ path     = "agent_assets/skills/bathos-progress-report/SKILL.md"
 name     = "prose-biosafe"
 path     = "agent_assets/skills/prose-biosafe/SKILL.md"
 
+[[plugin.skills]]
+name     = "iterating-deterministic-signals"
+path     = "agent_assets/skills/iterating-deterministic-signals/SKILL.md"
+
 [[plugin.agents]]
 name  = "experiment-runner"
 path  = "agent_assets/agents/experiment-runner.md"
