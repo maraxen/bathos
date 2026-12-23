@@ -477,6 +477,20 @@ def canary_verify_cmd(
 # --------------------------------------------------------------------------- audit & spec-scan (WP25)
 
 
+def _audit_text(payload: dict[str, Any]) -> str:
+    """The level, then each sentence that says what a lower label is missing."""
+    lines = [
+        f"record={payload['record_id']} display_level={payload['display_level']} "
+        f"l3={payload['l3']} findings={payload['primary_finding_count']} "
+        f"denies={payload['deny_count']}"
+    ]
+    lines.extend(
+        f"{f['code']}: {f['message']}" for f in payload["findings"] if not f["supplementary"]
+    )
+    lines.extend(f"note: {n}" for n in payload["notices"])
+    return "\n".join(lines)
+
+
 @cleanroom_app.command(name="audit")
 def audit_cmd(
     record: str,
@@ -529,10 +543,7 @@ def audit_cmd(
     _emit(
         payload,
         json_out=json_out,
-        text=(
-            f"record={payload['record_id']} display_level={payload['display_level']} "
-            f"l3={payload['l3']} findings={payload['primary_finding_count']}"
-        ),
+        text=_audit_text(payload),
     )
     if require_l3 and not payload["l3"]:
         raise SystemExit(1)

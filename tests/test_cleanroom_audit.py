@@ -32,8 +32,12 @@ from bathos.parity.cleanroom_audit import (
 )
 from bathos.parity.cleanroom_evidence import SessionPair
 from bathos.parity.cleanroom_mcp import policy_generate_payload, policy_latch_payload
-from bathos.parity.cleanroom_policy import deny_log_path, record_canary_result_in_log
-from bathos.parity.cleanroom_session import open_session
+from bathos.parity.cleanroom_policy import (
+    deny_log_path,
+    evaluate_cleanroom_hook,
+    record_canary_result_in_log,
+)
+from bathos.parity.cleanroom_session import open_session, seal_session
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
@@ -158,12 +162,17 @@ def _setup_wp25_workspace(
     record_id: str = "cr-audit-rec-1",
     surface: str = "claude_code",
     with_l2_os: bool = True,
+    seal: bool = True,
+    hook_call: bool = True,
+    preexisting: bool = False,
 ) -> dict[str, Any]:
     store_dir = tmp_path / "parity_store"
     store = ParityStore(store_dir)
     repo = tmp_path / "impl_repo"
     repo.mkdir(parents=True)
     base_sha = _git_init(repo)
+    if preexisting:
+        _git_commit_file(repo, "src/clean_impl.py", "def dot_product():\n    ...\n", "stub")
 
     upstream = tmp_path / "upstream_pkg"
     (upstream / "src").mkdir(parents=True)
@@ -231,7 +240,7 @@ implementer_sessions = ["{session_id}"]
     deny_policy_sha = gen["deny_policy_sha256"]
 
     person = JudgementActor(kind="person", name="Marielle Rossi")
-    open_session(
+    opened = open_session(
         store,
         record_id=record_id,
         role="implementer",
@@ -311,7 +320,20 @@ implementer_sessions = ["{session_id}"]
         read_target=spec_file,
     )
 
-    return {
+    # A clean session has at least one tool call that went through the hook, and is sealed.
+    if hook_call:
+        evaluate_cleanroom_hook(
+            {
+                "session_id": session_id,
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(spec_file)},
+                "cwd": str(repo),
+            },
+            store=store,
+        )
+    session_key = json.loads(opened.payload)["session_key"]
+    fx = {
+        "session_key": session_key,
         "store_dir": store_dir,
         "store": store,
         "repo": repo,
@@ -329,6 +351,21 @@ implementer_sessions = ["{session_id}"]
         "transcript_file": transcript_file,
         "record_id": record_id,
     }
+    if seal:
+        _seal_fixture_session(fx)
+    return fx
+
+
+def _seal_fixture_session(fx: dict[str, Any]) -> None:
+    seal_session(
+        fx["store"],
+        record_id=fx["record_id"],
+        role="implementer",
+        key=fx["session_key"],
+        segment=0,
+        transcript=fx["transcript_file"],
+        dispatch_records=fx["dispatch_file"],
+    )
 
 
 def test_wp25_clean_session_achieves_l3_and_persists_record(tmp_path: Path) -> None:
@@ -616,7 +653,7 @@ def test_wp25_spec_leak_scan_deterministic_and_adjudicated(tmp_path: Path) -> No
 
 
 def test_wp25_similarity_scan_flags_copied_function_as_supplementary(tmp_path: Path) -> None:
-    fx = _setup_wp25_workspace(tmp_path)
+    fx = _setup_wp25_workspace(tmp_path, seal=False)
     copied_impl = (
         "def compute_renamed_scores(q_inputs, k_inputs, factor_scale=1.0):\n"
         "    accum = 0.0\n"
@@ -630,6 +667,7 @@ def test_wp25_similarity_scan_flags_copied_function_as_supplementary(tmp_path: P
         copied_impl,
         f"Rewrite helper cleanly\n\nBathos-Session: {fx['session_id']}\n",
     )
+    _seal_fixture_session(fx)
 
     res = audit_cleanroom_record(
         fx["record_id"],

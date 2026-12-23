@@ -54,6 +54,11 @@ from bathos.parity.ledger import (
 )
 from bathos.parity.metrics import get_backend_identity as real_get_backend_identity
 from bathos.parity.register import read_registered_parity_record, register_parity_record
+from bathos.parity.report import (
+    build_parity_report,
+    render_report_html,
+    render_report_markdown,
+)
 from bathos.parity.schema import (
     ParityValidationError,
     compute_cell_id,
@@ -1387,3 +1392,101 @@ class TestParityQuickwins4157And4156:
         payload = json.loads(cli_res.output)
         assert payload["ok"] is False
         assert "expected JSON object" in payload["error"]
+
+def _hex(seed: str) -> str:
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+_SPEC_A = _hex("spec revision a")
+_SPEC_B = _hex("spec revision b")
+
+
+
+@pytest.mark.parametrize(
+    ("declared", "amended"),
+    [("a", "b"), ("ab", "a"), ("a", "ba")],
+    ids=["replaced", "truncated", "reordered"],
+)
+def test_amend_refuses_spec_sha_chain_that_is_not_appended(
+    tmp_path: Path, declared: str, amended: str
+) -> None:
+    shas = {"a": _SPEC_A, "b": _SPEC_B}
+    store, cat, decl_path = _declare_with_spec_chain(tmp_path, [shas[c] for c in declared])
+    _write_spec_chain(decl_path, [shas[c] for c in declared], [shas[c] for c in amended])
+    text_before = decl_path.read_text(encoding="utf-8")
+    entries_before = read_entries(store)
+
+    with pytest.raises(ParityValidationError, match="append-only"):
+        amend_parity_record(
+            decl_path, reason="spec change", parity_store=store, catalog_dir=cat
+        )
+
+    assert decl_path.read_text(encoding="utf-8") == text_before
+    assert read_entries(store) == entries_before
+
+
+def test_amend_accepts_appended_spec_sha(tmp_path: Path) -> None:
+    store, cat, decl_path = _declare_with_spec_chain(tmp_path, [_SPEC_A])
+    _write_spec_chain(decl_path, [_SPEC_A], [_SPEC_A, _SPEC_B])
+    res = amend_parity_record(
+        decl_path, reason="spec change", parity_store=store, catalog_dir=cat
+    )
+    assert res.declaration_sha256 != res.previous_declaration_sha256
+
+
+def _chain_line(chain: list[str]) -> str:
+    return "spec_sha256 = [" + ", ".join(f'"{s}"' for s in chain) + "]\n"
+
+
+def _write_spec_chain(decl_path: Path, old: list[str], new: list[str]) -> None:
+    text = decl_path.read_text(encoding="utf-8")
+    assert _chain_line(old) in text
+    decl_path.write_text(text.replace(_chain_line(old), _chain_line(new)), encoding="utf-8")
+
+
+def _declare_with_spec_chain(tmp_path: Path, chain: list[str]) -> tuple[Path, Path, Path]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store = tmp_path / "parity_store"
+    store.mkdir()
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    raw = without_declared_frameworks(render_test_declaration("demo-chain-v1", impl_name="demo"))
+    raw = raw.replace('mode = "confirmatory"', 'mode = "exploratory"')
+    assert "[provenance]" not in raw
+    decl_path = repo / "demo-chain-v1.parity.bth.toml"
+    decl_path.write_text(
+        raw
+        + "\n[provenance]\n"
+        + _chain_line(chain)
+        + 'spec_author = "spec-author-session"\n'
+        + 'implementer_sessions = ["implementer-session"]\n'
+        + f'deny_policy_sha256 = "{_hex("policy")}"\n'
+        + 'level_claimed = "L2-hook"\n'
+        + f'verifier_only_toml_sha256 = "{_hex("verifier")}"\n',
+        encoding="utf-8",
+    )
+    declare_parity_record(decl_path, parity_store=store)
+    return store, cat, decl_path
+
+
+def test_report_says_where_the_clean_room_level_comes_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo, store, cat, decl_path, res_path, _gid = _setup_graded_fixture(tmp_path)
+    _, report = build_parity_report(
+        res_path, decl_path=decl_path, parity_store=store, catalog_dir=cat
+    )
+    # only the rendering is under test: the provenance section is replaced below
+    monkeypatch.setattr(
+        "bathos.parity.report.verify_report_tier_chain_in_memory", lambda _report: None
+    )
+    report = dict(report)
+    report["provenance"] = {"clean_room": True, "level_achieved": "not computed", "modules": []}
+    for text in (render_report_markdown(report), render_report_html(report)):
+        assert "level_achieved=not computed" not in text
+        assert "bth cleanroom audit" in text
+    report["provenance"] = {"clean_room": False, "level_achieved": "not computed", "modules": []}
+    assert "level_achieved=not computed" in render_report_markdown(report)

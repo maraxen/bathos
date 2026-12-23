@@ -199,6 +199,14 @@ def missing_paths(repo: Path, commit: str, paths: Sequence[str]) -> tuple[str, .
     return tuple(sorted(missing))
 
 
+def commits_touching(worktree: Path, base: str, tip: str, paths: Sequence[str]) -> tuple[str, ...]:
+    """Commits in ``base..tip`` that touch ``paths``, newest first. Paths are taken literally."""
+    worktree = _require_repo(worktree)
+    span = f"{_resolve(worktree, base)}..{_resolve(worktree, tip)}"
+    out = _run(worktree, ["log", "--format=%H", span, "--", *paths], pre=["--literal-pathspecs"])
+    return tuple(out.decode("ascii").split())
+
+
 def head_commit(worktree: Path) -> str:
     """The commit at HEAD of ``worktree``."""
     worktree = _require_repo(worktree)

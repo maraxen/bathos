@@ -102,6 +102,16 @@ _MARKER_ALLOWED_KEYS = frozenset(
 )
 
 
+L1_PROVES = (
+    "A commitment and a spec existed before implementation; what the implementer was given",
+)
+L1_DOES_NOT_PROVE = (
+    "That the implementer did not read upstream",
+    "Reads by executed code, child processes and scripts",
+    "network fetches by child processes",
+)
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -1865,6 +1875,17 @@ def build_l2_evidence_bundle(
         denied_probes[-1] if denied_probes else (probe_entries[-1] if probe_entries else None)
     )
 
+    # `latch` and `probe_read` are written by `policy latch` itself. Only a `decision` entry
+    # shows that the PreToolUse hook ran on a tool call of this session.
+    hook_decisions = [
+        e
+        for e in entries
+        if e.get("event") == "decision"
+        and e.get("is_probe") is False
+        and e.get("mode") == "enforce"
+        and _entry_policy_sha(e) == latch.deny_policy_sha256
+    ]
+
     canary_entries = [
         e
         for e in entries
@@ -1929,6 +1950,10 @@ def build_l2_evidence_bundle(
     if not denied_probes:
         reasons.append("no_denied_probe_read")
 
+    if not hook_decisions:
+        reasons.append("no_hook_decision")
+
+    # `no_hook_decision` is reported here and applied to the level by the audit.
     enforced_base = wired and latch.mode == "enforce" and bool(denied_probes)
     if not enforced_base:
         level_achieved = "L1"
@@ -1948,14 +1973,8 @@ def build_l2_evidence_bundle(
     )
 
     if level_achieved == "L1":
-        proves = [
-            "A commitment and a spec existed before implementation; what the implementer was given"
-        ]
-        does_not_prove = [
-            "That the implementer did not read upstream",
-            "Reads by executed code, child processes and scripts",
-            "network fetches by child processes",
-        ]
+        proves = list(L1_PROVES)
+        does_not_prove = list(L1_DOES_NOT_PROVE)
     elif level_achieved == "L2-hook":
         proves = [
             "No tool-call argument (or Write/Edit content) in the session matched the policy, with the hook in enforce and a denied probe read"
@@ -2024,5 +2043,6 @@ def build_l2_evidence_bundle(
         "does_not_prove": does_not_prove,
         "deny_log_count": len(entries),
         "deny_count": deny_count,
+        "hook_decision_count": len(hook_decisions),
         "reasons": reasons,
     }

@@ -49,7 +49,7 @@ Copy this file to `PORT_PLAN.md` beside the port and commit it as each stage is 
 - Hardware, commit and clean tree the fixtures were made with:
 - Reference against itself, on each machine (variation found):
 - Known-answer cases, the source of each answer, and the result:
-- Shown that a partial, resumed, duplicated or smoke-test run cannot pass as complete:
+- Shown that a partial, duplicated or smoke-test run, or a resume that mixes in stale results, cannot pass as complete:
 - Planted defect, and whether it was caught:
 - Inputs that fall inside each tolerance or exception (count):
 - Metrics and tolerances, with reasons and judgement ids, set on (date, commit):
@@ -60,7 +60,7 @@ Copy this file to `PORT_PLAN.md` beside the port and commit it as each stage is 
 - What is timed separately, and what only as part of the whole:
 - Why it is fair:
 - Why it might not be, and the likely effect of each point:
-- Sidecar and baseline run:
+- Sidecar and baseline run (the reference's timings, recorded before the port is written):
 
 ## 6. Port and comparison
 

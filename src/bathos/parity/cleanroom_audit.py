@@ -31,7 +31,7 @@ import os
 import re
 import subprocess
 import tokenize
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -39,13 +39,18 @@ from cisternal.usage.policy_hook import PathUrlPolicy, evaluate_policy, load_pol
 from cisternal.usage.transcript import discover_transcript_files, stream_transcript_events
 
 from bathos.errors import CleanroomAuditError
+from bathos.parity import cleanroom_git as cg
 from bathos.parity.cleanroom_git import scrubbed_git_env
 from bathos.parity.cleanroom_policy import (
+    L1_DOES_NOT_PROVE,
+    L1_PROVES,
+    CleanroomDenyLogError,
     build_l2_evidence_bundle,
     find_cleanroom_marker,
     is_surface_hook_wired,
     load_cleanroom_marker,
     load_session_latch,
+    read_deny_log,
 )
 from bathos.parity.store import (
     ParityStore,
@@ -1247,9 +1252,13 @@ def collect_transcript_events(
                         "declared": is_decl if (declared_sids or pair_set) else False,
                     },
                 )
-            for tool_name, tool_input in _extract_tool_calls_from_record(rec, ev.payload):
+            for call_index, (tool_name, tool_input) in enumerate(
+                _extract_tool_calls_from_record(rec, ev.payload)
+            ):
                 tool_calls.append(
                     {
+                        # names one call, so that two copies of a transcript count it once
+                        "call_key": (str(rec.get("uuid") or ""), str(ev.timestamp), call_index),
                         "session_id": eff_sid,
                         "agent_id": eff_aid,
                         "cwd": cwd or file_cwd,
@@ -1980,6 +1989,284 @@ def scan_implementation_similarity(
     }
 
 
+# --------------------------------------------------------------------------- Evidence completeness
+
+
+def _declared_spec_chain(declaration: Mapping[str, Any] | None) -> list[str]:
+    """``provenance.spec_sha256`` as a list; a single string is a chain of one."""
+    if not isinstance(declaration, Mapping):
+        return []
+    from bathos.parity.provenance import extract_spec_sha256_chain
+
+    prov = declaration.get("provenance")
+    if isinstance(prov, Mapping) and isinstance(prov.get("spec_sha256"), str):
+        return [prov["spec_sha256"]]
+    return extract_spec_sha256_chain(declaration)
+
+
+def _readable_session_entries(store: ParityStore, record_id: str) -> list[Any]:
+    """The record's session entries, without those whose payload is not a JSON object."""
+    if not (store.root / "ledger").is_dir():
+        return []
+    # imported here: the ledger loads pyarrow, which this module must not load on import
+    from bathos.parity.cleanroom_session import session_entries
+
+    entries = []
+    for e in session_entries(store, record_id):
+        try:
+            if isinstance(json.loads(e.payload), dict):
+                entries.append(e)
+        except ValueError:
+            continue
+    return entries
+
+
+def _session_evidence_findings(
+    store: ParityStore,
+    *,
+    record_id: str,
+    sessions: Sequence[Mapping[str, Any]],
+    declared_sids: Collection[str],
+) -> list[dict[str, Any]]:
+    """Each implementer session needs a sealed segment and a collected transcript."""
+    from bathos.parity.cleanroom_session import implementer_chain_findings
+
+    entries = _readable_session_entries(store, record_id)
+    findings: list[dict[str, Any]] = []
+    opened: set[str] = set()
+    sealed: set[tuple[str, int]] = set()
+    opens: list[dict[str, Any]] = []
+    for e in entries:
+        p = json.loads(e.payload)
+        if p.get("role") != "implementer":
+            continue
+        if p.get("event") == "open":
+            opens.append(p)
+            opened.add(str(p.get("session_id") or ""))
+        elif p.get("event") == "seal":
+            sealed.add((str(p.get("session_key")), int(p.get("segment", 0))))
+
+    def _fail(code: str, sid: str, message: str) -> None:
+        findings.append(
+            {
+                "code": code,
+                "severity": "fail",
+                "supplementary": False,
+                "session_id": sid,
+                "message": message,
+            }
+        )
+
+    chain = implementer_chain_findings(entries)
+    if "overlapping_segments" in chain:
+        _fail(
+            "OVERLAPPING_SEGMENTS",
+            "",
+            "L3 needs each implementer segment sealed before the next one is opened.",
+        )
+    if "segment_unsealed" in chain:
+        for p in opens:
+            segment = int(p.get("segment", 0))
+            if (str(p.get("session_key")), segment) not in sealed:
+                sid = str(p.get("session_id") or "")
+                _fail(
+                    "SEGMENT_UNSEALED",
+                    sid,
+                    f"L3 needs a `session seal` for segment {segment} of implementer "
+                    f"session {sid!r}.",
+                )
+    for s in sessions:
+        sid = str(s.get("session_id") or "")
+        collectors = s.get("collectors") or []
+        implementer = (
+            sid in declared_sids or "ledger_open" in collectors or "commit_trailer" in collectors
+        )
+        if not implementer:
+            continue
+        if sid not in opened:
+            _fail(
+                "SESSION_NOT_OPENED",
+                sid,
+                f"L3 needs a `session open` and `session seal` for implementer session {sid!r}.",
+            )
+        if "transcript" not in collectors:
+            _fail(
+                "TRANSCRIPT_NOT_COLLECTED",
+                sid,
+                f"L3 needs the transcript of implementer session {sid!r} "
+                f"(agent {str(s.get('agent_id') or '')!r}), and none was collected.",
+            )
+    return findings
+
+
+def _sealed_tree_findings(
+    store: ParityStore,
+    *,
+    record_id: str,
+    worktree: Path | None,
+    judged: Callable[[str], str | None],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compare the sealed implementation trees with later opens and with HEAD.
+
+    Commit trailers are written by the committer, so a commit made after a seal can carry a
+    valid one. The sealed tree is what the seal recorded. A change is accepted when a person's
+    judgement covers every commit that made it (261123 §5.4 item 2).
+    """
+    findings: list[dict[str, Any]] = []
+    notices: list[str] = []
+    if worktree is None or not worktree.is_dir():
+        return findings, notices
+    events = [
+        p
+        for p in (json.loads(e.payload) for e in _readable_session_entries(store, record_id))
+        if p.get("role") == "implementer" and not p.get("evidence_only")
+    ]
+    last_seal: Mapping[str, Any] | None = None
+    first_open = next((p for p in events if p.get("event") == "open"), None)
+
+    def _compare(code: str, commit: str, when: str) -> None:
+        if last_seal is None:
+            return
+        try:
+            paths = [str(x) for x in last_seal.get("paths") or ()]
+            tree = cg.impl_tree_sha256(worktree, commit, paths)
+        except cg.CleanroomGitError as exc:
+            findings.append(
+                {
+                    "code": "SEALED_TREE_UNVERIFIABLE",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": f"Cannot compare the sealed implementation tree {when}: {exc}",
+                }
+            )
+            return
+        if tree != last_seal.get("impl_tree_sha256"):
+            try:
+                changed = cg.commits_touching(worktree, str(last_seal.get("tip")), commit, paths)
+            except cg.CleanroomGitError:
+                changed = ()
+            if changed and all(judged(c) for c in changed):
+                notices.append(
+                    f"The declared paths changed {when}; a person's judgement covers the "
+                    f"commit(s): {', '.join(c[:12] for c in changed)}."
+                )
+                return
+            findings.append(
+                {
+                    "code": code,
+                    "severity": "fail",
+                    "supplementary": False,
+                    "sealed_tip": last_seal.get("tip"),
+                    "message": (
+                        f"The declared paths changed {when}: they no longer match the tree "
+                        f"sealed at {last_seal.get('tip')}."
+                    ),
+                }
+            )
+
+    for p in events:
+        if p.get("event") == "open":
+            _compare("UNSESSIONED_CHANGE", str(p.get("worktree_head")), "between two segments")
+        elif p.get("event") == "seal":
+            last_seal = p
+    _compare("POST_SEAL_ACTIVITY", "HEAD", "after the last seal")
+
+    if first_open is not None:
+        paths = [str(x) for x in first_open.get("paths") or ()]
+        head = str(first_open.get("worktree_head") or "")
+        try:
+            present = sorted(set(paths) - set(cg.missing_paths(worktree, head, paths)))
+        except cg.CleanroomGitError as exc:
+            notices.append(f"Code present before the first implementer open was not checked: {exc}")
+        else:
+            if present:
+                notices.append(
+                    "Declared paths already held code before the first implementer open, and the "
+                    f"audit does not check who wrote it: {', '.join(present)}."
+                )
+    return findings, notices
+
+
+def _deny_log_review(
+    store: ParityStore,
+    *,
+    record_id: str,
+    session_ids: Collection[str],
+    tool_calls: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """List the hook's denials for this record and require each in a collected transcript."""
+    try:
+        logged = read_deny_log(store)
+    except CleanroomDenyLogError as exc:
+        return [], [
+            {
+                "code": "DENY_LOG_UNREADABLE",
+                "severity": "fail",
+                "supplementary": False,
+                "message": f"The deny log cannot be read: {exc}",
+            }
+        ]
+    digest_only = PathUrlPolicy(mode="off")
+    unused: dict[tuple[str, str, str, str], set[tuple[Any, ...]]] = {}
+    for call in tool_calls:
+        tool = str(call.get("tool_name") or "")
+        digest = evaluate_policy(
+            {"tool_name": tool, "tool_input": call.get("tool_input")}, digest_only
+        ).argument_digest
+        key = (
+            str(call.get("session_id") or ""),
+            str(call.get("agent_id") or ""),
+            tool,
+            digest,
+        )
+        unused.setdefault(key, set()).add(tuple(call.get("call_key") or ()))
+    left = {key: len(calls) for key, calls in unused.items()}
+
+    rows: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    for e in logged:
+        if e.get("event") != "decision" or e.get("decision") != "deny" or e.get("is_probe"):
+            continue
+        sid = str(e.get("session_id") or "")
+        if e.get("record_id") != record_id and sid not in session_ids:
+            continue
+        key = (
+            sid,
+            str(e.get("agent_id") or ""),
+            str(e.get("tool") or ""),
+            str(e.get("argument_digest") or ""),
+        )
+        found = left.get(key, 0) > 0
+        if found:
+            left[key] -= 1
+        rows.append(
+            {
+                "session_id": sid,
+                "agent_id": key[1],
+                "tool": key[2],
+                "matched_rule": e.get("matched_rule"),
+                "argument_digest": key[3],
+                "timestamp": e.get("timestamp"),
+                "in_transcript": found,
+            }
+        )
+        if not found:
+            findings.append(
+                {
+                    "code": "DENY_NOT_IN_TRANSCRIPT",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "session_id": sid,
+                    "tool": key[2],
+                    "message": (
+                        f"The hook denied a {key[2]} call of session {sid!r} that no collected "
+                        "transcript contains."
+                    ),
+                }
+            )
+    return rows, findings
+
+
 # --------------------------------------------------------------------------- Main audit entrypoint
 
 
@@ -2419,11 +2706,38 @@ def audit_cleanroom_record(
 
     # 5. Spec leak scan (deterministic, A24)
     eff_spec_text = spec_text
+    spec_bytes = spec_text.encode("utf-8") if spec_text else None
     if not eff_spec_text and spec_path is not None and str(spec_path).strip():
         sp = Path(spec_path).expanduser().resolve()
         if not sp.is_file():
             raise CleanroomAuditError(f"Spec file not found: {sp}")
-        eff_spec_text = sp.read_text(encoding="utf-8", errors="replace")
+        # hashed as bytes: reading as text would rewrite line endings
+        spec_bytes = sp.read_bytes()
+        eff_spec_text = spec_bytes.decode("utf-8", errors="replace")
+
+    notices: list[str] = []
+    spec_sha_findings: list[dict[str, Any]] = []
+    declared_chain = _declared_spec_chain(declaration)
+    if declared_chain and spec_bytes is None:
+        notices.append(
+            "The declared spec was not compared or scanned for leaks: no --spec was given."
+        )
+    elif declared_chain:
+        scanned_sha = hashlib.sha256(spec_bytes or b"").hexdigest()
+        if scanned_sha != declared_chain[-1]:
+            spec_sha_findings.append(
+                {
+                    "code": "SPEC_SHA256_MISMATCH",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "scanned_spec_sha256": scanned_sha,
+                    "declared_spec_sha256": declared_chain[-1],
+                    "message": (
+                        f"The scanned spec ({scanned_sha}) is not the last declared "
+                        f"spec_sha256 ({declared_chain[-1]})."
+                    ),
+                }
+            )
 
     eff_disc_doc = discrepancy_doc
     if eff_disc_doc is None and discrepancies_path is not None and str(discrepancies_path).strip():
@@ -2553,6 +2867,18 @@ def audit_cleanroom_record(
         if sid not in l2_bundles:
             l2_bundles[sid] = build_l2_evidence_bundle(store, session_id=sid)
         ev = l2_bundles[sid]
+        if "no_hook_decision" in (ev.get("reasons") or ()) and ev.get("enforced"):
+            ev = l2_bundles[sid] = {
+                **ev,
+                "level_achieved": "L1",
+                "enforced": False,
+                "proves": list(L1_PROVES),
+                "does_not_prove": list(L1_DOES_NOT_PROVE),
+            }
+            notices.append(
+                f"L2 is not awarded for session {sid!r}: the deny log holds no PreToolUse hook "
+                "decision in enforce mode under the latched policy."
+            )
         ev_surf = str(ev.get("surface") or "")
         if ev_surf and not ev.get("surface_wired", True):
             has_unwired_surface = True
@@ -2586,7 +2912,29 @@ def audit_cleanroom_record(
     else:
         level_achieved = min(session_levels, key=lambda lv: _LEVEL_ORDER.get(lv, 1))
 
+    # 8. Evidence completeness: seals, transcripts, sealed trees and the deny log
+    session_findings = _session_evidence_findings(
+        store, record_id=rid, sessions=sessions_list, declared_sids=declared_sids
+    )
+    tree_findings, tree_notices = _sealed_tree_findings(
+        store,
+        record_id=rid,
+        worktree=resolved_wt,
+        judged=lambda c: _commit_has_person_judgement(c, rid, person_judgements, commit_judgements),
+    )
+    notices.extend(tree_notices)
+    deny_log, deny_findings = _deny_log_review(
+        store,
+        record_id=rid,
+        session_ids={s["session_id"] for s in sessions_list},
+        tool_calls=transcript_res["tool_calls"],
+    )
+
     primary_findings = [
+        *session_findings,
+        *tree_findings,
+        *deny_findings,
+        *spec_sha_findings,
         *commit_res["findings"],
         *dispatch_res["findings"],
         *transcript_res["findings"],
@@ -2620,6 +2968,9 @@ def audit_cleanroom_record(
         "dispatches": dispatch_res["files"],
         "transcripts": transcript_res["transcripts"],
         "derived_read_log": derived_read_log,
+        "deny_log": deny_log,
+        "deny_count": len(deny_log),
+        "notices": notices,
         "spec_leak_scan": spec_leak_scan,
         "similarity_scan": similarity_scan,
         "l2_evidence_by_session": l2_bundles,
