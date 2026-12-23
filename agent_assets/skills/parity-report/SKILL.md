@@ -7,6 +7,8 @@ when_to_use: 'Triggers: parity-run, parity report, parity ingest, parity grade, 
 
 Standalone workflow for building, verifying, and auditing a parity evidence report from a third-party port or external implementation using `parity-run` (`bathos-parity-runner`) and `bth parity`.
 
+If the port is not written yet, start with **porting-with-parity**: it covers agreeing the goal, choosing fixtures and planning the benchmark, which this workflow assumes is done.
+
 ## End-to-End Workflow (WP32 Pair)
 
 Follow these steps in order. Pre-anchoring (`bth parity declare` before `parity-run`) produces an anchored non-provisional `PASSES` report; running `parity-run` without prior `declare` falls back to `self-attested ordering` (`PROVISIONAL`).
@@ -87,7 +89,7 @@ bth parity audit --parity-store <store_dir> --json
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
-**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). There is currently no dedicated `bth` CLI subcommand for writing standalone negative-control evidence; record it via Python (`bathos.parity.grader_kinds.write_negative_control_evidence(...)` backed by a catalog `Run`) before grading.
+**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
 
 ### 6. Grade and verify replay (`bth parity grade`)
 
