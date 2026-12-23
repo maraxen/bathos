@@ -27,9 +27,9 @@ from bathos.parity.grader_env import _FLOAT_EPS, _normalize_friendly_dtype
 from bathos.parity.judgement import (
     JudgementActor,
     JudgementError,
+    independence_problem,
     load_judgement,
     parse_actor,
-    same_actor,
 )
 from bathos.parity.metrics import (
     AssociationComparisonResult,
@@ -44,6 +44,20 @@ from bathos.parity.metrics import (
     compare_spearman,
     compare_tost,
     compare_within_tolerance,
+)
+from bathos.parity.nc_checks import (
+    ACTOR_NOT_INDEPENDENT,
+    CALLS_MISMATCH,
+    CRASHED,
+    DEFECT_OUTSIDE,
+    DID_NOT_FAIL,
+    NO_CONTROL,
+    RUN_NOT_FINISHED,
+    UNREADABLE,
+    SealedReference,
+    calls_problem,
+    per_input_calls_problem,
+    problem,
 )
 from bathos.parity.npy_stdlib import (
     BF16_DTYPE,
@@ -4376,6 +4390,9 @@ def write_negative_control_evidence(
             }
         )
 
+    string_shapes = {
+        k: list(v.shape) for k, v in packed.items() if isinstance(v, StringArray)
+    }
     npz_bytes = encode_npz(packed) if packed else None
     if npz_bytes is not None:
         if snap_npz_p.exists() and snap_npz_p.read_bytes() != npz_bytes:
@@ -4397,6 +4414,7 @@ def write_negative_control_evidence(
         "defect_location": str(defect_location),
         "compared_calls": [dict(c) for c in compared_calls],
         "has_npz": bool(packed),
+        **({"string_shapes": string_shapes} if string_shapes else {}),
         "per_input": dict(per_input) if per_input is not None else None,
         **({"tested_cell_ids": norm_tested} if norm_tested is not None else {}),
         **({"cell_specs": norm_specs} if norm_specs is not None else {}),
@@ -4490,6 +4508,29 @@ def _decode_nc_npz(npz_path: Path) -> dict[str, Any] | None:
         )
         for k, v in decoded_npz.items()
     }
+
+
+def _join_string_arrays(
+    arrays: Mapping[str, Any], nc_payload: Mapping[str, Any], prefix: str = ""
+) -> dict[str, Any]:
+    """Rebuild each string array a control stored as ``<key>.offsets`` and ``<key>.utf8`` members.
+
+    A compared call records the digest of the string array, so the two parts alone never match it.
+    """
+    shapes = nc_payload.get("string_shapes")
+    out = dict(arrays)
+    for off_key in [k for k in out if k.endswith(".offsets")]:
+        base = off_key[: -len(".offsets")]
+        utf_key = f"{base}.utf8"
+        if utf_key not in out:
+            continue
+        shape = shapes.get(f"{prefix}{base}") if isinstance(shapes, Mapping) else None
+        try:
+            out[base] = StringArray.from_parts(out[off_key], out[utf_key], shape=shape)
+        except ValueError:
+            continue
+        del out[off_key], out[utf_key]
+    return out
 
 
 def _arrays_fail_use_rule(
@@ -4602,6 +4643,37 @@ def _arrays_fail_use_rule(
     return ev["verdict"] == "fail"
 
 
+def control_call_problem(
+    nc_payload: Mapping[str, Any],
+    npz_path: Path,
+    *,
+    use: Mapping[str, Any],
+    sealed: SealedReference | None,
+    loaded_files: Mapping[str, Any] | None = None,
+) -> dict[str, str] | None:
+    """Why the recorded calls of a control without per-cell specs do not count, or ``None``."""
+    calls = nc_payload.get("compared_calls")
+    per_input = nc_payload.get("per_input")
+    if not _is_custom_metric_use(use) and isinstance(per_input, Mapping) and per_input:
+        return per_input_calls_problem(calls, sealed=sealed is not None)
+    raw = _decode_nc_npz(npz_path) or {}
+    ours_arrays = {k[len("ours__") :]: v for k, v in raw.items() if k.startswith("ours__")}
+    ref_arrays = {k[len("ref__") :]: v for k, v in raw.items() if k.startswith("ref__")}
+    if not ours_arrays or not ref_arrays:
+        return None  # nothing to compare: the metric check refuses it
+    ours_arrays = _join_string_arrays(ours_arrays, nc_payload, "ours__")
+    ref_arrays = _join_string_arrays(ref_arrays, nc_payload, "ref__")
+    return calls_problem(
+        calls,
+        ours_arrays=ours_arrays,
+        ref_arrays=ref_arrays,
+        use=use,
+        sealed=sealed,
+        loaded_files=loaded_files,
+        input_sha256=nc_payload.get("input_sha256"),
+    )
+
+
 def _nc_failed_gating_metric(
     nc_payload: Mapping[str, Any],
     npz_path: Path,
@@ -4618,7 +4690,13 @@ def _nc_failed_gating_metric(
     evidence_script_shas: Sequence[str] = (),
     record_id: str = "",
     parity_mode: str = "confirmatory",
+    sealed_reference: SealedReference | None = None,
 ) -> bool:
+    """Whether a control with recorded calls fails the use's metric. A control without them never does."""
+    if control_call_problem(
+        nc_payload, npz_path, use=use, sealed=sealed_reference, loaded_files=loaded_files
+    ):
+        return False
     is_custom = _is_custom_metric_use(use)
     per_input = nc_payload.get("per_input")
     if not is_custom and isinstance(per_input, Mapping) and per_input:
@@ -4637,21 +4715,6 @@ def _nc_failed_gating_metric(
     ref_arrays = {k[len("ref__") :]: v for k, v in raw.items() if k.startswith("ref__")}
     if not ours_arrays or not ref_arrays:
         return False
-
-    nc_calls = nc_payload.get("compared_calls")
-    if isinstance(nc_calls, Sequence) and not isinstance(nc_calls, (str, bytes)) and nc_calls:
-        g25_res = check_g25_manifest(
-            nc_payload,
-            ours_arrays=ours_arrays,
-            ref_arrays=ref_arrays,
-            dump_arrays=None,
-            ref_dump_keys={},
-            use=use,
-            is_sealed_ref=False,
-            loaded_files=loaded_files,
-        )
-        if g25_res.get("flags"):
-            return False
 
     try:
         return _arrays_fail_use_rule(
@@ -4697,9 +4760,10 @@ def collect_nc_run_ids(store: ParityStore, record_id: str) -> list[str]:
     """Return every active negative-control run_id recorded under *record_id*."""
     rids: list[str] = []
     for _p, payload in _iter_active_nc_payloads(store, record_id):
-        rid = str(payload.get("run_id") or "").strip()
-        if rid and rid not in rids:
-            rids.append(rid)
+        for key in ("run_id", "nc_run_id"):
+            rid = str(payload.get(key) or "").strip()
+            if rid and rid not in rids:
+                rids.append(rid)
     return rids
 
 
@@ -4790,7 +4854,7 @@ def _extract_cell_nc_arrays(
     return _pick_side("ours", "ours"), _pick_side("ref", "ref")
 
 
-def _verify_nc_cell_g25(
+def _nc_cell_call_problem(
     *,
     cid: str,
     nc_payload: Mapping[str, Any],
@@ -4799,68 +4863,55 @@ def _verify_nc_cell_g25(
     cell_ref: Mapping[str, Any],
     raw_npz: Mapping[str, Any] | None,
     use: Mapping[str, Any],
+    sealed: SealedReference | None,
     loaded_files: Mapping[str, Any] | None,
-) -> bool:
+) -> dict[str, str] | None:
+    """Why the recorded calls for one expect_cells cell do not count, or ``None``.
+
+    The calls are the cell spec's, else the top-level ones naming this cell, else all top-level ones.
+    """
     cs_calls = cell_spec.get("compared_calls") if isinstance(cell_spec, Mapping) else None
     top_calls = nc_payload.get("compared_calls")
-    cid_top_calls = (
-        [c for c in top_calls if isinstance(c, Mapping) and str(c.get("cell_id", "")) == cid]
+    top = (
+        [c for c in top_calls if isinstance(c, Mapping)]
         if isinstance(top_calls, Sequence) and not isinstance(top_calls, (str, bytes))
         else []
     )
+    cid_top_calls = [c for c in top if str(c.get("cell_id", "")) == cid]
+    ours, ref = cell_ours, cell_ref
+    stored_ref = _join_string_arrays(
+        {k: v for k, v in (raw_npz or {}).items() if k.startswith("ref__")}, nc_payload
+    )
+    input_sha = nc_payload.get("input_sha256")
     if isinstance(cs_calls, Sequence) and not isinstance(cs_calls, (str, bytes)) and cs_calls:
-        g25_res = check_g25_manifest(
-            {
-                "compared_calls": cs_calls,
-                "input_sha256": (cell_spec or {}).get("input_sha256")
-                or nc_payload.get("input_sha256"),
-            },
-            ours_arrays=cell_ours,
-            ref_arrays=cell_ref,
-            dump_arrays=None,
-            ref_dump_keys={},
-            use=use,
-            is_sealed_ref=False,
-            loaded_files=loaded_files,
-        )
-        if g25_res.get("flags"):
-            return False
+        calls: Sequence[Any] = cs_calls
+        input_sha = (cell_spec or {}).get("input_sha256") or input_sha
     elif cid_top_calls:
-        g25_res = check_g25_manifest(
-            {"compared_calls": cid_top_calls, "input_sha256": nc_payload.get("input_sha256")},
-            ours_arrays=cell_ours,
-            ref_arrays=cell_ref,
-            dump_arrays=None,
-            ref_dump_keys={},
-            use=use,
-            is_sealed_ref=False,
-            loaded_files=loaded_files,
-        )
-        if g25_res.get("flags"):
-            return False
-    elif (
-        isinstance(top_calls, Sequence)
-        and not isinstance(top_calls, (str, bytes))
-        and top_calls
-        and raw_npz
-    ):
-        ours_all = {k[len("ours__") :]: v for k, v in raw_npz.items() if k.startswith("ours__")}
-        ref_all = {k[len("ref__") :]: v for k, v in raw_npz.items() if k.startswith("ref__")}
-        g25_res = check_g25_manifest(
-            nc_payload,
-            ours_arrays=ours_all,
-            ref_arrays=ref_all,
-            dump_arrays=None,
-            ref_dump_keys={},
-            use=use,
-            is_sealed_ref=False,
-            loaded_files=loaded_files,
-        )
-        if g25_res.get("flags"):
-            return False
+        calls = cid_top_calls
+    else:
+        calls = top
+        ours = {k[len("ours__") :]: v for k, v in (raw_npz or {}).items() if k.startswith("ours__")}
+        ref = {k[len("ref__") :]: v for k, v in (raw_npz or {}).items() if k.startswith("ref__")}
+        ours = _join_string_arrays(ours, nc_payload, "ours__")
+        ref = _join_string_arrays(ref, nc_payload, "ref__")
+    if not cell_ours or not cell_ref:
+        return per_input_calls_problem(calls, sealed=sealed is not None)
+    found = calls_problem(
+        calls,
+        ours_arrays=ours,
+        ref_arrays=ref,
+        use=use,
+        sealed=sealed,
+        loaded_files=loaded_files,
+        input_sha256=input_sha,
+        stored_ref_arrays=stored_ref,
+    )
+    if found:
+        return found
 
     slice_spec = cell_spec.get("cell_slice_spec") if isinstance(cell_spec, Mapping) else None
     if isinstance(slice_spec, Mapping):
+        mismatch = problem(CALLS_MISMATCH, f"cell {cid}: cell_slice_spec digest does not match")
         for digest_k, arrs in (("ours_digest", cell_ours), ("ref_digest", cell_ref)):
             exp_d = slice_spec.get(digest_k)
             if (
@@ -4868,14 +4919,14 @@ def _verify_nc_cell_g25(
                 and exp_d.strip()
                 and exp_d.strip() not in expected_output_digests(arrs)
             ):
-                return False
+                return mismatch
         if isinstance(slice_spec.get("digest"), str) and slice_spec["digest"].strip():
             d_val = slice_spec["digest"].strip()
             if d_val not in (
                 expected_output_digests(cell_ours) | expected_output_digests(cell_ref)
             ):
-                return False
-    return True
+                return mismatch
+    return None
 
 
 def _use_declares_expect_cells(use_obj: Mapping[str, Any]) -> bool:
@@ -4909,6 +4960,7 @@ def _evaluate_expect_cells_for_nc(
     evidence_script_shas: Sequence[str],
     record_id: str,
     parity_mode: str,
+    sealed_reference: SealedReference | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     from bathos.parity.selectors import (
         SelectorEmptyMatchError,
@@ -5006,7 +5058,7 @@ def _evaluate_expect_cells_for_nc(
         cell_ours, cell_ref = _extract_cell_nc_arrays(cid, cs, raw_npz)
         cs_per_input = cs.get("per_input") if isinstance(cs, Mapping) else None
 
-        if not _verify_nc_cell_g25(
+        call_problem = _nc_cell_call_problem(
             cid=cid,
             nc_payload=nc_payload,
             cell_spec=cs,
@@ -5014,8 +5066,11 @@ def _evaluate_expect_cells_for_nc(
             cell_ref=cell_ref,
             raw_npz=raw_npz,
             use=eff_use,
+            sealed=sealed_reference,
             loaded_files=loaded_files,
-        ):
+        )
+        # A cell with no evidence at all is reported as incomplete below, not as a missing call.
+        if call_problem and (cell_ours or cell_ref or cs_per_input):
             return (
                 False,
                 ["use_not_discriminated"],
@@ -5023,6 +5078,7 @@ def _evaluate_expect_cells_for_nc(
                     "expected_cells": sorted(resolved_expect),
                     "domain_cells": sorted(domain_ids),
                     "g25_failed_cell": cid,
+                    "call_problem": call_problem,
                 },
             )
 
@@ -5107,6 +5163,40 @@ def _evaluate_expect_cells_for_nc(
     return True, [], diag
 
 
+def _nc_header_problem(
+    nc_obj: Mapping[str, Any],
+    *,
+    terminal_run_ids: set[str] | None,
+    metric_actor: JudgementActor | None,
+) -> dict[str, str] | None:
+    """Why a stored control is refused before its metric is read, or ``None``."""
+    run_id = str(nc_obj.get("run_id") or "").strip()
+    nc_run_id = str(nc_obj.get("nc_run_id") or run_id).strip()
+    for rid in dict.fromkeys((run_id, nc_run_id)):
+        if not rid or terminal_run_ids is None or rid not in terminal_run_ids:
+            return problem(
+                RUN_NOT_FINISHED, f"run id {rid!r} is not a completed run in the catalog"
+            )
+    try:
+        crashed = int(nc_obj.get("n_crashed", 0)) != 0
+    except (TypeError, ValueError):
+        crashed = True
+    if crashed:
+        return problem(CRASHED, f"n_crashed={nc_obj.get('n_crashed')!r}")
+    location = str(nc_obj.get("defect_location", "implementation"))
+    if location in {"evidence_script_output", "script_output_only", "evidence_only"}:
+        return problem(DEFECT_OUTSIDE, f"defect_location={location!r}")
+    if metric_actor is None:
+        return problem(ACTOR_NOT_INDEPENDENT, "the use has no metric judgement to compare with")
+    try:
+        same = independence_problem(parse_actor(nc_obj.get("actor")), metric_actor)
+    except JudgementError as exc:
+        same = f"the control's actor cannot be identified ({exc})"
+    if same:
+        return problem(ACTOR_NOT_INDEPENDENT, same)
+    return None
+
+
 def check_g23_use_discrimination(
     store: ParityStore,
     *,
@@ -5128,8 +5218,14 @@ def check_g23_use_discrimination(
     parity_mode: str = "confirmatory",
     pinned_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     g23_diagnostics_out: dict[str, Any] | None = None,
+    sealed_references: Mapping[str, SealedReference] | None = None,
+    problems_out: list[dict[str, str]] | None = None,
 ) -> None:
-    """Verify every cell's active use has a discriminating, terminal, independent negative control."""
+    """Verify every cell's active use has a discriminating, terminal, independent negative control.
+
+    *sealed_references* is set, per use id, when the authoritative reference is a sealed dump. Each
+    control that does not count adds one entry to *problems_out* saying why.
+    """
     use_tol_map: dict[str, Mapping[str, Any] | None] = {}
     cells_by_use: dict[str, list[dict[str, Any]]] = {}
     for c in cells:
@@ -5200,6 +5296,7 @@ def check_g23_use_discrimination(
                         )
                     )
                     one_ok = False
+                    why: dict[str, str] | None = None
                     try:
                         json_p, npz_p = _nc_path(
                             store, record_id, uid, nc_id=nc_id, nc_run_id=pinned_rid
@@ -5234,29 +5331,17 @@ def check_g23_use_discrimination(
                         if isinstance(parsed_nc, Mapping):
                             nc_obj = parsed_nc
                             nc_run_id = str(nc_obj.get("run_id") or "").strip()
-                            run_ok = bool(nc_run_id) and (
-                                terminal_run_ids is None or nc_run_id in terminal_run_ids
+                            why = _nc_header_problem(
+                                nc_obj,
+                                terminal_run_ids=terminal_run_ids,
+                                metric_actor=cm_actor,
                             )
-                            try:
-                                crash_ok = int(nc_obj.get("n_crashed", 0)) == 0
-                            except (TypeError, ValueError):
-                                crash_ok = False
-                            defect_ok = str(
-                                nc_obj.get("defect_location", "implementation")
-                            ) not in {
-                                "evidence_script_output",
-                                "script_output_only",
-                                "evidence_only",
-                            }
-                            actor_ok = False
-                            if cm_actor is not None:
-                                try:
-                                    nc_actor = parse_actor(nc_obj.get("actor"))
-                                    actor_ok = not same_actor(nc_actor, cm_actor)
-                                except JudgementError:
-                                    actor_ok = False
-                            header_ok = bool(run_ok and crash_ok and defect_ok and actor_ok)
+                            header_ok = why is None
                             nc_lf = (nc_loaded_files_by_run_id or {}).get(nc_run_id)
+
+                    if nc_obj is None:
+                        missing = json_p is None or not json_p.exists()
+                        why = problem(NO_CONTROL if missing else UNREADABLE)
 
                     if nc_spec.get("expect_cells") is not None:
                         use_cells_list = cells_by_use.get(str(c.get("use_id", "")), [])
@@ -5278,7 +5363,12 @@ def check_g23_use_discrimination(
                             evidence_script_shas=evidence_script_shas,
                             record_id=record_id,
                             parity_mode=parity_mode,
+                            sealed_reference=(sealed_references or {}).get(uid),
                         )
+                        if not one_ok and why is None:
+                            why = diag.get("call_problem") or problem(
+                                DID_NOT_FAIL, ", ".join(item_flags)
+                            )
                         if g23_diagnostics_out is not None:
                             g23_diagnostics_out[uid if nc_id is None else f"{uid}::{nc_id}"] = diag
                         for fl in item_flags:
@@ -5302,12 +5392,26 @@ def check_g23_use_discrimination(
                                 evidence_script_shas=evidence_script_shas,
                                 record_id=record_id,
                                 parity_mode=parity_mode,
+                                sealed_reference=(sealed_references or {}).get(uid),
                             )
                         except DecisionFunctionResolutionError:
                             one_ok = False
+                        if not one_ok:
+                            why = control_call_problem(
+                                nc_obj,
+                                npz_p,
+                                use=eff_use,
+                                sealed=(sealed_references or {}).get(uid),
+                                loaded_files=nc_lf,
+                            ) or problem(DID_NOT_FAIL)
 
                     if not one_ok:
                         ok = False
+                        if problems_out is not None:
+                            entry = {"use_id": uid, **(why or problem(DID_NOT_FAIL))}
+                            if nc_id is not None:
+                                entry["nc_id"] = nc_id
+                            problems_out.append(entry)
                         break
             checked[uid] = ok
             failure_flags_by_use[uid] = use_fail_flags

@@ -68,7 +68,17 @@
           "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
             "agreed": false
           }
-        }
+        },
+        "compared_calls": [
+          {
+            "side": "ours",
+            "outcome": "returned"
+          },
+          {
+            "side": "reference",
+            "outcome": "returned"
+          }
+        ]
       }
     }
   }

@@ -89,7 +89,11 @@ bth parity audit --parity-store <store_dir> --json
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
-**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
+**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs> --compared-calls <records.json>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
+
+A control counts only when `--run-id` (and `--nc-run-id`, if given) is a completed catalog run and `--compared-calls` holds the `compared_call` records that produced the stored arrays: side `ours` always, and side `reference` too unless the reference is a sealed dump; with no reference call, the control's reference arrays must equal that dump's members. The result lists each control that did not count under `negative_control_problems`, with the reason.
+
+**Which actors differ:** `.bth.toml` `[parity] same_agent_rule` = `session` (default: if only one agent has a `dispatch_id`, both need a `session_id` and the two must differ), `require_dispatch_id` (stricter) or `dispatch_only` (looser: that mixed pair counts as different). The grade records the rule, the report shows it, and `--verify` fails if the project's rule has changed since.
 
 ### 6. Grade and verify replay (`bth parity grade`)
 

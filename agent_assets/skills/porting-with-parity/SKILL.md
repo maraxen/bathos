@@ -101,6 +101,9 @@ State which components are timed separately and which only as part of the whole.
 - Optimise afterwards, one change at a time, with the comparison rerun after each. Then move the record to the final commit ([references/declaring-a-port.md](references/declaring-a-port.md)).
 - Never widen a tolerance, drop an input or change a metric to make a comparison pass. If one was wrong, use `bth parity amend` with a recorded judgement; after results, the change shows on the badge until cleared.
 - **Negative control:** before grading, have someone other than whoever chose the metric plant a defect in the port's executed path, and confirm that the same pipeline fails it without crashing. Each use needs a defect that can make **that** use fail (`bth parity nc record`; G23 in **parity-report**).
+  - A control counts only if it cites a completed catalog run and carries the `compared_call` records that produced the arrays it stores. Run the defective port inside `compared_call(side="ours", ...)` and pass the records as `--compared-calls` (`compared_calls=` in Python).
+  - Sealed reference: store the reference arrays as read from the dump (`load_sealed_dump_arrays`); no reference call is needed. A recorded reference call (also of the reading of the dump) is accepted and then checked against the arrays. Any other reference: record its call.
+  - `bth parity grade` and the report name each control that did not count and why.
 - Run the comparison on the device and precision that will really be used, as well as on the convenient ones.
 - For a port to JAX, use **jax-port** (jaxlint plugin) for the code itself, and **xtrax-activation-parity** (xtrax plugin) to find the first diverging tensor, if they are installed. The declared tolerances override jax-port's presets; keep the pinned reference, and skip its vendoring step in a clean-room port.
 

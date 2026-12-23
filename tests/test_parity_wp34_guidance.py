@@ -22,6 +22,7 @@ from bathos.parity.guidance_lint import (
     lint_guidance_text,
 )
 from tests._cyclopts_runner import CyclopticRunner
+from tests._parity_compared_calls import matching_both_sides
 from tests.test_parity_wp32 import (
     _default_judgements,
     _install_reference_targets,
@@ -410,6 +411,7 @@ class TestWP34StandaloneParityReportSkill:
             actor={"kind": "person", "name": "Independent Reviewer"},
             ours_arrays={"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)},
             reference_arrays={"scores": np.array([2.0, 4.0, 6.0], dtype=np.float64)},
+            compared_calls=matching_both_sides({"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)}, {"scores": np.array([2.0, 4.0, 6.0], dtype=np.float64)}),
         )
 
         # Initialize a clean git repo for `bth parity declare` HEAD binding (store stays outside repo).

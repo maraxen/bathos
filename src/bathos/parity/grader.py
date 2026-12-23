@@ -14,6 +14,7 @@ Implements Spec 261123 §3.2, §3.4, §3.11, §3.17.1-§3.17.3, §9.3.1-§9.3.2,
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import io
 import json
@@ -34,7 +35,7 @@ import numpy as np
 from bathos.archived_items import read_archived_item_fragments
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityReexecuteError, ParityVerifyError
+from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
@@ -151,7 +152,13 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
-from bathos.parity.judgement import judgement_root
+from bathos.parity.judgement import (
+    SAME_AGENT_RULE_SESSION,
+    SAME_AGENT_RULES,
+    active_same_agent_rule,
+    judgement_root,
+    same_agent_rule_scope,
+)
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     ParityLedgerError,
@@ -171,6 +178,7 @@ from bathos.parity.metrics import (
     compare_within_tolerance,
     get_backend_identity,
 )
+from bathos.parity.nc_checks import load_sealed_reference
 from bathos.parity.npy_stdlib import (
     BF16_DTYPE,
     RAW_VOID_BF16_DTYPE,
@@ -181,6 +189,7 @@ from bathos.parity.npy_stdlib import (
 )
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
+from bathos.parity.record_config import load_same_agent_rule
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     ENVIRONMENT_BACKEND_KEYS,
@@ -5795,6 +5804,7 @@ def _build_result_payload(
         decl_path=decl_path,
         grade_context=grade_context,
     )
+    nc_problems: list[dict[str, str]] = []
     check_g23_use_discrimination(
         store,
         record_id=record_id,
@@ -5814,6 +5824,8 @@ def _build_result_payload(
         evidence_script_shas=all_ev_shas,
         parity_mode=parity_mode_str,
         pinned_nc_run_ids_by_use=pinned_nc_for_main,
+        sealed_references=load_sealed_reference(store, declaration),
+        problems_out=nc_problems,
     )
     knob_cov = evaluate_knob_coverage(
         store,
@@ -6301,6 +6313,7 @@ def _build_result_payload(
                 evidence_script_shas=first_ev_shas,
                 parity_mode=dual_mode_eff,
                 pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
+                sealed_references=load_sealed_reference(store, dual_decl),
             )
             _apply_precision_qualification_and_reconcile_holm(
                 evaluated_cells=first_cells,
@@ -6445,6 +6458,7 @@ def _build_result_payload(
         str(cid): [str(r) for r in rids] for cid, rids in sorted(declared_cell_runs.items()) if rids
     }
     grade_inputs = {
+        "same_agent_rule": active_same_agent_rule(),
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
         "drift_run_id": registry_check.drift_run_id,
@@ -6576,6 +6590,8 @@ def _build_result_payload(
         "prior_records_on_pair": prior_records_count,
         "bundle_sha256": None,
     }
+    if nc_problems:
+        payload["negative_control_problems"] = nc_problems
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:
@@ -6944,6 +6960,23 @@ def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) ->
     return value
 
 
+def _under_same_agent_rule(fn: Callable[..., GradeResult]) -> Callable[..., GradeResult]:
+    """Run a grade under the ``[parity] same_agent_rule`` of the declaration's project."""
+
+    @functools.wraps(fn)
+    def graded(decl_path: Path | str, **kwargs: Any) -> GradeResult:
+        try:
+            rule, _cfg = load_same_agent_rule(Path(decl_path).resolve().parent)
+        except ParityRecordConfigError as exc:
+            # The same refusal the grade gives for any project config it cannot use.
+            raise ParityDeclareError(f"Failed to read project config: {exc}") from exc
+        with same_agent_rule_scope(rule):
+            return fn(decl_path, **kwargs)
+
+    return graded
+
+
+@_under_same_agent_rule
 def grade_parity_record(
     decl_path: Path | str,
     *,
@@ -7160,6 +7193,19 @@ def grade_parity_record(
                 parsed_m[str(uk)] = [str(r) for r in rids]
             return parsed_m
 
+        # The same-agent rule is content. A project that now says otherwise must regrade. An imported
+        # bundle, or a declaration with no .bth.toml above it, replays the recorded rule.
+        recorded_rule = recorded_inputs.get("same_agent_rule", SAME_AGENT_RULE_SESSION)
+        if recorded_rule not in SAME_AGENT_RULES:
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} has invalid grade_inputs.same_agent_rule"
+            )
+        current_rule, rule_cfg = load_same_agent_rule(dpath.parent)
+        if portable_context is None and rule_cfg is not None and current_rule != recorded_rule:
+            raise ParityVerifyError(
+                f"result was graded with same_agent_rule={recorded_rule!r} and {rule_cfg} now gives "
+                f"{current_rule!r}: regrade the record; regenerated bytes differ from {out_p}"
+            )
         replay_nc_run_ids_by_use = _opt_nc_map("nc_run_ids_by_use")
         replay_first_nc_run_ids_by_use = _opt_nc_map("first_nc_run_ids_by_use")
         skipped_cells_list: list[str] = []
@@ -7173,48 +7219,49 @@ def grade_parity_record(
                 if isinstance(s, str) and s.strip()
             )
         reexec_meta: dict[str, Any] = {}
-        replayed = _build_result_payload(
-            declaration=declaration,
-            decl_path=dpath,
-            decl_sha=decl_sha,
-            impl_rev=impl_rev,
-            baseline_sha=baseline_sha,
-            first_decl=first_decl,
-            store=store,
-            store_res=store_res,
-            catalog_dir=cat_dir,
-            evidence_run_ids=replay_ev_runs,
-            declared_cell_runs=replay_cell_runs,
-            expected_project_slug=expected_project_slug,
-            as_of=replay_as_of,
-            gate_stages=replay_gate_stages,
-            comparison_backend=replay_backend,
-            overlay_hooks=overlay_hooks,
-            context_hooks=context_hooks,
-            ledger_mark=replay_ledger_mark,
-            judgement_mark=replay_judgement_mark,
-            replay=True,
-            recorded_mark_hash=replay_mark_hash,
-            recorded_judgement_hash=replay_judgement_hash,
-            portable_context=portable_context,
-            withheld_shas=eff_withheld_shas,
-            stored_result=existing_obj,
-            skipped_cells_out=skipped_cells_list,
-            recorded_drift_run_id=replay_drift_run_id,
-            recorded_drift_sha256=replay_drift_sha256,
-            recorded_proving_run_id=replay_proving_run_id,
-            recorded_proving_sha256=replay_proving_sha256,
-            recorded_first_drift_run_id=replay_first_drift_run_id,
-            recorded_first_drift_sha256=replay_first_drift_sha256,
-            recorded_first_proving_run_id=replay_first_proving_run_id,
-            recorded_first_proving_sha256=replay_first_proving_sha256,
-            recorded_discrepancies_sha256=replay_disc_sha,
-            recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
-            has_recorded_registered_discrepancies_key=has_reg_disc_pin,
-            recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
-            recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
-            reexec_meta_out=reexec_meta if reexecute else None,
-        )
+        with same_agent_rule_scope(recorded_rule):
+            replayed = _build_result_payload(
+                declaration=declaration,
+                decl_path=dpath,
+                decl_sha=decl_sha,
+                impl_rev=impl_rev,
+                baseline_sha=baseline_sha,
+                first_decl=first_decl,
+                store=store,
+                store_res=store_res,
+                catalog_dir=cat_dir,
+                evidence_run_ids=replay_ev_runs,
+                declared_cell_runs=replay_cell_runs,
+                expected_project_slug=expected_project_slug,
+                as_of=replay_as_of,
+                gate_stages=replay_gate_stages,
+                comparison_backend=replay_backend,
+                overlay_hooks=overlay_hooks,
+                context_hooks=context_hooks,
+                ledger_mark=replay_ledger_mark,
+                judgement_mark=replay_judgement_mark,
+                replay=True,
+                recorded_mark_hash=replay_mark_hash,
+                recorded_judgement_hash=replay_judgement_hash,
+                portable_context=portable_context,
+                withheld_shas=eff_withheld_shas,
+                stored_result=existing_obj,
+                skipped_cells_out=skipped_cells_list,
+                recorded_drift_run_id=replay_drift_run_id,
+                recorded_drift_sha256=replay_drift_sha256,
+                recorded_proving_run_id=replay_proving_run_id,
+                recorded_proving_sha256=replay_proving_sha256,
+                recorded_first_drift_run_id=replay_first_drift_run_id,
+                recorded_first_drift_sha256=replay_first_drift_sha256,
+                recorded_first_proving_run_id=replay_first_proving_run_id,
+                recorded_first_proving_sha256=replay_first_proving_sha256,
+                recorded_discrepancies_sha256=replay_disc_sha,
+                recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
+                has_recorded_registered_discrepancies_key=has_reg_disc_pin,
+                recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
+                recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
+                reexec_meta_out=reexec_meta if reexecute else None,
+            )
         replayed_bytes = serialize_result(replayed)
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []

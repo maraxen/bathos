@@ -41,7 +41,12 @@ from bathos.parity.grader import (
 )
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.grader_registry import waiver_matches_cell
-from bathos.parity.judgement import JudgementError, load_judgement
+from bathos.parity.judgement import (
+    LOOSER_SAME_AGENT_RULES,
+    SAME_AGENT_RULE_SESSION,
+    JudgementError,
+    load_judgement,
+)
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
@@ -780,6 +785,7 @@ def build_parity_report(
         "supplementary": list(result.get("supplementary", [])),
         "checks_admissibility": list(result.get("checks_admissibility", [])),
         "consistency_flags": consistency_flags_t2,
+        **_control_report_fields(result),
         "first_divergence": first_divergence_t2,
         "shared_stages": shared_stages_t2,
         "metric_ledger": metric_ledger_t2,
@@ -2210,6 +2216,8 @@ _GENERATED_CHROME_STRINGS: tuple[str, ...] = (
     "Passing cells",
     "L0 verdict",
     "L0 evidence level",
+    "L0 same-agent rule",
+    "Negative controls that did not count",
     "L0 integrity",
     "L0 versions",
     "L0 T1 hash",
@@ -2518,6 +2526,52 @@ def _problem_cells(cells: Sequence[Any]) -> tuple[list[Mapping[str, Any]], list[
     return blocking, exceptions
 
 
+def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The same-agent rule of the grade and the negative controls that did not count, when recorded."""
+    out: dict[str, Any] = {}
+    gi = result.get("grade_inputs")
+    if isinstance(gi, Mapping) and gi.get("same_agent_rule"):
+        out["same_agent_rule"] = str(gi["same_agent_rule"])
+    if result.get("negative_control_problems"):
+        out["negative_control_problems"] = [dict(p) for p in result["negative_control_problems"]]
+    return out
+
+
+def same_agent_rule_text(rule: str) -> str:
+    """The rule as a reader sees it; a rule looser than the default says so."""
+    if rule in LOOSER_SAME_AGENT_RULES:
+        return (
+            f"`{rule}` (LOOSER than the default `{SAME_AGENT_RULE_SESSION}`: an agent with no "
+            "dispatch_id counts as different from one that has it)"
+        )
+    if rule == SAME_AGENT_RULE_SESSION:
+        return f"`{rule}` (default)"
+    return f"`{rule}` (stricter than the default `{SAME_AGENT_RULE_SESSION}`)"
+
+
+def _control_lines(report: Mapping[str, Any]) -> list[str]:
+    """One line per negative control that did not count."""
+    lines: list[str] = []
+    for item in report.get("negative_control_problems") or ():
+        label = str(item.get("use_id"))
+        if item.get("nc_id"):
+            label += f" / {item['nc_id']}"
+        lines.append(f"`{label}` ({item.get('reason')}): {item.get('detail')}")
+    return lines
+
+
+def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
+    items: list[str] = []
+    if report.get("same_agent_rule"):
+        rule = same_agent_rule_text(str(report["same_agent_rule"]))
+        items.append(f"<li><strong>Same-agent rule:</strong> {esc(rule)}</li>")
+    items += [
+        f"<li><strong>Negative control not counted:</strong> {esc(ln)}</li>"
+        for ln in _control_lines(report)
+    ]
+    return "".join(items)
+
+
 def _overall_verdict_label(report: Mapping[str, Any]) -> str:
     raw_counts = report.get("cell_counts")
     counts = raw_counts if isinstance(raw_counts, Mapping) else {}
@@ -2813,6 +2867,11 @@ def render_report_markdown(
         "",
         f"- **L0 verdict:** {_overall_verdict_label(report)}",
         f"- **L0 evidence level:** {report.get('evidence_level', 'self_reported')}",
+        *(
+            [f"- **L0 same-agent rule:** {same_agent_rule_text(str(report['same_agent_rule']))}"]
+            if report.get("same_agent_rule")
+            else []
+        ),
         f"- **L0 integrity:** {banner}",
         f"- **L0 versions:** standard `{report.get('standard_version', '1.0.0')}`, probe contract `{report.get('probe_contract_version', get_probe_contract_version())}`",
         f"- **L0 T1 hash:** `{t1_sha[:12]}`",
@@ -2851,6 +2910,10 @@ def render_report_markdown(
         l1_lines.extend(
             ["", "## Risk / Caveat Flags", "", f"- {' · '.join(risk_bits) or 'see T1'}"]
         )
+
+    if report.get("negative_control_problems"):
+        l1_lines.extend(["", "## Negative controls that did not count", ""])
+        l1_lines.extend(f"- {ln}" for ln in _control_lines(report))
 
     blocking, exceptions = _problem_cells(cells)
     l1_lines.extend(["", "## Cell Spotlight", ""])
@@ -3666,6 +3729,7 @@ details {{ margin: 0.75rem 0; }}
 <ul>
   <li><strong>Versions:</strong> standard <code>{_e(report.get("standard_version", "1.0.0"))}</code>, probe contract <code>{_e(report.get("probe_contract_version", get_probe_contract_version()))}</code></li>
   <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
+  {_control_html(report, _e)}
   <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code> repo {tool_repo_html}</li>
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
   <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
@@ -4205,6 +4269,10 @@ def show_parity_report(
             "probe_contract_version": report.get("probe_contract_version"),
             "t1_sha256_short": str(badge.get("t1_sha256") or "")[:12],
         }
+        if report.get("same_agent_rule"):
+            slice_out["l0"]["same_agent_rule"] = same_agent_rule_text(str(report["same_agent_rule"]))
+        if report.get("negative_control_problems"):
+            slice_out["l0"]["negative_controls_not_counted"] = _control_lines(report)
     if layer_key in {"L1", "L2", "L3", "all"}:
         slice_out["what_this_run_can_and_cannot_establish"] = report.get(
             "what_this_run_can_and_cannot_establish"

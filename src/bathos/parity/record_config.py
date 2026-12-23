@@ -18,6 +18,35 @@ from bathos.config import find_project_config
 from bathos.errors import ParityRecordConfigError
 from bathos.parity.store import validate_safe_store_segment
 
+
+def load_same_agent_rule(start_dir: Path | str) -> tuple[str, Path | None]:
+    """``[parity] same_agent_rule`` of the nearest ``.bth.toml``, and that file (``None`` if there is none).
+
+    An unreadable file or an unknown value is refused, never read as the default.
+    """
+    from bathos.parity.judgement import SAME_AGENT_RULE_SESSION, SAME_AGENT_RULES
+
+    cfg_path = find_project_config(Path(start_dir).resolve())
+    if cfg_path is None:
+        return SAME_AGENT_RULE_SESSION, None
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ParityRecordConfigError(f"Cannot parse {cfg_path}: {exc}") from exc
+    parity_tbl = data.get("parity")
+    if parity_tbl is None:
+        return SAME_AGENT_RULE_SESSION, cfg_path
+    if not isinstance(parity_tbl, Mapping):
+        raise ParityRecordConfigError(f"{cfg_path}: [parity] must be a TOML table")
+    value = parity_tbl.get("same_agent_rule", SAME_AGENT_RULE_SESSION)
+    if value not in SAME_AGENT_RULES:
+        raise ParityRecordConfigError(
+            f"{cfg_path}: [parity] same_agent_rule must be one of {', '.join(SAME_AGENT_RULES)}; "
+            f"got {value!r}"
+        )
+    return value, cfg_path
+
+
 ALLOWED_RECORD_CONFIG_KEYS: frozenset[str] = frozenset(
     {"store", "catalog", "declaration", "project_root"}
 )

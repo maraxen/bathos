@@ -86,7 +86,19 @@
             ],
             "dtype": "float32"
           }
-        }
+        },
+        "compared_calls": [
+          {
+            "side": "ours",
+            "outcome": "returned",
+            "output_sha256": "2e6054f20f052c054346e02660631ae776d17bee7254786aeb3506b91d67523b"
+          },
+          {
+            "side": "reference",
+            "outcome": "returned",
+            "output_sha256": "c0411e6c23b30b33a4e3e97b61c6a30ca04e7aa946ee7f3d091568823bd68fee"
+          }
+        ]
       }
     }
   }

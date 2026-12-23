@@ -4033,6 +4033,7 @@ def parity_grade_cmd(
         find_stale_declaration_pooled_runs,
         grade_parity_record,
     )
+    from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
@@ -4129,6 +4130,12 @@ def parity_grade_cmd(
         prov_prefix = "PROVISIONAL · " if is_prov else ""
         summary = "; ".join(clause_parts) if clause_parts else "NO RESULT 0/0"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
+        rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
+        if rule in LOOSER_SAME_AGENT_RULES:
+            print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
+        for p in res.result.get("negative_control_problems") or ():
+            label = f"{p['use_id']} / {p['nc_id']}" if p.get("nc_id") else p["use_id"]
+            print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "

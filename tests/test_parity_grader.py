@@ -5824,6 +5824,7 @@ def test_unresolvable_file_pinned_decision_function_with_expect_cells_per_input_
                 "per_input": {"a" * 64: {"agreed": False}},
             }
         ],
+        compared_calls=[{"side": side, "outcome": "returned"} for side in ("ours", "reference")],
     )
 
     pinned.unlink()
