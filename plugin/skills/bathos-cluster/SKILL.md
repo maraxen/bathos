@@ -78,6 +78,21 @@ the local catalog. `bth campaign show`/`list` union cool JSON with `bathos.db` a
 so newly-pulled campaigns show up immediately; `bth find`/SQL-level queries against the warm
 tier need `bth compact` first to fold new cool-tier data (runs and campaigns) into `bathos.db`.
 
+### Pull a whole machine's run log
+
+```bash
+bth sync --machine engaging                  # every project's runs, no remote needed
+bth sync --machine engaging --run d68a7884   # then look one run up locally
+bth sync --status                            # what arrived, offline
+```
+
+Use this when a cluster run is missing locally, or its project has no configured remote. `<name>` is a
+myxcel profile name that is also an ssh host. The run log must be on (`bth migrate --to-log`). It brings the
+run log only, not output files. Both commands exit 1 if a log file is missing, cut short, rewritten, not
+indexed yet or has events missing inside it, or if the sync did not finish; `--machine` also exits 1 if the
+`--run` is not found. An event lost at the very end of a file is not
+detected. The first pull from a busy machine takes several minutes to index.
+
 ### Full Workflow
 
 ```bash
