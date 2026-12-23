@@ -13,34 +13,34 @@ import hashlib
 import json
 import os
 import posixpath
-import re
 import stat
 import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from bathos.cluster_catalog import _quote_remote_dest
 from bathos.config import ProjectConfig, find_project_config, load_project_config
-from bathos.errors import ParityStoreError
+from bathos.errors import ParityLedgerForkError, ParityStoreError
+from bathos.parity.ledger import KIND_DECLARATION, ParityLedgerEntry, read_entries
 from bathos.parity.store import (
     _HEX64_RE,
     ParityBundleIntegrityError,
+    ParityStore,
     atomic_write_bytes,
     require_parity_store,
     resolve_start_dir,
 )
-from bathos.sync import _SSH_BASE, _SYNC_TIMEOUT_S, _popen_rsync_watchdog
+from bathos.sync import _SSH_BASE, _SYNC_TIMEOUT_S, _communicate_rsync, _popen_rsync_watchdog
 from bathos.telemetry import event
 
 PUSH_SUBDIRS: tuple[str, ...] = ("declarations", "ledger", "judgements")
 _RSYNC_SSH_OPTS = "ssh -o ConnectTimeout=10 -o BatchMode=yes"
-_PROGRESS2_RE = re.compile(
-    r"\s*([\d,]+)\s+(\d+)%\s+([\d.]+\S*)\s+\S+(?:\s+\(xfr#(\d+),.*\))?"
-)
+# Hash chains that sync may only ever extend: directory -> the chain's root under the store.
+_CHAINS: dict[str, str] = {"ledger": "", "judgements/ledger": "judgements"}
 _REQUIRED_EVIDENCE_SHA_KEYS: tuple[str, ...] = (
     "manifest_sha256",
     "ours_bundle_sha256",
@@ -71,6 +71,8 @@ class ParitySyncResult:
     dry_run: bool = False
     ok: bool = True
     missing_required_blobs: tuple[str, ...] = ()
+    remote_ahead: dict[str, int] = field(default_factory=dict)
+    """Chain directory -> number of remote entries the local store does not hold."""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize result to a JSON-friendly dictionary."""
@@ -86,6 +88,7 @@ class ParitySyncResult:
             "pulled_blobs": list(self.pulled_blobs),
             "missing_blobs": list(self.missing_blobs),
             "missing_required_blobs": list(self.missing_required_blobs),
+            "remote_ahead": dict(self.remote_ahead),
             "transferred_files": self.transferred_files,
             "duration_s": self.duration_s,
             "dry_run": self.dry_run,
@@ -239,59 +242,24 @@ def _run_rsync_cmd(
         dst=dst,
     )
     start_time = time.time()
-    total_bytes = 0
-    total_files = 0
     proc, watchdog_fired = _popen_rsync_watchdog(cmd)
-    try:
-        if proc.stderr is not None:
-            for raw_line in iter(proc.stderr.readline, ""):
-                if not raw_line:
-                    break
-                line = raw_line.strip()
-                m = _PROGRESS2_RE.match(line)
-                if m:
-                    with contextlib.suppress(ValueError, IndexError):
-                        total_bytes = int(m.group(1).replace(",", ""))
-                        if m.group(4) is not None:
-                            total_files = int(m.group(4))
-        remaining_stdout = proc.stdout.read() if proc.stdout is not None else ""
-        exit_code = proc.wait()
-    except subprocess.TimeoutExpired as exc:
-        duration_ms = (time.time() - start_time) * 1000
-        event(
-            "parity.sync_rsync_end",
-            exit_code=-1,
-            duration_ms=int(duration_ms),
-            bytes_transferred=total_bytes,
-            files_transferred=total_files,
-        )
-        raise RuntimeError(f"parity sync rsync timed out after {_SYNC_TIMEOUT_S}s") from exc
-
-    duration_ms = (time.time() - start_time) * 1000
-    if watchdog_fired.is_set():
-        event(
-            "parity.sync_rsync_end",
-            exit_code=-1,
-            duration_ms=int(duration_ms),
-            bytes_transferred=total_bytes,
-            files_transferred=total_files,
-        )
-        raise RuntimeError(f"parity sync rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
-
+    output = _communicate_rsync(proc)
+    timed_out = watchdog_fired.is_set()
     event(
         "parity.sync_rsync_end",
-        exit_code=exit_code,
-        duration_ms=int(duration_ms),
-        bytes_transferred=total_bytes,
-        files_transferred=total_files,
+        exit_code=-1 if timed_out else output.exit_code,
+        duration_ms=int((time.time() - start_time) * 1000),
+        bytes_transferred=output.bytes_transferred,
+        files_transferred=output.files_transferred,
     )
-    if exit_code != 0:
-        stderr_tail = (proc.stderr.read() if proc.stderr is not None else "").strip()
+    if timed_out:
+        raise RuntimeError(f"parity sync rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
+    if output.exit_code != 0:
         raise RuntimeError(
-            f"parity sync rsync failed (exit {exit_code}) for {src} -> {dst}: "
-            f"{stderr_tail or remaining_stdout.strip()}"
+            f"parity sync rsync failed (exit {output.exit_code}) for {src} -> {dst}: "
+            f"{output.stderr.strip() or output.stdout.strip()}"
         )
-    return total_files
+    return output.files_transferred
 
 
 def _collect_witness_shas(node: Any, out: set[str]) -> None:
@@ -412,6 +380,31 @@ def _build_rsync_cmd(
     ]
 
 
+def _read_chain(store_root: Path, *, where: str) -> list[ParityLedgerEntry]:
+    try:
+        return read_entries(store_root)
+    except Exception as exc:
+        raise ParityStoreError(f"{where} parity ledger is unreadable: {exc}") from exc
+
+
+def _compare_chain(
+    name: str, ours: Sequence[ParityLedgerEntry], theirs: Sequence[ParityLedgerEntry], *, host: str
+) -> int:
+    """Return how many entries *theirs* is ahead, or raise if the copies diverged.
+
+    One copy must be a prefix of the other. Pushing onto a diverged chain leaves two different
+    entries under one id and breaks every later link.
+    """
+    for mine, other in zip(ours, theirs, strict=False):
+        if (mine.entry_id, mine.entry_hash) != (other.entry_id, other.entry_hash):
+            raise ParityLedgerForkError(
+                f"The local and {host} copies of {name}/ diverge at entry {mine.entry_id}: local "
+                f"holds {mine.entry_hash[:12]}, {host} holds {other.entry_id} "
+                f"{other.entry_hash[:12]}. Both were appended to separately. Nothing was pushed."
+            )
+    return max(0, len(theirs) - len(ours))
+
+
 def _load_project_config_for_sync(start_dir: Path | None) -> ProjectConfig:
     anchor = resolve_start_dir(start_dir)
     cfg_path = find_project_config(anchor)
@@ -435,10 +428,12 @@ def sync_parity_store(
 ) -> ParitySyncResult:
     """Sync out-of-repo parity store with *remote_name*.
 
-    Pushes ``declarations/``, ``ledger/``, and ``judgements/`` out to the remote,
-    then pulls ``evidence/`` and all referenced content-addressed blobs into a
-    staging directory, verifying symlink-safety and SHA-256 digests before
-    committing atomically into the local parity store.
+    Refuses with :class:`ParityLedgerForkError`, before pushing anything, when a ledger chain was
+    appended to on both sides. Otherwise pushes declaration blobs, ``declarations/``, ``ledger/``,
+    and ``judgements/`` out to the remote. Remote entries that are missing here are counted in
+    ``remote_ahead`` and are not pulled. Then pulls ``evidence/`` and all referenced
+    content-addressed blobs into a staging directory, verifying symlink-safety and SHA-256 digests
+    before committing atomically into the local parity store.
     """
     t0 = time.time()
     eff_config = config if config is not None else _load_project_config_for_sync(start_dir)
@@ -506,9 +501,54 @@ def sync_parity_store(
 
     remote_dirs_to_create = [remote_store_path, f"{remote_store_path}/evidence"]
     remote_dirs_to_create.extend(f"{remote_store_path}/{sub}" for sub in pushed_dirs)
+    remote_dirs_to_create.extend(f"{remote_store_path}/{chain}" for chain in _CHAINS)
     _ensure_remote_dirs(host, remote_dirs_to_create)
 
     transferred = 0
+    remote_ahead: dict[str, int] = {}
+    missing_declarations: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="bth-parity-sync-push-") as push_tmp:
+        # Every chain is checked before anything is pushed.
+        remote_copy = Path(push_tmp) / "remote"
+        declared: set[str] = set()
+        for chain, chain_root in _CHAINS.items():
+            staged = remote_copy / chain
+            staged.mkdir(parents=True)
+            chain_src = _format_rsync_remote(host, f"{remote_store_path}/{chain}/")
+            _run_rsync_cmd(
+                _build_rsync_cmd(chain_src, f"{staged}/"),
+                direction="check",
+                remote_name=chosen_remote,
+                src=chain_src,
+                dst=f"{staged}/",
+            )
+            _collect_and_verify_staged_tree(staged, label=chain)
+            ours = _read_chain(local_store.root / chain_root, where="Local")
+            theirs = _read_chain(remote_copy / chain_root, where=f"{host} copy of the")
+            ahead = _compare_chain(chain, ours, theirs, host=host)
+            if ahead:
+                remote_ahead[chain] = ahead
+            declared.update(e.declaration_sha256 for e in ours if e.kind == KIND_DECLARATION)
+
+        # Blobs go before the entries that name them, so an interrupted push never leaves an entry
+        # whose declaration cannot be read.
+        blob_stage = ParityStore(Path(push_tmp) / "blobs")
+        for sha in sorted(declared):
+            if local_store.has(sha):
+                atomic_write_bytes(blob_stage.blob_path(sha), local_store.get_bytes(sha))
+            else:
+                missing_declarations.add(sha)
+        if blob_stage.root.is_dir():
+            blob_src = f"{blob_stage.root}/"
+            blob_dst = _format_rsync_remote(host, f"{remote_store_path}/")
+            transferred += _run_rsync_cmd(
+                _build_rsync_cmd(blob_src, blob_dst),
+                direction="push",
+                remote_name=chosen_remote,
+                src=blob_src,
+                dst=blob_dst,
+            )
+
     for subdir in pushed_dirs:
         local_sub = local_store.root / subdir
         src = str(local_sub) + "/"
@@ -615,7 +655,9 @@ def sync_parity_store(
                 continue
             atomic_write_bytes(dest_file, staged_file.read_bytes())
 
-        missing_required_blobs = sorted(s for s in missing_blobs if s in required_shas)
+        missing_required_blobs = sorted(
+            {s for s in missing_blobs if s in required_shas} | missing_declarations
+        )
 
     return ParitySyncResult(
         remote=chosen_remote,
@@ -632,4 +674,5 @@ def sync_parity_store(
         dry_run=False,
         ok=len(missing_required_blobs) == 0,
         missing_required_blobs=tuple(missing_required_blobs),
+        remote_ahead=remote_ahead,
     )

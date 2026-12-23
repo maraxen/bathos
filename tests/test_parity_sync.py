@@ -17,6 +17,7 @@ import pytest
 from bathos.cli_cyclopts import app
 from bathos.config import ProjectConfig
 from bathos.errors import ParityStoreError
+from bathos.parity.ledger import KIND_DECLARATION, append_entry
 from bathos.parity.store import ParityBundleIntegrityError, ParityStore
 from bathos.parity.sync import (
     collect_evidence_referenced_blobs,
@@ -108,10 +109,15 @@ def test_sync_parity_store_pushes_metadata_and_pulls_evidence_and_blobs(tmp_path
     # Local declarations, ledger, judgements
     (local_root / "declarations" / "rec_1").mkdir(parents=True)
     (local_root / "declarations" / "rec_1" / "first.json").write_text('{"declaration_sha256": "a"}\n', encoding="utf-8")
-    (local_root / "ledger").mkdir(parents=True)
-    (local_root / "ledger" / "entry_000000000001.parquet").write_bytes(b"parquet1")
-    (local_root / "judgements" / "ledger").mkdir(parents=True)
-    (local_root / "judgements" / "ledger" / "entry_000000000001.parquet").write_bytes(b"jdg1")
+    for chain_root in (local_root, local_root / "judgements"):
+        append_entry(
+            chain_root,
+            kind=KIND_DECLARATION,
+            record_id="rec_1",
+            declaration_sha256=local_store.put_bytes(b"declaration"),
+            pair_key="p",
+            payload={},
+        )
 
     # Remote evidence manifest + referenced CAS blobs (and an unreferenced blob that should NOT be pulled)
     ours_sha = remote_store.put_bytes(b"ours npz bytes")
