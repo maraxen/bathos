@@ -242,6 +242,13 @@ COMMAND_APP_PATHS: dict[str, tuple[str, ...]] = {
     "verify-citations": ("verify-citations",),
     "parity dialogue": ("parity", "dialogue"),
     "parity declare": ("parity", "declare"),
+    "campaign create": ("campaign", "create"),
+    "campaign review": ("campaign", "review"),
+    "campaign conclude": ("campaign", "conclude"),
+    "avenue record": ("avenue", "record"),
+    "blast-radius assess": ("blast-radius", "assess"),
+    "new-experiment": ("new-experiment",),
+    "stepback brief": ("stepback", "brief"),
 }
 
 # Flags valid for every command regardless of its own signature.
@@ -325,6 +332,8 @@ DOC_SURFACES = [
     "agent_assets/skills/bathos-cluster/SKILL.md",
     "agent_assets/skills/bathos-trust-ledger/SKILL.md",
     "agent_assets/agents/experiment-runner.md",
+    "agent_assets/skills/iterating-deterministic-signals/SKILL.md",
+    "agent_assets/skills/iterating-deterministic-signals/references/worked-example.md",
     "docs/source/user-guide.rst",
     "docs/source/slurm-integration.rst",
 ]

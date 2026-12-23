@@ -8,10 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up (the run log must be on: `bth migrate --to-log`), and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1, also when files are received but not indexed yet. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk` and it refuses to rebuild the index: upgrade it; nothing is lost.
+- **`iterating-deterministic-signals` skill:** a method for improving a rule, filter or scoring function in pre-registered cycles (held-out cases, controls, stop rules, exit dossier), with an invented worked example.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
 ### Changed
 - **Finding runs with unpushed code are refused by default (`#4272`):** `bth run`, `bth submit` and `bth run --bth-on-remote` refuse a finding whose code is not on a pushed branch; advisory runs warn and run. A refused `bth run` prints one short JSON object on stdout and pasteable git commands on stderr. Override once with `--bth-allow-unpushed-reason` (MCP `allow_unpushed_reason`), or set `[run.pushed] policy` to `warn` or `off`. `bth show` and `bth campaign add` report runs that were not verified as pushed.
+
+### Fixed
+- **Large pulls no longer hang:** `bth sync` and `bth parity sync` read rsync's progress from the stream it is printed on. Before, a transfer of a few thousand files filled an unread pipe and stopped. File counts are now correct, rsync's own error text is reported, and the 120 s limit ends the wait even when the ssh child outlives rsync.
+- **Interrupted syncs no longer leave truncated files:** a file cut off by the time limit kept its final name, and later syncs skipped it. It is now discarded and sent again. Files truncated by earlier versions are not repaired: delete the short copy and sync again.
+- **Less repeated work when indexing:** events indexed by older versions have their hash saved once instead of recomputed on every import (about 6 s of CPU time each, with 67,000 events).
+- **Legacy records imported on two machines** are recognised as the same record instead of quarantined as `eid_conflict`.
+- **First pull into a fresh catalog:** `bth sync --pull` creates the local runs directory instead of failing with rsync exit 11.
+- **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. It also refuses when either copy is unreadable, edited or missing an entry. Entries that exist only on the remote are reported (`remote_ahead`).
+- **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
+- **Shared parity stores keep their permissions:** `bth parity sync` no longer copies the sender's folder modes and group into the remote store, which could close a group's store to its other members.
 
 ## [0.24.0] - 2026-12-21
 
