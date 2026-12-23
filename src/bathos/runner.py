@@ -38,6 +38,7 @@ from bathos.git_pin import (
 from bathos.git_pin import repo_root as git_repo_root
 from bathos.lock_config import LockConfigError, resolve_lock_settings, select_lock_repo
 from bathos.lock_ref import write_lock_ref
+from bathos.passthrough_hints import passthrough_warnings
 from bathos.prereg import (
     AgentMode,
     GateErrorCode,
@@ -1986,6 +1987,14 @@ def run_script(
     (run.started) and held through its last (run.finished) -- so a
     long-running script can never straddle a cut-over mid-process."""
     init_telemetry()
+    # Passthrough args go to the script unchanged; warn (never reject) on a mistyped bth option (#4299).
+    for mistake in passthrough_warnings(argv):
+        _advise(
+            "run.passthrough_mistake",
+            mistake.message(),
+            token=mistake.token,
+            option=mistake.option,
+        )
     effective_cwd = Path.cwd() if cwd is None else cwd
     if on_remote:
         if pristine:

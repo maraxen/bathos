@@ -1267,6 +1267,11 @@ def submit(
     from bathos.sidecar import is_in_enforced_dir
 
     tokenized_cmd = _tokenize_submit_command(command)
+    # #4299: a `--campaign` passed through to the script is not the campaign the node's run records.
+    from bathos.passthrough_hints import submit_passthrough_warnings
+
+    for mistake in submit_passthrough_warnings(tokenized_cmd):
+        print(f"WARNING: submitted command: {mistake.message()}", file=sys.stderr)
     existing_py = [Path(t) for t in tokenized_cmd if t.endswith(".py") and Path(t).is_file()]
     if sidecar:
         # Explicit sidecar: evaluate it against the enforced script, or against no script when the

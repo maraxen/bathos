@@ -5498,6 +5498,21 @@ def run_tool(
     return response
 
 
+def _run_tool_with_separator_flag(fn, raw_argv, /, **kwargs):
+    """Call `fn(**kwargs)` with the `bth run` separator flag set (#4299).
+
+    cyclopts strips the first bare `--` before `run_cli_tool` sees its arguments, so the
+    CLI wrapper reads it from the process argv and hands it to the passthrough check.
+    """
+    from bathos.passthrough_hints import explicit_separator_var
+
+    token = explicit_separator_var.set("--" in raw_argv)
+    try:
+        return fn(**kwargs)
+    finally:
+        explicit_separator_var.reset(token)
+
+
 @cisternal.tool(registry="bathos-cli", name="run", cli_name="run")
 def run_cli_tool(
     script_path: str = "",
@@ -5550,7 +5565,9 @@ def run_cli_tool(
     "exit_code"-in-any-result convention in render_or_exit would silently
     break `bth show` on any failed run.
     """
-    result = run_tool(
+    result = _run_tool_with_separator_flag(
+        run_tool,
+        sys.argv[1:],
         script_path=script_path,
         args=list(args),
         project_slug=project_slug,
