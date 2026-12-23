@@ -234,17 +234,20 @@ def test_parity_push_keeps_the_modes_of_a_shared_remote_store(
     first = _declare(ours, "rec")
     assert _sync(tmp_path, ours, theirs).ok
     blob = theirs.blob_path(first.declaration_sha256)
-    folders = [theirs.root, *(d for d in blob.parents if theirs.root in d.parents)]
+    entries = theirs.root / "ledger"
+    folders = [theirs.root, *(d for d in blob.parents if theirs.root in d.parents), entries]
     for folder in folders:
         folder.chmod(0o2775)
 
     _declare(ours, "rec_2")
+    (ours.root / "ledger").chmod(0o700)
     assert _sync(tmp_path, ours, theirs).ok
 
     assert {d: oct(d.stat().st_mode & 0o7777) for d in folders} == dict.fromkeys(folders, "0o2775")
     umask = os.umask(0)
     os.umask(umask)
-    assert blob.stat().st_mode & 0o777 == 0o666 & ~umask, "readable as any new file there is"
+    for path in [blob, *(p for p in entries.iterdir() if p.is_file())]:
+        assert path.stat().st_mode & 0o777 == 0o666 & ~umask, "readable as any new file there is"
 
 
 def test_parity_push_sends_blobs_before_the_ledger(

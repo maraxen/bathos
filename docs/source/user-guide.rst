@@ -187,8 +187,8 @@ Synchronize catalog between local machine and cluster.
     bth sync --machine <name> [--run <id>]
     bth sync --status
 
-- ``--machine``: Pull every project's run log from one machine (a myxcel profile name that is also an ssh host). Needs no project or configured remote.
-- ``--status``: Show what has been received from each machine, without the network. Exits 1 if a log file is missing or incomplete, or the last sync did not finish.
+- ``--machine``: Pull every project's run log from one machine (a myxcel profile name that is also an ssh host). Needs no project or configured remote, but the run log must be on (``bth migrate --to-log``). Afterwards, an older ``bth`` on the same catalog reports ``log_watermark_shrunk`` in ``bth verify`` and refuses to rebuild the index. Nothing is lost; upgrade it.
+- ``--status``: Show what has been received from each machine, without the network. Exits 1 if a log file is missing, incomplete or not indexed yet, or the last sync did not finish.
 
 **bth postmortem**
 

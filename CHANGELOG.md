@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up, and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk`: upgrade it; nothing is lost.
+- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up (the run log must be on: `bth migrate --to-log`), and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1, also when files are received but not indexed yet. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk` and it refuses to rebuild the index: upgrade it; nothing is lost.
+- **`iterating-deterministic-signals` skill:** a method for improving a rule, filter or scoring function in pre-registered cycles (held-out cases, controls, stop rules, exit dossier), with an invented worked example.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
 ### Fixed
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **First pull into a fresh catalog:** `bth sync --pull` creates the local runs directory instead of failing with rsync exit 11.
 - **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. It also refuses when either copy is unreadable, edited or missing an entry. Entries that exist only on the remote are reported (`remote_ahead`).
 - **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
+- **Shared parity stores keep their permissions:** `bth parity sync` no longer copies the sender's folder modes and group into the remote store, which could close a group's store to its other members.
 
 ## [0.24.0] - 2026-12-21
 

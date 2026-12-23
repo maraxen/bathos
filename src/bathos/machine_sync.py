@@ -58,6 +58,7 @@ def _now() -> datetime:
 
 def _list_remote_segments(machine: str) -> dict[str, int]:
     """Segment path -> size on *machine*. Needs only ``find`` there, not ``bth``."""
+    from bathos.runlog.ingest import is_telemetry_log_filename
     from bathos.sync import _SSH_BASE
 
     try:
@@ -81,7 +82,8 @@ def _list_remote_segments(machine: str) -> dict[str, int]:
             path = PurePosixPath(name)
             if path.is_absolute() or ".." in path.parts:
                 raise MachineSyncError(f"{machine} listed a file outside its log: {name!r}")
-            listed[name] = int(size)
+            if not is_telemetry_log_filename(path.name):  # ingest skips these too
+                listed[name] = int(size)
     return listed
 
 

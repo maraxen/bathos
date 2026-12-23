@@ -608,6 +608,28 @@ def test_a_newer_file_beside_a_leftover_copy_is_not_replaced(cluster: Path, cata
     assert local.read_bytes() == full
 
 
+def test_a_leftover_copy_with_no_segment_beside_it_is_put_back(
+    cluster: Path, catalog: Path
+) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    sync_machine("box", catalog)
+    local = machine_root("box") / PROJECT_A / path.name
+    local.rename(local.with_name(f"{local.name}.kept"))
+    path.unlink()
+    sync_machine("box", catalog)
+    assert local.read_bytes() == full
+
+
+def test_telemetry_files_in_the_mirror_are_not_segments(cluster: Path, catalog: Path) -> None:
+    """Ingest skips them, so they would be reported as not indexed for ever."""
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    path.with_name("events.node1.77.jsonl").write_text('{"event": "x"}\n', encoding="utf-8")
+    result = sync_machine("box", catalog)
+    assert result["validation_ok"], result["message"]
+    assert result["segments"] == 1
+
+
 def test_a_second_sync_of_the_same_machine_is_refused(cluster: Path, catalog: Path) -> None:
     _write_run(cluster, PROJECT_A, "run-a")
     with _machine_lock("box"), pytest.raises(MachineSyncError, match="another sync"):

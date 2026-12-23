@@ -100,8 +100,8 @@ engaging: synced 2h ago, 412 segments, 1 problem
   3 runs started over 7 days ago with no finish event: ...
 ```
 
-Reads local files only, so it is instant and works offline. Exits 1 on a problem or an unfinished sync, not for
-unfinished runs or lines that were set aside,
+Reads local files only, so it is instant and works offline. Exits 1 on a problem, an unfinished sync or segments not
+indexed yet, not for unfinished runs or lines that were set aside,
 and `bth sync --machine` prints the same summary when it ends.
 
 ### 5. First pull
