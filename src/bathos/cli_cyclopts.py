@@ -3873,6 +3873,8 @@ def parity_declare_cmd(
                     f"sha256={str(res_payload.get('declaration_sha256', ''))[:12]} "
                     f"head={str(res_payload.get('head_commit', ''))[:12]}"
                 )
+                if res_payload.get("head_commit_note"):
+                    print(res_payload["head_commit_note"])
             return
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = declare_parity_record(
@@ -3899,6 +3901,8 @@ def parity_declare_cmd(
         "record_id": res.record_id,
         "declaration_sha256": res.declaration_sha256,
         "head_commit": res.head_commit,
+        "current_head_commit": res.current_head_commit,
+        "head_commit_recorded": res.head_commit_recorded,
         "blob_path": str(res.blob_path),
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
@@ -3913,6 +3917,8 @@ def parity_declare_cmd(
             f"declared {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"head={res.head_commit[:12]} blob={res.blob_path}"
         )
+        if res.head_commit_note:
+            print(res.head_commit_note)
         print(
             f"implementer sessions: registered={str(res.sessions_registered).lower()} "
             f"bound={str(res.sessions_bound).lower()}"

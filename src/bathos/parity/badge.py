@@ -316,6 +316,39 @@ def format_impl_revision(raw_rev: str) -> str:
     return str(raw_rev or "000000000000")[:12]
 
 
+def _implementation_revision_tokens(
+    report_body: Mapping[str, Any],
+) -> tuple[str | None, str | None]:
+    """Return ``(risk, declared)`` tokens for the measured implementation revision (debt 4325).
+
+    Both are ``None`` for a report body without ``implementation_revision``, which renders as before.
+    """
+    block = report_body.get("implementation_revision")
+    if not isinstance(block, Mapping):
+        return None, None
+    status = block.get("status")
+    risk: str | None = None
+    if status == "stated":
+        risk = "implementation commit stated by adapter, tree not checked"
+    elif status == "dirty":
+        risk = "implementation code had uncommitted changes"
+    elif status == "mixed":
+        commits = ", ".join(str(c)[:12] for c in block.get("evidence_commits") or ())
+        risk = f"implementation commits differ across evidence ({commits})"
+    elif status != "observed":
+        risk = "implementation commit not determined"
+    declared = block.get("declared_commit")
+    # A ``bth run`` commit is that of the run script's own repository, which bathos does not check is
+    # the implementation's, so a differing declared commit is shown with that caveat beside it.
+    prefix = "run-script checkout, " if block.get("commit_source") == "run_script_checkout" else ""
+    declared_tok = (
+        f"{prefix}declared at {str(declared)[:12]}"
+        if declared and declared != block.get("commit")
+        else None
+    )
+    return risk, declared_tok
+
+
 def _dirty_runs_count(report_body: Mapping[str, Any]) -> int:
     """Return ``k``, the distinct evidence runs that count as dirty (spec §3.11.2).
 
@@ -527,6 +560,7 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
 
     if parity_meta.get("instrumentation") == "black_box":
         quals.append("black-box")
+    quals.extend(t for t in _implementation_revision_tokens(report_body) if t is not None)
     if any(c.get("incompatibility_class") == "rng_scheme" for c in cells):
         quals.append("no RNG injection")
 
@@ -731,6 +765,8 @@ _RISK_PREFIXES = (
     "attribution:",
     "predictions:",
     "tolerated failing inputs (",
+    "implementation commit",
+    "implementation code had uncommitted changes",
 )
 _NEUTRAL_EXACT = frozenset(
     {
@@ -758,6 +794,8 @@ def _risk_qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     """Return caveat/disqualifier tokens, with high-severity flags first."""
     raw = [tok for tok in _qualifiers(report_body) if _is_risk_qualifier(tok)]
     priority = (
+        "implementation commit",
+        "implementation code had uncommitted changes",
         "owner-stated tolerance",
         "registry unverified",
         "weights attested-only",
@@ -783,7 +821,7 @@ def _neutral_qualifiers(report_body: Mapping[str, Any]) -> list[str]:
         tok
         for tok in _qualifiers(report_body)
         if not _is_risk_qualifier(tok)
-        and (tok in _NEUTRAL_EXACT or tok.startswith("shared stages ("))
+        and (tok in _NEUTRAL_EXACT or tok.startswith(("shared stages (", "declared at ", "run-script checkout, ")))
     ]
 
 
@@ -1078,6 +1116,10 @@ def validate_badge(
             errors.append("T0 must not contain EXPLORATORY when mode is confirmatory")
         if "EXPLORATORY" in t1_segs:
             errors.append("T1 must not contain EXPLORATORY when mode is confirmatory")
+
+    for token in _implementation_revision_tokens(report_body):
+        if token is not None and token not in t1_segs:
+            errors.append(f"T1 missing {token!r} qualifier")
 
     if parity_meta.get("has_owner_stated_tolerance"):
         if "owner-stated tolerance" not in t0_segs:

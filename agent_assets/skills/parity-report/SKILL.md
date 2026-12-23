@@ -61,6 +61,8 @@ bth parity declare decl.parity.bth.toml --parity-store <store_dir> --json
 
 Place `<store_dir>` **outside** the git checkout (or opt in explicitly with `BTH_ALLOW_IN_REPO_PARITY_STORE=1`). Anchoring records the canonical declaration SHA-256 and `HEAD` commit in the ledger before any evidence run starts (`G03`, `G05`). For `clean_room` records, also pass `--verifier-toml <verifier.toml> --require-verifier-toml`.
 
+Declaring an unchanged file again keeps the commit stored the first time and says so. `bth parity amend` records a new declaration version at the current commit; evidence run under the old version must then be run again.
+
 ### 4. Write adapter manifests and run `parity-run`
 
 Create an adapter TOML for `ours` and (for live comparison) `reference` (`kind = "cli" | "python_callable" | "http"`), then run:
@@ -147,6 +149,7 @@ bth parity audit result.parity.result.json \
   --json
 ```
 
+- **Which commit the badge names:** `<IMPL>@<rev>` is the commit the counted evidence ran on (result field `grade_inputs.implementation_revision`), not the commit checked out at `declare`. A declared commit that differs appears as `declared at <rev>`, which is not a fault. If commits differ or are missing, `<rev>` reads `mixed` or `undetermined`; a dirty tree keeps the commit it sat on. Each has a risk flag saying why. A `parity-run` commit is the adapter's `[target].commit`, not read from a tree, and is flagged `implementation commit stated by adapter, tree not checked`. A `bth run` commit is that of the checkout holding the run script (field `commit_source = "run_script_checkout"`), and bathos does not check that this is the implementation's own repository. When the declared commit differs, the badge says `run-script checkout, declared at <rev>`: read that as "this commit may not be the code under test". Keep parity run scripts inside the implementation repository. For a `black_box` record it is not used and `<rev>` reads `undetermined`. Results graded before this field existed keep the declared commit in their badge; `bth parity regrade` adds the field.
 - Pass the **result JSON** (or `record_id`) as the positional target of `bth parity audit`, with `--report-path` for T0–T3 chain verification; passing a report file directly as target exits 2.
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
 - Check `bth parity stale <record_id> --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json` and `bth parity readiness <record_id> --bar preprint|submission --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json --report-path report.parity.report.json` before citing a report.

@@ -196,6 +196,7 @@ from bathos.parity.schema import (
     compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
+    implementation_revision_record,
     is_sha256_hex,
     parse_decision_function_spec,
     parse_use_metric_spec,
@@ -4969,6 +4970,7 @@ def _build_result_payload(
     recorded_discrepancies_sha256: str | None = None,
     recorded_registered_discrepancies_sha256: str | None = None,
     has_recorded_registered_discrepancies_key: bool = False,
+    emit_implementation_revision: bool = True,
     recorded_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     recorded_first_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     reexec_meta_out: dict[str, Any] | None = None,
@@ -6502,6 +6504,12 @@ def _build_result_payload(
         grade_inputs["route_p_ref_reexec_states"] = dict(
             sorted(g26.route_p_ref_reexec_states.items())
         )
+    if emit_implementation_revision:
+        grade_inputs["implementation_revision"] = implementation_revision_record(
+            evidence_runs_summary,
+            impl_rev,
+            str(declaration.get("parity", {}).get("instrumentation") or "instrumented"),
+        )
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {
         code: list(rules) for code, rules in PARTIALLY_APPLIED.items()
@@ -7211,6 +7219,8 @@ def grade_parity_record(
             recorded_discrepancies_sha256=replay_disc_sha,
             recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
             has_recorded_registered_discrepancies_key=has_reg_disc_pin,
+            # A result recorded without the field is replayed without it, so its bytes still match.
+            emit_implementation_revision="implementation_revision" in recorded_inputs,
             recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
             recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
             reexec_meta_out=reexec_meta if reexecute else None,

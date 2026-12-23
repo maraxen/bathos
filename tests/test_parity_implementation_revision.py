@@ -1,0 +1,436 @@
+"""Debt 4325: a result, report and badge name the commit the evidence ran on, not the declared one."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import tests.test_parity_report as rpt
+from bathos.parity import grader as grader_mod
+from bathos.parity.declare import declare_parity_record
+from bathos.parity.grader import grade_parity_record
+from bathos.parity.report import build_parity_report, verify_parity_report
+from bathos.schema import Run
+from tests._parity_clock import freeze_ledger_clock
+from tests._parity_env_seed import install_code_key_seed
+from tests._parity_judgements import install_declare_seed
+
+FIXTURE_0240 = Path(__file__).parent / "fixtures" / "parity_result_0240"
+OTHER = "a" * 40
+
+
+@pytest.fixture
+def seeds(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    install_declare_seed(monkeypatch, sys.modules[rpt.__name__])
+    install_code_key_seed(monkeypatch)
+    freeze_ledger_clock(monkeypatch)
+    return monkeypatch
+
+
+def _head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _graded(
+    tmp_path: Path, mp: pytest.MonkeyPatch, **run_fields: Any
+) -> tuple[str, dict[str, Any], dict[str, Any], tuple[Path, Path, Path, Path]]:
+    """Grade one evidence run with *run_fields*; ``git_hash="HEAD"`` means the declared commit."""
+
+    def _run(**kw: Any) -> Run:
+        fields = {**kw, **run_fields}
+        if fields["git_hash"] == "HEAD":
+            fields["git_hash"] = _head(tmp_path / "repo")
+        return Run(**fields)
+
+    mp.setattr(rpt, "Run", _run)
+    decl, res, store, cat = rpt._build_graded_fixture(tmp_path)
+    result = json.loads(res.read_text(encoding="utf-8"))
+    _, report = build_parity_report(res, decl_path=decl, parity_store=store, catalog_dir=cat)
+    return _head(tmp_path / "repo"), result, report, (decl, res, store, cat)
+
+
+def _verify_both(paths: tuple[Path, Path, Path, Path]) -> None:
+    decl, res, store, cat = paths
+    grade_parity_record(decl, parity_store=store, catalog_dir=cat, verify=True, track_run=False)
+    report_path = decl.parent / "demo-report-v1.parity.report.json"
+    verify_parity_report(
+        report_path, result_path=res, decl_path=decl, parity_store=store, catalog_dir=cat
+    )
+
+
+def test_one_clean_commit_that_differs_from_declared_is_named(tmp_path, seeds) -> None:
+    declared, result, report, paths = _graded(tmp_path, seeds, git_hash=OTHER)
+    block = result["grade_inputs"].get("implementation_revision")
+    assert block == {
+        "status": "observed",
+        "commit": OTHER,
+        "commit_source": "run_script_checkout",
+        "declared_commit": declared,
+        "evidence_commits": [OTHER],
+    }
+    assert report["tool"]["revision"] == OTHER
+    assert f"aminx@{OTHER[:12]} vs " in report["badge"]["t0"]
+    # B1: the commit is the run script's checkout, which need not be the code under test.
+    assert f"run-script checkout, declared at {declared[:12]}" in report["badge"]["t1"]
+    _verify_both(paths)
+
+
+def test_clean_commit_equal_to_declared_adds_no_token(tmp_path, seeds) -> None:
+    declared, result, report, _ = _graded(tmp_path, seeds, git_hash="HEAD")
+    assert result["grade_inputs"]["implementation_revision"]["status"] == "observed"
+    assert report["tool"]["revision"] == declared
+    assert "declared at " not in report["badge"]["t1"]
+    assert "implementation commit" not in report["badge"]["t1"]
+
+
+@pytest.mark.parametrize(
+    ("run_fields", "status", "token", "sentence"),
+    [
+        (
+            {"git_hash": "failed:not_a_repo"},
+            "undetermined",
+            "undetermined",
+            "implementation commit not determined",
+        ),
+    ],
+    ids=["not-a-repo"],
+)
+def test_unknown_code_never_shows_declared_as_measured(
+    tmp_path, seeds, run_fields, status, token, sentence
+) -> None:
+    declared, result, report, paths = _graded(tmp_path, seeds, **run_fields)
+    block = result["grade_inputs"].get("implementation_revision")
+    assert block is not None and block["status"] == status and block["commit"] is None
+    assert report["tool"]["revision"] == token
+    for level in ("t0", "t1"):
+        assert f"aminx@{token} vs " in report["badge"][level]
+        assert f"aminx@{declared[:12]}" not in report["badge"][level]
+    assert sentence in report["badge"]["t1"]
+    assert f"declared at {declared[:12]}" in report["badge"]["t1"]
+    _verify_both(paths)
+
+
+@pytest.mark.parametrize("git_hash", [OTHER, "HEAD"], ids=["other-commit", "declared-commit"])
+def test_dirty_tree_is_said_in_plain_words(tmp_path, seeds, git_hash) -> None:
+    """The base commit is named (spec 3.11.2: no suffix), never silently."""
+    declared, result, report, paths = _graded(tmp_path, seeds, git_hash=git_hash, git_dirty=True)
+    block = result["grade_inputs"]["implementation_revision"]
+    base = declared if git_hash == "HEAD" else OTHER
+    assert (block["status"], block["commit"]) == ("dirty", base)
+    assert report["tool"]["revision"] == base
+    assert "implementation code had uncommitted changes" in report["badge"]["t1"]
+    if base != declared:
+        assert f"aminx@{declared[:12]}" not in report["badge"]["t0"]
+        assert f"declared at {declared[:12]}" in report["badge"]["t1"]
+
+
+def test_adapter_stated_commit_is_named_and_marked(tmp_path, seeds) -> None:
+    """``parity-run`` copies the commit from the adapter manifest; no tree was read."""
+    _, result, report, _ = _graded(
+        tmp_path,
+        seeds,
+        git_hash=OTHER,
+        git_provenance_source="standalone",
+        env_blob_sha256="c" * 64,
+    )
+    assert result["grade_inputs"]["implementation_revision"]["status"] == "stated"
+    assert report["tool"]["revision"] == OTHER
+    assert "implementation commit stated by adapter, tree not checked" in report["badge"]["t1"]
+
+
+def _entry(commit: str | None, **extra: Any) -> dict[str, Any]:
+    return {
+        "run_id": extra.pop("run_id", "r"),
+        "git_hash": commit,
+        "git_dirty": False,
+        "git_provenance_source": "git",
+        "git_group_status": None,
+        "cited_by_counted_cell": True,
+        "is_hidden": False,
+        **extra,
+    }
+
+
+def test_commits_that_differ_across_cells_are_not_named() -> None:
+    from bathos.parity.schema import implementation_revision_record
+
+    block = implementation_revision_record([_entry("b" * 40), _entry(OTHER)], "d" * 40)
+    assert block["status"] == "mixed" and block["commit"] is None
+    assert block["evidence_commits"] == [OTHER, "b" * 40]
+
+
+def test_only_counted_visible_runs_decide_and_zero_declared_is_unrecorded() -> None:
+    from bathos.parity.schema import implementation_revision_record
+
+    runs = [
+        _entry(OTHER),
+        _entry("b" * 40, cited_by_counted_cell=False),
+        _entry(None, is_hidden=True),
+    ]
+    block = implementation_revision_record(runs, "0" * 40)
+    assert (block["status"], block["commit"], block["declared_commit"]) == ("observed", OTHER, None)
+    assert implementation_revision_record([], "d" * 40)["status"] == "undetermined"
+    one_missing = implementation_revision_record([_entry(OTHER), _entry(None)], "d" * 40)
+    assert one_missing["status"] == "undetermined"
+
+
+def test_chained_lineage_does_not_agree_two_undetermined_revisions() -> None:
+    from bathos.parity.report import _impl_rev_from_result
+
+    res = {
+        "grade_inputs": {
+            "target_revisions": {"implementation": "d" * 40},
+            "implementation_revision": {"status": "undetermined", "commit": None},
+        }
+    }
+    assert _impl_rev_from_result(res) is None
+
+
+def test_result_and_report_graded_by_old_code_still_verify(tmp_path, monkeypatch) -> None:
+    """Fixture written by main at ff9482f1 (0.24.0); its run commit differs from the declared one."""
+    work = tmp_path / "old"
+    shutil.copytree(FIXTURE_0240, work)
+    decl = work / "repo" / "demo.parity.bth.toml"
+    res = work / "repo" / "demo.parity.result.json"
+    rep = work / "repo" / "demo-report-v1.parity.report.json"
+    old = json.loads(res.read_text(encoding="utf-8"))
+    assert "implementation_revision" not in old["grade_inputs"]
+    assert (
+        old["evidence_runs"][0]["git_hash"]
+        != old["grade_inputs"]["target_revisions"]["implementation"]
+    )
+    # A release bump makes every older result need a regrade (spec 3.11); that is not under test.
+    monkeypatch.setattr(grader_mod, "_package_version", lambda: old["grader_version"])
+    before = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (res, rep)]
+
+    out = grade_parity_record(
+        decl,
+        parity_store=work / "store",
+        catalog_dir=work / "catalog",
+        verify=True,
+        track_run=False,
+    )
+    assert out.verified
+    report_out = verify_parity_report(
+        rep,
+        result_path=res,
+        decl_path=decl,
+        parity_store=work / "store",
+        catalog_dir=work / "catalog",
+    )
+    assert report_out["result_verified"]
+    assert [hashlib.sha256(p.read_bytes()).hexdigest() for p in (res, rep)] == before
+
+
+@pytest.mark.usefixtures("seeds")
+def test_redeclare_unchanged_file_reports_the_stored_commit(tmp_path) -> None:
+    decl, _res, store, _cat = rpt._build_graded_fixture(tmp_path, run_evidence=False)
+    repo = decl.parent
+    stored = _head(repo)
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "--no-verify", "-m", "later"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    again = declare_parity_record(decl, parity_store=store)
+    assert again.head_commit == stored
+    assert again.current_head_commit == _head(repo)
+    assert again.head_commit_recorded is False
+
+    cli = rpt._run_bth_cli("parity", "declare", str(decl), "--parity-store", str(store))
+    assert cli.returncode == 0, cli.stderr
+    assert f"head={stored[:12]}" in cli.stdout
+    assert f"current commit {_head(repo)[:12]} was not recorded" in cli.stdout
+    assert "bth parity amend" in cli.stdout
+
+
+@pytest.mark.usefixtures("seeds")
+def test_amend_records_the_current_commit_for_an_unchanged_file(tmp_path) -> None:
+    """The route the declare message names must really move the commit."""
+    from bathos.parity.amend import amend_parity_record
+
+    decl, _res, store, cat = rpt._build_graded_fixture(tmp_path, run_evidence=False)
+    repo = decl.parent
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "--no-verify", "-m", "later"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    out = amend_parity_record(
+        decl, reason="move to current commit", parity_store=store, catalog_dir=cat
+    )
+    assert out.head_commit == _head(repo)
+    meta = store / "declarations" / "demo-report-v1" / f"{out.declaration_sha256}.json"
+    assert json.loads(meta.read_text(encoding="utf-8"))["head_commit"] == _head(repo)
+
+
+def test_black_box_under_bth_run_is_undetermined(tmp_path, seeds) -> None:
+    """``bth run`` records the run script's checkout; a black-box tool need not live in it."""
+    real = rpt.render_test_declaration
+    seeds.setattr(
+        rpt,
+        "render_test_declaration",
+        lambda *a, **kw: real(*a, **kw).replace(
+            'instrumentation = "instrumented"', 'instrumentation = "black_box"'
+        ),
+    )
+    declared, result, report, paths = _graded(tmp_path, seeds, git_hash=OTHER)
+    block = result["grade_inputs"]["implementation_revision"]
+    assert (block["status"], block["commit"]) == ("undetermined", None)
+    assert f"aminx@{OTHER[:12]}" not in report["badge"]["t0"]
+    assert "implementation commit not determined" in report["badge"]["t1"]
+    _verify_both(paths)
+
+
+def test_black_box_bundle_commit_stays_stated() -> None:
+    from bathos.parity.schema import implementation_revision_record
+
+    run = _entry(OTHER, git_provenance_source="standalone")
+    block = implementation_revision_record([run], "d" * 40, "black_box")
+    assert (block["status"], block["commit"]) == ("stated", OTHER)
+
+
+@pytest.mark.parametrize(
+    ("run_fields", "shown"),
+    [({"git_hash": OTHER}, OTHER), ({"git_hash": "failed:not_a_repo"}, "undetermined")],
+    ids=["measured", "undetermined"],
+)
+def test_history_shows_the_measured_revision(tmp_path, seeds, run_fields, shown) -> None:
+    from bathos.parity.history import _synthesize_report_from_result, query_parity_history
+
+    declared, result, _report, (decl, res, store, _cat) = _graded(tmp_path, seeds, **run_fields)
+    body = _synthesize_report_from_result(
+        result_obj=result,
+        declaration=tomllib.loads(decl.read_text(encoding="utf-8")),
+        result_sha256=hashlib.sha256(res.read_bytes()).hexdigest(),
+    )
+    assert body["tool"]["revision"] == shown
+    assert f"aminx@{shown[:12]} vs " in body["badge"]["t0"]
+    (store / "results").mkdir(exist_ok=True)
+    shutil.copy(res, store / "results" / "demo-report-v1.json")
+    records = query_parity_history(parity_store=store)["records"]
+    assert [r["implementation_revision"] for r in records] == [shown]
+
+
+@pytest.mark.parametrize(
+    ("run_fields", "status"),
+    [({"git_hash": OTHER}, "observed"), ({"git_hash": "failed:not_a_repo"}, "undetermined")],
+    ids=["measured", "undetermined"],
+)
+def test_readiness_c8_checks_measured_and_labels_declared(
+    tmp_path, seeds, run_fields, status
+) -> None:
+    from bathos.parity.readiness import _evaluate_c8
+    from bathos.parity.store import require_parity_store
+
+    declared, result, report, (decl, _res, store, _cat) = _graded(tmp_path, seeds, **run_fields)
+    criterion = _evaluate_c8(
+        store=require_parity_store(explicit=store, start_dir=decl.parent)[0],
+        record_id="demo-report-v1",
+        declaration=tomllib.loads(decl.read_text(encoding="utf-8")),
+        result_obj=result,
+        report_obj=report,
+        ci_status="green",
+    )
+    text = json.dumps(criterion if isinstance(criterion, dict) else criterion.to_dict())
+    assert f'"implementation_revision_status": "{status}"' in text
+    if status == "observed":
+        assert f"at {OTHER[:12]}" in text and declared[:12] not in text
+    else:
+        assert f"at {declared[:12]}" in text
+        assert "declared commit, not the measured code: undetermined" in text
+
+
+def test_stated_and_unknown_commits_name_their_source() -> None:
+    from bathos.parity.schema import implementation_revision_record
+
+    stated = implementation_revision_record(
+        [_entry(OTHER, git_provenance_source="standalone")], "d" * 40
+    )
+    assert stated["commit_source"] == "adapter_manifest"
+    dirty = implementation_revision_record([_entry(OTHER, git_dirty=True)], "d" * 40)
+    assert (dirty["status"], dirty["commit_source"]) == ("dirty", "run_script_checkout")
+    for runs in ([], [_entry(OTHER), _entry("b" * 40)], [_entry(None)]):
+        block = implementation_revision_record(runs, "d" * 40)
+        assert block["commit"] is None and block["commit_source"] is None
+
+
+def test_foreign_checkout_commit_is_qualified_and_adapter_commit_is_not(tmp_path, seeds) -> None:
+    """B1: a ``bth run`` commit is flagged as the script's checkout; a stated one is not."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    declared, _res, report, _ = _graded(tmp_path / "a", seeds, git_hash=OTHER)
+    t1 = report["badge"]["t1"].split(" · ")
+    assert f"run-script checkout, declared at {declared[:12]}" in t1
+    # the qualifier is informational, not a risk flag
+    assert not any("run-script checkout" in tok for tok in report["badge"]["t0"].split(" · "))
+    declared2, _r, rep2, _ = _graded(
+        tmp_path / "b",
+        seeds,
+        git_hash=OTHER,
+        git_provenance_source="standalone",
+        env_blob_sha256="c" * 64,
+    )
+    assert "run-script checkout" not in rep2["badge"]["t1"]
+    assert f"declared at {declared2[:12]}" in rep2["badge"]["t1"]
+
+
+def test_commits_that_differ_stay_mixed_even_if_one_tree_is_dirty() -> None:
+    from bathos.parity.schema import implementation_revision_record
+
+    block = implementation_revision_record(
+        [_entry("b" * 40, git_dirty=True), _entry(OTHER)], "d" * 40
+    )
+    assert block["status"] == "mixed" and block["commit"] is None
+
+
+def test_lineage_revision_prefers_the_measured_commit() -> None:
+    from bathos.parity.report import _impl_rev_from_result, _lineage_revision
+
+    res = {
+        "grade_inputs": {
+            "target_revisions": {"implementation": "d" * 40},
+            "implementation_revision": {"status": "observed", "commit": OTHER},
+        }
+    }
+    assert _lineage_revision({"revision": "e" * 40}, res) == OTHER
+    assert _impl_rev_from_result(res) == OTHER
+    old = {"grade_inputs": {"target_revisions": {"implementation": "d" * 40}}}
+    assert _lineage_revision({"revision": "e" * 40}, old) == "e" * 40
+    assert _lineage_revision({}, old) == "d" * 40
+
+
+def test_dirty_tree_commit_takes_part_in_no_lineage_comparison() -> None:
+    from bathos.parity.report import _impl_rev_from_result
+
+    res = {
+        "grade_inputs": {
+            "target_revisions": {"implementation": "d" * 40},
+            "implementation_revision": {"status": "dirty", "commit": OTHER},
+        }
+    }
+    assert _impl_rev_from_result(res) is None
+
+
+def test_validate_badge_requires_the_measured_commit_tokens(tmp_path, seeds) -> None:
+    from bathos.parity.badge import validate_badge
+
+    declared, _res, report, _ = _graded(tmp_path, seeds, git_hash=OTHER)
+    t0, t1 = report["badge"]["t0"], report["badge"]["t1"]
+    assert validate_badge(t0, t1, report) == []
+    token = f"run-script checkout, declared at {declared[:12]}"
+    stripped = " · ".join(t for t in t1.split(" · ") if t != token)
+    assert stripped != t1
+    assert any(token in e for e in validate_badge(t0, stripped, report))

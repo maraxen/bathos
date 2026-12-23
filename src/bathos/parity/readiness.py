@@ -58,7 +58,12 @@ from bathos.parity.report import (
     validate_report_structure,
     verify_report_tier_chain_in_memory,
 )
-from bathos.parity.schema import APPLICABLE_G_CODES, DATA_TIER_RANK, STANDARD_POOL_CRITICAL_1_0_0
+from bathos.parity.schema import (
+    APPLICABLE_G_CODES,
+    DATA_TIER_RANK,
+    STANDARD_POOL_CRITICAL_1_0_0,
+    implementation_revision_block,
+)
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -1135,6 +1140,19 @@ def _evaluate_c8(
         or ((report_obj or {}).get("tool") or {}).get("revision")
         or ""
     ).strip()
+    # The measured commit is the one CI must be green on. With none determined, the lookup keeps the
+    # declared commit (the pass rule is unchanged) and the summary says which commit that is.
+    declared_note = ""
+    impl_rev_block = implementation_revision_block(result_obj)
+    if impl_rev_block is not None:
+        if impl_rev_block.get("commit"):
+            impl_rev = str(impl_rev_block["commit"])
+            if impl_rev_block.get("status") == "dirty":
+                declared_note = " (evidence tree had uncommitted changes)"
+        else:
+            declared_note = (
+                f" (declared commit, not the measured code: {impl_rev_block.get('status')})"
+            )
 
     status_source = "unrecorded_fixture"
     observed_status: str | None = None
@@ -1210,13 +1228,21 @@ def _evaluate_c8(
         "Main CI green at implementation revision",
         met=met,
         summary=(
-            f"CI green ({status_source}) at {impl_rev[:12] or 'unknown'}"
-            if met
-            else "; ".join(issues)
+            (
+                f"CI green ({status_source}) at {impl_rev[:12] or 'unknown'}"
+                if met
+                else "; ".join(issues)
+            )
+            + declared_note
         ),
         details={
             "repo": repo,
             "implementation_revision": impl_rev,
+            **(
+                {"implementation_revision_status": str(impl_rev_block.get("status"))}
+                if impl_rev_block is not None
+                else {}
+            ),
             "status_source": status_source,
             "observed_status": observed_status,
             "reason": reason,
