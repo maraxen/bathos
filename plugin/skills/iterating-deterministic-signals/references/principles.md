@@ -12,6 +12,10 @@ becomes less of a test. That is why the loop has three sets and counts the uses 
 one. If you read a held-out case to understand a failure, move its whole group to the development
 set and say so in the ledger.
 
+Fix the smallest gain that counts before the run. A gain of one or two cases, on a set that you
+have used several times, can be noise. That number is a convention unless you derive it from the
+spread between groups.
+
 ## Split and count by independent group
 
 Lines from one machine, or pages from one author, are not independent. Put a whole group in one
@@ -32,8 +36,8 @@ different result from a change that helps every group a little.
 ## Bug before tuning
 
 Do not add a special case that hides wrong input, a wrong label or a parsing error. Fix the cause,
-then find which earlier results used the broken code (`bth blast-radius assess`) and run them
-again.
+then find which earlier results used the broken code and run them again. Do not rely on
+`bth blast-radius assess` alone: it does not see which modules a script imports.
 
 ## Hand-set numbers are choices you fitted
 

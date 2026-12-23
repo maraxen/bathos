@@ -4,9 +4,10 @@ Everything here is invented to show the method. The counts are not measurements.
 
 ## Before cycle 1
 
-- **Target**: catch more corrupt lines. **Limit**: false-alarm rate at most 0.02 on clean lines.
-  The value comes from the invented need: a person reads every flagged line and can handle about
-  2 in 100.
+- **Target**: catch at least 90 of every 100 corrupt lines. **Limit**: false-alarm rate at most
+  0.02 on clean lines and at most 0.05 on any one host. The values come from the invented need: a
+  person reads every flagged line and can handle about 2 in 100, and no team should get many
+  more than the others.
 - **Baselines**: "flag nothing", and the current rule **R0**: flag a line that does not start with
   a timestamp.
 - **Case sets**, split by host: development (6 hosts), held-out check (12 hosts: 120 corrupt and
@@ -23,12 +24,15 @@ Everything here is invented to show the method. The counts are not measurements.
 
 Cycle 1: development shows that most false alarms are the second and later lines of stack traces.
 Change: a line that starts with white space continues the line above. Result: **keep**. The
-limit now holds. Criteria, committed before the run: false-alarm rate at most 0.02, and at most
-3 fewer lines caught than R0 (3 is a convention: the team accepts that loss).
+limit now holds. This change is meant to remove false alarms, so its criteria, committed before
+the run, ask for no gain: both limits hold, and at most 3 fewer lines are caught than by R0 (3 is
+a convention: the team accepts that loss).
 
 Cycle 2: development shows truncated JSON payloads that keep their timestamp. Change: flag a line
-whose braces do not balance. Result: **keep**. Criteria: more lines caught, limit holds, and no
-host catches fewer lines than before.
+whose braces do not balance. Result: **keep**. Criteria: at least 3 more lines caught than the
+current signal, both limits hold, and no host catches fewer lines than before. The minimum gain
+of 3 is a convention, fixed before the run. With R1 and with R2, no host is above 0.03. The
+target (108 of 120) is not met.
 
 Cycle 3: two truncated lines on development are very long. Change: flag a line over 2000
 characters. 2000 was picked by looking at those two lines, so it is a fitted number. Result:
@@ -48,7 +52,8 @@ R3 catches 2 more lines than R2 and adds 45 false alarms. 40 of the 45 are on on
 host 40 of 100 clean lines are flagged. Counts per host are part of the score. That the service on
 this host logs large payloads on purpose comes from its documentation, not from reading held-out
 lines. The total rate
-(68 of 1880, 0.036) breaks the limit.
+(68 of 1880, 0.036) breaks the limit. The gain of 2 lines is also below the minimum of 3. The
+script reports the gain for each host; with 12 hosts, this example claims no general effect.
 
 ## The sidecar for cycle 3
 
@@ -65,21 +70,21 @@ condition = "positive_control_flagged AND NOT negative_control_flagged"
 reasoning = "a cut payload must be flagged and a normal stack trace must not be"
 
 [outcomes.pass]
-condition = "false_alarm_rate <= 0.02 AND worst_host_false_alarm_rate <= 0.05 AND caught > caught_current"
+condition = "false_alarm_rate <= 0.02 AND worst_host_false_alarm_rate <= 0.05 AND caught >= caught_current + 3"
 decision = "keep the length limit"
-reasoning = "caught_current is R2 in the same run; 0.02 is the team limit; 0.05 for one host is a convention"
+reasoning = "caught_current is R2 in the same run; the two rates are the team limits; a minimum gain of 3 lines is a convention"
 is_residual = false
 
 [outcomes.marginal]
-condition = "false_alarm_rate <= 0.02 AND worst_host_false_alarm_rate <= 0.05 AND caught <= caught_current"
-decision = "undecided: do not add it now, no gain seen on these cases"
-reasoning = "both limits hold but nothing more is caught"
+condition = "false_alarm_rate <= 0.02 AND worst_host_false_alarm_rate <= 0.05 AND caught >= caught_current AND caught < caught_current + 3"
+decision = "undecided: do not add it now"
+reasoning = "both limits hold and nothing is lost, but the gain is below the minimum"
 is_residual = false
 
 [outcomes.fail]
-condition = "false_alarm_rate > 0.02 OR worst_host_false_alarm_rate > 0.05"
-decision = "drop the length limit: a limit is broken"
-reasoning = "a gain does not pay for breaking a limit"
+condition = "false_alarm_rate > 0.02 OR worst_host_false_alarm_rate > 0.05 OR caught < caught_current"
+decision = "drop the length limit: a limit is broken or lines are lost"
+reasoning = "a gain does not pay for breaking a limit, and a loss is not wanted"
 is_residual = true
 
 # A verdict on a worst case needs the spread over units (bathos rule STAT-005).
@@ -136,8 +141,9 @@ bth sql "SELECT id, outcome, exit_code FROM runs_current WHERE id LIKE '<prefix>
 
 The record says `fail`. The breakdown shows that one host of 12 is over the bound, so bathos also
 prints a `near_bound` advisory: the worst case comes from a single host. `bth campaign conclude` lists this as an open obligation
-until you record what you decided (`bth postmortem scaffold`, fill `[fork]`,
-`bth postmortem validate`). Remember the dropped idea:
+until you record what you decided: run `bth postmortem scaffold --run-id <id>`, fill `[fork]`,
+copy the open obligation id into `discharges`, run `bth postmortem validate <path>`, and check
+that `discharged` lists the id. Remember the dropped idea:
 
 ```bash
 bth avenue record log-length-limit "Flag log lines over 2000 characters" CLOSED-SCOPED \
@@ -148,11 +154,14 @@ bth avenue record log-length-limit "Flag log lines over 2000 characters" CLOSED-
 
 ## Stopping
 
-Three held-out uses of 6 are spent. On the development set, the lines still missed are plain text
-cut at a word boundary. Such a line looks complete on its own, so a rule that reads one line
+Three held-out uses of 6 are spent, one cycle gave no keep, and the target is not met. On the
+development set, the lines still missed are plain text cut at a word boundary, the two long ones
+included. Such a line looks complete on its own, so a rule that reads one line
 cannot catch it. That stop rule fires.
 
-The sealed set is then scored once, with its own committed sidecar:
+The sealed set is then scored once, with its own committed sidecar. Its outcomes are the target
+and the limits themselves: `pass` if both are met, `marginal` if the limits hold but the target
+is missed, `fail` if a limit is broken.
 
 | Signal | Caught (of 80) | False alarms (of 1300) |
 |---|---|---|
@@ -160,6 +169,7 @@ The sealed set is then scored once, with its own committed sidecar:
 | R0 | 42 | 112 |
 | R2 (frozen) | 61 | 21 |
 
-R2 keeps the limit (0.016). It catches 61 of 80 (0.76), less than on the held-out check set (97
-of 120, 0.81). The dossier reports both numbers, says that the rule cannot see plain-text
+R2 keeps both limits (0.016 in total, no host above 0.04) but catches 61 of 80 (0.76), below the
+target of 72, and less than on the held-out check set (97 of 120, 0.81). The record says
+`marginal`. The dossier reports these numbers, says that the rule cannot see plain-text
 truncation, and does not tune R2 again.

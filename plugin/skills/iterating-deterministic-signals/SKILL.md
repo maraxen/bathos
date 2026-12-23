@@ -1,6 +1,6 @@
 ---
 name: iterating-deterministic-signals
-description: Improve a deterministic, non-learned signal (scoring function, filter, rule or heuristic) in disciplined, pre-registered cycles with held-out cases, controls and written stop rules
+description: Improve a deterministic, non-learned signal (scoring function, filter, rule or heuristic) in disciplined, pre-registered cycles with held-out cases, controls and written stop rules. Not for trained models or one-off bug fixes.
 when_to_use: "Triggers: improve a heuristic, tune a rule, scoring function, filter rule, hand-written detector, threshold tuning, false positives from a rule, false alarms, error analysis of a rule, iterate on a signal, when to stop tuning."
 ---
 # iterating-deterministic-signals
@@ -40,19 +40,25 @@ that limits that.
    yet is a target, not a control.
 5. **Stop rules**, with their numbers (see below).
 
+Commit the case files (or their sha256) before cycle 1, and later the ledger, dossier,
+post-mortems and `.bth/closures.toml` (not `.bth/.closures.lock`). Every run that scores the
+held-out set is one use, also an `invariant_fail` or a rerun after a bug fix.
+
 ## The cycle
 
 1. **Look at failures** on the development set, case by case and group by group. An average hides
    which groups got worse.
 2. **Check for a bug first.** A strange failure is a parsing, indexing, encoding or label error
-   until shown otherwise. Fix the bug, re-score, and only then think about the signal.
+   until shown otherwise. Fix the bug, re-score the development set, and only then think about the signal.
 3. **Change one thing.** Say which failure it targets and why it should help.
-4. **Write and commit the sidecar**: hypothesis, `[outcomes]`, controls. Then run.
+4. **Write and commit the sidecar**: hypothesis, controls, and `[outcomes]` with a minimum gain
+   (or, to remove false alarms, the largest loss you accept). Then run.
 5. **Score** the baselines, the current signal, the change alone on the baseline, and the change
    added to the current signal, on the held-out check set and the controls.
 6. **Decide** by the outcomes you committed: keep, drop, or undecided. Do not edit the criteria
    after you see the numbers. If they were wrong, say so and register a new run.
-7. **Record** the cycle in the ledger, with the reason, also when you drop the idea.
+7. **Record** the cycle in the ledger, with the reason, also when you drop the idea. Then check every
+   stop rule.
 
 A quick look at development cases may kill an idea before step 4. Never cite a number from it.
 
@@ -64,12 +70,13 @@ Write them before cycle 1. Stop when **any** of these holds:
 |---|---|
 | The target is met and the limit holds. | From the need of the person who uses the signal. |
 | The held-out check set has been used as often as you allowed. | A convention: there is no correct value. Fewer independent groups should mean fewer uses. |
-| Several cycles in a row gave no keep. | A convention: 3 is a reasonable default, not a derived value. |
+| Several cycles in a row gave no keep (dropped or undecided). | A convention: 3 is a reasonable default, not a derived value. |
 | The remaining failures need information that the signal does not receive. | Show examples. |
 | The next change would make the signal no longer cheap or no longer readable. | State what "cheap" means for you. |
 
-At exit, score the sealed final set once, then write the exit dossier. If the final result is bad,
-report it. Do not go back and tune against the sealed set.
+At exit, commit a sidecar for the frozen signal whose outcomes are the target and the limit
+themselves (not a gain over the current signal). Then score the sealed final set once and write
+the exit dossier. If the final result is bad, report it. Do not tune against the sealed set.
 
 ## How a cycle maps to bathos
 
@@ -89,13 +96,20 @@ report it. Do not go back and tune against the sealed set.
 | A second opinion before stopping | `bth stepback brief <id>` and the **bathos-step-back** skill |
 | Close | `bth campaign conclude --campaign-id <id> --outcome-label <label> --conclusion "<text>"` |
 
-Two points that are easy to get wrong:
+Points that are easy to get wrong:
 
 - Give each cycle sidecar `stage_name = "validation"` (with `novel = true` or a `[reproduction]`
   block). A run marked `exploration` with an `[observe]` block records `observed`, not your keep or
   drop label.
 - A condition on a column whose name says it is a worst case (`max`, `min`, `worst`, `peak`)
   needs a `[breakdown]` table: see the worked example.
+- Replace the scaffold's `novel = false`, placeholders and null results.
+- `blast-radius --commit` only finds runs that name a changed file. A fix in an imported module
+  can show every run as unaffected, with no warning: find the earlier runs by `git_hash` in
+  `runs_current` and rerun them.
+- Step-back checks may report `threshold_edit` from cycle 2 only because each cycle has its own
+  sidecar. Compare the conditions yourself. A script left at `invariant_fail` counts as an unrun
+  arm: repair and rerun it.
 - Put scripts in `scripts/experiments/`, where `bth run` refuses a missing sidecar. Call `bth`,
   not `uv run bth`.
 
