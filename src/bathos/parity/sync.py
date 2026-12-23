@@ -377,6 +377,7 @@ def _build_rsync_cmd(
         f"-e{_RSYNC_SSH_OPTS}",
         "--ignore-existing",
         "--info=progress2",
+        "--stats",
         *extra_flags,
         "--",
         src,

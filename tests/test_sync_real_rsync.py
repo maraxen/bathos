@@ -113,6 +113,20 @@ def test_undecodable_rsync_output_does_not_hide_the_error(tmp_path: Path) -> Non
         _pull_catalog(tmp_path, 1)
 
 
+def test_file_count_comes_from_the_summary_when_progress_has_none(tmp_path: Path) -> None:
+    """Some rsync versions print no per-file counter in their progress output."""
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.write_text(
+        "#!/bin/bash\necho '  1,500 100%    1.00MB/s    0:00:00'\n"
+        '[[ " $* " == *" --stats "* ]] && echo "Number of regular files transferred: 1,500"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    rsync.chmod(0o755)
+    result, _ = _pull_catalog(tmp_path, 1)
+    assert result.transferred == 1500
+
+
 @pytest.mark.parametrize("pull", [True, False])
 def test_a_file_cut_off_by_the_timeout_is_completed_by_the_next_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pull: bool

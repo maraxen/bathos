@@ -77,7 +77,6 @@ class RsyncOutput:
     stderr: str
     bytes_transferred: int
     files_transferred: int
-    progress_seen: bool
 
 
 def _parse_progress2(line: str) -> RsyncProgress | None:
@@ -92,6 +91,12 @@ def _parse_progress2(line: str) -> RsyncProgress | None:
     )
 
 
+def _parse_transferred_count(rsync_output: str) -> int | None:
+    """The file count in rsync's ``--stats`` summary, or None when there is no summary."""
+    m = re.search(r"^Number of (?:regular )?files transferred: ([\d,.]+)", rsync_output, re.MULTILINE)
+    return int(re.sub(r"\D", "", m.group(1))) if m else None
+
+
 def _communicate_rsync(
     proc: subprocess.Popen, on_progress: Callable[[RsyncProgress], None] | None = None
 ) -> RsyncOutput:
@@ -103,14 +108,13 @@ def _communicate_rsync(
     """
     lock = threading.Lock()
     latest = RsyncProgress(0, 0, "", 0)
-    seen = False
     tails: dict[str, deque[str]] = {
         "stdout": deque(maxlen=_OUTPUT_TAIL_LINES),
         "stderr": deque(maxlen=_OUTPUT_TAIL_LINES),
     }
 
     def read(name: str, pipe: Any) -> None:
-        nonlocal latest, seen
+        nonlocal latest
         for line in iter(pipe.readline, ""):
             progress = _parse_progress2(line)
             if progress is None:
@@ -119,7 +123,7 @@ def _communicate_rsync(
             with lock:
                 if progress.files is None:
                     progress = replace(progress, files=latest.files)
-                latest, seen = progress, True
+                latest = progress
             if on_progress is not None:
                 on_progress(progress)
 
@@ -135,14 +139,16 @@ def _communicate_rsync(
     deadline = time.monotonic() + _PIPE_CLOSE_GRACE_S
     for reader in readers:
         reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    stdout = "".join(list(tails["stdout"]))
+    counted = _parse_transferred_count(stdout)
     with lock:
         return RsyncOutput(
             exit_code=exit_code,
-            stdout="".join(list(tails["stdout"])),
+            stdout=stdout,
             stderr="".join(list(tails["stderr"])),
             bytes_transferred=latest.bytes_transferred,
-            files_transferred=latest.files or 0,
-            progress_seen=seen,
+            # Not every rsync version prints a file counter in its progress lines.
+            files_transferred=counted if counted is not None else latest.files or 0,
         )
 
 
@@ -285,6 +291,7 @@ def sync_catalog(
         f"-e{ssh_opts}",
         "--ignore-existing",
         "--info=progress2",
+        "--stats",
         src,
         dst,
     ]
@@ -346,7 +353,7 @@ def sync_catalog(
         output = _communicate_rsync(proc, on_progress)
         exit_code = output.exit_code
         total_bytes = output.bytes_transferred
-        # rsync's own "xfr#N" count, never bytes (#1945).
+        # rsync's own file count, never bytes (#1945).
         total_files = output.files_transferred
 
         # Check if watchdog killed the process
@@ -384,9 +391,6 @@ def sync_catalog(
 
     duration_s = time.time() - start_time
     duration_ms = duration_s * 1000
-
-    # Fall back to `--stats`-style totals when rsync printed no progress2 line.
-    transferred = total_files if output.progress_seen else _parse_transferred_count(output.stdout)
 
     # Emit telemetry: sync.rsync_end
     event(
@@ -479,7 +483,7 @@ def sync_catalog(
                     )
 
     return SyncResult(
-        transferred=transferred,
+        transferred=total_files,
         duration_s=duration_s,
         remote=remote_name,
         filtered=filtered,
@@ -603,24 +607,6 @@ def pull_cluster_log(
             result.pulled.append(label)
 
     return result
-
-
-def _parse_transferred_count(rsync_output: str) -> int:
-    """
-    Parse number of transferred files from rsync output.
-
-    Returns 0 if count cannot be determined.
-    """
-    for line in rsync_output.split("\n"):
-        if "files transferred" in line:
-            # Extract number from lines like "Number of regular files transferred: 42"
-            parts = line.split(":")
-            if len(parts) > 1:
-                try:
-                    return int(parts[-1].strip().split()[0])
-                except (ValueError, IndexError):
-                    pass
-    return 0
 
 
 # ---------------------------------------------------------------------------
