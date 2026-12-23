@@ -92,9 +92,8 @@ class DeclareResult:
             return None
         return (
             f"note: this file was already declared, so commit {self.head_commit[:12]} stays stored; "
-            f"the current commit {self.current_head_commit[:12]} was not recorded. To move it, use "
-            "`bth parity amend`: it adds an [amendment] block, which makes a new declaration version, "
-            "and evidence run under this version must then be run again."
+            f"the current commit {self.current_head_commit[:12]} was not recorded. Nothing needs to "
+            "change: reports name the commit the evidence ran on."
         )
 
 

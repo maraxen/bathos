@@ -802,6 +802,15 @@ def _parse_run_metadata_dict(raw_meta: object) -> dict[str, object]:
     return {}
 
 
+def _run_failed(db, run_id: str) -> bool:
+    """True when the stored run failed, so its e-value may not count for the hypothesis."""
+    try:
+        row = db.execute("SELECT status FROM runs WHERE id = ?", [run_id]).fetchone()
+    except duckdb.BinderException:
+        return False
+    return bool(row) and row[0] not in (None, "", "completed")
+
+
 def _read_run_metadata_for_evalue(db, run_id: str, raw_meta: object = None) -> dict[str, object]:
     """Resolve run result metadata for continuous e-value lookup.
 
@@ -1278,6 +1287,7 @@ def _add_run_to_campaign_impl(
                     resolved_sidecar,
                     run_outcome or "unknown",
                     result_values=result_values,
+                    run_failed=_run_failed(db, run_id),
                 )
             )
             sidecar_stopping_threshold = resolved_sidecar.popper_stopping_threshold
@@ -1529,6 +1539,7 @@ def link_cool_runs_to_campaigns(
                             sidecar,
                             run.outcome or "unknown",
                             result_values=result_values,
+                            run_failed=_run_failed(db, run.id),
                         )
                     )
                     sidecar_stopping_threshold = sidecar.popper_stopping_threshold

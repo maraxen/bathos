@@ -1222,6 +1222,17 @@ def _evaluate_c8(
                 f"CI status revision {observed_rev!r} != implementation revision {impl_rev!r}"
             )
 
+    if (
+        impl_rev_block is not None
+        and not impl_rev_block.get("commit")
+        and (declaration.get("parity") or {}).get("instrumentation") != "black_box"
+    ):
+        reason = "implementation_revision_unknown"
+        issues.append(
+            f"the evidence names no single implementation commit ({impl_rev_block.get('status')}), "
+            "so CI cannot be checked for it"
+        )
+
     met = len(issues) == 0
     return _criterion(
         "C8",
@@ -1329,6 +1340,17 @@ def _evaluate_c10(
                 issues.append(
                     f"declared_deviation cell {cell.get('cell_id')} missing single discrepancy_id"
                 )
+
+    from bathos.parity.not_run import required_not_run
+
+    n_missing, _src = required_not_run(
+        result_obj,
+        badge_min_tier=str((declaration.get("parity") or {}).get("badge_min_tier") or "production_shape"),
+    )
+    if n_missing != 0:
+        issues.append(
+            f"{'an unknown number of' if n_missing is None else n_missing} required cell(s) never ran"
+        )
 
     if (against_rev or reference_heads) and decl_path is not None:
         stale_res = assess_record_staleness(

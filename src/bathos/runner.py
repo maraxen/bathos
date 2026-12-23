@@ -4694,7 +4694,7 @@ def _run_script_body(
             from bathos.sidecar import evaluate_adversarial_check_detailed
 
             adversarial_check_result, adversarial_check_error = evaluate_adversarial_check_detailed(
-                sidecar, outcome, json.loads(metadata) if metadata else {}
+                sidecar, crash_reminder_label or outcome, json.loads(metadata) if metadata else {}
             )
         except (json.JSONDecodeError, TypeError):
             adversarial_check_result = None
@@ -4925,7 +4925,7 @@ def _run_script_body(
             # Trigger 3 (§5.3): the stricter bar failed on a run that otherwise landed on
             # this branch — the outcome is not to be believed at face value.
             if adversarial_check_result == "fired":
-                spec = sidecar.outcomes.get(outcome)
+                spec = sidecar.outcomes.get(crash_reminder_label or outcome)
                 maybe_open(
                     ws_root,
                     "run",

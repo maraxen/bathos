@@ -424,6 +424,7 @@ def fold_campaign(
                 sidecar_obj,
                 outcome or "unknown",
                 result_values=result_values,
+                run_failed=folded.get("status") != "completed",
             )
             threshold_candidate = sidecar_obj.popper_stopping_threshold
         else:

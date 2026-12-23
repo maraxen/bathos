@@ -855,8 +855,11 @@ def _chained_base_not_run(
         name = str((ref_entry.get("identity") or {}).get("base_record") or "?")
         info = resolve_chained_base_result(ref_entry, store.root)
         base = info.get("result")
-        sha = str(base.get("record_sha256") or "") if isinstance(base, Mapping) else ""
-        if info.get("status") != "ok" or not sha or not store.has(sha):
+        if info.get("status") != "ok" or not isinstance(base, Mapping):
+            found.append((name, None))
+            break
+        sha = str(base.get("record_sha256") or "")
+        if not sha or not store.has(sha):
             found.append((name, None))
             break
         if sha in seen:
@@ -1633,6 +1636,15 @@ def _query_parity_run_rows(
     return [(r[0], r[1], r[2], r[3], None) for r in rows]
 
 
+def _parity_run_failed(db: duckdb.DuckDBPyConnection, run_id: str) -> bool:
+    """True when the stored run failed; a failed run never backs a claim, whatever its label."""
+    try:
+        row = db.execute("SELECT status FROM runs WHERE id = ?", [run_id]).fetchone()
+    except duckdb.BinderException:
+        return False
+    return bool(row) and row[0] not in (None, "", "completed")
+
+
 def _lookup_parity_run(
     db: duckdb.DuckDBPyConnection,
     run_ref: str,
@@ -2089,7 +2101,11 @@ def validate_claim(
                 # GRADED PATH (F-1): if the run is a literature_parity run, use graded verdict
                 # (controlled/controlled-by-protocol/uncontrolled). This fires beside the legacy path.
                 if run_parity_type == "literature_parity":
-                    if run_outcome in ("pass", "partial"):
+                    if _parity_run_failed(db, str(resolved_run_id)):
+                        errors.append(
+                            ValidationError(_cl(f"reference_parity run {resolved_run_id} failed"))
+                        )
+                    elif run_outcome in ("pass", "partial"):
                         cov_info: dict[str, Any] = {}
                         try:
                             prod_regime = resolve_production_regime(
@@ -3937,6 +3953,9 @@ def _attest_parity_impl(
                 replacement_id=v.replacement_id,
             )
 
+        if _parity_run_failed(db, str(resolved_run_id)):
+            raise ValueError(f"Parity run '{clean_run_id}' failed, so it is not evidence")
+
         # Validate outcome is pass or partial
         if outcome not in ("pass", "partial"):
             raise ValueError(
@@ -4354,7 +4373,9 @@ def parity_confound_check(
                 parity_type = parity_run_type_col or ""
 
                 # Infer status from outcome and parity_type
-                if not is_hidden and parity_type == "literature_parity":
+                if _parity_run_failed(db, str(resolved_run_id)):
+                    confound_info["status"] = "uncontrolled"
+                elif not is_hidden and parity_type == "literature_parity":
                     if outcome == "pass":
                         confound_info["status"] = "controlled"
                     elif outcome == "partial":

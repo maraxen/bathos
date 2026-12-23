@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import tomllib
 import zipfile
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -5716,6 +5717,11 @@ def _build_result_payload(
         }
         if rid in standalone_run_ids:
             er_entry["provenance"] = "standalone"
+        impl_checkout = _implementation_checkout(
+            run, store, str((declaration.get("implementation") or {}).get("name") or "")
+        )
+        if impl_checkout is not None:
+            er_entry["implementation_checkout"] = impl_checkout
         if env_fields.get("bathos_commit") is not None:
             er_entry["bathos_commit"] = env_fields["bathos_commit"]
         if env_fields.get("bathos_version") is not None:
@@ -6688,6 +6694,29 @@ def _extract_bathos_provenance(
                     version = raw_v.strip()
 
     return commit, version
+
+
+def _implementation_checkout(run: Any, store: ParityStore, impl_name: str) -> dict[str, Any] | None:
+    """The commit of the implementation's own editable checkout, when the run's env blob holds one.
+
+    ``bth run`` records the run script's checkout as ``git_hash``. The env blob lists every editable
+    package that lives in another repository, so a run script kept outside the implementation
+    repository is visible there.
+    """
+    raw = getattr(run, "env_blob_inline", None)
+    sha = str(getattr(run, "env_blob_sha256", None) or "")
+    try:
+        if not raw and is_sha256_hex(sha) and store.has(sha):
+            raw = store.get_bytes(sha).decode("utf-8")
+        blob = json.loads(raw) if raw else None
+    except (OSError, ValueError, TypeError):
+        return None
+    group = blob.get("editable_siblings") if isinstance(blob, Mapping) else None
+    want = re.sub(r"[-_.]+", "-", impl_name).lower()
+    for sib in (group.get("siblings") or ()) if isinstance(group, Mapping) else ():
+        if isinstance(sib, Mapping) and re.sub(r"[-_.]+", "-", str(sib.get("package"))).lower() == want:
+            return {"commit": sib.get("commit"), "dirty": sib.get("dirty")}
+    return None
 
 
 def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:

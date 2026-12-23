@@ -4545,8 +4545,13 @@ def compute_evalue(
     outcome_label: str,
     pass_labels: set[str] | None = None,
     result_values: dict[str, typing.Any] | None = None,
+    *,
+    run_failed: bool = False,
 ) -> float:
     """Compute the likelihood-ratio e-value for a single run outcome.
+
+    ``run_failed`` (the run crashed or was refused) caps the value at 1.0: a failed run can count
+    against a hypothesis but never for it, whatever label, weight or metric it stored.
 
     When ``sidecar.popper_continuous`` is configured and ``result_values`` supplies a
     finite numeric value for ``sidecar.popper_continuous.metric``, computes the
@@ -4557,6 +4562,8 @@ def compute_evalue(
     Error, unknown, observed, invalid_measurement, and invariant_fail outcomes always
     return 1.0 (non-overridable).
     """
+    if run_failed:
+        return min(1.0, compute_evalue(sidecar, outcome_label, pass_labels, result_values))
     # Same neutral set as before plus invalid_measurement, invariant_fail, and epistemic labels;
     # "" is deliberately not here (it always fell through to the fail-direction formula, and still does).
     if outcome_label == "error" or outcome_label in (NEUTRAL_OUTCOME_LABELS - {""}):

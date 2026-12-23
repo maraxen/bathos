@@ -5061,7 +5061,22 @@ def implementation_revision_record(
     ]
     commits: set[str] = set()
     missing = not counted
+    dirty = False
+    n_own = 0
     for entry in counted:
+        own = entry.get("implementation_checkout")
+        if isinstance(own, Mapping):
+            # The implementation is an editable install from another repository: that checkout is the
+            # code under test, and the run script's commit is not.
+            n_own += 1
+            commit = _commit(own.get("commit"))
+            if commit is None or not isinstance(own.get("dirty"), bool):
+                missing = True
+            else:
+                commits.add(commit)
+                dirty = dirty or own["dirty"]
+            continue
+        dirty = dirty or bool(entry.get("git_dirty"))
         commit = _commit(entry.get("git_hash"))
         group_status = entry.get("git_group_status")
         if (
@@ -5080,7 +5095,7 @@ def implementation_revision_record(
         status = "undetermined"
     elif len(commits) > 1:
         status = "mixed"
-    elif any(e.get("git_dirty") for e in counted):
+    elif dirty:
         status = "dirty"
     elif any(e.get("git_provenance_source") == "standalone" for e in counted):
         status = "stated"
@@ -5088,6 +5103,8 @@ def implementation_revision_record(
         status = "observed"
     if status == "stated":
         commit_source: str | None = "adapter_manifest"
+    elif status in ("observed", "dirty") and n_own == len(counted):
+        commit_source = "implementation_checkout"
     elif status in ("observed", "dirty"):
         # ``bth run`` records the checkout that holds the run script, which is not checked to be the
         # implementation's own repository, so this commit may not be the code under test.
