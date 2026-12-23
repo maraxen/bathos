@@ -207,7 +207,7 @@ def _general_merge(campaign_events: list[dict], base: dict[str, Any] | None = No
 def _sidecar_from_declaration(decl: dict | None):
     """Rebuild the `bathos.sidecar.Sidecar` frozen in `run.started.data["sidecar"]` (spec BC-3:
     "A run's e-value uses the sidecar declaration frozen in run.started.data") to call
-    `compute_evalue`/`derive_pass_labels` against it. `None`/`{}` (no sidecar at run time,
+    `compute_evalue` (which uses the pass-direction rule, debt #4342) against it. `None`/`{}` (no sidecar at run time,
     `sidecar_declaration_for_event(None)` in the emitter) means "no declaration" -- returns
     `None`. The rebuild is `Sidecar.from_declaration`, which keeps every field (it used to keep
     seven; spec 261026 D3).

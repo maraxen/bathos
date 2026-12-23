@@ -4350,6 +4350,59 @@ def _condition_value(
             con.close()
 
 
+# Labels that name a non-pass result, whatever the author spelled them. Moved here from
+# linter.py (where they were private) so the runner's failed-run rule uses the same definition.
+NON_PASS_OUTCOME_LABELS = frozenset(
+    {
+        "invalid",
+        "fail",
+        "failed",
+        "marginal",
+        "error",
+        "unknown",
+        "rejected",
+        "falsified",
+        "no_go",
+        "no-go",
+    }
+)
+NON_PASS_OUTCOME_SUFFIXES = ("_invalid", "_fail", "_failed", "_rejected")
+
+
+def is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
+    """Return True if `label` is a pass-direction outcome.
+
+    A declared, non-residual branch counts as pass-direction unless its name is a known non-pass
+    word (``fail``, ``rejected``, ``no_go``, ...), ends in a non-pass suffix (``_failed``, ...),
+    is bathos-reserved, or is listed in ``[controls] negative_outcome``. Names the rule does not
+    know (for example ``unstable``) count as pass-direction.
+    """
+    if spec.is_residual:
+        return False
+    low = label.lower()
+    if low in NON_PASS_OUTCOME_LABELS or low.endswith(NON_PASS_OUTCOME_SUFFIXES):
+        return False
+    if label in RESERVED_OUTCOME_LABELS:
+        return False
+    controls = getattr(sidecar, "controls", None)
+    return not (controls is not None and label in (controls.negative_outcome or ()))
+
+
+def pass_direction_labels(sidecar: Sidecar) -> set[str]:
+    """The set of pass-direction outcome labels, by :func:`is_pass_direction_outcome`.
+
+    Used for evidence: e-values (`compute_evalue`), the contradicted-citation check and the
+    tentative label of an observation run. Debt #4342 moved these off `derive_pass_labels`,
+    which counts a non-residual `fail` as a pass. `is_failure_outcome` still uses
+    `derive_pass_labels` (its post-mortem trigger is left unchanged until after the campaign).
+    """
+    return {
+        label
+        for label, spec in sidecar.outcomes.items()
+        if is_pass_direction_outcome(sidecar, label, spec)
+    }
+
+
 def derive_pass_labels(sidecar: Sidecar) -> set[str]:
     """Outcome labels in the *pass* direction.
 
@@ -4537,9 +4590,9 @@ def compute_evalue(
     if outcome_label == "marginal":
         return 1.0
 
-    # Determine pass-direction labels if not provided
+    # Determine pass-direction labels if not provided (debt #4342: the pass-direction rule)
     if pass_labels is None:
-        pass_labels = derive_pass_labels(sidecar)
+        pass_labels = pass_direction_labels(sidecar)
 
     evalue = alt / null if outcome_label in pass_labels else (1.0 - alt) / (1.0 - null)
 

@@ -4780,7 +4780,7 @@ def contradicted_citations(
     distinguishable from one that fired and found nothing. An empty `discriminability` map
     makes every citation indeterminate, and that must not look like a clean bill of health.
     """
-    from bathos.sidecar import derive_pass_labels
+    from bathos.sidecar import pass_direction_labels
 
     cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
     try:
@@ -4845,7 +4845,7 @@ def contradicted_citations(
             tags=tags,
             metadata=metadata,
         )
-        pass_labels = derive_pass_labels(sc)
+        pass_labels = pass_direction_labels(sc)
         for entry in sc.review.literature:
             if entry.disposition != "supports" or not entry.bears_on:
                 continue
