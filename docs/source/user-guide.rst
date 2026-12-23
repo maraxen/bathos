@@ -182,6 +182,14 @@ Synchronize catalog between local machine and cluster.
 - ``<remote-name>``/``--remote-name``: Remote name configured via ``bth remote add`` (auto-selected if only one is configured)
 - ``--pull``: Download from cluster (default: upload)
 
+.. code-block:: bash
+
+    bth sync --machine <name> [--run <id>]
+    bth sync --status
+
+- ``--machine``: Pull every project's run log from one machine (a myxcel profile name). Needs no project or configured remote.
+- ``--status``: Show what has been received from each machine, without the network. Exits 1 if a log file is missing or damaged.
+
 **bth postmortem**
 
 Validate a postmortem file for a completed experiment.

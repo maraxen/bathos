@@ -311,6 +311,9 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     PARITY_STORE_ERROR = "parity_store_error"
     PARITY_LEDGER_FORK = "parity_ledger_fork"
 
+    # Per-machine log sync (spec 261223).
+    MACHINE_SYNC_ERROR = "machine_sync_error"
+
     # Parity WP32 standalone bundle ingest errors.
     PARITY_INGEST_ERROR = "parity_ingest_error"
     PARITY_SCHEMA_DISAGREEMENT_ERROR = "parity_schema_disagreement_error"
@@ -585,6 +588,7 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     # Parity store fail-closed location / sync error (Debt #3951).
     BathosErrorCode.PARITY_STORE_ERROR: "Configure the parity store outside any .git or .myxcel_provenance.json checkout (or opt in explicitly with allow_in_repo=True, --allow-in-repo-store, or BTH_ALLOW_IN_REPO_PARITY_STORE=1).",
     BathosErrorCode.PARITY_LEDGER_FORK: "Two hosts appended to the same parity ledger. Keep both copies unchanged, compare them from the entry named in the message, choose which one continues, and append from one host only.",
+    BathosErrorCode.MACHINE_SYNC_ERROR: "Check `myxcel socket-status <machine>`, then rerun `bth sync --machine <machine>`; an interrupted pull continues where it stopped.",
     # Parity WP32 standalone bundle ingest errors.
     BathosErrorCode.PARITY_INGEST_ERROR: "Verify the standalone parity bundle integrity, container array digests, and packed adapter manifests before re-running `bth parity ingest`.",
     BathosErrorCode.PARITY_SCHEMA_DISAGREEMENT_ERROR: "Resolve the disagreement between the standalone runner schema validator and bathos.parity.schema before re-running `bth parity ingest`.",
@@ -1015,6 +1019,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     # Parity store fail-closed location / sync (Debt #3951)
     "ParityStoreError": BathosErrorCode.PARITY_STORE_ERROR,
     "ParityLedgerForkError": BathosErrorCode.PARITY_LEDGER_FORK,
+    "MachineSyncError": BathosErrorCode.MACHINE_SYNC_ERROR,
     # Parity WP32 standalone bundle ingest
     "ParityIngestError": BathosErrorCode.PARITY_INGEST_ERROR,
     "ParitySchemaDisagreementError": BathosErrorCode.PARITY_SCHEMA_DISAGREEMENT_ERROR,
@@ -2063,6 +2068,12 @@ class ParityLedgerForkError(ParityStoreError):
     """Raised when the local and remote copies of a parity ledger hold different entries for one id."""
 
     code: BathosErrorCode = BathosErrorCode.PARITY_LEDGER_FORK
+
+
+class MachineSyncError(BathosError):
+    """Raised when a machine's run log could not be listed, pulled or read back."""
+
+    code: BathosErrorCode = BathosErrorCode.MACHINE_SYNC_ERROR
 
 
 class CleanroomPolicyError(BathosError):

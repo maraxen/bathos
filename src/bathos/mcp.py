@@ -4869,6 +4869,8 @@ def sync_tool(
     allow_missing_sidecar: bool = False,
     dry_run: bool = False,
     project_root: str | None = None,
+    machine: str = "",
+    status: bool = False,
 ) -> dict:
     """Sync catalog to/from remote.
 
@@ -4884,6 +4886,9 @@ def sync_tool(
         allow_missing_sidecar: Allow pulling runs whose raw sidecar bytes are absent
         dry_run: Resolve matching selective-pull runs with zero local writes
         project_root: Project root directory (empty = resolve from MCP root/env/cwd)
+        machine: Pull every project's run log from this machine (a myxcel profile name);
+            needs no project or configured remote
+        status: Show what has been received from each synced machine, without the network
 
     Returns:
         Dict with sync result.
@@ -4891,6 +4896,22 @@ def sync_tool(
     from bathos.output_tiers.reference import OutputTierError
     from bathos.query import AmbiguousRunId
     from bathos.sync import selective_pull_runs
+
+    if machine or status:
+        per_project = remote_name or project or since or include_outputs or with_campaign
+        if per_project or allow_missing_sidecar or dry_run:
+            return {"error": "--machine and --status combine only with --run and --catalog-dir"}
+        if status and run_ids:
+            return {"error": "--status does not look up runs: use `bth sync --machine` with --run"}
+        from bathos.machine_sync import machine_status, sync_machine
+
+        machine_catalog = _get_catalog_dir(catalog_dir or None)
+        try:
+            if status:
+                return machine_status(machine_catalog, machine=machine)
+            return sync_machine(machine, machine_catalog, run_ids=run_ids or ())
+        except (BathosError, AmbiguousRunId) as exc:
+            return _bundle_tool_error(exc)
 
     try:
         root = _require_project_root(project_root, require_config=True)
@@ -7463,6 +7484,8 @@ async def mcp_sync_tool(
     allow_missing_sidecar: bool = False,
     dry_run: bool = False,
     project_root: str | None = None,
+    machine: str = "",
+    status: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Sync catalog to/from remote.
@@ -7480,6 +7503,8 @@ async def mcp_sync_tool(
         allow_missing_sidecar=allow_missing_sidecar,
         dry_run=dry_run,
         project_root=project_root,
+        machine=machine,
+        status=status,
     )
 
 

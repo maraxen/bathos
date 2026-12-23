@@ -1,0 +1,340 @@
+"""Per-machine log sync with receipts (spec 261223_per-machine-log-sync-receipts).
+
+A second home directory plays the remote machine. ``ssh`` is a script that runs the remote command
+with that home, and the myxcel boundary (``pull_path``) is replaced by the same ``rsync`` flags
+myxcel uses, so the transfer itself is real.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from bathos.errors import MachineSyncError
+from bathos.machine_sync import machine_root, machine_status, sync_machine
+from bathos.query import get_run, run_sql
+from bathos.runlog.envelope import build_envelope, uuid7
+from bathos.runlog.ingest import index_db_path
+
+pytestmark = pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+
+PROJECT_A = "aaaaaaaa-0000-4000-8000-000000000001"
+PROJECT_B = "bbbbbbbb-0000-4000-8000-000000000002"
+
+
+@pytest.fixture
+def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The remote home. ``box`` is the machine name."""
+    home = tmp_path / "cluster-home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh = bin_dir / "ssh"
+    ssh.write_text(
+        "#!/bin/bash\n"
+        "while [[ $1 == -* ]]; do [[ $1 == -o ]] && shift 2 || shift; done\n"
+        '[[ $1 == box ]] || { echo "unknown host $1" >&2; exit 255; }\n'
+        f'shift\n[[ $1 == -- ]] && shift\nHOME={home} exec bash -c "$*"\n',
+        encoding="utf-8",
+    )
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=":")
+
+    def pull(remote: str, remote_path: str, local_dest: str) -> None:
+        assert remote == "box"
+        src = remote_path.replace("~", str(home), 1)
+        subprocess.run(["rsync", "-az", "--safe-links", src, local_dest], check=True)
+
+    monkeypatch.setattr("bathos.cluster.pull_path", pull)
+    return home
+
+
+@pytest.fixture
+def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "catalog"
+    path.mkdir()
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(path))
+    monkeypatch.setenv("BTH_LOG_MODE", "1")
+    return path
+
+
+def _write_run(
+    home: Path, project_id: str, run_id: str, *, finish: bool = True, started: str = "2026-12-20"
+) -> Path:
+    """Append one run's events to a new segment in *home*'s mirror, as a cluster job would."""
+    stem = f"node1.{run_id}.1"
+    path = home / ".bth" / "log-mirror" / project_id / f"{stem}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    events = [
+        ("run.started", {"id": run_id, "command": "x", "timestamp": f"{started}T00:00:00+00:00"})
+    ]
+    if finish:
+        events.append(("run.finished", {"status": "completed", "exit_code": 0, "duration_s": 1.0}))
+    lines = [
+        json.dumps(
+            build_envelope(
+                kind=kind,
+                entity=[run_id],
+                data=data,
+                main_root=Path("/remote/proj"),
+                worktree_root=Path("/remote/proj"),
+                project=f"proj-{project_id[0]}",
+                project_id=project_id,
+                writer=stem,
+                seq=seq,
+                origin="live",
+                ts=f"{started}T00:00:0{seq}Z",
+                eid=str(uuid7()),
+            )
+        )
+        for seq, (kind, data) in enumerate(events, 1)
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_runs_from_unconfigured_projects_arrive_in_one_sync(cluster: Path, catalog: Path) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    _write_run(cluster, PROJECT_B, "run-b")
+    _write_run(cluster, "_null/loose", "run-c")
+
+    result = sync_machine("box", catalog)
+
+    assert result["validation_ok"], result
+    assert result["segments"] == 3
+    assert result["new_events"] == 6
+    for run_id in ("run-a", "run-b", "run-c"):
+        run = get_run(run_id, catalog)
+        assert run is not None and run.status == "completed"
+
+
+def test_second_sync_adds_nothing(cluster: Path, catalog: Path) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    again = sync_machine("box", catalog)
+    assert again["validation_ok"]
+    assert (again["new_segments"], again["new_events"]) == (0, 0)
+
+
+def test_events_appended_to_a_known_segment_arrive(cluster: Path, catalog: Path) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    path.write_bytes(full.splitlines(keepends=True)[0] + b'{"half a li')
+    assert sync_machine("box", catalog)["validation_ok"], "an unfinished last line is normal"
+    path.write_bytes(full)
+    assert sync_machine("box", catalog)["new_events"] == 1
+    run = get_run("run-a", catalog)
+    assert run is not None and run.status == "completed"
+
+
+def test_requested_run_is_looked_up_after_the_pull(cluster: Path, catalog: Path) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    assert sync_machine("box", catalog, run_ids=["run-a"])["runs"] == {"run-a": "run-a"}
+    missing = sync_machine("box", catalog, run_ids=["nope"])
+    assert missing["runs"] == {"nope": None}
+    assert not missing["validation_ok"]
+
+
+def test_interrupted_pull_is_reported_then_resumes(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.cluster as cluster_mod
+
+    _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    _write_run(cluster, PROJECT_B, "run-b")
+    real_pull = cluster_mod.pull_path
+
+    def broken(*_args: str) -> None:
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(cluster_mod, "pull_path", broken)
+    with pytest.raises(MachineSyncError, match="connection reset"):
+        sync_machine("box", catalog)
+    status = machine_status(catalog)
+    assert not status["validation_ok"]
+    assert status["machines"][0]["segments"] == 1, "the last completed receipt is kept"
+    assert "connection reset" in status["message"]
+
+    monkeypatch.setattr(cluster_mod, "pull_path", real_pull)
+    assert sync_machine("box", catalog)["validation_ok"]
+    assert machine_status(catalog)["validation_ok"]
+
+
+def test_segments_that_did_not_arrive_whole_are_reported(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.cluster as cluster_mod
+
+    withheld = _write_run(cluster, PROJECT_A, "run-a")
+    truncated = _write_run(cluster, PROJECT_B, "run-b")
+    real_pull = cluster_mod.pull_path
+
+    def lossy(remote: str, src: str, dst: str) -> None:
+        real_pull(remote, src, dst)
+        (Path(dst) / PROJECT_A / withheld.name).unlink()
+        short = Path(dst) / PROJECT_B / truncated.name
+        short.write_bytes(short.read_bytes()[:-10])
+
+    monkeypatch.setattr(cluster_mod, "pull_path", lossy)
+    result = sync_machine("box", catalog)
+    assert not result["validation_ok"]
+    assert {(p["segment"], p["problem"]) for p in result["problems"]} == {
+        (f"{PROJECT_A}/{withheld.name}", "missing"),
+        (f"{PROJECT_B}/{truncated.name}", "short"),
+    }
+    assert not machine_status(catalog)["validation_ok"]
+
+
+def test_a_segment_that_shrinks_on_the_remote_keeps_the_received_copy(
+    cluster: Path, catalog: Path
+) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    sync_machine("box", catalog)
+    path.write_bytes(full.splitlines(keepends=True)[0])
+
+    result = sync_machine("box", catalog)
+
+    assert [p["problem"] for p in result["problems"]] == ["shrunk"]
+    assert (machine_root("box") / PROJECT_A / path.name).read_bytes() == full
+
+
+def test_a_segment_rewritten_on_the_remote_is_reported(cluster: Path, catalog: Path) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    path.write_bytes(path.read_bytes().replace(b"completed", b"completeD") + b"\n")
+    result = sync_machine("box", catalog)
+    assert [p["problem"] for p in result["problems"]] == ["rewritten"]
+    assert not machine_status(catalog)["validation_ok"]
+
+
+def test_a_gap_in_sequence_numbers_is_reported(cluster: Path, catalog: Path) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    path.write_bytes(path.read_bytes().splitlines(keepends=True)[1])
+    result = sync_machine("box", catalog)
+    assert [p["problem"] for p in result["problems"]] == ["gap"]
+
+
+def test_status_lists_old_unfinished_runs_without_failing(cluster: Path, catalog: Path) -> None:
+    _write_run(cluster, PROJECT_A, "run-old", finish=False, started="2026-01-01")
+    sync_machine("box", catalog)
+    status = machine_status(catalog)
+    assert status["machines"][0]["unfinished_runs"] == ["run-old"]
+    assert status["validation_ok"]
+
+
+def test_status_before_any_sync(catalog: Path) -> None:
+    status = machine_status(catalog)
+    assert status["machines"] == []
+    assert "bth sync --machine" in status["message"]
+
+
+@pytest.mark.usefixtures("cluster")
+def test_machine_without_a_log_is_an_error(catalog: Path) -> None:
+    with pytest.raises(MachineSyncError, match="no log found on box"):
+        sync_machine("box", catalog)
+
+
+@pytest.mark.usefixtures("cluster")
+def test_unreachable_machine_is_an_error_and_leaves_no_receipt(catalog: Path) -> None:
+    with pytest.raises(MachineSyncError, match="unknown host"):
+        sync_machine("other", catalog)
+    assert machine_status(catalog)["machines"] == []
+
+
+@pytest.mark.parametrize("name", ["", "../x", "-oProxyCommand=x", "a/b"])
+def test_unsafe_machine_names_are_refused(catalog: Path, name: str) -> None:
+    with pytest.raises(MachineSyncError, match="machine name"):
+        sync_machine(name, catalog)
+
+
+@pytest.mark.usefixtures("catalog")
+def test_cli_syncs_outside_any_project(
+    cluster: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from bathos.cli_cyclopts import app
+
+    _write_run(cluster, PROJECT_A, "run-a")
+    monkeypatch.chdir(tmp_path)
+    app(["sync", "--machine", "box"], exit_on_error=False)
+    app(["sync", "--status"], exit_on_error=False)
+    out = capsys.readouterr().out
+    assert out.count("1 segment, all received") == 2
+
+
+def _import_event(home: Path, project_id: str, data: dict[str, object]) -> Path:
+    """The same legacy record, as `bth migrate --to-log` on that machine would write it."""
+    path = _write_run(home, project_id, "legacy", finish=False)
+    event = json.loads(path.read_text(encoding="utf-8"))
+    event.update(
+        kind="run.imported",
+        eid="4b107b27-fd13-5896-9f2c-2e5e99440d23",
+        origin="migration",
+        main_root=f"/{project_id}",
+        data={"source_class": "fragment", "source_locator": "x", "source_sha256": "s", **data},
+    )
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    return path
+
+
+def _quarantined(catalog: Path) -> list[tuple]:
+    return run_sql("SELECT reason FROM quarantine", catalog)
+
+
+def test_a_legacy_record_imported_on_two_machines_is_not_a_conflict(
+    cluster: Path, catalog: Path
+) -> None:
+    _import_event(cluster, PROJECT_A, {"status": "completed"})
+    _import_event(cluster, PROJECT_B, {"status": "completed"})
+    assert sync_machine("box", catalog)["new_events"] == 1
+    assert _quarantined(catalog) == []
+
+
+@pytest.mark.parametrize("separate_syncs", [True, False])
+def test_a_legacy_record_with_different_content_is_still_a_conflict(
+    cluster: Path, catalog: Path, separate_syncs: bool
+) -> None:
+    _import_event(cluster, PROJECT_A, {"status": "completed"})
+    if separate_syncs:
+        sync_machine("box", catalog)
+    _import_event(cluster, PROJECT_B, {"status": "failed"})
+    sync_machine("box", catalog)
+    assert _quarantined(catalog) == [("eid_conflict",)]
+
+
+def test_events_indexed_without_a_hash_get_one(cluster: Path, catalog: Path) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    hashes = "SELECT eid, envelope_sha256 FROM events ORDER BY eid"
+    expected = run_sql(hashes, catalog)
+    con = duckdb.connect(str(index_db_path(catalog)))
+    con.execute("UPDATE events SET envelope_sha256 = NULL")
+    con.close()
+    sync_machine("box", catalog)
+    assert run_sql(hashes, catalog) == expected
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"machine": "box", "dry_run": True},
+        {"machine": "box", "allow_missing_sidecar": True},
+        {"status": True, "run_ids": ["run-a"]},
+    ],
+)
+def test_options_that_would_be_ignored_are_refused(
+    catalog: Path, options: dict[str, object]
+) -> None:
+    from bathos.mcp import sync_tool
+
+    error = sync_tool(catalog_dir=str(catalog), **options)["error"]
+    assert "combine only" in error or "does not look up runs" in error

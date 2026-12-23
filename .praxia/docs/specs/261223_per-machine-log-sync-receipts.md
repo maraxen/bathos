@@ -1,7 +1,7 @@
 ---
 title: Per-machine log sync with receipts
 description: Pull one machine's whole run-log mirror in one step, and record what arrived so gaps are visible.
-status: proposed
+status: partial
 task_id: 261223_sync-reliability-0242
 date: '261223'
 backlog_ids: ''
@@ -9,8 +9,8 @@ adversarial_review: ''
 ---
 # Per-machine log sync with receipts
 
-**Status: proposed. Nothing here is built until the owner approves it.** The four sync bug fixes are
-separate (PR #285).
+**Status: steps 1 to 3 approved by the owner on 2026-12-23 for 0.24.2, and built.** Step 4 is not started.
+The sync bug fixes are separate (PR #285).
 
 ## Problem
 
@@ -81,7 +81,7 @@ then tell "that file ended at 41" from "we only hold 40". This also covers a fai
 which today drops one event from the mirror and starts a new file. The final file of a process
 that dies has no successor; a started run with no finish event is the signal there.
 
-### 4. `bth sync status`
+### 4. `bth sync --status`
 
 ```
 engaging   synced 2h ago   412 segments, all received
@@ -95,11 +95,13 @@ and `bth sync --machine` prints the same summary when it ends.
 
 ### 5. First pull
 
-Engaging's mirror is 1.66 GB (dry run, 2026-12-23); later pulls move only new files. About 1.5 GB of it has
-probably been pulled already, by the per-project route: `aminx-ensemble` alone holds 1.4 GB locally. So the first
-machine pull hard-links matching files from `<project>/.bth/log/remote/<machine>/mirror/` before
-copying. Ingest must still read them once to drop duplicates. **Measure that on a copy of the index before
-release**; if it takes more than a few minutes, skip files whose hash was already ingested elsewhere.
+Measured on Engaging's mirror on 2026-12-23 (1.66 GB, 3,455 files), importing into a copy of the local index:
+pull 71 s, receipt 11 s, first import about 6 minutes and 5 GB of memory. It found 964 runs and 4,330 events that
+the local index did not have. Later pulls move only new data. While the first import runs, other `bth`
+commands wait up to 60 s for the index, then carry on without refreshing it; their events are not lost.
+
+The import writes run rows one at a time, which is now its largest cost. Batching that touches the fold code
+and is left for later. Pre-seeding from earlier per-project pulls was dropped: the pull is not the slow part.
 
 ## Failure behaviour
 
@@ -140,14 +142,14 @@ release**; if it takes more than a few minutes, skip files whose hash was alread
 2. Killing the pull midway, then rerunning, gives the same index as one clean pull.
 3. A second pull with nothing new transfers no files and adds no events.
 4. A withheld segment, a truncated segment and a dropped mirror event are each reported by
-   `bth sync status` with exit 1.
+   `bth sync --status` with exit 1.
 5. Tests use a real rsync, not a mock of its output.
 
 ## Order of work
 
-1. Time the first ingest of the full mirror on a copy of the index.
+1. Time the first ingest of the full mirror on a copy of the index. Done, see First pull.
 2. Machine pull, ingest root and `--run` lookup.
-3. Receipt and `bth sync status`.
+3. Receipt and `bth sync --status`.
 4. The `prev` link.
 
 Steps 1 to 3 are the 0.24.2 candidate. Step 4 changes what is written, so it can wait for 0.24.3.
