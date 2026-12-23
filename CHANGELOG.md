@@ -8,19 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up (the run log must be on: `bth migrate --to-log`), and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1, also when files are received but not indexed yet. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk` and it refuses to rebuild the index: upgrade it; nothing is lost.
+- **`iterating-deterministic-signals` skill:** a method for improving a rule, filter or scoring function in pre-registered cycles (held-out cases, controls, stop rules, exit dossier), with an invented worked example.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
 ### Changed
 - **`bth blast-radius assess --commit` / `--commit-range` can now answer `unknown`** (and so can the MCP tool). A run used to be `unaffected` whenever no changed file appeared in its command, arguments, sidecar, manifest or metadata, although it might import that file. It is now `unknown`, with a warning, unless every changed file it does not name has a documentation or image suffix, or it was run clean from a commit that contains the fix. bathos still does not trace imports. An `unknown` run is not hidden, but reads as `unverifiable`: gates ask for `--ack-unverifiable`, and parity cells are flagged. So one assessment of a commit that changes a source or config file marks every earlier run of the project that does not name it. `unknown` never replaces an `affected` or `unverifiable` flag, a `dependency_range` clearance does not clear it, and assessing the same anchor again records nothing new. Runs of another project whose commit is not in the repository are listed as `unknown` but not written to the ledger. bathos 0.24.0 and earlier ignore `unknown` ledger records.
 
 ### Fixed
+- **Large pulls no longer hang:** `bth sync` and `bth parity sync` read rsync's progress from the stream it is printed on. Before, a transfer of a few thousand files filled an unread pipe and stopped. File counts are now correct, rsync's own error text is reported, and the 120 s limit ends the wait even when the ssh child outlives rsync.
+- **Interrupted syncs no longer leave truncated files:** a file cut off by the time limit kept its final name, and later syncs skipped it. It is now discarded and sent again. Files truncated by earlier versions are not repaired: delete the short copy and sync again.
+- **Less repeated work when indexing:** events indexed by older versions have their hash saved once instead of recomputed on every import (about 6 s of CPU time each, with 67,000 events).
+- **Legacy records imported on two machines** are recognised as the same record instead of quarantined as `eid_conflict`.
+- **First pull into a fresh catalog:** `bth sync --pull` creates the local runs directory instead of failing with rsync exit 11.
+- **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. It also refuses when either copy is unreadable, edited or missing an entry. Entries that exist only on the remote are reported (`remote_ahead`).
+- **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
+- **Shared parity stores keep their permissions:** `bth parity sync` no longer copies the sender's folder modes and group into the remote store, which could close a group's store to its other members.
 - **Log mode: superseded, voided and archived runs are hidden again** in `ls`, `find` and the MCP list tools (a stale validity cache was accepted). If validity cannot be computed, `ls`/`find` now fail and say so; `--include-superseded` lists everything, unchecked. Resolving validity for a whole catalog also uses less time and memory; the memory saving is lost when a defect registry names `output_metadata`.
 - **One verdict per run when two checkouts share a project slug.** In log mode a run is now checked against the defect registry of the checkout it ran in. Before, the lookup for that checkout never matched, so runs were checked against whichever checkout of the project came out first. `ls`, `find` and the MCP list tools say when checkouts hold different registries.
 - Legacy mode: the validity cache is rebuilt when a run row is updated in place. A change to `output_metadata` alone is still not noticed.
 - When a run has several supersessions, the one declared last wins. A chain (A to B to C) is still not followed.
 - `bth supersede add` accepts id prefixes (stored as full ids; before, a prefix hid nothing), and its event goes to the owning project's log when that project is present.
 - After upgrading, restart running `bth-mcp` servers: old and new processes rebuild each other's validity cache.
-
 
 ## [0.24.0] - 2026-12-21
 
