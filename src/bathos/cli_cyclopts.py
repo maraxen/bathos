@@ -1242,6 +1242,8 @@ def submit(
             sidecar_path = Path(sidecar)
             with open(sidecar, "rb") as f:
                 sidecar_data = tomllib.load(f)
+        except tomllib.TOMLDecodeError:
+            sidecar_data = None  # the pushed-branch gate reports sidecar_invalid before any push
         except (FileNotFoundError, OSError) as e:
             print(f"Failed to parse sidecar: {e}", file=sys.stderr)
             raise SystemExit(1) from None
@@ -1255,6 +1257,8 @@ def submit(
             try:
                 with open(sidecar_path, "rb") as f:
                     sidecar_data = tomllib.load(f)
+            except tomllib.TOMLDecodeError:
+                sidecar_data = None  # the pushed-branch gate reports sidecar_invalid before any push
             except (FileNotFoundError, OSError) as e:
                 print(f"Failed to read sidecar {sidecar_path}: {e}", file=sys.stderr)
                 raise SystemExit(1) from None
@@ -1542,7 +1546,7 @@ def submit(
 
     try:
         gate = submit_gate(
-            tokenized_cmd,
+            command,
             cwd=Path.cwd(),
             config_start=cfg_path.parent,
             submit_sidecar=Path(sidecar) if sidecar else None,

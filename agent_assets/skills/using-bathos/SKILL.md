@@ -1147,7 +1147,7 @@ Device mismatches and silent CPU fallbacks invalidate benchmarks and cause hard-
 - Fix: commit the script and its sidecar, then push the branch (`git push -u origin HEAD`). A file counts as pushed only when its bytes are in a pushed HEAD.
 - Override once with a reason: `bth run --bth-allow-unpushed-reason '<why>' -- ...`. On `bth submit` the flag covers every entry; inside a submitted command it counts only when that command is one `bth run`. The run records `status = exempt` and the reason.
 - Policy: `[run.pushed]` in `.bth.toml` sets `policy` (`refuse`, `warn` or `off`), `no_remote`, `remote`, `finding_dirs` and `check_imports`. `BTH_PUSHED_POLICY` overrides it locally and is not forwarded to submitted nodes.
-- `bth submit` checks every command before it pushes, with or without `--bth-pristine`. A node skips the check only when an attestation matches its file bytes, class and settings; otherwise it checks itself. A `bth run` segment with no entry file, an unreadable script, or a sidecar that is not a file gets a note and no attestation. Use `--bth-attest PATH` for a script behind a wrapper.
+- `bth submit` checks every `bth run` and every `.py` script in the submitted command before it pushes, with or without `--bth-pristine`. A node skips the check only when an attestation matches its file bytes, class and settings; otherwise it checks itself. A `bth run` segment with no entry file, an unreadable script, or a sidecar that is not a file gets a note and no attestation. Use `--bth-attest PATH` for a script behind a wrapper.
 - Known gaps are tracked in debt 4306.
 
 ## Related

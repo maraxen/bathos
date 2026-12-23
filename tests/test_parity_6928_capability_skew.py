@@ -596,6 +596,7 @@ def test_build_submit_command_parity_probe_precedence_and_empty_env_pairs(tmp_pa
     assert "export " not in cmd_shell_no_env
 
 
+@pytest.mark.usefixtures("no_remote_repo")  # a validation finding must sit in a git repo (#4272)
 def test_bth_submit_single_string_parity_wraps_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

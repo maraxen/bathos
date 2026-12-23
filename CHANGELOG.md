@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Finding runs with unpushed code are refused by default (`#4272`):** A `bth run` finding (a validation, ablation or production stage, a campaign, a parity record, a deciding check, or a finding directory) is refused when its code is not on a pushed branch. This covers local runs, `bth submit` (checked before any push, with or without `--bth-pristine`) and `bth run --bth-on-remote`. Advisory runs warn and run. To change it, set `policy` under `[run.pushed]` in `.bth.toml` to `warn` or `off`, or set `BTH_PUSHED_POLICY` in the local shell. To run once, pass `--bth-allow-unpushed-reason '<why>'`; the run is recorded as exempt with that reason.
+- **Finding runs with unpushed code are refused by default (`#4272`):** A `bth run` finding (a validation, ablation or production stage, a campaign, a parity record, a deciding check, or a finding directory) is refused when its code is not on a pushed branch. This covers local runs, `bth submit` (every `bth run` and every `.py` script in the submitted command is checked before anything is pushed, with or without `--bth-pristine`) and `bth run --bth-on-remote`. Advisory runs warn and run. To change it, set `policy` under `[run.pushed]` in `.bth.toml` to `warn` or `off`, or set `BTH_PUSHED_POLICY` in the local shell. To run once, pass `--bth-allow-unpushed-reason '<why>'`; the run is recorded as exempt with that reason.
 
 ## [0.24.0] - 2026-12-21
 

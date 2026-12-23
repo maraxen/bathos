@@ -1900,6 +1900,16 @@ def decide_invocation(
     )
     if cls.level == "none":
         return InvocationGate("none", None, False, {}, ())
+    # Digests are taken before the check, so an edit made between the check and the digest
+    # cannot be attested as checked. An unreadable entry attests nothing and says so once.
+    digests: list[tuple[str, str]] = []
+    unreadable: str = ""
+    if attest:
+        try:
+            digests = [entry_digest(e, cwd=cwd, config=config) for e in entries]
+        except OSError as exc:
+            digests = []
+            unreadable = f"could not read {exc.filename or 'an entry'} ({exc.strerror or exc}); nothing attested"
     if cls.exempt_reason or config.policy == "off":
         record = gate_record(cls, config)
     else:
@@ -1923,17 +1933,17 @@ def decide_invocation(
         )
     elif status == "no_remote" and config.no_remote == "warn":
         lines.append(_NO_REMOTE_NOTICE)
+    if unreadable:
+        lines.append(f"pushed-gate: {unreadable}")
     attested: dict[str, Attested] = {}
-    if attest:
-        for e in entries:
-            rel, digest = entry_digest(e, cwd=cwd, config=config)
-            attested[rel] = Attested(
-                digest=digest,
-                level=cls.level,
-                status=status,
-                reason=str(record["exempt_reason"]),
-                head_sha=str(record["head_sha"]),
-            )
+    for rel, digest in digests:
+        attested[rel] = Attested(
+            digest=digest,
+            level=cls.level,
+            status=status,
+            reason=str(record["exempt_reason"]),
+            head_sha=str(record["head_sha"]),
+        )
     return InvocationGate(cls.level, record, False, attested, tuple(lines))
 
 
@@ -2061,7 +2071,9 @@ def submit_gate(
     first_run = True
     for seg in segments:
         if seg.is_bth_run:
-            injectable = token_list and first_run and not seg.no_sidecar
+            # The submit-level --sidecar is classified even when the inner run says --no-sidecar
+            # (review W1): the inner flag only suppresses the adjacent sidecar.
+            injectable = token_list and first_run
             first_run = False
             entries = [] if seg.unresolved else entry_files(list(seg.argv), cwd)
             script = entries[0].path if entries else None
@@ -2100,7 +2112,12 @@ def submit_gate(
             if payload is not None:
                 return SubmitGate(None, payload, tuple(lines))
             continue
-        for e in entry_files(list(seg.argv), cwd):
+        # BLOCKER 2 for a non-bth segment: every entry the scanner names, every existing script
+        # token, and -m modules; each is classified with its own adjacent sidecar.
+        argv = list(seg.argv)
+        for e in _dedupe_entries(
+            [*entry_files(argv, cwd), *_rule_three(argv, cwd, skip_adapter=True)]
+        ):
             named_entry = True
             eff = submit_sidecar if submit_sidecar is not None and not has_run else None
             if eff is None:

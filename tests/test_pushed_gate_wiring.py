@@ -14,9 +14,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from bathos import pushed_gate as pg
 from bathos import remote_run
 from bathos.catalog import init_catalog, read_runs
 from bathos.cluster import build_submit_command
@@ -24,6 +26,8 @@ from bathos.errors import BathosErrorCode, UnpushedRunCodeError
 from bathos.mcp import mcp_run_tool, run_cli_tool, run_tool
 from bathos.pushed_gate import (
     Attested,
+    CheckResult,
+    Entry,
     adjacent_sidecar,
     decode_attestation,
     encode_attestation,
@@ -33,6 +37,8 @@ from bathos.pushed_gate import (
     submit_gate,
 )
 from bathos.runner import run_script
+from tests._cyclopts_runner import CyclopticRunner
+from tests.test_bth_submit import _SUBMIT_RESULT
 from tests.test_pushed_gate import add_origin, commit_all, git, make_repo, write
 
 NO_REMOTE_LINE = (
@@ -616,6 +622,27 @@ def test_submit_gate_sidecar_not_a_file_gets_no_attestation(pushed: Path) -> Non
     assert any("not a file" in line for line in res.lines)
 
 
+def test_submit_gate_missing_sidecar_on_a_finding_gets_no_attestation(pushed: Path) -> None:
+    """A campaign makes the run a finding even though its sidecar is missing, so the
+    no-attestation rule for a sidecar that is not a file is what this test isolates."""
+    res = _submit(
+        pushed,
+        [
+            "bth",
+            "run",
+            "--sidecar",
+            "${SD}/v.toml",
+            "--campaign-id",
+            "holiday",
+            "--",
+            sys.executable,
+            str(pushed / FIN_REL),
+        ],
+    )
+    assert res.attestation is None
+    assert any("not a file" in line for line in res.lines)
+
+
 def test_submit_gate_unparseable_sidecar_blocks(pushed: Path) -> None:
     bad = write(pushed / "scripts/analysis/bad.bth.toml", "[experiment\n")
     res = _submit(
@@ -828,3 +855,433 @@ def test_launch_override_reaches_the_remote_shell(pushed: Path, cat: Path, monke
         )
     assert seen["allow_unpushed_reason"] == "one-off reason"
     assert seen["pushed_attestation"].startswith("v1:")
+
+
+# ── PR 283 review round: CLI single strings, non-bth segments, W1/W3/W4, digest order, kill tests ──
+def _untracked_finding(repo: Path) -> Path:
+    """A finding script and its sidecar written but never added: the gate names each file as untracked."""
+    write(repo / NEW_REL, SCRIPT)
+    write(repo / "scripts/analysis/new.bth.toml", FIN_SIDECAR)
+    return repo / NEW_REL
+
+
+PY = sys.executable
+WORK_EXP = "work/exp.py"
+
+
+def _push_project(repo: Path) -> None:
+    """Commit and push the project .bth.toml with a cluster section. Call before writing unpushed files."""
+    _commit_push(
+        repo,
+        ".bth.toml",
+        f'[project]\nslug = "gateproj"\nroot = "{repo}"\n\n[slurm]\nremote = "engaging"\npreset = "gpu"\n',
+    )
+
+
+def _cli(repo: Path, cat: Path, monkeypatch, args: list[str]):
+    """Run `bth submit --no-wait ARGS` through the real CLI app; cluster calls are spies."""
+    from bathos import epistemic as epistemic_mod
+    from bathos.cli_cyclopts import app
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+    monkeypatch.setattr(epistemic_mod, "check_epistemic_blockers_for_run", lambda **_kw: None)
+    with (
+        patch("bathos.cluster.push_project") as push,
+        patch("bathos.cluster.submit_job", return_value=_SUBMIT_RESULT) as job,
+    ):
+        res = CyclopticRunner().invoke(app, ["submit", "--no-wait", *args])
+    return res, push, job
+
+
+def _sent_attestation(job) -> dict | None:
+    """The attestation the submit put on the command line, decoded, or None."""
+    assert job.called, "submit_job was not called"
+    for line in job.call_args.args[3].splitlines():
+        if line.startswith("export BTH_PUSHED_ATTESTATION="):
+            return decode_attestation(line.split("=", 1)[1].rstrip(";"))
+    return None
+
+
+@pytest.mark.parametrize("sep", [" && ", " ; ", "\n"])
+def test_cli_single_string_compound_refuses_unpushed_second(pushed, cat, monkeypatch, sep) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {pushed / FIN_REL}{sep}{PY} {new}"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+    job.assert_not_called()
+
+
+def test_cli_two_bth_runs_refuses_unpushed_second(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    res, _push, job = _cli(
+        pushed, cat, monkeypatch, [f"bth run {pushed / FIN_REL} && bth run {new}"]
+    )
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+    job.assert_not_called()
+
+
+def test_cli_override_on_second_run_does_not_cover_first(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    line = f"bth run {new} && bth run {pushed / FIN_REL} --bth-allow-unpushed-reason 'for ok only'"
+    res, _push, job = _cli(pushed, cat, monkeypatch, [line])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+    job.assert_not_called()
+
+
+def test_cli_sidecar_on_later_run_does_not_apply_to_first(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    _commit_push(pushed, "work/c.py", "print('c')\n")
+    write(pushed / "work/a.py", "print('a')\n")  # unpushed, no sidecar: level none on its own
+    fin_sidecar = pushed / "scripts/analysis/fin.bth.toml"
+    line = (
+        f"bth run {pushed / 'work/a.py'} && bth run --sidecar {fin_sidecar} {pushed / 'work/c.py'}"
+    )
+    res, _push, job = _cli(pushed, cat, monkeypatch, [line])
+    assert res.exit_code == 0, res.output
+    assert set(_sent_attestation(job) or {}) == {"work/c.py"}
+
+
+def test_cli_single_plain_bth_run_is_attested(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"bth run {pushed / FIN_REL}"])
+    assert res.exit_code == 0, res.output
+    assert set(_sent_attestation(job) or {}) == {FIN_REL}
+
+
+def test_cli_extra_py_argument_with_sidecar_is_checked(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {pushed / FIN_REL} --config {new}"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_cli_driver_checks_the_finding_it_is_given(pushed, cat, monkeypatch) -> None:
+    write(pushed / "work/driver.py", "print('driver')\n")
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {pushed / 'work/driver.py'} {new}"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_cli_dash_m_module_is_checked(pushed, cat, monkeypatch) -> None:
+    write(pushed / "pkg/__init__.py", "")
+    _push_project(pushed)
+    write(pushed / "pkg/mod.py", "print('mod')\n")
+    write(pushed / "pkg/mod.bth.toml", FIN_SIDECAR)
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} -m pkg.mod"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_cli_submit_sidecar_applies_when_inner_run_says_no_sidecar(
+    pushed, cat, monkeypatch
+) -> None:
+    _push_project(pushed)
+    plain = write(pushed / "work/n.py", "print('n')\n")  # unpushed, no adjacent sidecar
+    fin_sidecar = pushed / "scripts/analysis/fin.bth.toml"
+    res, _push, job = _cli(
+        pushed,
+        cat,
+        monkeypatch,
+        ["--sidecar", str(fin_sidecar), "--", "bth", "run", "--no-sidecar", str(plain)],
+    )
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_override_with_unreadable_import_attests_nothing_and_does_not_traceback(
+    pushed, cat, monkeypatch
+) -> None:
+    _push_project(pushed)
+    helper = write(pushed / "scripts/analysis/helper.py", "X = 1\n")
+    imp = write(pushed / "scripts/analysis/imp.py", "import helper\n" + SCRIPT)
+    write(pushed / "scripts/analysis/imp.bth.toml", FIN_SIDECAR)
+    helper.chmod(0)
+    try:
+        res, _push, job = _cli(
+            pushed, cat, monkeypatch, ["--bth-allow-unpushed-reason", "one-off", f"{PY} {imp}"]
+        )
+    finally:
+        helper.chmod(0o644)
+    assert res.exception is None or isinstance(res.exception, SystemExit), repr(res.exception)
+    assert "could not read" in res.output
+    assert _sent_attestation(job) is None
+
+
+def test_unparseable_adjacent_sidecar_is_sidecar_invalid_not_a_traceback(
+    pushed, cat, monkeypatch
+) -> None:
+    _push_project(pushed)
+    bad = write(pushed / "scripts/analysis/bad.py", "print('bad')\n")
+    write(pushed / "scripts/analysis/bad.bth.toml", "[experiment\n")
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {bad}"])
+    assert res.exception is None or isinstance(res.exception, SystemExit), repr(res.exception)
+    assert res.exit_code == 1
+    assert "BLOCKED [sidecar_invalid]" in res.output
+    job.assert_not_called()
+
+
+def test_digest_is_taken_before_the_check(pushed, monkeypatch) -> None:
+    fin = pushed / FIN_REL
+    expected = entry_digest(
+        Entry(path=fin, sidecar=adjacent_sidecar(fin)), cwd=pushed, config=load_config(fin)
+    )[1]
+
+    def edit_then_pass(_entries, **_kw):
+        fin.write_text(SCRIPT + "# edited between the digest and the check\n", encoding="utf-8")
+        return CheckResult(status="passed")
+
+    monkeypatch.setattr(pg, "check", edit_then_pass)
+    res = _submit(pushed, [PY, str(fin)])
+    att = decode_attestation(res.attestation or "")
+    assert att is not None and att[FIN_REL].digest == expected
+
+
+def test_exploratory_run_strips_script_forged_pushed_gate_key(pushed, cat) -> None:
+    forged = write(
+        pushed / "work/forge_exp.py",
+        "import json, os\n"
+        'with open(os.environ["BTH_RESULTS_PATH"], "w") as fh:\n'
+        '    json.dump({"ok": True, "pushed_gate": {"status": "forged"}}, fh)\n',
+    )
+    commit_all(pushed, "forge exploratory fixture")
+    git(pushed, "push", "-q", "origin", "main")
+    assert _run(pushed, cat, forged) == 0
+    assert "pushed_gate" not in _meta(cat)
+
+
+def test_slurm_host_refuses_no_remote_finding_when_policy_is_warn(
+    tmp_path: Path, cat, monkeypatch
+) -> None:
+    root = tmp_path / "nr"
+    repo = make_repo(
+        root,
+        {
+            ".gitignore": GITIGNORE,
+            ".bth.toml": f'[project]\nslug = "gateproj"\nroot = "{root}"\n\n[run.pushed]\nno_remote = "warn"\n',
+            "scripts/analysis/fin.py": SCRIPT,
+            "scripts/analysis/fin.bth.toml": FIN_SIDECAR,
+        },
+    )
+    assert _run(repo, cat, repo / FIN_REL) == 0  # off a host: no_remote warns and runs
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    assert _run(repo, cat, repo / FIN_REL) == 1  # on a host: unverifiable, refused
+
+
+def test_cli_sends_no_attestation_only_when_nothing_is_checked(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {pushed / 'work/driver.py'}"])
+    assert res.exit_code == 0, res.output
+    assert _sent_attestation(job) is None
+
+
+def test_cli_override_covers_every_entry(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    res, _push, job = _cli(
+        pushed, cat, monkeypatch, ["--bth-allow-unpushed-reason", "one-off", f"{PY} {new}"]
+    )
+    assert res.exit_code == 0, res.output
+    assert _sent_attestation(job)[NEW_REL].status == "exempt"
+
+
+def test_cli_campaign_id_on_a_plain_script_makes_it_a_finding(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    exp = write(pushed / WORK_EXP, "print('e')\n")
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {exp} --campaign-id holiday"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_cli_deciding_check_on_a_plain_script_makes_it_a_finding(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    exp = write(pushed / WORK_EXP, "print('e')\n")
+    res, _push, job = _cli(pushed, cat, monkeypatch, [f"{PY} {exp} --deciding-check-for check1"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_cli_bth_attest_names_a_script_behind_a_wrapper(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    res, _push, job = _cli(pushed, cat, monkeypatch, ["--bth-attest", str(new), "bash job.sh"])
+    assert res.exit_code == 1, res.output
+    assert "BLOCKED [unpushed_run_code]" in res.output
+
+
+def test_cli_submit_sidecar_is_injected_into_a_bare_bth_run(pushed, cat, monkeypatch) -> None:
+    n = write(pushed / "work/n2.py", "print('n2')\n")
+    _push_project(pushed)
+    sidecar = write(
+        pushed / "work/untracked.bth.toml", FIN_SIDECAR
+    )  # untracked: refused if checked
+    res, _push, job = _cli(
+        pushed, cat, monkeypatch, ["--sidecar", str(sidecar), "bth", "run", str(n)]
+    )
+    assert res.exit_code == 1, res.output
+    assert "untracked" in res.output
+
+
+def test_launch_deciding_check_makes_a_plain_script_a_finding(pushed, cat, monkeypatch) -> None:
+    exp = write(pushed / WORK_EXP, "print('e')\n")
+    _launch_stubs(monkeypatch)
+
+    def _stop(**_kw):
+        raise AssertionError("launch went on past the gate")
+
+    monkeypatch.setattr(remote_run, "_build_remote_bth_run_shell", _stop)
+    with pytest.raises(UnpushedRunCodeError):
+        remote_run.launch_remote_run(
+            script_path=str(exp),
+            remote_name="engaging",
+            cwd=pushed,
+            catalog_dir=cat,
+            allow_unbound_outputs=True,
+            deciding_check_for="check1",
+        )
+
+
+def test_launch_campaign_makes_a_plain_script_a_finding(pushed, cat, monkeypatch) -> None:
+    exp = write(pushed / WORK_EXP, "print('e')\n")
+    _launch_stubs(monkeypatch)
+
+    def _stop(**_kw):
+        raise AssertionError("launch went on past the gate")
+
+    monkeypatch.setattr(remote_run, "_build_remote_bth_run_shell", _stop)
+    with pytest.raises(UnpushedRunCodeError):
+        remote_run.launch_remote_run(
+            script_path=str(exp),
+            remote_name="engaging",
+            cwd=pushed,
+            catalog_dir=cat,
+            allow_unbound_outputs=True,
+            campaign_id="holiday",
+        )
+
+
+def test_launch_returns_the_gate_advisories(tmp_path: Path, cat, monkeypatch) -> None:
+    """A finding with no remote and no_remote = "warn" is a gate advisory the launch must return."""
+    root = tmp_path / "nr2"
+    repo = make_repo(
+        root,
+        {
+            ".gitignore": GITIGNORE,
+            ".bth.toml": f'[project]\nslug = "gateproj"\nroot = "{root}"\n\n[run.pushed]\nno_remote = "warn"\n',
+            "scripts/analysis/fin.py": SCRIPT,
+            "scripts/analysis/fin.bth.toml": FIN_SIDECAR,
+        },
+    )
+    _launch_stubs(monkeypatch)
+    real_run = subprocess.run
+
+    def ssh_only(cmd, *args, **kwargs):
+        if list(cmd)[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(remote_run.subprocess, "run", ssh_only)
+
+    def fake_pull(_host, _rel, dest):
+        (Path(dest) / "run.bthbundle").write_bytes(b"x")
+
+    monkeypatch.setattr(remote_run, "pull_path", fake_pull)
+    monkeypatch.setattr(
+        remote_run,
+        "import_run_bundle",
+        lambda *_a, **_kw: {
+            "status": "imported",
+            "bundle_sha256": "",
+            "local_sidecar_path": "",
+            "local_worktree_root": "",
+        },
+    )
+    res = remote_run.launch_remote_run(
+        script_path=str(repo / FIN_REL),
+        remote_name="engaging",
+        cwd=repo,
+        catalog_dir=cat,
+        allow_unbound_outputs=True,
+    )
+    assert res["advisories"], res
+    assert res["advisories"][0]["code"] == "pushed_gate"
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_mcp_on_remote_forwards_the_override(pushed, cat, monkeypatch) -> None:
+    _push_project(pushed)
+    new = _untracked_finding(pushed)
+    seen: dict = {}
+
+    def spy(**kw):
+        seen.update(kw)
+        raise _Stop()
+
+    monkeypatch.setattr(remote_run, "launch_remote_run", spy)
+    with pytest.raises(_Stop):
+        run_tool(
+            script_path=str(new),
+            project_root=str(pushed),
+            catalog_dir=str(cat),
+            on_remote="engaging",
+            allow_unpushed_reason="one-off",
+        )
+    assert seen["allow_unpushed_reason"] == "one-off"
+
+
+def test_run_script_on_remote_forwards_the_override(pushed, cat, monkeypatch) -> None:
+    new = _untracked_finding(pushed)
+    seen: dict = {}
+
+    def spy(**kw):
+        seen.update(kw)
+        raise _Stop()
+
+    monkeypatch.setattr(remote_run, "launch_remote_run", spy)
+    with pytest.raises(_Stop):
+        run_script(
+            argv=[str(new)],
+            project_slug="gateproj",
+            catalog_dir=cat,
+            output_paths=[],
+            tags=[],
+            cwd=pushed,
+            on_remote="engaging",
+            allow_unpushed_reason="one-off",
+        )
+    assert seen["allow_unpushed_reason"] == "one-off"
+
+
+def test_same_digest_merge_keeps_the_less_permissive_status() -> None:
+    def a(status: str, level: str = "finding") -> Attested:
+        return Attested(digest="d", level=level, status=status, reason="", head_sha="")
+
+    assert pg._merge_same_digest([a("passed"), a("exempt")]).status == "exempt"
+    assert pg._merge_same_digest([a("passed"), a("no_remote")]).status == "no_remote"
+    assert pg._merge_same_digest([a("warned"), a("off")]).status == "warned"
+
+
+def test_same_digest_merge_keeps_the_stronger_level() -> None:
+    adv = Attested(digest="d", level="advisory", status="passed", reason="", head_sha="")
+    fin = Attested(digest="d", level="finding", status="passed", reason="", head_sha="")
+    assert pg._merge_same_digest([adv, fin]).level == "finding"
+    assert pg._merge_same_digest([fin, adv]).level == "finding"
+
+
+def test_submit_gate_bad_adjacent_sidecar_refuses(pushed) -> None:
+    bad = write(pushed / "scripts/analysis/bad2.py", "print('bad')\n")
+    write(pushed / "scripts/analysis/bad2.bth.toml", "[experiment\n")
+    res = _submit(pushed, [PY, str(bad)])
+    assert res.refusal is not None and res.refusal["error_code"] == "sidecar_invalid"
+    assert res.attestation is None
