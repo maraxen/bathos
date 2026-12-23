@@ -57,7 +57,7 @@ If there is no reference implementation, use the paper's equations, published va
 - **you or a person opens the sessions**, never the implementer;
 - the implementer is a **top-level session**, not a subagent.
 
-While it works, every commit carries a `Session-Id:` **trailer**. Afterwards, **seal** every session and run the audit. Its labels show that no violation was found in the records it was given, not that none happened.
+While it works, every commit carries a `Session-Id:` **trailer**. Afterwards, **seal** every session and run the audit. Its labels show that violations were looked for in the records it was given and none were found, not that the author was independent. The deny log is not tamper-evident.
 
 Do not fix bugs you find in the reference. Record them, and ask the user whether the port should reproduce or correct each one.
 

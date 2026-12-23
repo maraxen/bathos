@@ -478,11 +478,18 @@ def canary_verify_cmd(
 
 
 def _audit_text(payload: dict[str, Any]) -> str:
-    """The level, then each sentence that says what a lower label is missing."""
+    """The level, the values audited, then each sentence that says what a lower label is missing."""
+    cov = payload["hook_coverage"]
+    used = payload["inputs"]
+    policies = sorted({str(v) for v in used["policy_sha256_by_session"].values() if v})
     lines = [
         f"record={payload['record_id']} display_level={payload['display_level']} "
         f"l3={payload['l3']} findings={payload['primary_finding_count']} "
-        f"denies={payload['deny_count']}"
+        f"denies={payload['deny_count']} ({cov['decisions']} hook decisions for "
+        f"{cov['tool_calls']} tool calls, {cov['matched']} matched)",
+        f"audited: base_commit={used['base_commit']} impl_paths={','.join(used['impl_paths'])} "
+        f"policy_sha256={','.join(policies)} spec_sha256={used['spec_sha256']} "
+        f"worktree={used['worktree']} upstream_checkout={used['upstream_checkout']}",
     ]
     lines.extend(
         f"{f['code']}: {f['message']}" for f in payload["findings"] if not f["supplementary"]

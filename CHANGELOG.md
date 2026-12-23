@@ -8,7 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
+- **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template, guidance on numerical shortcuts and the clean-room command order.
+
+### Fixed
+- **`bth cleanroom audit` withholds L3 on missing evidence:** a declared spec that is not passed with `--spec`, a record with no `spec_sha256`, a spec other than the last declared one, no upstream source read from `--upstream-checkout`, an implementer session without a `session open`, seal or transcript, a transcript with no tool call, fewer subagent transcripts than `Agent` calls, overlapping segments, changes to the declared paths after the seal or between segments (unless a person's judgement covers the commits), an `--upstream-checkout` that is not under a path the deny policy denies, a sealed commit that is no longer in the history of HEAD, and a hook denial that no collected transcript contains. `--require-l3` fails in each case.
+- **Audit arguments no longer replace recorded values:** base commit, implementation paths and deny policy come from the ledger and declaration. A `--base-commit`, `--impl-path` or `--policy` that differs from them, or that nothing recorded can check, withholds L3 and is named. The values used are in the audit JSON (`inputs`) and the text output.
+- **L2 needs a hook decision for every tool call:** the audit counts only hook decisions between `session open` and `session seal`, and matches them to transcript calls by session, agent, tool and argument digest. The output prints the counts. L2 is also withheld when the latched policy is not the declared `deny_policy_sha256`. `bth cleanroom policy evidence` no longer reports L2 after a latch with no hook decision, and its `proves` sentence now states the number of decisions and denials.
+- **No declaration, no level:** the audit reports `display_level=none` (`level_achieved` null) instead of `L1`.
+- The audit lists roles that were never registered, and now asks for a `session open` for a session named only in a commit trailer.
+- Older records can still be audited, and get a lower level with the reason where evidence is missing. Stored audits keep their labels until the audit is run again.
+- **`bth parity amend`** refuses a `spec_sha256` list that does not keep the declared entries in order.
+- **Parity report:** for a clean-room record, the rendered provenance section names `bth cleanroom audit` as the source of the level instead of "not computed".
+- **Limits:** the deny log is not tamper-evident. The audit shows that violations were looked for in the records it was given, not that the author was independent.
 
 ## [0.24.0] - 2026-12-21
 

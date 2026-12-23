@@ -57,7 +57,10 @@ __all__ = [
     "HookEvaluationResult",
     "ProbeReadResult",
     "SessionLatch",
+    "L2_REASON_TEXT",
     "build_l2_evidence_bundle",
+    "hook_decision_entries",
+    "withhold_l2",
     "deny_log_path",
     "evaluate_cleanroom_hook",
     "find_cleanroom_marker",
@@ -1795,6 +1798,72 @@ def record_egress_probe_in_log(
 # --------------------------------------------------------------------------- L2 evidence bundle
 
 
+#: Why the deny log does not support L2. ``policy evidence`` and the audit state the same reason codes.
+L2_REASON_TEXT = {
+    "no_hook_decision": (
+        "the deny log holds no PreToolUse hook decision in enforce mode under the latched policy"
+    ),
+    "policy_not_declared": ("the latched deny policy is not the declared deny_policy_sha256"),
+    "tool_calls_without_hook_decision": (
+        "the deny log holds no PreToolUse hook decision for some of the transcript's tool calls"
+    ),
+}
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def hook_decision_entries(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    policy_sha256: str,
+    windows: Sequence[tuple[str, str]] | None = None,
+) -> list[Mapping[str, Any]]:
+    """The deny-log entries that the PreToolUse hook wrote in enforce mode under *policy_sha256*.
+
+    ``latch`` and ``probe_read`` entries are written by ``policy latch`` itself, so only a
+    ``decision`` entry shows that the hook ran on a tool call. ``windows`` holds (start, end)
+    timestamps; when it is given, an entry outside every window is left out.
+    """
+    bounds: list[tuple[datetime, datetime]] = []
+    for start, end in windows or ():
+        lo, hi = _parse_time(start), _parse_time(end)
+        if lo is not None and hi is not None:
+            bounds.append((lo, hi))
+    out: list[Mapping[str, Any]] = []
+    for e in entries:
+        if not (
+            e.get("event") == "decision"
+            and e.get("is_probe") is False
+            and e.get("mode") == "enforce"
+            and (e.get("deny_policy_sha256") or e.get("policy_sha256")) == policy_sha256
+        ):
+            continue
+        if windows is not None:
+            at = _parse_time(e.get("timestamp"))
+            if at is None or not any(lo <= at <= hi for lo, hi in bounds):
+                continue
+        out.append(e)
+    return out
+
+
+def withhold_l2(bundle: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    """*bundle* lowered to L1 for *reason*, a key of :data:`L2_REASON_TEXT`."""
+    return {
+        **bundle,
+        "level_achieved": "L1",
+        "enforced": False,
+        "proves": list(L1_PROVES),
+        "does_not_prove": list(L1_DOES_NOT_PROVE),
+        "reasons": [*(bundle.get("reasons") or ()), reason],
+    }
+
+
 def build_l2_evidence_bundle(
     store: ParityStore,
     *,
@@ -1803,8 +1872,13 @@ def build_l2_evidence_bundle(
     os_layer_active: bool | None = None,
     canary_result: Mapping[str, Any] | None = None,
     egress_probe: Mapping[str, Any] | None = None,
+    windows: Sequence[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Build the WP24 L2 evidence bundle for *session_id* from the parity-store deny log (§5.3, §5.5)."""
+    """Build the WP24 L2 evidence bundle for *session_id* from the parity-store deny log (§5.3, §5.5).
+
+    L2 needs at least one hook decision. The audit passes ``windows`` (session open to seal) so
+    that a decision made outside them does not count; without ``windows`` every decision counts.
+    """
     sid = _validate_session_id(session_id)
     latch = load_session_latch(store, sid)
     entries = read_deny_log(store, session_id=sid)
@@ -1875,16 +1949,10 @@ def build_l2_evidence_bundle(
         denied_probes[-1] if denied_probes else (probe_entries[-1] if probe_entries else None)
     )
 
-    # `latch` and `probe_read` are written by `policy latch` itself. Only a `decision` entry
-    # shows that the PreToolUse hook ran on a tool call of this session.
-    hook_decisions = [
-        e
-        for e in entries
-        if e.get("event") == "decision"
-        and e.get("is_probe") is False
-        and e.get("mode") == "enforce"
-        and _entry_policy_sha(e) == latch.deny_policy_sha256
-    ]
+    hook_decisions = hook_decision_entries(
+        entries, policy_sha256=latch.deny_policy_sha256, windows=windows
+    )
+    hook_denies = sum(1 for e in hook_decisions if e.get("decision") == "deny")
 
     canary_entries = [
         e
@@ -1953,8 +2021,9 @@ def build_l2_evidence_bundle(
     if not hook_decisions:
         reasons.append("no_hook_decision")
 
-    # `no_hook_decision` is reported here and applied to the level by the audit.
-    enforced_base = wired and latch.mode == "enforce" and bool(denied_probes)
+    enforced_base = (
+        wired and latch.mode == "enforce" and bool(denied_probes) and bool(hook_decisions)
+    )
     if not enforced_base:
         level_achieved = "L1"
     elif c_os_active and c_checked and c_passed:
@@ -1977,9 +2046,11 @@ def build_l2_evidence_bundle(
         does_not_prove = list(L1_DOES_NOT_PROVE)
     elif level_achieved == "L2-hook":
         proves = [
-            "No tool-call argument (or Write/Edit content) in the session matched the policy, with the hook in enforce and a denied probe read"
+            f"The hook recorded {len(hook_decisions)} tool-call decision(s) in enforce mode under "
+            f"the latched policy, {hook_denies} of them denied, and a denied probe read is logged"
         ]
         does_not_prove = [
+            "That the hook ran for a tool call that no collected transcript holds",
             "Reads by executed code, child processes and scripts",
             "network fetches by child processes",
             "Access outside the policy (unlisted mirrors, copies)",
@@ -2044,5 +2115,6 @@ def build_l2_evidence_bundle(
         "deny_log_count": len(entries),
         "deny_count": deny_count,
         "hook_decision_count": len(hook_decisions),
+        "hook_deny_count": hook_denies,
         "reasons": reasons,
     }

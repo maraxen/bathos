@@ -479,6 +479,15 @@ def test_probe_read_surface_and_mode_gating(tmp_path: Path) -> None:
     _setup_session("s-hook", "enforce", "claude_code")
     p_hook = run_session_start_probe("s-hook", store=store)
     assert p_hook.passed and p_hook.decision == "deny"
+    evaluate_cleanroom_hook(
+        {
+            "session_id": "s-hook",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "cwd": str(fx["worktree"]),
+        },
+        store=store,
+    )
     ev_hook = build_l2_evidence_bundle(store, session_id="s-hook", os_layer_active=False)
     assert ev_hook["level_achieved"] == "L2-hook"
     assert ev_hook["enforced"] is True
@@ -598,6 +607,15 @@ def test_visible_canary_withholds_l2_os(tmp_path: Path) -> None:
         mechanism=canary_res.mechanism,
         failures=canary_res.failures,
     )
+    evaluate_cleanroom_hook(
+        {
+            "session_id": "s-vis",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "cwd": str(fx["worktree"]),
+        },
+        store=store,
+    )
     ev = build_l2_evidence_bundle(store, session_id="s-vis")
     assert ev["level_achieved"] == "L2-hook"  # L2-os withheld!
     assert "canary_visible" in ev["reasons"]
@@ -623,6 +641,15 @@ def test_os_layer_off_vs_on_runtime_built_path_and_egress(tmp_path: Path) -> Non
     latch = latch_cleanroom_session("s-os", cwd=fx["worktree"], store=store)
     assert latch is not None
     run_session_start_probe("s-os", store=store)
+    evaluate_cleanroom_hook(
+        {
+            "session_id": "s-os",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "cwd": str(fx["worktree"]),
+        },
+        store=store,
+    )
 
     # Child script builds the denied path dynamically at runtime (no static token names it)
     parts = list(Path(fx["upstream_real"]).parts)
@@ -914,6 +941,15 @@ def test_cli_and_mcp_wp24_round_trip(tmp_path: Path) -> None:
         parity_store=str(fx["store"].root),
     )
     assert mcp_latch["ok"] is True and mcp_latch["probe_read"]["passed"] is True
+    evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-mcp-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "cwd": str(fx["worktree"]),
+        },
+        store=fx["store"],
+    )
     mcp_ev = cleanroom_policy_evidence(session_id="sess-mcp-1", parity_store=str(fx["store"].root))
     assert mcp_ev["ok"] is True and mcp_ev["level_achieved"] == "L2-hook"
     mcp_plant = cleanroom_canary_plant(session_id="sess-mcp-1", roots=[str(fx["upstream_real"])])

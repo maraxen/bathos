@@ -165,6 +165,8 @@ def _setup_wp25_workspace(
     seal: bool = True,
     hook_call: bool = True,
     preexisting: bool = False,
+    declared_spec: bool = True,
+    declared_policy: str = "",
 ) -> dict[str, Any]:
     store_dir = tmp_path / "parity_store"
     store = ParityStore(store_dir)
@@ -215,6 +217,10 @@ identity = {{ repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1
 spec_sha256 = "{spec_sha}"
 implementer_sessions = ["{session_id}"]
 """
+    if not declared_spec:
+        decl_toml = decl_toml.replace(f'spec_sha256 = "{spec_sha}"\n', "")
+    if declared_policy:
+        decl_toml += f'deny_policy_sha256 = "{declared_policy}"\n'
     decl_sha = store.put_bytes(decl_toml.encode("utf-8"))
     decl_dict = tomllib.loads(decl_toml)
     append_entry(
@@ -1177,21 +1183,32 @@ def test_wp29b_record_audit_cleanroom_links_and_non_cleanroom_unaffected(tmp_pat
 def test_wp25_nc_zero_commits_and_dirty_worktree_withhold_l3(tmp_path: Path) -> None:
     fx = _setup_wp25_workspace(tmp_path)
 
+    # A later base_commit does not replace the base recorded at open.
+    res_later = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=fx["repo"],
+        upstream_checkout=fx["upstream"],
+        spec_path=fx["spec_file"],
+        transcript_paths=[fx["transcript_file"]],
+        base_commit=fx["impl_commit"],
+    )
+    assert res_later["l3"] is False
+    assert any(f["code"] == "OVERRIDE_DIFFERS" for f in res_later["findings"])
+
     # Zero commits in base..HEAD range must fail closed (l3=False).
+    subprocess.run(["git", "reset", "-q", "--hard", fx["base_sha"]], cwd=fx["repo"], check=True)
     res_zero = audit_cleanroom_record(
         fx["record_id"],
         store=fx["store"],
         worktree=fx["repo"],
-        impl_paths=["src/clean_impl.py"],
-        policy_path=fx["policy_path"],
         upstream_checkout=fx["upstream"],
         spec_path=fx["spec_file"],
-        dispatch_records=[fx["dispatch_file"]],
         transcript_paths=[fx["transcript_file"]],
-        base_commit=fx["impl_commit"],
     )
     assert res_zero["l3"] is False
     assert any(f["code"] == "UNVERIFIED_COMMIT_HISTORY" for f in res_zero["findings"])
+    subprocess.run(["git", "reset", "-q", "--hard", fx["impl_commit"]], cwd=fx["repo"], check=True)
 
     # Missing/nonexistent worktree must fail closed (l3=False).
     res_no_wt = audit_cleanroom_record(
