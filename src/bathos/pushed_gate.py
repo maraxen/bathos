@@ -179,6 +179,21 @@ def _normalise_finding_dir(value: str, cfg: Path) -> str:
     return "/".join(part for part in PurePosixPath(text).parts if part != ".") or "."
 
 
+def _key_line(path: Path | None, key: str) -> int:
+    """The 1-based line of `key = ...` in the file, or 0 when it cannot be found."""
+    if path is None:
+        return 0
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    for number, text in enumerate(lines, start=1):
+        if pattern.match(text):
+            return number
+    return 0
+
+
 def load_config(start: Path) -> PushedGateConfig:
     """Read `[run.pushed]` from the nearest `.bth.toml` at or above `start`.
 
@@ -208,8 +223,11 @@ def load_config(start: Path) -> PushedGateConfig:
     where = f"{cfg_path}: [run.pushed]" if cfg_path else "[run.pushed]"
     for key in pushed:
         if key not in _CONFIG_KEYS:
+            line = _key_line(cfg_path, key)
+            at = f"{cfg_path}:{line}" if cfg_path and line else where
             raise PushedGateConfigError(
-                f"{where} unknown key {key!r}; allowed keys: {', '.join(_CONFIG_KEYS)}"
+                f"{at}: [run.pushed] unknown key {key!r}; allowed keys: {', '.join(_CONFIG_KEYS)}; "
+                "fix that line in the file named above"
             )
 
     policy = "refuse"
@@ -988,6 +1006,16 @@ class Problem:
     detail: str = ""
     hint: str = ""
 
+    def __post_init__(self) -> None:
+        if self.kind == "git_error" and not self.hint:
+            if "did not finish" in self.detail:
+                hint = "git did not answer in 30 s; retry the same command."
+            else:
+                hint = (
+                    "git could not read this repository; fix the git error named above, then rerun."
+                )
+            object.__setattr__(self, "hint", hint)
+
 
 @dataclass(frozen=True)
 class CheckResult:
@@ -1096,34 +1124,66 @@ def _publish_hint(
     remote: str,
     branch: str,
     *,
+    dirty_paths: Sequence[str] = (),
     dirty: bool = False,
-    fetch: bool = False,
+    non_ff: bool = False,
     unshallow: bool = False,
 ) -> str:
-    """One repository's publish sequence, in the order it must run (recheck 4): stage the listed
-    files, commit (all tracked changes when ``dirty``), push, then fetch or unshallow when needed.
-    Each line runs from any directory: `git -C` names the repository and every path is quoted."""
+    """One repository's publish sequence: commit the listed files (named, so nothing else is
+    committed), then push. A branch that cannot fast-forward is pushed to a new `bth-run-<sha>`
+    branch, never forced; the push names the upstream remote when the branch has one."""
     repo = shlex.quote(top)
     lines: list[str] = []
     if rels:
         lines.append(f"git -C {repo} add -- " + " ".join(shlex.quote(r) for r in rels))
-    if dirty:
-        lines.append(f"git -C {repo} commit -a -m 'bth: commit tracked changes'")
+    if dirty and dirty_paths:
+        lines.append(
+            f"git -C {repo} commit -m 'bth: commit tracked changes' -- "
+            + " ".join(shlex.quote(r) for r in dirty_paths)
+        )
     elif rels:
-        lines.append(f"git -C {repo} commit -m 'bth: commit run code'")
-    if branch:
+        lines.append(
+            f"git -C {repo} commit -m 'bth: commit run code' -- "
+            + " ".join(shlex.quote(r) for r in rels)
+        )
+    if branch and not non_ff:
         lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {shlex.quote(branch)}")
     else:
-        name = f"bth-run-$(git -C {repo} rev-parse --short HEAD)"
-        lines.append(f"git -C {repo} branch {name}")
-        lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {name}")
-    if fetch:
-        lines.append(f"git -C {repo} fetch {shlex.quote(remote)}")
+        sha = f"$(git -C {repo} rev-parse --short HEAD)"
+        lines.append(
+            f"git -C {repo} push {shlex.quote(remote)} HEAD:refs/heads/bth-run-{sha}"
+            "  # new branch bth-run-<sha>; never forced"
+        )
     if unshallow:
         lines.append(
             f"git -C {repo} fetch --unshallow  # shallow clone: HEAD may be pushed but not fetched"
         )
     return "\n".join(lines)
+
+
+def _publish_remote(
+    root: Path, branch: str, config: PushedGateConfig, shared: Sequence[str]
+) -> str:
+    """The remote a publish hint names: config.remote, else the branch's upstream, else origin."""
+    if config.remote:
+        return config.remote
+    if branch:
+        rc, out, _ = _git(root, ["config", "--get", f"branch.{branch}.remote"])
+        upstream = os.fsdecode(out).strip() if rc == 0 else ""
+        if upstream:
+            return upstream
+    return _remote_name(config, shared[0] if shared else "")
+
+
+def _cannot_fast_forward(root: Path, remote: str, branch: str, head: str) -> bool:
+    """True when the branch's remote-tracking tip exists and HEAD does not contain it."""
+    ref = f"refs/remotes/{remote}/{branch}"
+    rc, tip, _ = _git(root, ["rev-parse", "--verify", "-q", ref])
+    if rc != 0:
+        return False
+    tip_sha = os.fsdecode(tip).strip()
+    rc, _out, _err = _git(root, ["merge-base", "--is-ancestor", tip_sha, head])
+    return rc != 0
 
 
 _NO_REMOTE_HINT = (
@@ -1240,7 +1300,6 @@ def _check_group(
     branch = os.fsdecode(br_out).strip() if rc == 0 else ""
     # "Pushed" means any remote's tracking ref; config.remote only narrows step 5 (C1).
     shared = [name for name, sym in _remote_refs(root) if not sym]
-    remote = _remote_name(config, shared[0] if shared else "")
     no_remote = (not head) or (not shared)
     out.head, out.branch, out.no_remote = head, branch, no_remote
     to_add: list[str] = []
@@ -1283,7 +1342,8 @@ def _check_group(
         )
         if rc != 0:
             raise _GitError(serr.decode(errors="replace").strip() or f"status rc={rc}")
-        dirty_text = os.fsdecode(sout).strip()
+        dirty_raw = os.fsdecode(sout)
+        dirty_text = dirty_raw.strip()
         if dirty_text:
             dirty = True
             problems.append(Problem(kind="dirty_tree", repo=top, detail=dirty_text))
@@ -1291,17 +1351,22 @@ def _check_group(
     needs_block = [i for i, p in enumerate(problems) if p.kind in _PUBLISH_KINDS and not p.hint]
     if needs_block:
         not_pushed = any(p.kind == "head_not_pushed" for p in problems)
+        publish = _publish_remote(root, branch, config, shared)
+        non_ff = bool(branch) and bool(head) and _cannot_fast_forward(root, publish, branch, head)
+        # Porcelain lines are "XY path"; the unstripped text keeps the first status column.
+        dirty_paths = [ln[3:] for ln in dirty_raw.splitlines() if ln.strip()] if dirty else []
         block = _publish_hint(
             top,
             to_add,
-            remote,
+            publish,
             branch,
+            dirty_paths=dirty_paths,
             dirty=dirty,
-            fetch=bool(branch) and not_pushed,
+            non_ff=non_ff,
             unshallow=not_pushed and _is_shallow(root),
         )
-        for i in needs_block:
-            problems[i] = replace(problems[i], hint=block)
+        # One block per repository: the first problem carries it, the rest name no commands.
+        problems[needs_block[0]] = replace(problems[needs_block[0]], hint=block)
     return out
 
 
@@ -1328,15 +1393,17 @@ def _check_files(
             tracked[path] = parts[2]
     digests = _hash_paths(root, [str(f) for f in files])
     to_add: list[str] = []
+    ignored_hinted = False
     for f, rel, digest in zip(files, rels, digests, strict=True):
         if rel not in tracked:
             if _git(root, ["check-ignore", "-q", "--", rel])[0] == 0:
-                hint = (
-                    f"{shlex.quote(rel)} is git-ignored. Add it with `git add -f -- {shlex.quote(rel)}` "
-                    "only if it is source; otherwise pass --bth-allow-unpushed-reason '<why>' or set "
-                    "check_imports = false under [run.pushed] (a generated module such as _version.py "
-                    "should not be force-added)"
-                )
+                hint = ""
+                if not ignored_hinted:
+                    ignored_hinted = True
+                    hint = (
+                        f"{rel} is git-ignored (generated?). Run once with "
+                        "--bth-allow-unpushed-reason '<why>', or git add -f it if it is source."
+                    )
                 problems.append(
                     Problem(kind="untracked", path=str(f), repo=top, detail=rel, hint=hint)
                 )
@@ -1829,30 +1896,105 @@ def gate_record(
         "external_files": external,
         "dynamic_sites": dynamic,
         "parse_errors": parse,
+        "check_imports": config.check_imports,
+        "imports_checked": bool(config.check_imports) and result is not None,
     }
 
 
-_OVERRIDE_LINE = "To run once with a recorded reason, pass --bth-allow-unpushed-reason '<why>'."
+_OVERRIDE_CLI = "One-off: pass --bth-allow-unpushed-reason '<why>' (recorded)."
+_OVERRIDE_MCP = "One-off: pass allow_unpushed_reason='<why>' (recorded)."
+_SHOWN_PATHS = 3
 
 
-def refusal_payload(record: dict) -> dict:
-    """The JSON-ready refusal: ``error_code``, ``error``, ``resolution_hint``, ``pushed_gate``."""
+def _paths_of(problems: Sequence[dict]) -> list[str]:
+    out: list[str] = []
+    for p in problems:
+        path = str(p.get("path") or "")
+        if path and path not in out:
+            out.append(path)
+    return out
+
+
+def refusal_payload(record: dict, surface: str = "cli") -> dict:
+    """The refusal a caller prints or returns. The stored record keeps every problem; this keeps
+    the text short: the first few paths and a count, each fix command once, one override line.
+    ``surface`` is ``"mcp"`` when the caller takes parameters, not flags."""
     problems = list(record.get("problems") or [])
     kinds = sorted({str(p.get("kind", "")) for p in problems})
-    hints: list[str] = []
+    paths = _paths_of(problems)
+    commands: list[str] = []
     for p in problems:
         for line in str(p.get("hint", "")).splitlines():
-            if line and line not in hints:
-                hints.append(line)
-    if any(k != "attestation_conflict" for k in kinds):
-        hints.append(_OVERRIDE_LINE)
+            if line and line not in commands:
+                commands.append(line)
+    offered = any(k != "attestation_conflict" for k in kinds)
+    if paths:
+        shown = ", ".join(paths[:_SHOWN_PATHS])
+        more = len(paths) - _SHOWN_PATHS
+        summary = (
+            "pushed-gate: refused, not pushed: " + shown + (f" (+{more} more)" if more > 0 else "")
+        )
+    else:
+        summary = "pushed-gate: refused: " + (", ".join(kinds) or "no problem recorded")
+    hint_lines = commands + (
+        [(_OVERRIDE_MCP if surface == "mcp" else _OVERRIDE_CLI)] if offered else []
+    )
     return {
         "error_code": "unpushed_run_code",
         "error": "run refused by the pushed-branch gate: "
         + (", ".join(kinds) or "no problem recorded"),
-        "resolution_hint": "\n".join(hints),
+        "summary": summary,
+        "resolution_hint": "\n".join(hint_lines),
+        "kinds": kinds,
+        "count": len(problems),
+        "paths": paths[:_SHOWN_PATHS],
         "pushed_gate": record,
     }
+
+
+def config_uncommitted(config: PushedGateConfig) -> bool:
+    """True when the `.bth.toml` that sets the gate is not committed as it stands (M5): it is
+    untracked, modified, or not in a repository at all. An env setting is never 'committed'."""
+    if config.project_dir is None or not (config.project_dir / ".bth.toml").is_file():
+        return False
+    try:
+        rc, out, _ = _git(config.project_dir, ["status", "--porcelain", "--", ".bth.toml"])
+    except _GitError:
+        return True
+    return rc != 0 or bool(os.fsdecode(out).strip())
+
+
+def gate_state_line(record: dict) -> str:
+    """What `bth show` says about a stored gate record: "" when the run was checked as written."""
+    if str(record.get("status")) == "exempt":
+        exempt = str(record.get("exempt_reason", ""))
+        if exempt.startswith("cli:"):
+            return f"not checked: one-off reason '{exempt[4:]}' recorded"
+        return "not checked: spike stage"
+    if str(record.get("status")) == "off":
+        return "not checked: policy = off"
+    return ""
+
+
+def unchecked_note(config: PushedGateConfig, record: dict) -> str:
+    """The one stderr line for a run the gate did not check, or a weakened setting that is not
+    committed (M5, M8). "" when the run was checked as written."""
+    exempt = str(record.get("exempt_reason", ""))
+    if str(record.get("status")) == "exempt" and exempt.startswith("cli:"):
+        return "pushed-gate: this run was not checked; the one-off reason is recorded"
+    if str(record.get("status")) == "exempt":
+        return "pushed-gate: spike stage: this run was not checked"
+    if config.policy == "off":
+        if config.policy_source == "env":
+            source = "BTH_PUSHED_POLICY"
+        else:
+            source = "uncommitted .bth.toml" if config_uncommitted(config) else ".bth.toml"
+        return f"pushed-gate: policy = off ({source}): this run was not checked"
+    if not config.check_imports and config_uncommitted(config):
+        return (
+            "pushed-gate: check_imports = false in uncommitted .bth.toml: imports are not checked"
+        )
+    return ""
 
 
 # ── Submit and remote launch (#4272, Task 6, FR-6 to FR-8). Pure decisions; callers print. ───
@@ -2153,11 +2295,17 @@ def submit_gate(
         if payload is not None:
             return SubmitGate(None, payload, tuple(lines))
 
-    if not has_run and not named_entry:
-        lines.append(
-            "note: pushed-gate: this command names no Python entry file, so the node cannot take "
-            "an attestation for it; an override must go on the inner bth run"
-        )
+    if not has_run:
+        # A shell script is never inspected: say so once per script, and name the way out.
+        for seg in segments:
+            if seg.is_bth_run:
+                continue
+            for tok in seg.argv:
+                if tok.endswith(".sh"):
+                    lines.append(
+                        f"pushed-gate: {tok} was not inspected; for each finding run inside it "
+                        "add --bth-attest <script.py>"
+                    )
 
     merged: dict[str, Attested] = {}
     for rel, items in collected.items():

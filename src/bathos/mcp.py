@@ -1218,6 +1218,21 @@ def get_run_tool(
             ).to_dict()
         except Exception as exc:
             logger.debug("Could not summarize calibration probe for run %s: %s", run.id, exc)
+    # #4272: a run the gate did not check says so here, from the stored record (no new field).
+    gate_rec = None
+    try:
+        import json as _json
+
+        _meta = run.metadata if isinstance(run.metadata, dict) else _json.loads(run.metadata or '{}')
+        gate_rec = _meta.get('pushed_gate') if isinstance(_meta, dict) else None
+    except (TypeError, ValueError, AttributeError):
+        gate_rec = None
+    if isinstance(gate_rec, dict):
+        from bathos.pushed_gate import gate_state_line
+
+        note = gate_state_line(gate_rec)
+        if note:
+            run_dict['pushed_gate'] = note
     return run_dict
 
 

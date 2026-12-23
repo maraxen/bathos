@@ -502,7 +502,7 @@ def test_matrix_unpushed(tmp_path: Path) -> None:
     assert res.status == "refused"
     assert statuses(res) == {"head_not_pushed"}
     hint = res.problems[0].hint
-    assert "push -u origin main" in hint and " fetch origin" in hint
+    assert "push -u origin main" in hint and " fetch origin" not in hint
 
 
 def test_matrix_unpushed_advisory_warns(tmp_path: Path) -> None:
@@ -547,7 +547,7 @@ def test_matrix_dirty_import(tmp_path: Path) -> None:
     assert helper in by_path and gen in by_path
     assert "git-ignored" in by_path[gen].hint
     assert "--bth-allow-unpushed-reason" in by_path[gen].hint
-    assert "check_imports = false" in by_path[gen].hint
+    assert "check_imports" not in by_path[gen].hint
 
 
 def test_matrix_modified_import(tmp_path: Path) -> None:

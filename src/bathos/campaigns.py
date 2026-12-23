@@ -629,6 +629,27 @@ def create_campaign(
     return campaign
 
 
+def campaign_add_warnings_for_run(run) -> list[str]:
+    """One warning when a finding run's stored gate record says its code was not pushed (#4272).
+    Advisory only: the add is never refused for it."""
+    import json as _json
+
+    meta = run.get("metadata") if isinstance(run, dict) else getattr(run, "metadata", None)
+    if isinstance(meta, str):
+        try:
+            meta = _json.loads(meta) if meta else {}
+        except ValueError:
+            meta = {}
+    gate = meta.get("pushed_gate") if isinstance(meta, dict) else None
+    if not isinstance(gate, dict) or gate.get("level") != "finding" or gate.get("status") == "passed":
+        return []
+    run_id = run.get("id", "") if isinstance(run, dict) else getattr(run, "id", "")
+    return [
+        f"warning: run {str(run_id)[:8]}: its code was not pushed "
+        f"(gate status {gate.get('status')}); the campaign add was kept"
+    ]
+
+
 def add_run_to_campaign(
     db,
     campaign_id: str,
@@ -686,6 +707,16 @@ def add_run_to_campaign(
             _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
             # A connection the caller still holds open is the only one DuckDB lets us read on.
             hook_db = db
+    if catalog_dir is not None:
+        import sys as _sys
+
+        from bathos.catalog import read_runs as _read_runs
+
+        for run in _read_runs(Path(catalog_dir)):
+            if getattr(run, "id", "") == run_id:
+                for line in campaign_add_warnings_for_run(run):
+                    print(line, file=_sys.stderr)
+                break
     run_stepback_triggers_nonblocking(
         campaign_id,
         catalog_dir,

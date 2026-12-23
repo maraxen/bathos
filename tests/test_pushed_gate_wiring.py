@@ -85,9 +85,11 @@ with open(os.environ["BTH_RESULTS_PATH"], "w", encoding="utf-8") as fh:
 GITIGNORE = "outputs/\n.bth/\n"
 
 
-def _stderr_json(err: str) -> dict:
-    lines = [ln for ln in err.splitlines() if ln.startswith("{") and "error_code" in ln]
-    assert lines, f"no refusal JSON on stderr: {err!r}"
+def _stdout_json(out: str) -> dict:
+    """The compact refusal object (#4272 M2): one JSON line on stdout. The fix commands are on
+    stderr, once, and the stored record keeps every problem."""
+    lines = [ln for ln in out.splitlines() if ln.startswith("{") and "error_code" in ln]
+    assert lines, f"no refusal JSON on stdout: {out!r}"
     return json.loads(lines[-1])
 
 
@@ -159,11 +161,11 @@ def test_local_run_refuses_unpushed(pushed: Path, cat: Path, capsys) -> None:
     script = _unpushed_finding(pushed)
     rc = _run(pushed, cat, script)
     assert rc == 1
-    payload = _stderr_json(capsys.readouterr().err)
+    cap = capsys.readouterr()
+    payload = _stdout_json(cap.out)
     assert payload["error_code"] == "unpushed_run_code"
-    kinds = {p["kind"] for p in payload["pushed_gate"]["problems"]}
-    assert "head_not_pushed" in kinds
-    assert "--bth-allow-unpushed-reason" in payload["resolution_hint"]
+    assert "head_not_pushed" in payload["kinds"]
+    assert "--bth-allow-unpushed-reason" in cap.err
 
 
 def test_refusal_leaves_no_trace(pushed: Path, cat: Path, capsys) -> None:
@@ -182,10 +184,10 @@ def test_pristine_keeps_branch(pushed: Path, cat: Path, tmp_path: Path, capsys) 
     script = _unpushed_finding(pushed)
     rc = _run(pushed, cat, script, pristine=True, pristine_root=str(tmp_path / "pristine"))
     assert rc == 1
-    payload = _stderr_json(capsys.readouterr().err)
-    assert payload["pushed_gate"]["branch"] == "feat-x"
-    assert "detached" not in payload["resolution_hint"].lower()
-    assert "feat-x" in payload["resolution_hint"]
+    cap = capsys.readouterr()
+    _stdout_json(cap.out)
+    assert "detached" not in cap.err.lower()
+    assert "feat-x" in cap.err
     assert len(git(pushed, "worktree", "list").splitlines()) == 1
 
 
@@ -323,7 +325,8 @@ def test_advisory_unpushed_warns_and_runs(pushed: Path, cat: Path, capsys) -> No
     commit_all(pushed, "bench unpushed")
     assert _run(pushed, cat, pushed / "scripts/analysis/bench.py") == 0
     err = capsys.readouterr().err
-    assert err.count("WARNING: pushed-gate:") == 1
+    assert err.count("pushed-gate:") == 1, err
+    assert "advisory run, not blocked" in err
     rec = _meta(cat)["pushed_gate"]
     assert rec["level"] == "advisory"
     assert rec["status"] == "warned"
@@ -334,7 +337,8 @@ def test_advisory_outside_git_warns(tmp_path: Path, cat: Path, capsys) -> None:
     write(script, SCRIPT)
     write(tmp_path / "loose" / "bench.bth.toml", BENCH_SIDECAR)
     assert _run(tmp_path / "loose", cat, script) == 0
-    assert "WARNING: pushed-gate:" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "advisory run, not blocked" in err, err
     assert _meta(cat)["pushed_gate"]["status"] == "warned"
 
 
@@ -346,7 +350,9 @@ def test_advisory_under_policy_off_records_only(
     write(pushed / "scripts/analysis/bench.bth.toml", BENCH_SIDECAR)
     commit_all(pushed, "bench unpushed")
     assert _run(pushed, cat, pushed / "scripts/analysis/bench.py") == 0
-    assert "pushed-gate" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err.count("pushed-gate:") == 1, err
+    assert "this run was not checked" in err
     assert _meta(cat)["pushed_gate"]["status"] == "off"
 
 
@@ -358,8 +364,8 @@ def test_finding_outside_git_refused(tmp_path: Path, cat: Path, capsys) -> None:
     write(script, SCRIPT)
     write(tmp_path / "loose" / "fin.bth.toml", FIN_SIDECAR)
     assert _run(tmp_path / "loose", cat, script) == 1
-    payload = _stderr_json(capsys.readouterr().err)
-    assert {p["kind"] for p in payload["pushed_gate"]["problems"]} == {"outside_repo"}
+    payload = _stdout_json(capsys.readouterr().out)
+    assert set(payload["kinds"]) == {"outside_repo"}
 
 
 def test_override_reason_records_exempt(pushed: Path, cat: Path) -> None:
@@ -382,7 +388,7 @@ def test_config_error_is_invalid_param_for_none_runs(pushed: Path, cat: Path, ca
         cwd=pushed,
     )
     assert rc == 1
-    payload = _stderr_json(capsys.readouterr().err)
+    payload = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
     assert payload["error_code"] == BathosErrorCode.INVALID_PARAM.value
 
 
@@ -395,8 +401,8 @@ def test_git_error_is_refusal_not_traceback(pushed: Path, cat: Path, monkeypatch
     monkeypatch.setattr(pg, "_git", broken)
     script = pushed / "scripts/analysis/fin.py"
     assert _run(pushed, cat, script) == 1
-    payload = _stderr_json(capsys.readouterr().err)
-    assert {p["kind"] for p in payload["pushed_gate"]["problems"]} == {"git_error"}
+    payload = _stdout_json(capsys.readouterr().out)
+    assert set(payload["kinds"]) == {"git_error"}
 
 
 def test_exploratory_dash_m_run_ignores_git_failure(pushed: Path, cat: Path, monkeypatch) -> None:
@@ -459,7 +465,7 @@ def test_node_attestation_mismatch_checks_locally(
     )
     script.write_text(SCRIPT + "# changed after attestation\n", encoding="utf-8")
     assert _run(pushed, cat, script) == 1
-    assert _stderr_json(capsys.readouterr().err)["error_code"] == "unpushed_run_code"
+    assert _stdout_json(capsys.readouterr().out)["error_code"] == "unpushed_run_code"
 
 
 def test_attestation_weaker_entry_not_skipped(pushed: Path, cat: Path, monkeypatch) -> None:
@@ -763,7 +769,7 @@ def test_node_copy_without_git_refuses_after_an_edit(
     monkeypatch.setenv("BTH_PUSHED_ATTESTATION", att)
     rc = _run(node, node_cat, node / FIN_REL)
     assert rc == 1
-    assert _stderr_json(capsys.readouterr().err)["error_code"] == "unpushed_run_code"
+    assert _stdout_json(capsys.readouterr().out)["error_code"] == "unpushed_run_code"
     assert not (node / "ran.marker").exists()
 
 

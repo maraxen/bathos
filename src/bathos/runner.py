@@ -2137,8 +2137,10 @@ def _pushed_gate_decide(
     Returns ``(record, failed)``. ``record`` is ``Run.metadata["pushed_gate"]`` (None for a `none`
     run). ``failed`` means the run must stop with exit 1; the refusal or config error is printed first.
     """
-    from bathos.errors import RESOLUTION_HINTS, BathosErrorCode, PushedGateConfigError
+    from bathos.errors import BathosErrorCode, PushedGateConfigError
     from bathos.pushed_gate import (
+        _SHOWN_PATHS,
+        _paths_of,
         check,
         classify,
         emit_no_remote_notice,
@@ -2147,6 +2149,7 @@ def _pushed_gate_decide(
         load_config,
         match_attestation,
         refusal_payload,
+        unchecked_note,
     )
 
     entries = [dataclasses.replace(e, sidecar=sidecar_file) for e in entry_files(argv, cwd)]
@@ -2156,7 +2159,7 @@ def _pushed_gate_decide(
         payload = {
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "error": str(exc),
-            "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+            "resolution_hint": "fix that line in the file named above",
         }
         print(json.dumps(payload), file=sys.stderr)
         _pushed_collect({"code": "pushed_gate_config_invalid", **payload})
@@ -2203,10 +2206,16 @@ def _pushed_gate_decide(
             record = gate_record(cls, config, result=result)
 
     status = str(record["status"])
+    # MCP collects advisories and must not write to stdout (its protocol channel).
+    surface = "mcp" if run_advisories_var.get(None) is not None else "cli"
     if status == "refused":
-        payload = refusal_payload(record)
+        payload = refusal_payload(record, surface=surface)
         event("run.preflight_unpushed_refused", error_code=payload["error_code"], pushed_gate=record)
-        print(json.dumps(payload), file=sys.stderr)
+        print(payload["summary"], file=sys.stderr)
+        print(payload["resolution_hint"], file=sys.stderr)
+        if surface == "cli":
+            compact = {k: payload[k] for k in ("error_code", "error", "kinds", "count", "paths")}
+            print(json.dumps(compact))
         _pushed_collect(
             {
                 "code": BathosErrorCode.UNPUSHED_RUN_CODE.value,
@@ -2220,14 +2229,24 @@ def _pushed_gate_decide(
     event("run.pushed_gate", pushed_gate=record)
     kinds = ", ".join(sorted({str(p.get("kind", "")) for p in record["problems"]}))
     line_printed = False
+    note = unchecked_note(config, record)
+    if note:
+        line_printed = True
+        print(note, file=sys.stderr)
+        _pushed_collect({"code": "pushed_gate_unchecked", "message": note})
     if status == "warned":
         line_printed = True
         code = "pushed_gate_warn" if cls.level == "finding" else "pushed_gate_advisory"
-        _advise(
-            code,
-            f"pushed-gate: {kinds or 'problem'}; running anyway (policy = {config.policy})",
-            pushed_gate=record,
-        )
+        paths = _paths_of(record["problems"])
+        if cls.level == "finding":
+            msg = (
+                f"pushed-gate: not pushed ({', '.join(paths[:_SHOWN_PATHS]) or kinds}); "
+                f"running anyway (policy = {config.policy})"
+            )
+        else:
+            msg = f"pushed-gate: {paths[0] if paths else kinds} not pushed; advisory run, not blocked"
+        print(msg, file=sys.stderr)
+        _pushed_collect({"code": code, "message": msg})
     elif status == "no_remote" and config.no_remote == "warn":
         # One stderr line per process; the advisory is appended on every run (FR-10).
         line_printed = True
