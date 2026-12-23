@@ -3,10 +3,10 @@
 <h1>Record <span class="mono">{{ record_id }}</span></h1>
 {% include "_parity_store.html" %}
 {% if error_rows %}
-<h2>Unreadable files for this record</h2>
+<h2>Unreadable or conflicting files for this record</h2>
 <ul>
   {% for r in error_rows %}
-  <li class="banner banner-bad"><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+  <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
   {% endfor %}
 </ul>
 {% endif %}
@@ -21,12 +21,18 @@
 {% endif %}
 {% if view.status == "ok" %}
   <p class="mono">Report version {{ view.version }} · file {{ view.file }} · record sha256 {{ view.record_sha256 }}</p>
-  {% if superseded %}
+  {% if chosen and chosen.conflict %}
+  <p class="banner banner-bad" role="alert">CONFLICT: {{ chosen.conflict }}. This page shows {{ view.file }}; do not rely on it.</p>
+  {% elif not tier.verified %}
+  <p class="banner banner-bad" role="alert">NOT VERIFIED: this report failed its integrity check and may have been edited or damaged after it was written. Do not rely on the verdicts below.{% if tier.reason %} ({{ tier.reason }}){% endif %}</p>
+  {% elif chosen and chosen.declaration == "older" %}
+  <p class="banner" role="status">OLDER DECLARATION: {{ chosen.older_note }}</p>
+  {% elif superseded %}
   <p class="banner" role="status">SUPERSEDED: this is report version {{ view.version }}. The {{ "newest readable" if latest_reason else "latest" }} version is {{ latest }}.{% if latest_reason %} Note: {{ latest_reason }}.{% endif %}</p>
   {% elif latest_reason %}
   <p class="banner banner-bad" role="status">NEWEST READABLE: report version {{ view.version }} is the newest readable version, not labelled LATEST because {{ latest_reason }}.</p>
   {% else %}
-  <p class="banner banner-ok" role="status">LATEST: report version {{ view.version }} is the newest version of this declaration.</p>
+  <p class="banner" role="status">LATEST: report version {{ view.version }} is the newest version of this declaration.</p>
   {% endif %}
 
   <h2>Verification</h2>
@@ -39,7 +45,7 @@
   <h2>Versions</h2>
   <ul>
     {% for v in versions %}
-    <li><a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ view.record_sha256 }}&amp;report_version={{ v.version }}">version {{ v.version }}</a> · <span class="state-tag">{% if v.status == "ok" %}{{ "NEWEST READABLE" if v.reason else "LATEST" }}{% else %}SUPERSEDED{% endif %}</span></li>
+    <li><a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ view.record_sha256 }}&amp;report_version={{ v.version }}">version {{ v.version }}</a> · <span class="state-tag">{{ row_state(v) }}</span></li>
     {% endfor %}
   </ul>
   {% for d in diff_pairs %}
@@ -73,7 +79,7 @@
   {% if evidence %}
   <ul>
     {% for e in evidence %}
-    <li>{% if e.loaded %}<a href="/runs/{{ e.run_id|urlencode }}">{{ e.run_id }}</a>{% else %}<span class="mono">{{ e.run_id }}</span>{% endif %} · {{ e.status }}{% if not e.loaded %} · not loaded by bth view{% endif %}</li>
+    <li>{% if e.loaded %}<a href="/runs/{{ e.run_id|urlencode }}">{{ e.run_id }}</a>{% else %}<span class="mono">{{ e.run_id }}</span>{% endif %} · status {{ e.status }} · outcome {{ e.outcome or "none" }} · {{ e.validity_state or "validity unknown" }}{% if e.git_dirty %} · uncommitted changes{% endif %}{% if e.outcome == "fail" or (e.validity_state and e.validity_state != "current") or e.git_dirty %} <span class="state-tag banner-bad">CHECK</span>{% endif %}{% if not e.loaded %} · not loaded by bth view{% endif %}</li>
     {% endfor %}
   </ul>
   {% else %}
@@ -90,11 +96,11 @@
     <tbody>
     {% for r in rows %}
       <tr>
-        <td><span class="state-tag">{{ r.status|upper|replace("_", " ") }}</span></td>
+        <td><span class="state-tag">{{ row_state(r) }}</span></td>
         <td>{% if r.status in ["ok", "superseded"] %}<a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ r.record_sha256 }}&amp;report_version={{ r.version }}">version {{ r.version }}</a>{% else %}{{ r.version or "—" }}{% endif %}</td>
         <td class="mono" title="{{ r.record_sha256 }}">{{ r.record_sha256[:12] or "—" }}</td>
         <td class="mono">{{ r.file or "—" }}</td>
-        <td>{{ r.reason or "" }}</td>
+        <td>{{ row_note(r) }}</td>
       </tr>
     {% endfor %}
     </tbody>

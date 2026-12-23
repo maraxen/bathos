@@ -24,10 +24,10 @@
   {% endif %}
 
   {% if error_rows %}
-  <h2>Unreadable files for this record</h2>
+  <h2>Unreadable or conflicting files for this record</h2>
   <ul>
     {% for r in error_rows %}
-    <li class="banner banner-bad"><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+    <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
     {% endfor %}
   </ul>
   {% endif %}

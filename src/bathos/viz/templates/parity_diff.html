@@ -6,6 +6,9 @@
   {% if diff.status == "ok" %}
   <p class="mono">A: {{ diff.record_sha256_a }} · version {{ diff.version_a }}</p>
   <p class="mono">B: {{ diff.record_sha256_b }} · version {{ diff.version_b }}</p>
+  {% for side in diff.unverified %}
+  <p class="banner banner-bad" role="alert">NOT VERIFIED: report {{ side }} failed its integrity check and may have been edited or damaged after it was written. Do not rely on this diff.</p>
+  {% endfor %}
   <pre>{{ diff_json }}</pre>
   {% else %}
   <p class="banner banner-bad" role="alert">{{ diff.status|upper|replace("_", " ") }}: {{ diff.reason }}</p>

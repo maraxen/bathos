@@ -1,6 +1,5 @@
 {% extends "parity_base.html" %}
 {% block body %}
-{% set labels = {"ok": "LATEST", "superseded": "SUPERSEDED", "error": "ERROR", "no_report": "NO REPORT"} %}
 <h1>Parity records</h1>
 {% include "_parity_store.html" %}
 {% if store_status == "ok" %}
@@ -13,7 +12,7 @@
     <tbody>
     {% for r in listing.records %}
       <tr>
-        <td><span class="state-tag">{{ "NEWEST READABLE" if r.status == "ok" and r.reason else (labels[r.status] or r.status) }}</span></td>
+        <td><span class="state-tag">{{ row_state(r) }}</span></td>
         <td>
           {% if r.status in ["ok", "superseded"] %}
           <a href="/parity/records/{{ r.record_id|urlencode }}?record_sha256={{ r.record_sha256 }}&amp;report_version={{ r.version }}">{{ r.record_id }}</a>
@@ -29,7 +28,7 @@
         <td>{{ r.tool or "—" }}</td>
         <td>{{ r.schema_status or "—" }}</td>
         <td class="mono">{{ r.file or "—" }}</td>
-        <td>{{ r.reason or "" }}</td>
+        <td>{{ row_note(r) }}</td>
       </tr>
     {% endfor %}
     </tbody>

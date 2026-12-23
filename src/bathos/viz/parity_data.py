@@ -36,6 +36,7 @@ from bathos.parity.history import (
     _upgrade_if_needed,
     query_parity_history,
 )
+from bathos.parity.ledger import latest_per_record, read_entries
 from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
@@ -90,7 +91,7 @@ class ParityStoreInfo(TypedDict):
 
 
 class ParityRecordRow(TypedDict):
-    status: str  # "ok" | "superseded" | "error" | "no_report"
+    status: str  # "ok" | "superseded" | "error" | "no_report" | "conflict"
     record_id: str
     record_sha256: str
     file: str
@@ -99,6 +100,11 @@ class ParityRecordRow(TypedDict):
     tool: str
     reason: str
     verdicts: str  # cell verdict counts of the report, e.g. "fail 1 · pass 2"; "" if none
+    verified: bool  # the report's T0-T2 hashes match its contents (checked now, in memory)
+    verify_reason: str
+    declaration: str  # "newest" | "older" (ledger's newest declaration) | "" (unknown)
+    older_note: str  # why this report is for an older declaration; "" otherwise
+    conflict: str  # why two different reports claim this version; "" otherwise
 
 
 class ParityRecordListing(TypedDict):
@@ -146,6 +152,7 @@ class ParityDiffView(TypedDict):
     version_a: int
     version_b: int
     diff: dict[str, Any] | None
+    unverified: list[str]  # which sides ("A", "B") failed their integrity check
     reason: str
 
 
@@ -320,6 +327,11 @@ def _row(
     tool: str = "",
     reason: str = "",
     verdicts: str = "",
+    verified: bool = True,
+    verify_reason: str = "",
+    declaration: str = "",
+    older_note: str = "",
+    conflict: str = "",
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -331,7 +343,43 @@ def _row(
         tool=tool,
         reason=reason,
         verdicts=verdicts,
+        verified=verified,
+        verify_reason=verify_reason,
+        declaration=declaration,
+        older_note=older_note,
+        conflict=conflict,
     )
+
+
+def row_state(row: ParityRecordRow) -> str:
+    """The one state word for a row, used by every page. Integrity and conflicts come first."""
+    status = row["status"]
+    if status == "error":
+        return "ERROR"
+    if status == "no_report":
+        return "NO REPORT"
+    if status == "conflict" or row["conflict"]:
+        return "CONFLICT"
+    if not row["verified"]:
+        return "NOT VERIFIED"
+    if row["declaration"] == "older":
+        return "OLDER DECLARATION"
+    if status == "superseded":
+        return "SUPERSEDED"
+    return "NEWEST READABLE" if row["reason"] else "LATEST"
+
+
+def row_note(row: ParityRecordRow) -> str:
+    """Everything a reader should know about a row besides its state word."""
+    parts = [row["reason"]]
+    if not row["verified"]:
+        parts.append(
+            "Integrity check failed"
+            + (f" ({row['verify_reason']})" if row["verify_reason"] else "")
+            + ": the report may have been edited or damaged after it was written."
+        )
+    parts.extend([row["conflict"], row["older_note"]])
+    return " ".join(p for p in parts if p)
 
 
 def _verdict_text(view: dict[str, Any]) -> str:
@@ -399,6 +447,11 @@ def _read_report(
         ), None
     tool_obj = view.get("tool")
     tool_name = str(tool_obj.get("name") or "") if isinstance(tool_obj, dict) else ""
+    verified, verify_reason = True, ""
+    try:
+        verify_report_tier_chain_in_memory(obj)
+    except (*_READ_ERRORS, RecursionError) as exc:
+        verified, verify_reason = False, str(exc)
     row = _row(
         "ok",
         file=path.name,
@@ -408,6 +461,8 @@ def _read_report(
         schema_status=str(meta.get("status") or ""),
         tool=tool_name,
         verdicts=_verdict_text(view),
+        verified=verified,
+        verify_reason=verify_reason,
     )
     return row, (rid, rsha)
 
@@ -442,6 +497,19 @@ def _same_content(a: Path, b: Path) -> bool:
         return hashlib.sha256(a.read_bytes()).digest() == hashlib.sha256(b.read_bytes()).digest()
     except OSError:
         return False
+
+
+def _newest_declarations(store: ParityStore) -> dict[str, str]:
+    """``record_id -> declaration sha`` of the newest declaration entry in the ledger.
+
+    The ledger's append order decides, not the order of files in ``declarations/``. An
+    unreadable or missing ledger gives ``{}``, and then no report is called older.
+    """
+    try:
+        latest = latest_per_record(read_entries(store.root))
+    except Exception:
+        return {}
+    return {rid: str(e.declaration_sha256).lower() for rid, e in latest.items()}
 
 
 def _build_index(
@@ -551,50 +619,73 @@ def _build_index(
         else:
             entries.append((path, row, key))
 
+    newest_decl = _newest_declarations(store)
     first_path: dict[tuple[str, str, int], Path] = {}
+    first_row: dict[tuple[str, str, int], ParityRecordRow] = {}
+    clashes: dict[tuple[str, str, int], list[ParityRecordRow]] = {}
     groups: dict[tuple[str, str], list[tuple[int, Path, ParityRecordRow]]] = {}
     for path, row, (rid, rsha) in entries:
         triple = (rid, rsha, row["version"])
         if triple in first_path and _same_content(first_path[triple], path):
             continue  # the same report reached by two routes (e.g. an import beside its source)
         if triple in first_path:
-            rows.append(
-                _row(
-                    "error",
-                    file=row["file"],
-                    record_id=rid,
-                    record_sha256=rsha,
-                    version=row["version"],
-                    reason="duplicate report for this record, declaration and version",
-                )
-            )
+            clashes.setdefault(triple, []).append(row)
             continue
         first_path[triple] = path
+        first_row[triple] = row
         groups.setdefault((rid, rsha), []).append((row["version"], path, row))
+
+    for triple, extra in clashes.items():
+        names = sorted([first_row[triple]["file"], *[r["file"] for r in extra]])
+        why = f"two different reports claim version {triple[2]}: " + ", ".join(names)
+        first_row[triple]["conflict"] = why
+        for r in extra:
+            r["status"] = "conflict"
+            r["conflict"] = why
+            r["reason"] = why
+            rows.append(r)
 
     versions: dict[tuple[str, str], list[tuple[int, Path]]] = {}
     for key, members in groups.items():
         members.sort(key=lambda m: (m[0], m[1].name))
         versions[key] = [(v, p) for v, p, _r in members]
         blocking = _unreadable_newer(rows, key[0], members[-1][0])
+        newest = newest_decl.get(key[0], "")
         for idx, (_v, _p, row) in enumerate(members):
             row["status"] = "ok" if idx == len(members) - 1 else "superseded"
             if idx == len(members) - 1 and blocking:
                 row["reason"] = _newest_readable_note(blocking)
+            if newest:
+                row["declaration"] = "newest" if newest == key[1] else "older"
+            if row["declaration"] == "older":
+                row["older_note"] = (
+                    "This report grades an earlier declaration of this record. A newer "
+                    f"declaration ({newest[:12]}) has been registered"
+                    + ("." if (key[0], newest) in groups else " and has no report yet.")
+                )
             rows.append(row)
 
     have = {rid for rid, _sha in versions}
-    for rid, dsha in sorted(known.items()):
-        if rid not in have:
-            rows.append(
-                _row(
-                    "no_report",
-                    file="",
-                    record_id=rid,
-                    record_sha256=dsha if _SHA_RE.fullmatch(dsha) else "",
-                    reason="declared or registered, but no report file was found",
-                )
+    targets = dict(known)
+    targets.update(newest_decl)
+    for rid, dsha in sorted(targets.items()):
+        if (rid, dsha) in groups:
+            continue
+        if rid in have and rid not in newest_decl:
+            continue  # no ledger entry to say this declaration is newer than the reported one
+        rows.append(
+            _row(
+                "no_report",
+                file="",
+                record_id=rid,
+                record_sha256=dsha if _SHA_RE.fullmatch(dsha) else "",
+                reason=(
+                    "the newest declaration of this record has no report yet"
+                    if rid in have
+                    else "declared or registered, but no report file was found"
+                ),
             )
+        )
 
     rows.sort(
         key=lambda r: (r["record_id"], r["record_sha256"], r["version"], r["file"], r["status"])
@@ -844,6 +935,7 @@ def diff_parity_record_reports(
             version_a=0,
             version_b=0,
             diff=None,
+            unverified=[],
             reason=str(exc),
         )
     store, info, status, reason = _open_store(project_root, parity_store)
@@ -856,11 +948,12 @@ def diff_parity_record_reports(
         version_a=0,
         version_b=0,
         diff=None,
+        unverified=[],
         reason=reason,
     )
     if store is None:
         return view
-    _rows, versions = _build_index(store)
+    index_rows, versions = _build_index(store)
     st_a, chosen_a, why_a = _select(versions, rid, sha_a, ver_a)
     st_b, chosen_b, why_b = _select(versions, rid, sha_b, ver_b)
     if chosen_a is None or chosen_b is None:
@@ -875,6 +968,12 @@ def diff_parity_record_reports(
         view["status"] = "error"
         view["reason"] = str(exc)
         return view
+    for side, sha, (_v, path) in (("A", sha_a, chosen_a), ("B", sha_b, chosen_b)):
+        if any(
+            r["file"] == path.name and r["record_sha256"] == sha and not r["verified"]
+            for r in index_rows
+        ):
+            view["unverified"].append(side)
     view["status"] = "ok"
     view["diff"] = diff
     return view
@@ -1024,6 +1123,8 @@ __all__ = [
     "ParityRecordRowsView",
     "list_parity_record_rows",
     "resolve_store_argument",
+    "row_note",
+    "row_state",
     "store_source_label",
     "ParityBundleMember",
     "ParityBundleView",

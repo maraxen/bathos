@@ -565,7 +565,7 @@ def test_identical_copy_of_a_report_counts_as_one(tmp_path: Path) -> None:
     assert [r["file"] for r in listing["records"] if r["record_id"] == "rec_a"] == ["rec_a.json"]
 
 
-def test_true_duplicate_with_different_content_is_error_row(tmp_path: Path) -> None:
+def test_true_duplicate_with_different_content_is_a_conflict(tmp_path: Path) -> None:
     store_dir, project, rec_sha = _synthetic_store(tmp_path)
     reports = store_dir / "reports"
     body = json.loads((reports / "rec_a.json").read_text(encoding="utf-8"))
@@ -574,8 +574,10 @@ def test_true_duplicate_with_different_content_is_error_row(tmp_path: Path) -> N
     listing = pd.list_parity_records(project_root=project, parity_store=store_dir)
     by_file = {r["file"]: r for r in listing["records"]}
     assert by_file["rec_a.json"]["status"] == "ok"
-    assert by_file["rec_a_copy.json"]["status"] == "error"
-    assert "duplicate" in by_file["rec_a_copy.json"]["reason"]
+    assert by_file["rec_a_copy.json"]["status"] == "conflict"
+    assert "two different reports claim version 1" in by_file["rec_a_copy.json"]["reason"]
+    assert pd.row_state(by_file["rec_a.json"]) == "CONFLICT"
+    assert pd.row_state(by_file["rec_a_copy.json"]) == "CONFLICT"
 
 
 # ---------------------------------------------------------------- malformed and history

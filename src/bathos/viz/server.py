@@ -92,6 +92,8 @@ def create_app(
 def _page(template: str, status: int = 200, **ctx: Any) -> HTMLResponse:
     """Render one parity page with the bundled Pico stylesheet (no external requests)."""
     ctx.setdefault("hint", _NO_STORE_HINT)
+    ctx.setdefault("row_state", pd.row_state)
+    ctx.setdefault("row_note", pd.row_note)
     store = ctx.get("store")
     ctx["store_label"] = (
         store_source_label(str(store.get("source", "")))
@@ -170,13 +172,6 @@ def _run_banners(
     return banners, verdicts
 
 
-def _version_state(row: pd.ParityRecordRow) -> str:
-    """LATEST only for the newest readable version with nothing unreadable above it."""
-    if row["status"] != "ok":
-        return "SUPERSEDED"
-    return "NEWEST READABLE" if row["reason"] else "LATEST"
-
-
 def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[str, Any]]:
     """Report versions of one record, grouped by record_sha256, with verdicts and diff links."""
     qid = quote(record_id)
@@ -193,8 +188,8 @@ def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[
                 "versions": [
                     {
                         "version": v["version"],
-                        "state": _version_state(v),
-                        "note": v["reason"] if v["status"] == "ok" else "",
+                        "state": pd.row_state(v),
+                        "note": pd.row_note(v),
                         "verdicts": v["verdicts"],
                         "file": v["file"],
                         "href": f"/parity/records/{qid}?"
@@ -319,8 +314,8 @@ def _register_parity_routes(
                 title=f"Record {record_id}",
                 record_id=record_id,
                 view=view,
-                rows=[r for r in rows if r["status"] != "error"],
-                error_rows=[r for r in rows if r["status"] == "error"],
+                rows=[r for r in rows if r["status"] not in ("error", "conflict")],
+                error_rows=[r for r in rows if r["status"] in ("error", "conflict")],
                 unattributed=unattributed,
                 store=view["store"],
                 store_status="error" if view["status"] == "error" else "ok",
@@ -378,6 +373,9 @@ def _register_parity_routes(
             {
                 "run_id": str(item.get("run_id", "")),
                 "status": str(item.get("status", "")),
+                "outcome": str(item.get("outcome") or ""),
+                "validity_state": str(item.get("validity_state") or ""),
+                "git_dirty": item.get("git_dirty") is True,
                 "loaded": str(item.get("run_id", "")) in loaded_ids,
             }
             for item in (raw_runs if isinstance(raw_runs, list) else [])
@@ -391,10 +389,11 @@ def _register_parity_routes(
             view=view,
             rows=rows,
             versions=versions,
+            chosen=next((r for r in versions if r["version"] == view["version"]), None),
             latest=latest,
             superseded=view["version"] != latest,
             latest_reason=latest_reason,
-            error_rows=[r for r in rows if r["status"] == "error"],
+            error_rows=[r for r in rows if r["status"] in ("error", "conflict")],
             unattributed=unattributed,
             tier=view["tier_chain"],
             members=members,
@@ -431,7 +430,7 @@ def _register_parity_routes(
             record_id=record_id,
             history=history,
             report_groups=groups,
-            error_rows=[r for r in rows if r["status"] == "error"],
+            error_rows=[r for r in rows if r["status"] in ("error", "conflict")],
             unattributed=rows_view["unattributed"],
             store=history["store"],
             store_status="not_configured" if history["status"] == "not_configured" else "ok",

@@ -54,6 +54,12 @@ def _no_ambient_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
 
+def _trust_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Treat every report as hash-clean. Tests that copy a report with a changed marker or
+    verdict (a stand-in for a regrade) are about version order, not about integrity."""
+    monkeypatch.setattr(pd, "verify_report_tier_chain_in_memory", lambda _report: None)
+
+
 def _run(run_id: str = "run-12345") -> Run:
     return Run(
         id=run_id,
@@ -213,7 +219,10 @@ def test_record_bad_sha_is_400(tmp_path: Path) -> None:
     assert client.get(f"/parity/records/{rid}", params={"record_sha256": "xyz"}).status_code == 400
 
 
-def test_record_regrade_selects_versions_and_marks_superseded(tmp_path: Path) -> None:
+def test_record_regrade_selects_versions_and_marks_superseded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trust_hashes(monkeypatch)
     client, rid, sha, rep_path, _store = _graded_client(tmp_path)
     _write_version(rep_path, rid, 2, verdict="fail")
     latest = client.get(f"/parity/records/{rid}", params={"record_sha256": sha})
@@ -516,7 +525,10 @@ def test_unparseable_report_of_a_known_record_is_shown_on_its_page(tmp_path: Pat
     assert "ERROR" in response.text
 
 
-def test_record_beyond_the_1000_row_cap_is_served_from_the_full_index(tmp_path: Path) -> None:
+def test_record_beyond_the_1000_row_cap_is_served_from_the_full_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trust_hashes(monkeypatch)
     store_dir = tmp_path / "store"
     project = tmp_path / "project"
     project.mkdir()
@@ -665,7 +677,10 @@ def test_unreadable_newer_version_is_not_labelled_latest(tmp_path: Path) -> None
     assert "LATEST" not in listing
 
 
-def test_unreadable_older_version_keeps_latest_on_the_newer_one(tmp_path: Path) -> None:
+def test_unreadable_older_version_keeps_latest_on_the_newer_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trust_hashes(monkeypatch)
     client, rid, sha, rep_path, _store = _graded_client(tmp_path)
     _write_version(rep_path, rid, 2, verdict="fail")
     rep_path.write_text("{not json", encoding="utf-8")
@@ -710,7 +725,10 @@ def test_history_shows_report_versions_next_to_a_declaration_error(tmp_path: Pat
     assert "Report versions" in response.text
 
 
-def test_history_state_distinguishes_superseded_from_latest(tmp_path: Path) -> None:
+def test_history_state_distinguishes_superseded_from_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trust_hashes(monkeypatch)
     client, rid, _sha_, rep_path, _store = _graded_client(tmp_path)
     _write_version(rep_path, rid, 2, verdict="fail")
     text = client.get(f"/parity/records/{rid}/history").text
@@ -758,3 +776,180 @@ def test_store_that_is_a_file_says_not_a_directory(tmp_path: Path) -> None:
     response = client.get("/parity")
     assert response.status_code == 200
     assert "not a directory" in response.text
+
+
+# ------------------------------------------------------------------ audit blockers B1-B4 (dsp_1025e588fc69b721)
+
+
+def _redeclare(tmp_path: Path, store_dir: Path) -> str:
+    """Edit the graded declaration and declare it again. Returns the new declaration sha."""
+    from bathos.parity.declare import declare_parity_record
+
+    decl = tmp_path / "repo" / "demo.parity.bth.toml"
+    decl.write_text(decl.read_text(encoding="utf-8") + "\n# edited after grading\n", "utf-8")
+    result = declare_parity_record(decl, parity_store=store_dir)
+    return str(result.declaration_sha256)
+
+
+def test_b1_redeclared_record_old_report_is_not_latest(tmp_path: Path) -> None:
+    client, rid, old_sha, _rep, store_dir = _graded_client(tmp_path)
+    new_sha = _redeclare(tmp_path, store_dir)
+    assert new_sha != old_sha
+    rows = pd.list_parity_records(parity_store=store_dir)["records"]
+    old_rows = [r for r in rows if r["record_sha256"] == old_sha and r["status"] == "ok"]
+    assert [pd.row_state(r) for r in old_rows] == ["OLDER DECLARATION"]
+    assert any(
+        r["status"] == "no_report" and r["record_sha256"] == new_sha and r["record_id"] == rid
+        for r in rows
+    )
+    listing = client.get("/parity").text
+    assert "OLDER DECLARATION" in listing
+    assert ">LATEST<" not in listing
+    page = client.get(f"/parity/records/{rid}", params={"record_sha256": old_sha}).text
+    assert "OLDER DECLARATION" in page
+    assert new_sha[:12] in page
+    assert "has no report yet" in page
+    assert "LATEST:" not in page
+    assert "banner-ok" not in page.split("<main", 1)[1]
+    history = client.get(f"/parity/records/{rid}/history").text
+    assert "OLDER DECLARATION" in history
+    assert ">LATEST<" not in history
+
+
+def test_b1_the_newest_declaration_with_a_report_stays_latest(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    rows = [
+        r for r in pd.list_parity_records(parity_store=_store)["records"] if r["status"] == "ok"
+    ]
+    assert [pd.row_state(r) for r in rows] == ["LATEST"]
+    page = client.get(f"/parity/records/{rid}", params={"record_sha256": sha}).text
+    assert "LATEST: report version 1" in page
+    assert "banner-ok" not in page.split("<main", 1)[1]
+
+
+def _edit_cell_to_pass(rep_path: Path) -> None:
+    body = json.loads(rep_path.read_text(encoding="utf-8"))
+    body["cells"][0]["verdict"] = "pass" if body["cells"][0]["verdict"] != "pass" else "fail"
+    rep_path.write_text(json.dumps(body), encoding="utf-8")
+
+
+def test_b2_edited_report_is_not_verified_everywhere(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _edit_cell_to_pass(rep_path)
+    row = next(
+        r for r in pd.list_parity_records(parity_store=_store)["records"] if r["status"] == "ok"
+    )
+    assert row["verified"] is False
+    assert pd.row_state(row) == "NOT VERIFIED"
+    listing = client.get("/parity").text
+    assert "NOT VERIFIED" in listing
+    assert ">LATEST<" not in listing
+    page = client.get(f"/parity/records/{rid}", params={"record_sha256": sha}).text
+    assert "NOT VERIFIED: this report failed its integrity check" in page
+    assert "LATEST:" not in page
+    assert "banner-ok" not in page.split("<main", 1)[1]
+    history = client.get(f"/parity/records/{rid}/history").text
+    assert "NOT VERIFIED" in history
+    assert ">LATEST<" not in history
+
+
+def test_b2_diff_of_an_edited_report_is_marked(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, _store = _graded_client(tmp_path)
+    _write_version(rep_path, rid, 2)  # a copy with a marker key: its hashes no longer match
+    diff = pd.diff_parity_record_reports(
+        rid, sha, sha, version_a=1, version_b=2, parity_store=_store
+    )
+    assert diff["status"] == "ok"
+    page = client.get(
+        f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
+    ).text
+    if diff["unverified"]:
+        assert "NOT VERIFIED: report B" in page
+    _edit_cell_to_pass(rep_path)
+    page = client.get(
+        f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
+    ).text
+    assert "NOT VERIFIED: report A" in page
+
+
+def test_b3_two_different_reports_at_one_version_are_a_conflict(tmp_path: Path) -> None:
+    client, rid, sha, rep_path, store_dir = _graded_client(tmp_path)
+    body = json.loads(rep_path.read_text(encoding="utf-8"))
+    body["cells"][0]["verdict"] = "fail" if body["cells"][0]["verdict"] != "fail" else "pass"
+    (store_dir / "reports").mkdir(exist_ok=True)
+    other = store_dir / "reports" / "other.json"
+    other.write_text(json.dumps(body), encoding="utf-8")
+    rows = [
+        r
+        for r in pd.list_parity_records(parity_store=store_dir)["records"]
+        if r["record_id"] == rid
+    ]
+    states = {r["file"]: pd.row_state(r) for r in rows}
+    assert states == {rep_path.name: "CONFLICT", "other.json": "CONFLICT"}
+    assert all("two different reports claim version 1" in pd.row_note(r) for r in rows)
+    listing = client.get("/parity").text
+    assert "CONFLICT" in listing
+    assert ">LATEST<" not in listing
+    page = client.get(f"/parity/records/{rid}", params={"record_sha256": sha}).text
+    assert "CONFLICT: two different reports claim version 1" in page
+    assert "LATEST:" not in page
+    assert "Unreadable or conflicting files for this record" in page
+    assert "other.json" in page
+
+
+def test_b4_evidence_runs_show_outcome_validity_and_dirty(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    project = tmp_path / "project"
+    project.mkdir()
+    ParityStore(store_dir)
+    _write_report(
+        store_dir / "reports",
+        "rec_e.json",
+        "rec_e",
+        _sha("rec-e"),
+        environment={
+            "evidence_runs": [
+                {
+                    "run_id": "r_bad",
+                    "status": "completed",
+                    "outcome": "fail",
+                    "validity_state": "superseded",
+                    "git_dirty": True,
+                },
+                {"run_id": "r_good", "status": "completed", "outcome": "pass"},
+            ]
+        },
+    )
+    client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
+    text = client.get("/parity/records/rec_e").text
+    bad = re.search(r"<li>[^<]*<span class=\"mono\">r_bad</span>.*?</li>", text, re.S)
+    assert bad is not None
+    item = html.unescape(bad.group(0))
+    assert "status completed" in item
+    assert "outcome fail" in item
+    assert "superseded" in item
+    assert "uncommitted changes" in item
+    assert "CHECK" in item
+    good = re.search(r"<li>[^<]*<span class=\"mono\">r_good</span>.*?</li>", text, re.S)
+    assert good is not None
+    assert "outcome pass" in good.group(0)
+    assert "CHECK" not in good.group(0) or "validity unknown" in good.group(0)
+
+
+def test_report_body_response_sends_nosniff(tmp_path: Path) -> None:
+    client, rid, sha, _rep, _store = _graded_client(tmp_path)
+    response = client.get(
+        f"/parity/records/{rid}", params={"body": 1, "record_sha256": sha, "report_version": 1}
+    )
+    assert response.status_code == 200
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_unreadable_newer_is_strictly_newer_or_unknown() -> None:
+    def err(version: int, rid: str = "r") -> pd.ParityRecordRow:
+        return pd._row("error", file=f"f{version}", record_id=rid, version=version)
+
+    rows = [err(1), err(2), err(3), err(0), err(5, rid="other")]
+    blocking = pd._unreadable_newer(rows, "r", 2)
+    assert sorted(r["version"] for r in blocking) == [0, 3]
+    assert pd._unreadable_newer([err(2)], "r", 2) == []
