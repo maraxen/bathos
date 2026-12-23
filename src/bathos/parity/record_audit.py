@@ -64,6 +64,7 @@ from bathos.parity.ledger import (
 )
 from bathos.parity.register import _find_parity_anchors
 from bathos.parity.report import ParityReportVerifyError, verify_report_tier_chain_in_memory
+from bathos.parity.run_order import BEFORE, UNKNOWN, run_vs_entry
 from bathos.parity.schema import canonical_json
 from bathos.parity.store import (
     ParityStore,
@@ -846,6 +847,9 @@ def _check_runs_env_inputs_and_order(
         if isinstance(declaration, Mapping)
         else ""
     )
+    ledger = (
+        {e.entry_id: e for e in read_entries(store.root)} if matched_entry is not None else {}
+    )
     for rid, run in runs_by_id.items():
         run_status = getattr(run, "status", None)
         if run_status != "completed":
@@ -873,9 +877,18 @@ def _check_runs_env_inputs_and_order(
                     f"Standalone run {rid!r} ({run_dt.isoformat()}) precedes bundle anchor ({standalone_anchor_dt.isoformat()})",
                     run_id=rid,
                 )
-        if (not is_standalone or not standalone_self_attested) and (
-            matched_entry is not None and entry_dt is not None and run_dt < entry_dt
-        ):
+        order = None
+        if matched_entry is not None and (not is_standalone or not standalone_self_attested):
+            order = run_vs_entry(run, matched_entry, ledger, store.root)
+        if matched_entry is not None and order is not None and order.value == UNKNOWN:
+            _add_break(
+                breaks,
+                "ORDER_UNKNOWN",
+                f"Run {rid!r} and declaration ledger entry {matched_entry.entry_id}: {order.reason}",
+                run_id=rid,
+                entry_id=matched_entry.entry_id,
+            )
+        if matched_entry is not None and entry_dt is not None and order is not None and order.value == BEFORE:
             _add_break(
                 breaks,
                 "ORDER_VIOLATION",

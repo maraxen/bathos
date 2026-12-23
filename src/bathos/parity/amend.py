@@ -76,6 +76,7 @@ from bathos.parity.store import (
     validate_safe_store_segment,
 )
 from bathos.query import list_runs
+from bathos.run_clock import watching
 
 logger = logging.getLogger(__name__)
 
@@ -370,6 +371,7 @@ def _has_declared_results_seen(data: Mapping[str, Any]) -> bool:
     return isinstance(amendment, Mapping) and "results_seen" in amendment
 
 
+@watching()
 def amend_parity_record(
     decl_path: Path | str,
     *,

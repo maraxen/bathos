@@ -14,6 +14,7 @@ Implements Spec 261123 §3.2, §3.4, §3.11, §3.17.1-§3.17.3, §9.3.1-§9.3.2,
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import io
 import json
@@ -181,6 +182,20 @@ from bathos.parity.npy_stdlib import (
 )
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
+from bathos.parity.run_order import (
+    BEFORE,
+    UNKNOWN,
+    apply_order_problems,
+    basis_run_ids,
+    collecting_order_notes,
+    entry_registered_before,
+    note,
+    order_notes,
+    order_problems,
+    result_known_before,
+    run_vs_entry,
+    strictly_later,
+)
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     ENVIRONMENT_BACKEND_KEYS,
@@ -572,6 +587,26 @@ def _load_standalone_runs(
     return runs_out, primary_receipt
 
 
+def _snapshot_precedes_results(
+    snapshot: Mapping[str, Any], context: GradeContext, results_start: datetime
+) -> bool:
+    """Whether a discrepancy snapshot existed before results (by its ledger entries)."""
+    ledger = {e.entry_id: e for e in context.ledger_entries}
+    created = snapshot.get("created_by_id")
+    ids = list(created.values()) if isinstance(created, Mapping) else []
+    entries = [ledger.get(str(i)) for i in ids]
+    found = [e for e in entries if e is not None]
+    if not found or len(found) != len(entries) or not context.results_runs:
+        return _aware(snapshot["appended_at"]) < results_start
+    # The snapshot is as old as its newest entry: every one of them must precede the results.
+    return all(
+        [
+            entry_registered_before(e, context.results_runs, ledger, context.store_root)
+            for e in found
+        ]
+    )
+
+
 def _classify_run_with_standalone(
     run: Run,
     entries_by_sha: Mapping[str, Any],
@@ -581,8 +616,10 @@ def _classify_run_with_standalone(
     standalone_canon_sha: str | None,
     graded_decl_canon_sha: str,
     graded_decl_sha: str,
+    ledger: Mapping[str, Any] | None = None,
+    store_root: Path | str | None = None,
 ) -> RunOrdering:
-    ordering = classify_run(run, entries_by_sha)
+    ordering = classify_run(run, entries_by_sha, ledger, store_root)
     if run.id not in standalone_run_ids:
         return ordering
     flags = list(ordering.flags)
@@ -653,7 +690,7 @@ def _parse_iso_utc(raw_ts: datetime | str) -> datetime:
 
 def _is_strictly_later(later_run: Run, earlier_run: Run) -> bool:
     try:
-        return _parse_iso_utc(later_run.timestamp) > _parse_iso_utc(earlier_run.timestamp)
+        return strictly_later(later_run, earlier_run)
     except ValueError:
         return False
 
@@ -1501,6 +1538,7 @@ def _resolve_first_nc_run_ids_by_use(
 
     if effective_baseline_sha and decl_sha != effective_baseline_sha:
         am_ts: datetime | None = None
+        am_entry: Any = None
         after_base = False
         for ent in ledger_entries:
             if ent.kind == KIND_DECLARATION and ent.record_id == record_id:
@@ -1509,6 +1547,7 @@ def _resolve_first_nc_run_ids_by_use(
                     continue
                 if after_base and ent.appended_at:
                     am_ts = _aware(ent.appended_at)
+                    am_entry = ent
                     break
         safe_rid = validate_safe_store_segment(record_id, "record_id")
         nc_dir = store.root / "negative_controls" / safe_rid
@@ -1538,7 +1577,14 @@ def _resolve_first_nc_run_ids_by_use(
                     if r_obj is None:
                         continue
                     r_dt = _aware(r_obj.timestamp)
-                    if r_dt < am_ts:
+                    ledger = {e.entry_id: e for e in ledger_entries}
+                    order = run_vs_entry(r_obj, am_entry, ledger, store.root)
+                    if order.value == UNKNOWN:
+                        note(
+                            f"order unknown: negative control run {nc_rid} and ledger entry "
+                            f"{am_entry.entry_id}: {order.reason}"
+                        )
+                    if order.value == BEFORE:
                         snaps_by_use.setdefault(uid, []).append((r_dt, nc_rid))
                 if snaps_by_use:
                     base_use_ids = {
@@ -4930,6 +4976,7 @@ def _apply_precision_qualification_and_reconcile_holm(
         )
 
 
+@collecting_order_notes
 def _build_result_payload(
     *,
     declaration: Mapping[str, Any],
@@ -5334,6 +5381,8 @@ def _build_result_payload(
                 standalone_canon_sha=standalone_canon_sha,
                 graded_decl_canon_sha=graded_decl_canon_sha,
                 graded_decl_sha=decl_sha,
+                ledger={e.entry_id: e for e in grade_context.ledger_entries},
+                store_root=grade_context.store_root,
             )
             for rid, run in runs_by_id.items()
         }
@@ -5346,11 +5395,22 @@ def _build_result_payload(
     results_start = first_result_start(
         [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
     )
+    grade_context = dataclasses.replace(
+        grade_context,
+        results_runs=tuple(
+            clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id
+        ),
+    )
+    # Bounded at the grade's mark: an entry appended after it must not be read.
+    marked_ledger = {e.entry_id: e for e in grade_context.ledger_entries}
     check_fallback_declared_after_results(
         store,
         declaration,
         record_id=record_id,
         first_result_ts=results_start.isoformat() if results_start is not None else None,
+        stamped_after_results=lambda entry: result_known_before(
+            entry, grade_context.results_runs, marked_ledger, grade_context.store_root
+        ),
         result_decl_shas=[
             str(r.declaration_blob_sha256)
             for r in clock_runs_by_id.values()
@@ -5370,8 +5430,11 @@ def _build_result_payload(
             first_has_prior_runs
             or decl_has_prior_runs
             or graded_decl_entry is None
-            or (
-                results_start is not None and _aware(graded_decl_entry.appended_at) >= results_start
+            or result_known_before(
+                graded_decl_entry,
+                grade_context.results_runs,
+                {e.entry_id: e for e in grade_context.ledger_entries},
+                grade_context.store_root,
             )
         ):
             raise ParityGradeError("pre_results amendment cannot apply after results exist")
@@ -5379,6 +5442,7 @@ def _build_result_payload(
         grade_context,
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
+        runs=[clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id],
     )
     registered_decl: dict[str, Any] | None = None
     if registered_sha is not None:
@@ -5567,6 +5631,33 @@ def _build_result_payload(
                     cell_row["achieved_kinds"] = []
                 if "input_mismatch" not in cell_row["flags"]:
                     cell_row["flags"].append("input_mismatch")
+
+    order_unknown = (
+        order_problems(
+            record_id=record_id,
+            declaration=declaration,
+            runs={**runs_by_id, **clock_runs_by_id},
+            other_runs={
+                **all_runs_by_id,
+                # A basis run may be known to the catalog alone.
+                **(
+                    _load_runs_by_id(
+                        catalog_dir,
+                        basis_run_ids(declaration),
+                        portable_context=portable_context,
+                    )
+                    if basis_run_ids(declaration)
+                    else {}
+                ),
+            },
+            cell_run_ids=runs_by_id,
+            ledger_entries=grade_context.ledger_entries,
+            store_root=grade_context.store_root,
+        )
+        if mode_str == "confirmatory"
+        else []
+    )
+    apply_order_problems(evaluated_cells, order_unknown)
 
     all_ev_paths = [p for paths, _ in evidence_script_refs_by_cell.values() for p in paths]
     all_ev_shas = [s for _, shas in evidence_script_refs_by_cell.values() for s in shas]
@@ -5874,6 +5965,12 @@ def _build_result_payload(
         stored_result=stored_result,
         replay=replay,
     )
+    # Orders the checks above could not establish (debt 4439).
+    late_notes = [n for n in order_notes() if n not in order_unknown]
+    if late_notes and mode_str == "confirmatory":
+        order_unknown = [*order_unknown, *late_notes]
+        apply_order_problems(evaluated_cells, late_notes)
+
     if g26.union_violation_reason is not None:
         raise ParityGradeError(g26.union_violation_reason)
 
@@ -5968,7 +6065,7 @@ def _build_result_payload(
                 if isinstance(s.get("discrepancies_sha256"), str)
                 and store.has(str(s["discrepancies_sha256"]))
                 and isinstance(s.get("appended_at"), str)
-                and _aware(s["appended_at"]) < results_start
+                and _snapshot_precedes_results(s, grade_context, results_start)
                 and (
                     grade_context.ledger_high_water_mark is None
                     or not s.get("max_entry_id")
@@ -5991,8 +6088,12 @@ def _build_result_payload(
                 if entries_list and all(
                     isinstance(ent, Mapping)
                     and str(ent.get("created", "")).strip() in ledger_by_eid
-                    and _aware(ledger_by_eid[str(ent["created"]).strip()].appended_at)
-                    < results_start
+                    and entry_registered_before(
+                        ledger_by_eid[str(ent["created"]).strip()],
+                        grade_context.results_runs,
+                        {e.entry_id: e for e in grade_context.ledger_entries},
+                        grade_context.store_root,
+                    )
                     for ent in entries_list
                 ):
                     registered_disc_sha = disc_sha
@@ -6105,6 +6206,8 @@ def _build_result_payload(
                             standalone_canon_sha=standalone_canon_sha,
                             graded_decl_canon_sha=graded_decl_canon_sha,
                             graded_decl_sha=decl_sha,
+                            ledger={e.entry_id: e for e in grade_context.ledger_entries},
+                            store_root=grade_context.store_root,
                         )
                         for rid, run in runs_by_id.items()
                     }
@@ -6194,6 +6297,7 @@ def _build_result_payload(
                     )
                 )
             first_cells.sort(key=lambda c: str(c["cell_id"]))
+            apply_order_problems(first_cells, order_unknown)
             first_ev_paths = [p for paths, _ in first_ev_refs.values() for p in paths]
             first_ev_shas = [s for _, shas in first_ev_refs.values() for s in shas]
             first_loaded_files = [
@@ -6576,6 +6680,8 @@ def _build_result_payload(
         "prior_records_on_pair": prior_records_count,
         "bundle_sha256": None,
     }
+    if order_unknown:
+        payload["order_unknown"] = order_unknown
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:

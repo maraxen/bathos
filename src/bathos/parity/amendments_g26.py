@@ -49,6 +49,7 @@ from bathos.parity.judgement import (
 )
 from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
 from bathos.parity.npy_stdlib import STRING_DTYPE, normalize_dtype_str
+from bathos.parity.run_order import order_context, precedes_results, precedes_runs, started_after
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     STANDARD_POOL_CRITICAL_1_0_0,
@@ -1952,7 +1953,7 @@ def _evaluate_route_v_tolerance(
         b_run = _lookup_run(basis_rid, all_runs_by_id=all_runs_by_id, catalog_dir=catalog_dir)
         if b_run is None or b_run.status != "completed":
             return entry
-        if entry_ts is not None and _aware(b_run.timestamp) < entry_ts:
+        if entry_ts is not None and not started_after(b_run, entry_ts):
             return entry
         ok_ref, ref_reason = _is_reference_only_run(
             run=b_run,
@@ -2379,7 +2380,9 @@ def _evaluate_route_p_entry(
         meta = _parse_meta(getattr(run, "metadata", None))
         conf_of = str(meta.get("confirmation_of", "")).strip()
         repro_obs = str(meta.get("reproduces_observation", "")).strip()
-        is_post_entry = entry_ts is None or _aware(run.timestamp) >= entry_ts
+        # Only a tagged run is asked: asking reports an order that cannot be established.
+        tagged = conf_of in candidates or repro_obs in valid_obs_runs
+        is_post_entry = tagged and (entry_ts is None or started_after(run, entry_ts))
         if conf_of in candidates and is_post_entry and "reproduced" not in meta and not repro_obs:
             conf_runs.append(run)
 
@@ -2657,7 +2660,7 @@ def _evaluate_route_r_entry(
             if (
                 r_obj is not None
                 and r_obj.status == "completed"
-                and (entry_ts is None or _aware(r_obj.timestamp) >= entry_ts)
+                and (entry_ts is None or started_after(r_obj, entry_ts))
             ):
                 has_post_change = True
                 break
@@ -2765,8 +2768,19 @@ def _post_results_discrepancies(
         anchored_pre_results = (
             created_at is not None
             and (not first_has_prior_runs or known_from_ok)
-            and (results_start is None or created_at < results_start)
-            and (cell_first_start is None or created_at < cell_first_start)
+            and precedes_results(created_at, results_start)
+            and (
+                cell_first_start is None
+                or precedes_runs(
+                    created_at,
+                    [
+                        clock_runs_by_id[str(rid)]
+                        for cid in scope_cids
+                        for rid in (cells_map.get(cid, {}).get("evidence_run_ids") or ())
+                        if str(rid) in clock_runs_by_id
+                    ],
+                )
+            )
         )
         # Diagnostic bug_compatible (reproduces_defect) cells keeping verdict == 'fail'
         # backed by pre_ablation + [[attribution]] are NOT post-results deviation conversions (§4.2).
@@ -2886,7 +2900,7 @@ def _verify_nc_rerun_after_ts(
         )
         if run_obj is None or run_obj.status != "completed":
             return False, []
-        if entry_ts is not None and _aware(run_obj.timestamp) < entry_ts:
+        if entry_ts is not None and not started_after(run_obj, entry_ts):
             return False, []
         nc_rids.append(nc_rid)
     return True, nc_rids
@@ -3068,6 +3082,7 @@ def _evaluate_node_graph_entry(
     return entry
 
 
+@order_context
 def evaluate_g26_record(
     *,
     declaration: Mapping[str, Any],
@@ -3152,7 +3167,7 @@ def evaluate_g26_record(
             if (
                 not first_has_prior_runs
                 and results_start is not None
-                and _aware(e.appended_at) < results_start
+                and precedes_results(_aware(e.appended_at), results_start)
             ):
                 continue
             if store.has(e.declaration_sha256):

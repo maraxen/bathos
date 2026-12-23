@@ -46,6 +46,7 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
+from bathos.run_clock import watching
 from bathos.schema import Run
 
 DISCREPANCY_KINDS: frozenset[str] = frozenset(
@@ -483,6 +484,7 @@ def _record_discrepancy_snapshot(
     atomic_write_bytes(snap_path, (prev + line).encode("utf-8"))
 
 
+@watching()
 def register_discrepancies(
     discrepancies_path: Path | str,
     *,

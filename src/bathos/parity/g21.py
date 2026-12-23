@@ -43,6 +43,7 @@ from bathos.parity.ledger import (
     KIND_REGISTRATION,
     ParityLedgerEntry,
 )
+from bathos.parity.run_order import order_context, precedes_results, precedes_runs, started_after
 from bathos.parity.schema import compute_cell_id, is_sha256_hex
 from bathos.parity.selectors import (
     SelectorEmptyMatchError,
@@ -412,7 +413,7 @@ def _check_route_p_clearing(
             continue
         meta = _parse_metadata_dict(getattr(run, "metadata", None))
         conf_of = str(meta.get("confirmation_of", "")).strip()
-        if conf_of in (entry_id, created_id) and _aware(run.timestamp) >= created_at:
+        if conf_of in (entry_id, created_id) and started_after(run, created_at):
             conf_runs.append(run)
     min_floor = max(1, floor) if cell_row.get("declared_kind") == "bitwise" else max(2, floor)
     if not conf_runs:
@@ -635,11 +636,12 @@ def verify_known_code_defect_from_other_record(
     cur_decl_entries = [
         e for e in bounded if e.kind == KIND_DECLARATION and e.record_id == record_id
     ]
-    if cur_decl_entries and not (src_disc_ts < _aware(cur_decl_entries[0].appended_at)):
+    # Both are entries of one ledger, so their append order decides, not their stamps.
+    if cur_decl_entries and not (src_disc_entry.entry_id < cur_decl_entries[0].entry_id):
         return _known_from_fail(
             f"source discrepancy {src_did!r} was anchored at/after {record_id!r} first declaration"
         )
-    if results_start is not None and not (src_disc_ts < results_start):
+    if results_start is not None and not precedes_results(src_disc_ts, results_start):
         return _known_from_fail(
             f"source discrepancy {src_did!r} was anchored at/after {record_id!r} results start"
         )
@@ -896,8 +898,8 @@ def _verify_discrepancy_basis(
     cell_first_start = min((_aware(r.timestamp) for r in cell_runs), default=None)
     pre_results_ok = (
         (not first_has_prior_runs or bool(known_from_res and known_from_res["ok"]))
-        and (results_start is None or created_at < results_start)
-        and (cell_first_start is None or created_at < cell_first_start)
+        and precedes_results(created_at, results_start)
+        and (cell_first_start is None or precedes_runs(created_at, cell_runs))
     )
 
     current_entry_sha = discrepancy_entry_sha256(entry)
@@ -1005,13 +1007,13 @@ def _verify_discrepancy_basis(
         clock_ok = results_start is not None and bool(arm_run_ids)
         if clock_ok:
             arm_script_fps: set[str] = set()
-            cited_timestamps: list[datetime] = []
+            cited_runs: list[Run] = []
             for rid in test_run_ids:
                 r_obj = clock_runs_by_id.get(rid) or all_runs_by_id.get(rid)
                 if r_obj is None or r_obj.status != "completed":
                     clock_ok = False
                     break
-                cited_timestamps.append(_aware(r_obj.timestamp))
+                cited_runs.append(r_obj)
                 if rid in test_run_ids:
                     arm_script_fps.update(_run_script_fingerprints(r_obj))
             if clock_ok and arm_script_fps:
@@ -1020,11 +1022,9 @@ def _verify_discrepancy_basis(
                     if cand is None or cand.status != "completed":
                         continue
                     if _run_script_fingerprints(cand) & arm_script_fps:
-                        cited_timestamps.append(_aware(cand.timestamp))
-            if clock_ok and cited_timestamps:
-                min_arm_start = min(cited_timestamps)
-                if not (created_at < min_arm_start):
-                    clock_ok = False
+                        cited_runs.append(cand)
+            if clock_ok and cited_runs and not precedes_runs(created_at, cited_runs):
+                clock_ok = False
 
         ok = hyp_ok and stage_b_ok and clock_ok
         return {
@@ -1216,6 +1216,7 @@ def _check_umbrella_waiver_judgement(
         return False
 
 
+@order_context
 def evaluate_g21_record(
     *,
     declaration: Mapping[str, Any],

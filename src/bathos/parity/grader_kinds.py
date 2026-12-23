@@ -1069,6 +1069,7 @@ def check_fallback_declared_after_results(
     record_id: str,
     first_result_ts: str | None,
     result_decl_shas: Sequence[str] = (),
+    stamped_after_results: Callable[[Any], bool] | None = None,
 ) -> None:
     """Reject fallback_use or precision_amplification introduced after results already existed."""
     if not first_result_ts or not _has_fallback_spec(decl):
@@ -1098,6 +1099,11 @@ def check_fallback_declared_after_results(
             )
 
     # 2. Also inspect ledger declaration chain timestamps vs first_result_ts.
+    def _after(entry: Any) -> bool:
+        if stamped_after_results is not None:
+            return stamped_after_results(entry)
+        return entry.appended_at > first_result_ts
+
     prior_without_fallback = False
     for entry in read_entries(store.root):
         if entry.record_id != record_id or entry.kind != KIND_DECLARATION:
@@ -1105,12 +1111,12 @@ def check_fallback_declared_after_results(
         had_fb = _parsed_has_fallback(entry.declaration_sha256)
         if had_fb is None:
             continue
-        if not had_fb and (entry.appended_at <= first_result_ts or entry.supersedes == ""):
+        if not had_fb and (not _after(entry) or entry.supersedes == ""):
             prior_without_fallback = True
         if (
             had_fb
             and prior_without_fallback
-            and (entry.appended_at > first_result_ts or bool(entry.supersedes))
+            and (_after(entry) or bool(entry.supersedes))
         ):
             raise ParityValidationError(
                 _issue(

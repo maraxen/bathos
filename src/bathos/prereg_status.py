@@ -102,6 +102,22 @@ class PreregResult:
     ledger_entry_id: str | None = None
     high_water_mark: str | None = None
     store_mismatch: bool = False
+    #: debt 4439 (see bathos.parity.run_order). Not part of the anchor metadata.
+    ledger_entry_hash: str | None = None
+    mark_hash: str | None = None
+    store: str | None = None
+
+    def order_witness(self) -> dict[str, object] | None:
+        """The ledger position read at launch, or None when no ledger was read."""
+        if self.store is None:
+            return None
+        return {
+            "entry_id": self.ledger_entry_id,
+            "entry_hash": self.ledger_entry_hash,
+            "mark": self.high_water_mark,
+            "mark_hash": self.mark_hash,
+            "store": self.store,
+        }
 
     def as_metadata(self) -> dict[str, object]:
         return {
@@ -241,6 +257,8 @@ def _parity_branch(
             None,
             lookup.mark,
             lookup.store_mismatch,
+            mark_hash=lookup.mark_hash,
+            store=lookup.store,
         )
     status, reason = sidecar_commit_state(sidecar_path, sidecar_sha256, deadline=deadline)
     return PreregResult(
@@ -251,6 +269,9 @@ def _parity_branch(
         lookup.entry.entry_id,
         lookup.mark,
         lookup.store_mismatch,
+        ledger_entry_hash=lookup.entry.entry_hash,
+        mark_hash=lookup.mark_hash,
+        store=lookup.store,
     )
 
 

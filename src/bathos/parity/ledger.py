@@ -55,6 +55,7 @@ import pyarrow.parquet as pq
 from bathos.ledger import AppendOnlyLedger
 from bathos.parity.schema import canonical_json, resolve_authoritative_reference
 from bathos.parity.store import ParityStore, atomic_write_json, resolve_parity_store
+from bathos.run_clock import current_watch
 
 LEDGER_DIRNAME = "ledger"
 FRAGMENT_PREFIX = "entry"
@@ -212,6 +213,14 @@ def high_water_mark(store_root: Path | str) -> str | None:
     """Return the id of the newest entry, or ``None`` for an empty ledger."""
     ids = _listed_ids(store_root)
     return ids[-1] if ids else None
+
+
+def entry_hash_at(store_root: Path | str, entry_id: str) -> str | None:
+    """The hash of one entry, or ``None`` when it cannot be read."""
+    try:
+        return _read_entry_file(_entry_path(store_root, entry_id)).entry_hash
+    except Exception:  # noqa: BLE001 - an unreadable entry only means no order witness
+        return None
 
 
 def latest_per_record(entries: Iterable[ParityLedgerEntry]) -> dict[str, ParityLedgerEntry]:
@@ -394,6 +403,15 @@ def append_entry(
         prev_hash = (
             GENESIS_HASH if tail is None else _read_entry_file(_entry_path(root, tail)).entry_hash
         )
+        if (watch := current_watch()) is not None:
+            watch.sample()  # bracket the stamp: a step can be very short
+        appended_at = datetime.now(UTC).isoformat()
+        # debt 4439: an entry whose writer saw the wall clock step says so, so its stamp is not
+        # trusted. Sampled after the stamp is read.
+        watch = current_watch()
+        jump = watch.jump_s() if watch is not None else 0.0
+        if jump:
+            payload_json = canonical_json({**payload, "clock_jump_s": jump})
         fields: dict[str, Any] = {
             "entry_id": format_entry_id(seq),
             "kind": kind,
@@ -402,7 +420,7 @@ def append_entry(
             "supersedes": effective_supersedes,
             "pair_key": pair_key,
             "payload": payload_json,
-            "appended_at": datetime.now(UTC).isoformat(),
+            "appended_at": appended_at,
             "prev_hash": prev_hash,
         }
         entry = ParityLedgerEntry(**fields, entry_hash=entry_hash_of(fields))

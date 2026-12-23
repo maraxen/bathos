@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Order of a run and its declaration when the wall clock steps (debt 4439):** a parity-bound `bth run` now records the ledger position it read at launch. G03, the registered-declaration choice and `bth parity audit` use it before timestamps. The amendment, discrepancy, negative-control, confirmation-run and supersession checks of the grader use the same order. A run or ledger entry whose writer saw the clock step, with no ledger position to decide and stamps within the step plus 60 s, is `order unknown`: confirmatory cells cannot pass, and the result and report give the reason. Records without these facts are compared by timestamps as before. Bundle ingest, standalone bundle anchors, approval expiry, campaign and observation ordering still read timestamps only. A step that starts and returns between two clock samples is not seen.
+
 ### Added
+- **`bth doctor --clock`:** samples the wall clock against the boot clock for 10 s and reports a step (see `docs/clock-steps.md`). Off by default because of the wait.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
 ## [0.24.0] - 2026-12-21

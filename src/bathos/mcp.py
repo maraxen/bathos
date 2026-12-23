@@ -10357,17 +10357,28 @@ def doctor_tool(
     dry_run: bool = False,
     ignore_outputs: bool = False,
     project_root: str = "",
+    clock: bool = False,
 ) -> dict:
-    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`."""
+    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`.
+
+    ``--clock`` also samples the wall clock for 10 s and reports a step. Opt-in, because of the wait.
+    """
     from bathos.doctor import run_doctor
 
     root = _resolve_project_root(project_root or None)
-    return run_doctor(
+    report = run_doctor(
         fix_ignores=fix_ignores,
         dry_run=dry_run,
         ignore_outputs=ignore_outputs,
         project_root=root,
     )
+    if clock:
+        from bathos.run_clock import check_clock
+
+        report["clock"] = check_clock()
+        if not report["clock"]["steady"]:
+            report["ok"] = report["validation_ok"] = False
+    return report
 
 
 @cisternal.tool(registry="bathos", name="doctor")

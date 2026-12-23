@@ -28,10 +28,12 @@ from pathlib import Path
 from bathos.parity.ledger import (
     ParityLedgerEntry,
     ParityLedgerError,
+    entry_hash_at,
     find_declaration_entry,
     has_record_entry,
     high_water_mark,
 )
+from bathos.parity.run_order import store_key
 from bathos.parity.store import resolve_parity_store, resolve_start_dir
 from bathos.prereg_status import (
     REASON_ANCHOR_FAILED,
@@ -70,6 +72,10 @@ class DeclarationLookup:
     entry: ParityLedgerEntry | None
     mark: str | None
     store_mismatch: bool = False
+    #: debt 4439: what orders the run against later entries. ``store`` is set once the ledger was
+    #: read, so an empty mark is told apart from "never looked".
+    mark_hash: str | None = None
+    store: str | None = None
 
 
 def anchor_declaration(
@@ -87,6 +93,8 @@ def anchor_declaration(
     sha: str | None = None
     mark: str | None = None
     store_mismatch = False
+    mark_hash: str | None = None
+    store: str | None = None
     try:
         decl = declaration_path.resolve()
         try:
@@ -105,36 +113,36 @@ def anchor_declaration(
         # Review item 8: the mark comes first, so a declare that lands while the file is read is
         # after it.
         mark = high_water_mark(root)
+        mark_hash = entry_hash_at(root, mark) if mark is not None else None
+        store = store_key(root)
         if not decl.is_file():
-            return DeclarationLookup(REASON_DECLARATION_MISSING, None, None, mark, store_mismatch)
+            return DeclarationLookup(REASON_DECLARATION_MISSING, None, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
         raw = decl.read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         try:
             file_record = tomllib.loads(raw.decode("utf-8"))["parity"]["record_id"]
         except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
-            return DeclarationLookup(REASON_DECLARATION_UNREADABLE, sha, None, mark, store_mismatch)
+            return DeclarationLookup(REASON_DECLARATION_UNREADABLE, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
         if file_record != record_id:
             return DeclarationLookup(
-                REASON_DECLARATION_RECORD_MISMATCH, sha, None, mark, store_mismatch
-            )
+                REASON_DECLARATION_RECORD_MISMATCH, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
         if mark is None:
-            return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, None, store_mismatch)
+            return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, None, store_mismatch, mark_hash=mark_hash, store=store)
         entry = find_declaration_entry(root, record_id, sha, up_to=mark, check=check)
         if entry is not None:
-            return DeclarationLookup(REASON_DECLARATION_LEDGERED, sha, entry, mark, store_mismatch)
+            return DeclarationLookup(REASON_DECLARATION_LEDGERED, sha, entry, mark, store_mismatch, mark_hash=mark_hash, store=store)
         if has_record_entry(root, record_id, up_to=mark, check=check):
             return DeclarationLookup(
-                REASON_DECLARATION_NOT_LEDGERED, sha, None, mark, store_mismatch
-            )
-        return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, mark, store_mismatch)
+                REASON_DECLARATION_NOT_LEDGERED, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
+        return DeclarationLookup(REASON_NO_LEDGER_ENTRY, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
     except AnchorDeadlineExceeded:
-        return DeclarationLookup(REASON_ANCHOR_TIMEOUT, sha, None, mark, store_mismatch)
+        return DeclarationLookup(REASON_ANCHOR_TIMEOUT, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
     except ParityLedgerError as exc:
         logger.warning("parity ledger unreadable for %s: %s", record_id, exc)
-        return DeclarationLookup(REASON_LEDGER_UNREADABLE, sha, None, mark, store_mismatch)
+        return DeclarationLookup(REASON_LEDGER_UNREADABLE, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
     except Exception as exc:
         logger.warning("declaration lookup failed for %s: %s", record_id, exc)
-        return DeclarationLookup(REASON_ANCHOR_FAILED, sha, None, mark, store_mismatch)
+        return DeclarationLookup(REASON_ANCHOR_FAILED, sha, None, mark, store_mismatch, mark_hash=mark_hash, store=store)
 
 
 def declaration_drift(

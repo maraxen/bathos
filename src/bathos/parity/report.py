@@ -812,6 +812,8 @@ def build_parity_report(
             "schema": REPORT_SCHEMA_VERSION,
         },
     }
+    if result.get("order_unknown"):
+        report_body["order_unknown"] = list(result["order_unknown"])
 
     h2 = hashlib.sha256(canonical_report_bytes(report_body)).hexdigest()
     t1 = render_t1(report_body, h2)
@@ -2951,6 +2953,7 @@ def render_report_markdown(
             "",
             "## Per-Component Detail",
             "",
+            *(f"- **Order unknown:** {r}" for r in report.get("order_unknown") or ()),
             f"- **First divergence:** {_format_first_divergence_summary(report.get('first_divergence', 'not computed'))}",
             f"- **Consistency flags:** {len(report.get('consistency_flags') or ())}",
             "",

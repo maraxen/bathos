@@ -69,6 +69,18 @@ def sample_run() -> Run:
 
 
 @pytest.fixture(autouse=True)
+def steady_clock_watch(monkeypatch):
+    """debt 4439: the clock watch reads a steady wall clock in tests, whatever this machine does.
+
+    A test that plants a step overrides ``bathos.run_clock._wall``. Subprocesses are not covered.
+    """
+    from bathos import run_clock
+
+    base = run_clock._wall() - run_clock.boot_s()
+    monkeypatch.setattr(run_clock, "_wall", lambda: base + run_clock.boot_s())
+
+
+@pytest.fixture(autouse=True)
 def clear_myxcel_env(monkeypatch):
     """Autouse fixture to clear all MYXCEL_* env vars for each test.
 
