@@ -710,3 +710,94 @@ def test_read_run_fragment_skips_corrupt_and_empty_exception_message_exits_nonze
         )
         assert res.exit_code != 0
         assert "CampaignError" in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# Debt 3947: one campaign whose cool-tier shards disagree on the timestamp type
+# (string in some files, timestamp[us, tz=UTC] in others) must still be readable
+# by campaign review and campaign-scoped postmortem scaffolding.
+# ---------------------------------------------------------------------------
+
+
+def test_campaign_review_and_postmortem_scaffold_survive_mixed_timestamp_shards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bathos.campaigns import Campaign, write_campaign_cool
+    from bathos.mcp import campaign_review_tool, postmortem_scaffold_tool
+
+    cat = tmp_path / "catalog"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    init_catalog(cat)
+    compact(cat)
+    cid = "dd3947-aaaa-bbbb-cccc-ddddeeee3947"
+    write_campaign_cool(
+        Campaign(
+            id=cid,
+            project_slug="prolix",
+            name="debt-3947",
+            mode="exploration",
+            status="open",
+            started_at="2026-12-01T00:00:00+00:00",
+        ),
+        cat,
+    )
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(cat))
+
+    # Shard A: timestamp typed timestamp[us, tz=UTC] (what write_run emits today).
+    r_utc = Run(
+        id="run-3947-utc",
+        project_slug="prolix",
+        command="python a.py",
+        argv=["python", "a.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+        campaign_id=cid,
+    )
+    write_run(r_utc, cat)
+
+    # Shard B: same campaign, timestamp stored as a plain string (legacy writer).
+    r_str = Run(
+        id="run-3947-str",
+        project_slug="prolix",
+        command="python b.py",
+        argv=["python", "b.py"],
+        git_hash="abc",
+        git_branch="main",
+        git_dirty=False,
+        status="completed",
+        exit_code=0,
+        outcome="pass",
+        campaign_id=cid,
+    )
+    _make_string_ts_fragment(
+        r_str,
+        cat / "runs" / "prolix" / f"run_{r_str.id}.parquet",
+        ["2026-12-02T10:00:00+00:00"],
+    )
+
+    # The two shards really carry different Arrow types on disk.
+    utc_type = (
+        pq.read_schema(cat / "runs" / "prolix" / f"run_{r_utc.id}.parquet").field("timestamp").type
+    )
+    str_type = (
+        pq.read_schema(cat / "runs" / "prolix" / f"run_{r_str.id}.parquet").field("timestamp").type
+    )
+    assert utc_type == UTC_TIMESTAMP_TYPE
+    assert pa.types.is_string(str_type)
+    assert utc_type != str_type
+
+    review = campaign_review_tool(campaign_id=cid, catalog_dir=str(cat))
+    assert "error" not in review, review
+    assert review.get("total_runs") == 2
+
+    scaffold = postmortem_scaffold_tool(
+        campaign_id=cid, catalog_dir=str(cat), workspace_root=str(ws)
+    )
+    assert "error" not in scaffold, scaffold
+    assert "path" in scaffold, scaffold
+    assert Path(scaffold["path"]).is_file()
