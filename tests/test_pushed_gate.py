@@ -502,7 +502,8 @@ def test_matrix_unpushed(tmp_path: Path) -> None:
     assert res.status == "refused"
     assert statuses(res) == {"head_not_pushed"}
     hint = res.problems[0].hint
-    assert "push -u origin main" in hint and " fetch origin" not in hint
+    assert "push -u origin main" in hint
+    assert " fetch origin, then rerun" in hint and hint.rstrip().splitlines()[-1].startswith("# ")
 
 
 def test_matrix_unpushed_advisory_warns(tmp_path: Path) -> None:

@@ -2201,6 +2201,10 @@ class PushedGateConfigError(BathosError):
 
     code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
 
+    def __init__(self, message: str, *, hint: str = "") -> None:
+        super().__init__(message)
+        self.hint = hint or "fix the [run.pushed] table named above"
+
 
 class ParityDialogueError(BathosError):
     """Raised when declare-time HiTL dialogue refuses a newly synthesized commitment (#4147)."""

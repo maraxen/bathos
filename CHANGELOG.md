@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
+
 ### Changed
-- **Finding runs with unpushed code are refused by default (`#4272`):** `bth run`, `bth submit` and `bth run --bth-on-remote` refuse a finding whose code is not on a pushed branch; advisory runs warn and run. Override once with `--bth-allow-unpushed-reason`; set `[run.pushed] policy` to `warn` or `off`. Refusals print one summary line and the fix commands; `bth campaign add` warns on such runs.
+- **Finding runs with unpushed code are refused by default (`#4272`):** `bth run`, `bth submit` and `bth run --bth-on-remote` refuse a finding whose code is not on a pushed branch; advisory runs warn and run. A refused `bth run` prints one short JSON object on stdout and pasteable git commands on stderr. Override once with `--bth-allow-unpushed-reason` (MCP `allow_unpushed_reason`), or set `[run.pushed] policy` to `warn` or `off`. `bth show` and `bth campaign add` report runs that were not verified as pushed.
 
 ## [0.24.0] - 2026-12-21
 

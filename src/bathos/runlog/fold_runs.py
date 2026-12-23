@@ -635,7 +635,13 @@ def fold_run(events: list[dict]) -> dict[str, Any]:
                 if isinstance(loaded_m, dict):
                     parsed_m = loaded_m
         if parsed_m:
-            for ep_key in ("epistemic_outcome", "deciding_check_for", "parity_regime", "ratchet"):
+            for ep_key in (
+                "epistemic_outcome",
+                "deciding_check_for",
+                "parity_regime",
+                "ratchet",
+                "pushed_gate",  # #4272: `bth show` and `campaign add` read it from the index
+            ):
                 if ep_key in parsed_m and ep_key not in metadata:
                     metadata[ep_key] = parsed_m[ep_key]
 

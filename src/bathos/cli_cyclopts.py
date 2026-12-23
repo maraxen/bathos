@@ -1173,9 +1173,7 @@ def submit(
     bth_pristine: Annotated[
         bool, cyclopts.Parameter(name=("--bth-pristine", "--pristine"))
     ] = False,
-    bth_attest: Annotated[
-        list[str] | None, cyclopts.Parameter(name="--bth-attest")
-    ] = None,
+    bth_attest: Annotated[list[str] | None, cyclopts.Parameter(name="--bth-attest")] = None,
     bth_allow_unpushed_reason: Annotated[
         str, cyclopts.Parameter(name="--bth-allow-unpushed-reason")
     ] = "",
@@ -1258,7 +1256,9 @@ def submit(
                 with open(sidecar_path, "rb") as f:
                     sidecar_data = tomllib.load(f)
             except tomllib.TOMLDecodeError:
-                sidecar_data = None  # the pushed-branch gate reports sidecar_invalid before any push
+                sidecar_data = (
+                    None  # the pushed-branch gate reports sidecar_invalid before any push
+                )
             except (FileNotFoundError, OSError) as e:
                 print(f"Failed to read sidecar {sidecar_path}: {e}", file=sys.stderr)
                 raise SystemExit(1) from None
@@ -1539,7 +1539,6 @@ def submit(
 
     # 3-gate. Pushed-branch gate (#4272, FR-6): every submit, with or without --bth-pristine, before
     # resolve_cluster_config, so before any push or cluster contact.
-    from bathos.errors import RESOLUTION_HINTS as _GATE_HINTS
     from bathos.errors import BathosErrorCode as _GateCode
     from bathos.errors import PushedGateConfigError
     from bathos.pushed_gate import submit_gate
@@ -1561,7 +1560,7 @@ def submit(
                 {
                     "error_code": _GateCode.INVALID_PARAM.value,
                     "error": str(exc),
-                    "resolution_hint": _GATE_HINTS[_GateCode.INVALID_PARAM],
+                    "resolution_hint": exc.hint,
                 }
             ),
             file=sys.stderr,
@@ -1571,9 +1570,12 @@ def submit(
         print(gate_line, file=sys.stderr)
     if gate.refusal is not None:
         print(f"BLOCKED [{gate.refusal['error_code']}]: {gate.refusal['error']}", file=sys.stderr)
+        if gate.refusal.get("summary"):
+            print(f"  {gate.refusal['summary']}", file=sys.stderr)
+        # Bare lines: each is a git command or a `#` comment, so it can be pasted.
         for hint_line in str(gate.refusal.get("resolution_hint", "")).splitlines():
             if hint_line:
-                print(f"  hint: {hint_line}", file=sys.stderr)
+                print(hint_line, file=sys.stderr)
         raise SystemExit(1)
 
     # 4. Resolve cluster config

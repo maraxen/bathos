@@ -1,0 +1,31 @@
+[validation]
+property = "On a real cluster the pushed-branch gate (#4272) carries its attestation to the node intact, the node skips its check only for attested bytes, and the stored record says so"
+reference = "spec 261221_pushed-branch-provenance-gate-4272; PR 283 review dsp_7c1e4914c077134e, section on the cluster job (six points). Procedure: the script's docstring"
+tolerance = "exact: all booleans true; node_has_git, node_has_provenance and head_match are recorded facts"
+
+[outcomes.pass]
+condition = "attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused"
+decision = "The gate may ship with policy = refuse as the default for cluster projects"
+reasoning = "Each link is needed for a queued finding job to run when its code is pushed and to stop when it is not"
+
+[outcomes.fail]
+condition = "NOT (attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused)"
+decision = "Keep policy = warn committed in cluster projects until the failing link is fixed"
+reasoning = "The gate fails closed, so a transport fault refuses jobs after they have queued"
+
+[outcomes.residual]
+condition = "TRUE"
+decision = "A field is missing or null; treat as fail and read the job logs"
+reasoning = "Catch-all so a malformed result is never labelled pass"
+is_residual = true
+
+[result_schema]
+attestation_intact = "bool"
+node_has_git = "bool"
+node_has_provenance = "bool"
+node_attested = "bool"
+wrapper_attested = "bool"
+unattested_refused = "bool"
+head_match = "str"
+head_match_right = "bool"
+stale_refused = "bool"

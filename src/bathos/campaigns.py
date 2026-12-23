@@ -630,7 +630,7 @@ def create_campaign(
 
 
 def campaign_add_warnings_for_run(run) -> list[str]:
-    """One warning when a finding run's stored gate record says its code was not pushed (#4272).
+    """One warning when a run's stored gate record does not say its code was pushed (#4272).
     Advisory only: the add is never refused for it."""
     import json as _json
 
@@ -641,13 +641,29 @@ def campaign_add_warnings_for_run(run) -> list[str]:
         except ValueError:
             meta = {}
     gate = meta.get("pushed_gate") if isinstance(meta, dict) else None
-    if not isinstance(gate, dict) or gate.get("level") != "finding" or gate.get("status") == "passed":
+    if not isinstance(gate, dict) or gate.get("status") == "passed":
         return []
     run_id = run.get("id", "") if isinstance(run, dict) else getattr(run, "id", "")
     return [
-        f"warning: run {str(run_id)[:8]}: its code was not pushed "
+        f"warning: run {str(run_id)[:8]}: not verified as pushed "
         f"(gate status {gate.get('status')}); the campaign add was kept"
     ]
+
+
+def campaign_add_warnings(run_id: str, catalog_dir: Path, db=None) -> list[str]:
+    """`campaign_add_warnings_for_run` for a stored run, looked up as `bth show` does (index in
+    log mode), or on ``db`` when the caller holds the warm catalog open. Never raises."""
+    from bathos.query import get_run
+
+    try:
+        if db is not None:
+            row = db.execute("SELECT metadata FROM runs WHERE id = ?", [run_id]).fetchone()
+            if row:
+                return campaign_add_warnings_for_run({"id": run_id, "metadata": row[0]})
+        run = get_run(run_id, Path(catalog_dir), allow_cool_fallback=True)
+    except Exception:  # noqa: BLE001 - advisory only; the add must not fail for it
+        return []
+    return campaign_add_warnings_for_run(run) if run is not None else []
 
 
 def add_run_to_campaign(
@@ -710,13 +726,8 @@ def add_run_to_campaign(
     if catalog_dir is not None:
         import sys as _sys
 
-        from bathos.catalog import read_runs as _read_runs
-
-        for run in _read_runs(Path(catalog_dir)):
-            if getattr(run, "id", "") == run_id:
-                for line in campaign_add_warnings_for_run(run):
-                    print(line, file=_sys.stderr)
-                break
+        for line in campaign_add_warnings(run_id, catalog_dir, db=hook_db):
+            print(line, file=_sys.stderr)
     run_stepback_triggers_nonblocking(
         campaign_id,
         catalog_dir,

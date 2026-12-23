@@ -1223,8 +1223,10 @@ def get_run_tool(
     try:
         import json as _json
 
-        _meta = run.metadata if isinstance(run.metadata, dict) else _json.loads(run.metadata or '{}')
-        gate_rec = _meta.get('pushed_gate') if isinstance(_meta, dict) else None
+        _meta = (
+            run.metadata if isinstance(run.metadata, dict) else _json.loads(run.metadata or "{}")
+        )
+        gate_rec = _meta.get("pushed_gate") if isinstance(_meta, dict) else None
     except (TypeError, ValueError, AttributeError):
         gate_rec = None
     if isinstance(gate_rec, dict):
@@ -1232,7 +1234,7 @@ def get_run_tool(
 
         note = gate_state_line(gate_rec)
         if note:
-            run_dict['pushed_gate'] = note
+            run_dict["pushed_gate"] = note
     return run_dict
 
 
@@ -5296,20 +5298,25 @@ def run_tool(
             )
         except UnpushedRunCodeError as exc:
             # The pushed-branch gate refused before any stub or SSH call (#4272, FR-11).
+            from bathos.pushed_gate import refusal_payload, short_refusal, surface_var
+
             payload = exc.payload or {}
+            if "pushed_gate" in payload:  # word the hint for this caller
+                payload = refusal_payload(
+                    payload["pushed_gate"], surface=surface_var.get() or "mcp"
+                )
             return {
                 "ok": False,
                 "error": str(exc),
-                "error_code": payload.get("error_code", BathosErrorCode.UNPUSHED_RUN_CODE.value),
-                "resolution_hint": payload.get("resolution_hint", ""),
-                "pushed_gate": payload.get("pushed_gate"),
+                "error_code": BathosErrorCode.UNPUSHED_RUN_CODE.value,
+                **short_refusal(payload),
             }
         except PushedGateConfigError as exc:
             return {
                 "ok": False,
                 "error": str(exc),
                 "error_code": BathosErrorCode.INVALID_PARAM.value,
-                "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+                "resolution_hint": exc.hint,
             }
         except RemoteOutputsUndeclaredError as exc:
             return {
@@ -5524,8 +5531,10 @@ def run_tool(
             response["resolution_hint"] = ep_adv.get("resolution_hint", "")
             if "cleanliness" in ep_adv:
                 response["cleanliness"] = ep_adv["cleanliness"]
-            if "pushed_gate" in ep_adv:
-                response["pushed_gate"] = ep_adv["pushed_gate"]
+            if "refusal" in ep_adv:
+                # #4272: one short object; the hint is not repeated under `warnings`.
+                response.update(ep_adv["refusal"])
+                response["warnings"] = [a for a in advisories if a is not ep_adv]
         elif outcome_pair is not None and outcome_pair[1]:
             with contextlib.suppress(Exception):
                 parsed_reason = json.loads(outcome_pair[1])
@@ -5605,40 +5614,46 @@ def run_cli_tool(
     "exit_code"-in-any-result convention in render_or_exit would silently
     break `bth show` on any failed run.
     """
-    result = run_tool(
-        script_path=script_path,
-        args=list(args),
-        project_slug=project_slug,
-        catalog_dir=catalog_dir,
-        output_paths=output_paths,
-        tags=tags,
-        agent_mode=agent_mode,
-        derived_from=derived_from,
-        campaign_id=campaign_id,
-        no_sidecar=no_sidecar,
-        sidecar=sidecar,
-        allow_stale=allow_stale,
-        component_id=component_id,
-        component_sidecar_sha256=component_sidecar_sha256,
-        seed=bth_seed,
-        from_observation=from_observation,
-        allow_unbound_outputs=bth_allow_unbound_outputs,
-        on_remote=bth_on_remote,
-        remote_worktree=bth_remote_worktree,
-        push_bundle=bth_push_bundle,
-        remote_bth=bth_remote_bth,
-        coverage_validation=coverage_validation,
-        deciding_check_for=deciding_check_for,
-        inputs=inputs,
-        project_root=bth_project_root or None,
-        require_clean=bth_require_clean,
-        allow_dirty_reason=bth_allow_dirty_reason,
-        pristine=bth_pristine,
-        pristine_root=bth_pristine_root,
-        pristine_share=bth_pristine_share,
-        heldout_fast_path=heldout_fast_path,
-        allow_unpushed_reason=bth_allow_unpushed_reason,
-    )
+    from bathos.pushed_gate import surface_var
+
+    surface_token = surface_var.set("cli")
+    try:
+        result = run_tool(
+            script_path=script_path,
+            args=list(args),
+            project_slug=project_slug,
+            catalog_dir=catalog_dir,
+            output_paths=output_paths,
+            tags=tags,
+            agent_mode=agent_mode,
+            derived_from=derived_from,
+            campaign_id=campaign_id,
+            no_sidecar=no_sidecar,
+            sidecar=sidecar,
+            allow_stale=allow_stale,
+            component_id=component_id,
+            component_sidecar_sha256=component_sidecar_sha256,
+            seed=bth_seed,
+            from_observation=from_observation,
+            allow_unbound_outputs=bth_allow_unbound_outputs,
+            on_remote=bth_on_remote,
+            remote_worktree=bth_remote_worktree,
+            push_bundle=bth_push_bundle,
+            remote_bth=bth_remote_bth,
+            coverage_validation=coverage_validation,
+            deciding_check_for=deciding_check_for,
+            inputs=inputs,
+            project_root=bth_project_root or None,
+            require_clean=bth_require_clean,
+            allow_dirty_reason=bth_allow_dirty_reason,
+            pristine=bth_pristine,
+            pristine_root=bth_pristine_root,
+            pristine_share=bth_pristine_share,
+            heldout_fast_path=heldout_fast_path,
+            allow_unpushed_reason=bth_allow_unpushed_reason,
+        )
+    finally:
+        surface_var.reset(surface_token)
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
 
@@ -9828,8 +9843,15 @@ def campaign_add_tool(
         return {"error": "campaign_id parameter is required"}
 
     cat_dir = _get_catalog_dir(catalog_dir or None)
-    from bathos.campaigns import connect_catalog_db, prepare_catalog_for_conclude
+    # Read before the catalog is opened for writing (#4272).
+    from bathos.campaigns import (
+        campaign_add_warnings,
+        connect_catalog_db,
+        prepare_catalog_for_conclude,
+    )
     from bathos.runlog.emit import unit_of_work
+
+    warnings = campaign_add_warnings(run_id, cat_dir) or campaign_add_warnings(campaign_id, cat_dir)
 
     # One unit of work, so the mode is read once for the whole add (#2843).
     with unit_of_work(cat_dir) as log_mode:
@@ -9853,6 +9875,7 @@ def campaign_add_tool(
                 "run_id": run_id,
                 "campaign_id": campaign_id,
                 "message": f"Added run {run_id} to campaign {campaign_id}",
+                "warnings": warnings,
             }
         except BreakdownRefused as e:
             return _breakdown_refusal_result(e)
@@ -9870,6 +9893,7 @@ def campaign_add_tool(
                             "run_id": campaign_id,
                             "campaign_id": run_id,
                             "message": f"Added run {campaign_id} to campaign {run_id}",
+                            "warnings": warnings,
                         }
                     except BreakdownRefused as e2:
                         return _breakdown_refusal_result(e2)
@@ -14128,6 +14152,9 @@ def closing_dry_run_tool(
     ws = _require_project_root(_coalesce_root(project_root, worktree_root))
     wt = _normalize_root_arg(worktree_root) or ws
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+    # #4272: collect runner advisories, or a gate refusal prints JSON into the protocol stream.
+    advisories: list[dict] = []
+    advisories_token = run_advisories_var.set(advisories)
     try:
         res = run_closing_dry_run(
             spec_path,
@@ -14157,6 +14184,8 @@ def closing_dry_run_tool(
             "error": str(exc),
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
         }
+    finally:
+        run_advisories_var.reset(advisories_token)
 
     out = res.to_dict()
     if not res.ok:
@@ -14167,6 +14196,15 @@ def closing_dry_run_tool(
         out["error_code"] = err_code
         out["error"] = "; ".join(res.errors) or "1-unit closing dry-run failed"
         out["resolution_hint"] = hint
+        refused = next(
+            (a["refusal"] for a in advisories if a.get("code") == "unpushed_run_code"), None
+        )
+        if refused is not None:
+            out.update(refused)
+            # This tool takes no one-off reason, so do not name one.
+            out["resolution_hint"] = "\n".join(
+                ln for ln in refused["resolution_hint"].splitlines() if "One-off" not in ln
+            )
         return out
 
     if not json_output:

@@ -2032,17 +2032,19 @@ def run_script(
                 allow_unpushed_reason=allow_unpushed_reason,
             )
         except UnpushedRunCodeError as exc:
-            print(json.dumps(exc.payload or {"error": str(exc)}), file=sys.stderr)
+            from bathos.pushed_gate import short_refusal
+
+            print(json.dumps(short_refusal(exc.payload or {"error": str(exc)})), file=sys.stderr)
             return 1
         except PushedGateConfigError as exc:
-            from bathos.errors import RESOLUTION_HINTS, BathosErrorCode
+            from bathos.errors import BathosErrorCode
 
             print(
                 json.dumps(
                     {
                         "error_code": BathosErrorCode.INVALID_PARAM.value,
                         "error": str(exc),
-                        "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
+                        "resolution_hint": exc.hint,
                     }
                 ),
                 file=sys.stderr,
@@ -2139,17 +2141,17 @@ def _pushed_gate_decide(
     """
     from bathos.errors import BathosErrorCode, PushedGateConfigError
     from bathos.pushed_gate import (
-        _SHOWN_PATHS,
-        _paths_of,
         check,
         classify,
         emit_no_remote_notice,
         entry_files,
+        gate_lines,
         gate_record,
         load_config,
         match_attestation,
         refusal_payload,
-        unchecked_note,
+        short_refusal,
+        surface_var,
     )
 
     entries = [dataclasses.replace(e, sidecar=sidecar_file) for e in entry_files(argv, cwd)]
@@ -2159,7 +2161,7 @@ def _pushed_gate_decide(
         payload = {
             "error_code": BathosErrorCode.INVALID_PARAM.value,
             "error": str(exc),
-            "resolution_hint": "fix that line in the file named above",
+            "resolution_hint": exc.hint,
         }
         print(json.dumps(payload), file=sys.stderr)
         _pushed_collect({"code": "pushed_gate_config_invalid", **payload})
@@ -2203,51 +2205,42 @@ def _pushed_gate_decide(
                 on_host=on_host,
                 sidecar=sidecar_file,
             )
-            record = gate_record(cls, config, result=result)
+            host = ("mismatch" if value else "absent") if on_host else ""
+            if host and not entries:
+                host = "no_entry"
+            record = gate_record(cls, config, result=result, host_attestation=host)
 
     status = str(record["status"])
     # MCP collects advisories and must not write to stdout (its protocol channel).
-    surface = "mcp" if run_advisories_var.get(None) is not None else "cli"
+    collecting = run_advisories_var.get(None) is not None
+    surface = surface_var.get() or ("mcp" if collecting else "cli")
     if status == "refused":
         payload = refusal_payload(record, surface=surface)
         event("run.preflight_unpushed_refused", error_code=payload["error_code"], pushed_gate=record)
         print(payload["summary"], file=sys.stderr)
         print(payload["resolution_hint"], file=sys.stderr)
-        if surface == "cli":
-            compact = {k: payload[k] for k in ("error_code", "error", "kinds", "count", "paths")}
+        # A collector (run_tool) prints the one result object itself.
+        if not collecting:
+            compact = short_refusal(payload)
+            del compact["resolution_hint"]  # already on stderr
             print(json.dumps(compact))
         _pushed_collect(
             {
                 "code": BathosErrorCode.UNPUSHED_RUN_CODE.value,
                 "message": payload["error"],
                 "resolution_hint": payload["resolution_hint"],
-                "pushed_gate": record,
+                "refusal": short_refusal(payload),
             }
         )
         return record, True
 
     event("run.pushed_gate", pushed_gate=record)
-    kinds = ", ".join(sorted({str(p.get("kind", "")) for p in record["problems"]}))
     line_printed = False
-    note = unchecked_note(config, record)
-    if note:
+    for code, msg in gate_lines(config, record, cls.level):
         line_printed = True
-        print(note, file=sys.stderr)
-        _pushed_collect({"code": "pushed_gate_unchecked", "message": note})
-    if status == "warned":
-        line_printed = True
-        code = "pushed_gate_warn" if cls.level == "finding" else "pushed_gate_advisory"
-        paths = _paths_of(record["problems"])
-        if cls.level == "finding":
-            msg = (
-                f"pushed-gate: not pushed ({', '.join(paths[:_SHOWN_PATHS]) or kinds}); "
-                f"running anyway (policy = {config.policy})"
-            )
-        else:
-            msg = f"pushed-gate: {paths[0] if paths else kinds} not pushed; advisory run, not blocked"
         print(msg, file=sys.stderr)
         _pushed_collect({"code": code, "message": msg})
-    elif status == "no_remote" and config.no_remote == "warn":
+    if status == "no_remote" and config.no_remote == "warn":
         # One stderr line per process; the advisory is appended on every run (FR-10).
         line_printed = True
         emit_no_remote_notice()

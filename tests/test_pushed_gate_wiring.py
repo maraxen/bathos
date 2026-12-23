@@ -529,7 +529,7 @@ def test_mcp_refusal_envelope(pushed: Path, cat: Path) -> None:
     assert res["ok"] is False
     assert res["error_code"] == "unpushed_run_code"
     assert res["resolution_hint"]
-    assert res["pushed_gate"]["status"] == "refused"
+    assert "pushed_gate" not in res and res["kinds"] == ["head_not_pushed"]
     assert read_runs(cat) == []
 
 

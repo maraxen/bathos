@@ -37,6 +37,9 @@ jobs:
           enable-cache: true
       - name: Set up Python
         run: uv python install 3.13
+      - name: Check uv.lock is current
+        # Must run before `uv sync`, which rewrites a stale lock and hides the problem.
+        run: uv lock --check
       - name: Install dependencies
         # --all-extras, not plain --dev: stats and viz tests require optional extras.
         run: uv sync --all-extras --dev
@@ -50,6 +53,11 @@ jobs:
       - name: Verify test shard partition
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/shard_tests.py --verify-partition --total 6
+      - name: Check CHANGELOG placement
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/ci/check_changelog.py --base "origin/$BASE_REF"
       - name: Check post-merge tree dedup
         id: dedup
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

@@ -48,7 +48,8 @@ def test_refusal_stderr_is_one_summary_and_commands_once(pushed, cat, capsys) ->
     new = _untracked_finding(pushed)
     assert _run(pushed, cat, new) == 1
     cap = capsys.readouterr()
-    assert 1 <= cap.err.count("git -C") <= 3, cap.err
+    commands = [ln for ln in cap.err.splitlines() if ln.startswith("git -C")]
+    assert 1 <= len(commands) <= 3 and len(set(commands)) == len(commands), cap.err
     assert cap.err.count("\n") <= 8, cap.err
 
 
@@ -137,7 +138,7 @@ def test_hinted_push_uses_the_upstream_remote(pushed, cat, capsys, tmp_path) -> 
     pushes = [c for c in _hint_commands(err) if " push " in c]
     assert pushes, err
     assert " alpha " in pushes[0] and " origin " not in pushes[0], pushes[0]
-    assert "fetch" not in err, err
+    assert not any(c.startswith("git ") and " fetch " in c for c in _hint_commands(err)), err
 
 
 # ── M5: a weakened setting is visible on one line, and is not a full pass ───
@@ -254,7 +255,7 @@ def test_campaign_add_warns_on_a_run_whose_code_was_not_pushed(pushed, cat) -> N
 
     run = read_runs(cat)[-1]
     warnings = campaign_add_warnings_for_run(run)
-    assert len(warnings) == 1 and "code was not pushed" in warnings[0], warnings
+    assert len(warnings) == 1 and "not verified as pushed" in warnings[0], warnings
     assert campaign_add_warnings_for_run({"metadata": "{}"}) == []
 
 
