@@ -89,7 +89,7 @@ bth sql "SELECT project_slug, count(*) FROM runs GROUP BY 1"
 - `bth campaign ls` — list campaigns
 - `bth campaign show <id>` — show campaign details and runs
 - `bth campaign review <id>` — statistical summary and anomaly detection
-- `bth campaign conclude <id> --outcome <label>` — close campaign with outcome
+- `bth campaign conclude <id> --outcome-label <label>` — close campaign with outcome
 
 ## Script conventions
 
