@@ -219,10 +219,7 @@ def test_record_bad_sha_is_400(tmp_path: Path) -> None:
     assert client.get(f"/parity/records/{rid}", params={"record_sha256": "xyz"}).status_code == 400
 
 
-def test_record_regrade_selects_versions_and_marks_superseded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _trust_hashes(monkeypatch)
+def test_record_regrade_selects_versions_and_marks_superseded(tmp_path: Path) -> None:
     client, rid, sha, rep_path, _store = _graded_client(tmp_path)
     _write_version(rep_path, rid, 2, verdict="fail")
     latest = client.get(f"/parity/records/{rid}", params={"record_sha256": sha})
@@ -230,8 +227,7 @@ def test_record_regrade_selects_versions_and_marks_superseded(
     assert "version 2" in latest.text.lower()
     assert "SUPERSEDED: this is report version" not in latest.text
     assert "LATEST: report version 2" in latest.text
-    assert "<iframe" not in latest.text
-    assert "fail" in latest.text
+    assert "fail" in client.get(_iframe_src(latest.text)).text
     older = client.get(f"/parity/records/{rid}", params={"record_sha256": sha, "report_version": 1})
     assert older.status_code == 200
     assert "SUPERSEDED: this is report version 1" in older.text
@@ -677,10 +673,7 @@ def test_unreadable_newer_version_is_not_labelled_latest(tmp_path: Path) -> None
     assert "LATEST" not in listing
 
 
-def test_unreadable_older_version_keeps_latest_on_the_newer_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _trust_hashes(monkeypatch)
+def test_unreadable_older_version_keeps_latest_on_the_newer_one(tmp_path: Path) -> None:
     client, rid, sha, rep_path, _store = _graded_client(tmp_path)
     _write_version(rep_path, rid, 2, verdict="fail")
     rep_path.write_text("{not json", encoding="utf-8")
@@ -725,10 +718,7 @@ def test_history_shows_report_versions_next_to_a_declaration_error(tmp_path: Pat
     assert "Report versions" in response.text
 
 
-def test_history_state_distinguishes_superseded_from_latest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _trust_hashes(monkeypatch)
+def test_history_state_distinguishes_superseded_from_latest(tmp_path: Path) -> None:
     client, rid, _sha_, rep_path, _store = _graded_client(tmp_path)
     _write_version(rep_path, rid, 2, verdict="fail")
     text = client.get(f"/parity/records/{rid}/history").text
@@ -953,3 +943,16 @@ def test_unreadable_newer_is_strictly_newer_or_unknown() -> None:
     blocking = pd._unreadable_newer(rows, "r", 2)
     assert sorted(r["version"] for r in blocking) == [0, 3]
     assert pd._unreadable_newer([err(2)], "r", 2) == []
+
+
+def test_history_page_shows_partial_and_names_the_unreadable_file(tmp_path: Path) -> None:
+    client, rid, _sha_, _rep, store_dir = _graded_client(tmp_path)
+    clean = client.get(f"/parity/records/{rid}/history").text
+    assert "PARTIAL" not in clean
+    (store_dir / "reports").mkdir(exist_ok=True)
+    (store_dir / "reports" / "broken.json").write_text("{not json", encoding="utf-8")
+    response = client.get(f"/parity/records/{rid}/history")
+    assert response.status_code == 200
+    assert "PARTIAL" in response.text
+    assert "broken.json" in response.text
+    assert "declaration(s) in the store" in response.text

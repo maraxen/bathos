@@ -1365,6 +1365,26 @@ def _stream_verify_tar_to_staging(
     return manifest, staged, expected_members
 
 
+def read_imported_manifest(record_dir: Path | str) -> dict[str, Any] | None:
+    """Return the validated portable manifest saved beside an imported record, or ``None``.
+
+    ``None`` means no manifest was saved (records imported before the manifest was kept). A
+    manifest that is present but unreadable or invalid raises ``PortableRecordError``.
+    """
+    path = Path(record_dir) / PORTABLE_MANIFEST_FILENAME
+    if not os.path.lexists(path):
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise PortableRecordError(f"Failed reading {path}: {exc}") from exc
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PortableRecordError(f"Malformed {path}: {exc}") from exc
+    return _validate_manifest_structure(obj)
+
+
 def import_portable_record(
     tar_path: Path | str,
     *,
@@ -1425,6 +1445,28 @@ def import_portable_record(
                 f"Imported record directory escapes parity store: {target_out_dir}"
             )
 
+        # The validated manifest is saved beside the imported report as portable_manifest.json,
+        # so the report view and history can say which members were withheld at export. It is
+        # written with the record files it describes: a later import of the same record replaces
+        # both, as the record files already do. Importing the same bundle twice is idempotent.
+        # A record file must not take the manifest's name: the manifest is written after the record
+        # files and would silently replace one. Names come from the archive's own manifest.
+        for rf_key in ("declaration", "result", "report"):
+            rf_name = _safe_filename(str(manifest["record_files"][rf_key]["filename"]), rf_key)
+            if rf_name == PORTABLE_MANIFEST_FILENAME:
+                raise PortableSecurityError(
+                    f"Record file {rf_key} may not be named {PORTABLE_MANIFEST_FILENAME}"
+                )
+        manifest_dst = target_out_dir / PORTABLE_MANIFEST_FILENAME
+        if manifest_dst.is_symlink() or (manifest_dst.exists() and not manifest_dst.is_file()):
+            raise PortableSecurityError(
+                f"Existing non-file at manifest destination: {manifest_dst}"
+            )
+        manifest_staged = staged.get(PORTABLE_MANIFEST_FILENAME)
+        if manifest_staged is None:
+            raise PortableSecurityError(f"Verified archive lost {PORTABLE_MANIFEST_FILENAME}")
+        manifest_bytes_v = manifest_staged[0].read_bytes()
+
         # Pre-check existing immutable / CAS destinations in store_root before writing anything
         store_writes: list[tuple[Path, Path, str]] = []
         for tp, meta in sorted(expected_members.items()):
@@ -1454,6 +1496,10 @@ def import_portable_record(
 
         rf = manifest["record_files"]
         installed_record_paths: dict[str, Path] = {}
+        # Kept so that a record that fails verification below is not left installed.
+        prior_bytes: dict[Path, bytes | None] = {
+            manifest_dst: manifest_dst.read_bytes() if manifest_dst.is_file() else None
+        }
         for rf_key in ("declaration", "result", "report"):
             rf_entry = rf[rf_key]
             fname = _safe_filename(str(rf_entry["filename"]), rf_key)
@@ -1461,8 +1507,10 @@ def import_portable_record(
             if dst_rf.parent != target_out_dir:
                 raise PortableSecurityError(f"Record file path escapes out_dir: {fname!r}")
             staged_path, _sha, _sz = staged[str(rf_entry["tar_path"])]
+            prior_bytes[dst_rf] = dst_rf.read_bytes() if dst_rf.is_file() else None
             atomic_write_bytes(dst_rf, staged_path.read_bytes())
             installed_record_paths[rf_key] = dst_rf
+        atomic_write_bytes(manifest_dst, manifest_bytes_v)
 
         weights_obj = manifest["weights"]
         weights_included = bool(weights_obj.get("included"))
@@ -1481,13 +1529,21 @@ def import_portable_record(
         weights_local_path=weights_local_path,
     )
 
-    verify_info = verify_parity_report(
-        installed_record_paths["report"],
-        result_path=installed_record_paths["result"],
-        decl_path=installed_record_paths["declaration"],
-        parity_store=store_root,
-        portable_context=ctx,
-    )
+    try:
+        verify_info = verify_parity_report(
+            installed_record_paths["report"],
+            result_path=installed_record_paths["result"],
+            decl_path=installed_record_paths["declaration"],
+            parity_store=store_root,
+            portable_context=ctx,
+        )
+    except BaseException:
+        for path, old in prior_bytes.items():
+            if old is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write_bytes(path, old)
+        raise
 
     report_obj = json.loads(installed_record_paths["report"].read_text(encoding="utf-8"))
     result_obj = json.loads(installed_record_paths["result"].read_text(encoding="utf-8"))
@@ -1546,6 +1602,7 @@ def import_portable_record(
         "record_id": record_id,
         "parity_store": str(store_root),
         "out_dir": str(target_out_dir),
+        "manifest_path": str(manifest_dst),
         "report_path": str(installed_record_paths["report"]),
         "result_path": str(installed_record_paths["result"]),
         "decl_path": str(installed_record_paths["declaration"]),

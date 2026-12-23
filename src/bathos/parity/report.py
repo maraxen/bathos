@@ -4032,6 +4032,17 @@ def _load_withheld_reasons_from_portable(path: Path) -> dict[str, str]:
     return reasons
 
 
+def _sibling_manifest_matches(path: Path, report: Mapping[str, Any]) -> bool:
+    """True when the portable manifest beside a report describes that report's record."""
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(obj, dict) and all(
+        obj.get(k) == report.get(k) for k in ("record_id", "record_sha256")
+    )
+
+
 def show_parity_report(
     report_path: str | Path = "",
     *,
@@ -4129,7 +4140,7 @@ def show_parity_report(
             if not pm_candidate.is_absolute():
                 pm_candidate = root / pm_candidate
             pm_candidate = _contain_under_root(pm_candidate, root, label="portable_manifest")
-        elif sibling.is_file():
+        elif sibling.is_file() and _sibling_manifest_matches(sibling, report):
             pm_candidate = _contain_under_root(sibling, root, label="portable_manifest")
         if pm_candidate is not None and pm_candidate.is_file():
             withheld_reasons = _load_withheld_reasons_from_portable(pm_candidate)
@@ -4142,7 +4153,7 @@ def show_parity_report(
             if not pm_candidate.is_absolute():
                 pm_candidate = root / pm_candidate
             pm_candidate = _contain_under_root(pm_candidate, root, label="portable_manifest")
-        elif sibling.is_file():
+        elif sibling.is_file() and _sibling_manifest_matches(sibling, report):
             pm_candidate = _contain_under_root(sibling, root, label="portable_manifest")
 
     verified_info: Mapping[str, Any] | None = None

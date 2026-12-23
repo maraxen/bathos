@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from bathos.parity.report import build_parity_report
+from bathos.parity.badge import render_t0, render_t1
+from bathos.parity.report import build_parity_report, canonical_report_bytes
 from bathos.parity.store import ParityStore
 from bathos.viz import parity_data as pd
 from tests import test_parity_report as _parity_report_tests
@@ -109,6 +110,16 @@ def _graded(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, Any]]:
     return store_dir, tmp_path / "repo", Path(rep_path), rep
 
 
+def _rehash(body: dict[str, Any]) -> dict[str, Any]:
+    """Recompute T0-T2 so the copy verifies, as a real regrade does."""
+    rest = {k: v for k, v in body.items() if k != "badge"}
+    h2 = hashlib.sha256(canonical_report_bytes(rest)).hexdigest()
+    t1 = render_t1(rest, h2)
+    h1 = hashlib.sha256(t1.encode("utf-8")).hexdigest()
+    badge = {**body["badge"], "t0": render_t0(rest, h1), "t1": t1, "t1_sha256": h1, "t2_sha256": h2}
+    return {**rest, "badge": badge}
+
+
 def _write_version(rep_path: Path, rid: str, version: int, *, verdict: str | None = None) -> Path:
     """Write a regraded copy next to the original, as discover_record_reports expects."""
     body = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -116,7 +127,7 @@ def _write_version(rep_path: Path, rid: str, version: int, *, verdict: str | Non
     if verdict is not None:
         body["cells"][0]["verdict"] = verdict
     target = rep_path.parent / f"{rid}.v{version}.parity.report.json"
-    target.write_text(json.dumps(body), encoding="utf-8")
+    target.write_text(json.dumps(_rehash(body)), encoding="utf-8")
     return target
 
 
@@ -575,7 +586,7 @@ def test_true_duplicate_with_different_content_is_a_conflict(tmp_path: Path) -> 
     by_file = {r["file"]: r for r in listing["records"]}
     assert by_file["rec_a.json"]["status"] == "ok"
     assert by_file["rec_a_copy.json"]["status"] == "conflict"
-    assert "two different reports claim version 1" in by_file["rec_a_copy.json"]["reason"]
+    assert "two different reports claim version 1" in pd.row_note(by_file["rec_a_copy.json"])
     assert pd.row_state(by_file["rec_a.json"]) == "CONFLICT"
     assert pd.row_state(by_file["rec_a_copy.json"]) == "CONFLICT"
 
@@ -591,21 +602,31 @@ def test_malformed_cells_is_error_status_not_exception(tmp_path: Path) -> None:
     assert view["report"] is None
 
 
-def test_history_with_one_corrupt_file_is_error_naming_the_file(tmp_path: Path) -> None:
+def test_history_beside_an_unattributable_corrupt_file_is_partial_and_names_it(tmp_path: Path) -> None:
     store_dir, project, _rec_sha = _synthetic_store(tmp_path)
     (store_dir / "reports" / "broken.json").write_text("{not json", encoding="utf-8")
     view = pd.list_parity_record_history("rec_a", project_root=project, parity_store=store_dir)
-    assert view["status"] == "error"
+    assert view["status"] == "ok"
+    assert [r["record_id"] for r in view["records"]] == ["rec_a"]
+    assert view["partial"] is True
+    assert "PARTIAL" in view["reason"]
     assert "broken.json" in view["reason"]
 
 
-def test_history_with_malformed_metadata_is_error_not_exception(tmp_path: Path) -> None:
+def test_history_is_not_partial_when_the_bad_file_belongs_to_another_record(tmp_path: Path) -> None:
     store_dir, project, _rec_sha = _synthetic_store(tmp_path)
     _write_report(
         store_dir / "reports", "rec_bad.json", "rec_bad", _sha("bad"), parity_metadata=[1]
     )
     view = pd.list_parity_record_history("rec_a", project_root=project, parity_store=store_dir)
-    assert view["status"] == "error"
+    assert view["status"] == "ok"
+    assert [r["record_id"] for r in view["records"]] == ["rec_a"]
+    assert view["partial"] is False
+    assert view["reason"] == ""
+    # The record that owns the bad file has nothing readable, so its own page is an error.
+    own = pd.list_parity_record_history("rec_bad", project_root=project, parity_store=store_dir)
+    assert own["status"] == "error"
+    assert "rec_bad.json" in own["reason"]
 
 
 # ---------------------------------------------------------------- read-only and imports

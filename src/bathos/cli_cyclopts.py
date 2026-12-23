@@ -6048,6 +6048,34 @@ parity_history_app = cyclopts.App(
 parity_app.command(parity_history_app)
 
 
+def _report_unreadable_history(res: dict, *, json_out: bool, record: str = "") -> None:
+    """Show each unreadable file that may belong to this request, once, on one stream.
+
+    Text mode prints on stdout with the result. With ``--json`` the lines go to stderr.
+    """
+    files = res.get("unreadable_files") or []
+    other = res.get("unreadable_other_records") or 0
+    stream = sys.stderr if json_out else sys.stdout
+
+    def _clean(value: object) -> str:
+        return "".join(c if c.isprintable() else " " for c in str(value))
+
+    if files:
+        print(
+            f"PARTIAL: {len(files)} unreadable file(s) may belong to "
+            f"{record or 'this request'}; this history may be incomplete:",
+            file=stream,
+        )
+        for item in files:
+            print(f"  - {_clean(item['path'])}: {_clean(item['reason'])}", file=stream)
+    if other:
+        print(
+            f"note: {other} unreadable file(s) of other records not shown; run "
+            "`bth parity history` without --record to list them.",
+            file=stream,
+        )
+
+
 @parity_history_app.default
 def parity_history_cmd(
     *,
@@ -6099,6 +6127,7 @@ def parity_history_cmd(
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
+    _report_unreadable_history(res, json_out=json_out, record=record)
     if json_out:
         print(json.dumps(res, indent=2, sort_keys=True))
         return
@@ -6112,8 +6141,15 @@ def parity_history_cmd(
         label_suffix = f" [{rec['schema_label']}]" if rec.get("schema_label") else ""
         ref_rel = f" ref={rec['reference_release']}" if rec.get("reference_release") else ""
         print(
-            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}: {badge_t0}"
+            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}{' [imported report]' if rec.get('report_source') == 'imported' else ''}: {badge_t0}"
         )
+        for member in rec.get("withheld") or ():
+            line = (
+                f"    withheld {member.get('section') or 'member'} "
+                f"{str(member.get('sha256') or '')[:12]}: {member.get('reason') or ''}"
+            )
+            # The reason comes from an imported bundle: keep it on one line.
+            print("".join(c if c.isprintable() else " " for c in line))
 
 
 @parity_history_app.command(name="diff")
@@ -6165,6 +6201,7 @@ def parity_history_diff_cmd(
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
+    _report_unreadable_history(diff, json_out=json_out)
     rendered = json.dumps(diff, indent=2, sort_keys=True) + "\n"
     if out:
         Path(out).write_text(rendered, encoding="utf-8")

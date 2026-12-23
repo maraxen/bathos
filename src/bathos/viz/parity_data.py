@@ -140,6 +140,7 @@ class ParityHistoryView(TypedDict):
     record_id: str
     count: int
     records: list[dict[str, Any]]
+    partial: NotRequired[bool]  # an unreadable file may hold another declaration of this record
     reason: str
 
 
@@ -152,6 +153,7 @@ class ParityDiffView(TypedDict):
     version_a: int
     version_b: int
     diff: dict[str, Any] | None
+    conflicts: list[str]  # which sides ("A", "B") are one of two reports claiming that version
     unverified: list[str]  # which sides ("A", "B") failed their integrity check
     reason: str
 
@@ -376,7 +378,8 @@ def row_note(row: ParityRecordRow) -> str:
         parts.append(
             "Integrity check failed"
             + (f" ({row['verify_reason']})" if row["verify_reason"] else "")
-            + ": the report may have been edited or damaged after it was written."
+            + ": the report was changed after it was written, or was written by a bathos version "
+            "that formats badges differently. Regrade it to tell which."
         )
     parts.extend([row["conflict"], row["older_note"]])
     return " ".join(p for p in parts if p)
@@ -499,17 +502,19 @@ def _same_content(a: Path, b: Path) -> bool:
         return False
 
 
-def _newest_declarations(store: ParityStore) -> dict[str, str]:
-    """``record_id -> declaration sha`` of the newest declaration entry in the ledger.
+def _newest_declarations(store: ParityStore) -> tuple[dict[str, str], set[tuple[str, str]], str]:
+    """``(newest declaration sha per record, every ledgered (record, sha), problem)``.
 
-    The ledger's append order decides, not the order of files in ``declarations/``. An
-    unreadable or missing ledger gives ``{}``, and then no report is called older.
+    The ledger's append order decides, not the order of files in ``declarations/``. When the
+    ledger cannot be read, *problem* says so, and then no report may be called LATEST.
     """
     try:
-        latest = latest_per_record(read_entries(store.root))
-    except Exception:
-        return {}
-    return {rid: str(e.declaration_sha256).lower() for rid, e in latest.items()}
+        entries = read_entries(store.root)
+        latest = latest_per_record(entries)
+    except Exception as exc:
+        return {}, set(), f"the parity ledger could not be read ({type(exc).__name__})"
+    listed = {(e.record_id, str(e.declaration_sha256).lower()) for e in entries}
+    return {rid: str(e.declaration_sha256).lower() for rid, e in latest.items()}, listed, ""
 
 
 def _build_index(
@@ -619,7 +624,7 @@ def _build_index(
         else:
             entries.append((path, row, key))
 
-    newest_decl = _newest_declarations(store)
+    newest_decl, listed, ledger_problem = _newest_declarations(store)
     first_path: dict[tuple[str, str, int], Path] = {}
     first_row: dict[tuple[str, str, int], ParityRecordRow] = {}
     clashes: dict[tuple[str, str, int], list[ParityRecordRow]] = {}
@@ -642,7 +647,6 @@ def _build_index(
         for r in extra:
             r["status"] = "conflict"
             r["conflict"] = why
-            r["reason"] = why
             rows.append(r)
 
     versions: dict[tuple[str, str], list[tuple[int, Path]]] = {}
@@ -655,8 +659,15 @@ def _build_index(
             row["status"] = "ok" if idx == len(members) - 1 else "superseded"
             if idx == len(members) - 1 and blocking:
                 row["reason"] = _newest_readable_note(blocking)
-            if newest:
+            elif idx == len(members) - 1 and (ledger_problem or (key[0] in known and not newest)):
+                why = ledger_problem or "the parity ledger has no entry for this declared record"
+                row["reason"] = f"{why}, so a newer declaration may exist"
+            if newest and (key == (key[0], newest) or key in listed):
                 row["declaration"] = "newest" if newest == key[1] else "older"
+            elif newest:
+                row["reason"] = row["reason"] or (
+                    f"its declaration is not in this store's ledger; the store's own newest is {newest[:12]}"
+                )
             if row["declaration"] == "older":
                 row["older_note"] = (
                     "This report grades an earlier declaration of this record. A newer "
@@ -893,13 +904,21 @@ def list_parity_record_history(
             status="error", store=info, record_id=rid, count=0, records=[], reason=str(exc)
         )
     records = list(history.get("records") or [])
+    partial = ""
+    if history.get("partial"):
+        partial = "PARTIAL: declarations may be missing. Unreadable: " + "; ".join(
+            f"{u['path']}: {u['reason']}"
+            for u in history.get("unreadable_files") or []
+            if u.get("affects_requested")
+        )
     return ParityHistoryView(
         status="ok" if records else "not_found",
         store=info,
         record_id=rid,
         count=len(records),
         records=records,
-        reason="" if records else f"no history for record {rid!r}",
+        partial=bool(history.get("partial")),
+        reason=partial if records else f"no history for record {rid!r}",
     )
 
 
@@ -935,6 +954,7 @@ def diff_parity_record_reports(
             version_a=0,
             version_b=0,
             diff=None,
+            conflicts=[],
             unverified=[],
             reason=str(exc),
         )
@@ -948,6 +968,7 @@ def diff_parity_record_reports(
         version_a=0,
         version_b=0,
         diff=None,
+        conflicts=[],
         unverified=[],
         reason=reason,
     )
@@ -969,17 +990,18 @@ def diff_parity_record_reports(
         view["reason"] = str(exc)
         return view
     for side, sha, (_v, path) in (("A", sha_a, chosen_a), ("B", sha_b, chosen_b)):
-        if any(
-            r["file"] == path.name and r["record_sha256"] == sha and not r["verified"]
-            for r in index_rows
-        ):
-            view["unverified"].append(side)
+        for r in index_rows:
+            if r["file"] == path.name and r["record_sha256"] == sha and r["version"] == _v:
+                if r["conflict"] and side not in view["conflicts"]:
+                    view["conflicts"].append(side)
+                if not r["verified"] and side not in view["unverified"]:
+                    view["unverified"].append(side)
     view["status"] = "ok"
     view["diff"] = diff
     return view
 
 
-def _portable_overlay(path: Path, record_id: str) -> tuple[dict[str, str], bool]:
+def _portable_overlay(path: Path, record_id: str, record_sha256: str) -> tuple[dict[str, str], bool]:
     """Read the withheld overlay from a portable manifest beside a report.
 
     Raises ``ValueError`` when the manifest is malformed. Returns ``({}, False)`` when it
@@ -1003,7 +1025,7 @@ def _portable_overlay(path: Path, record_id: str) -> tuple[dict[str, str], bool]
         if not isinstance(reason, str):
             raise ValueError("portable manifest withheld entry has no reason")
         overlay[sha.strip().lower()] = reason
-    if owner != record_id:
+    if owner != record_id or obj.get("record_sha256", record_sha256) != record_sha256:
         return {}, False
     return overlay, True
 
@@ -1069,7 +1091,7 @@ def summarise_parity_bundle_members(
         overlay: dict[str, str] = {}
         applied = False
         if overlay_path.is_file():
-            overlay, applied = _portable_overlay(overlay_path, rid)
+            overlay, applied = _portable_overlay(overlay_path, rid, str(report.get("record_sha256") or ""))
         summary = _summarize_t3_members(manifest, withheld_reasons=overlay)
     except _READ_ERRORS:
         view["status"] = "error"

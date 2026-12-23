@@ -136,6 +136,24 @@ def _render_body(report: dict[str, Any]) -> tuple[str | None, str]:
         return None, f"renderer raised {type(exc).__name__}"
 
 
+_BAD_OUTCOMES = frozenset({"fail", "invariant_fail", "invalid_measurement"})
+
+
+def _evidence_run_needs_check(item: dict[str, Any]) -> bool:
+    """True unless the report says the run completed, did not fail, is current and had a clean tree."""
+    git_hash = item.get("git_hash")
+    return (
+        item.get("status") != "completed"
+        or item.get("outcome") in _BAD_OUTCOMES
+        or item.get("validity_state") != "current"
+        or bool(item.get("is_hidden"))
+        or bool(item.get("git_dirty"))
+        or not (isinstance(git_hash, str) and re.fullmatch(r"[0-9a-f]{40}", git_hash))
+        or item.get("git_provenance_source") == "none"
+        or str(item.get("git_group_status") or "").startswith("failed:")
+    )
+
+
 def _run_banners(
     workspace_root: Path | None, run: Run
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -376,6 +394,7 @@ def _register_parity_routes(
                 "outcome": str(item.get("outcome") or ""),
                 "validity_state": str(item.get("validity_state") or ""),
                 "git_dirty": item.get("git_dirty") is True,
+                "check": _evidence_run_needs_check(item),
                 "loaded": str(item.get("run_id", "")) in loaded_ids,
             }
             for item in (raw_runs if isinstance(raw_runs, list) else [])

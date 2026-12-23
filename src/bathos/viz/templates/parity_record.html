@@ -6,7 +6,7 @@
 <h2>Unreadable or conflicting files for this record</h2>
 <ul>
   {% for r in error_rows %}
-  <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+  <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ row_note(r) }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
   {% endfor %}
 </ul>
 {% endif %}
@@ -76,10 +76,11 @@
   {% endif %}
 
   <h2>Evidence runs</h2>
+  <p>As recorded when the report was built. Later changes to a run are not shown here.</p>
   {% if evidence %}
   <ul>
     {% for e in evidence %}
-    <li>{% if e.loaded %}<a href="/runs/{{ e.run_id|urlencode }}">{{ e.run_id }}</a>{% else %}<span class="mono">{{ e.run_id }}</span>{% endif %} · status {{ e.status }} · outcome {{ e.outcome or "none" }} · {{ e.validity_state or "validity unknown" }}{% if e.git_dirty %} · uncommitted changes{% endif %}{% if e.outcome == "fail" or (e.validity_state and e.validity_state != "current") or e.git_dirty %} <span class="state-tag banner-bad">CHECK</span>{% endif %}{% if not e.loaded %} · not loaded by bth view{% endif %}</li>
+    <li>{% if e.loaded %}<a href="/runs/{{ e.run_id|urlencode }}">{{ e.run_id }}</a>{% else %}<span class="mono">{{ e.run_id }}</span>{% endif %} · status {{ e.status }} · outcome {{ e.outcome or "none" }} · {{ e.validity_state or "validity unknown" }}{% if e.git_dirty %} · uncommitted changes{% endif %}{% if e.check %} <span class="state-tag banner-bad">CHECK</span>{% endif %}{% if not e.loaded %} · not loaded by bth view{% endif %}</li>
     {% endfor %}
   </ul>
   {% else %}
