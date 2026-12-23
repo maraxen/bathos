@@ -7,12 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **Order of a run and its declaration when the wall clock steps (debt 4439):** a parity-bound `bth run` now records the ledger position it read at launch. G03, the registered-declaration choice and `bth parity audit` use it before timestamps. The amendment, discrepancy, negative-control, confirmation-run and supersession checks of the grader use the same order. A run or ledger entry whose writer saw the clock step, with no ledger position to decide and stamps within the step plus 60 s, is `order unknown`: confirmatory cells cannot pass, and the result and report give the reason. Records without these facts are compared by timestamps as before. Bundle ingest, standalone bundle anchors, approval expiry, campaign and observation ordering still read timestamps only. A step that starts and returns between two clock samples is not seen.
-
 ### Added
-- **`bth doctor --clock`:** samples the wall clock against the boot clock for 10 s and reports a step (see `docs/clock-steps.md`). Off by default because of the wait.
+- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up (the run log must be on: `bth migrate --to-log`), and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1, also when files are received but not indexed yet. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk` and it refuses to rebuild the index: upgrade it; nothing is lost.
+- **`iterating-deterministic-signals` skill:** a method for improving a rule, filter or scoring function in pre-registered cycles (held-out cases, controls, stop rules, exit dossier), with an invented worked example.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
+- **`bth doctor --clock`:** samples the wall clock against the boot clock for 10 s and reports a step (see `docs/clock-steps.md`). Off by default because of the wait.
+
+### Fixed
+- **Large pulls no longer hang:** `bth sync` and `bth parity sync` read rsync's progress from the stream it is printed on. Before, a transfer of a few thousand files filled an unread pipe and stopped. File counts are now correct, rsync's own error text is reported, and the 120 s limit ends the wait even when the ssh child outlives rsync.
+- **Interrupted syncs no longer leave truncated files:** a file cut off by the time limit kept its final name, and later syncs skipped it. It is now discarded and sent again. Files truncated by earlier versions are not repaired: delete the short copy and sync again.
+- **Less repeated work when indexing:** events indexed by older versions have their hash saved once instead of recomputed on every import (about 6 s of CPU time each, with 67,000 events).
+- **Legacy records imported on two machines** are recognised as the same record instead of quarantined as `eid_conflict`.
+- **First pull into a fresh catalog:** `bth sync --pull` creates the local runs directory instead of failing with rsync exit 11.
+- **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. It also refuses when either copy is unreadable, edited or missing an entry. Entries that exist only on the remote are reported (`remote_ahead`).
+- **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
+- **Shared parity stores keep their permissions:** `bth parity sync` no longer copies the sender's folder modes and group into the remote store, which could close a group's store to its other members.
+- **Order of a run and its declaration when the wall clock steps (debt 4439):** a parity-bound `bth run` now records the ledger position it read at launch. G03, the registered-declaration choice and `bth parity audit` use it before timestamps. The amendment, discrepancy, negative-control, confirmation-run and supersession checks of the grader use the same order. A run or ledger entry whose writer saw the clock step, with no ledger position to decide and stamps within the step plus 60 s, is `order unknown`: confirmatory cells cannot pass, and the result and report give the reason. Records without these facts are compared by timestamps as before. Bundle ingest, standalone bundle anchors, approval expiry, campaign and observation ordering still read timestamps only. A step that starts and returns between two clock samples is not seen.
 
 ## [0.24.0] - 2026-12-21
 
