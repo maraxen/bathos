@@ -2517,6 +2517,9 @@ def _conclude_campaign_impl(
                     detail = ""
                     if regime_status == "scope-differs" and mismatches:
                         detail = f" (regime_status={regime_status}: {'; '.join(mismatches)})"
+                    flag_reasons = confound.get("flag_reasons") or []
+                    if flag_reasons and not detail:
+                        detail = f" ({'; '.join(str(r) for r in flag_reasons)})"
                     print(
                         f"WARNING: Parity confound '{confound['label']}' is uncontrolled{detail} "
                         "(exploration mode, no downgrade)"

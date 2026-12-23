@@ -832,6 +832,44 @@ def _extract_unprobed_load_bearing_assumptions(
     return out
 
 
+def _chained_base_not_run(
+    declaration: Mapping[str, Any], store: Any
+) -> list[tuple[str, int | None]]:
+    """Each base down a ``chained_record`` chain that has required cells never run.
+
+    Returns ``(base_record, count)`` pairs. ``count`` is None when the base result cannot be
+    resolved or counted, which a claim must treat as unknown. An empty list means every base
+    in the chain ran all its required cells.
+    """
+    from bathos.parity.grader_env import resolve_chained_base_result
+    from bathos.parity.not_run import required_not_run
+    from bathos.parity.schema import resolve_authoritative_reference
+
+    found: list[tuple[str, int | None]] = []
+    seen: set[str] = set()
+    decl: Mapping[str, Any] = declaration
+    while decl.get("reference"):
+        ref_entry = resolve_authoritative_reference(decl)
+        if ref_entry.get("kind") != "chained_record":
+            break
+        name = str((ref_entry.get("identity") or {}).get("base_record") or "?")
+        info = resolve_chained_base_result(ref_entry, store.root)
+        base = info.get("result")
+        sha = str(base.get("record_sha256") or "") if isinstance(base, Mapping) else ""
+        if info.get("status") != "ok" or not sha or not store.has(sha):
+            found.append((name, None))
+            break
+        if sha in seen:
+            break
+        seen.add(sha)
+        decl = tomllib.loads(store.get_bytes(sha).decode("utf-8"))
+        tier = str((decl.get("parity") or {}).get("badge_min_tier") or "production_shape")
+        count, _src = required_not_run(base, badge_min_tier=tier)
+        if count != 0:
+            found.append((name, count))
+    return found
+
+
 def _evaluate_parity_record_for_claim(
     bundle: Mapping[str, Any],
     *,
@@ -843,6 +881,7 @@ def _evaluate_parity_record_for_claim(
     bar: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate mode, C11/AMENDED, graded badge clauses, staleness, decision_scope, and regime."""
+    from bathos.parity.not_run import required_not_run
     from bathos.parity.pins import assess_record_staleness
     from bathos.parity.readiness import VALID_BARS, _evaluate_c11
 
@@ -912,6 +951,38 @@ def _evaluate_parity_record_for_claim(
     if not clause_results or any(not _clause_is_passing(rv) for rv in clause_results):
         flag_reasons.append(
             f"Parity record '{ref}' badge clauses do not pass: {clause_results or ['NO RESULT']}"
+        )
+
+    # A record with required cells that never ran answers only part of its question, whatever
+    # the clause result says. Stored grades keep the verdict; claims and campaigns refuse it here.
+    raw_decl_min_tier = parity_sec.get("badge_min_tier")
+    not_run_count, _not_run_src = required_not_run(
+        result_obj,
+        badge_min_tier=str(raw_decl_min_tier) if raw_decl_min_tier else "production_shape",
+        has_registered_declaration=has_reg_decl,
+    )
+    if not_run_count is None:
+        flag_reasons.append(
+            f"Parity record '{ref}' is undetermined: the graded result has no coverage count of "
+            "required cells that never ran and no cells to count them from, so a claim cannot "
+            "rest on it. Grade it again with `bth parity grade <declaration> --json` and register "
+            "the new result with `bth parity register <declaration>`"
+        )
+    elif not_run_count > 0:
+        flag_reasons.append(
+            f"Parity record '{ref}' has {not_run_count} required cell(s) that never ran, so a claim "
+            "or campaign cannot rest on it. To see them, run `bth parity grade <declaration> --json` "
+            'and look for cells with verdict "not_run". To clear it, run the missing cells, grade '
+            "again with `bth parity grade <declaration>`, and register the new result with "
+            "`bth parity register <declaration>`"
+        )
+
+    for base_ref, base_count in _chained_base_not_run(declaration, store):
+        flag_reasons.append(
+            f"Parity record '{ref}' is chained to '{base_ref}', which has "
+            f"{'an unknown number of' if base_count is None else base_count} required cell(s) that "
+            "never ran, so a claim or campaign cannot rest on it. Complete the base record, then "
+            "declare a new record chained to its new result"
         )
 
     is_stale = any(

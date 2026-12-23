@@ -4133,6 +4133,11 @@ def parity_grade_cmd(
         )
         prov_prefix = "PROVISIONAL · " if is_prov else ""
         summary = "; ".join(clause_parts) if clause_parts else "NO RESULT 0/0"
+        from bathos.parity.not_run import coverage_not_run_total
+
+        not_run_total = coverage_not_run_total(res.result)
+        if not_run_total > 0:
+            summary += f" · partial ({not_run_total} not run)"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
