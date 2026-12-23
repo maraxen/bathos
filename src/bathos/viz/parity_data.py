@@ -7,7 +7,9 @@ store's own declaration, registration, import and report files. Parsing, upgrade
 history, diffs and bundle summaries come from the existing ``bathos.parity`` modules.
 
 Several report versions of one record can share a ``record_sha256`` after a regrade. The
-highest version is served as ``ok``; older ones are listed as ``superseded``.
+highest version is served as ``ok``; older ones are listed as ``superseded``. A report from
+``imported/`` never outranks a report or result of this store's own: beside one it is listed
+as ``imported`` and not used.
 
 Withheld (WP58) bundle members expose only their ``section``, ``status`` and ``reason``, and
 :func:`summarise_parity_bundle_members` never reads their bytes. A present member whose blob
@@ -34,9 +36,12 @@ from bathos.errors import ParityStoreError
 from bathos.parity.history import (
     _parse_json_obj,
     _upgrade_if_needed,
+    configured_declaration,
+    is_imported_file,
+    local_record_files,
     query_parity_history,
 )
-from bathos.parity.ledger import latest_per_record, read_entries
+from bathos.parity.ledger import LEDGER_DIRNAME, latest_per_record, read_entries
 from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
@@ -91,7 +96,7 @@ class ParityStoreInfo(TypedDict):
 
 
 class ParityRecordRow(TypedDict):
-    status: str  # "ok" | "superseded" | "error" | "no_report" | "conflict"
+    status: str  # "ok" | "superseded" | "error" | "no_report" | "conflict" | "imported"
     record_id: str
     record_sha256: str
     file: str
@@ -105,6 +110,7 @@ class ParityRecordRow(TypedDict):
     declaration: str  # "newest" | "older" (ledger's newest declaration) | "" (unknown)
     older_note: str  # why this report is for an older declaration; "" otherwise
     conflict: str  # why two different reports claim this version; "" otherwise
+    source: str  # "imported" (only reached under imported/) | "local" | ""
 
 
 class ParityRecordListing(TypedDict):
@@ -334,6 +340,7 @@ def _row(
     declaration: str = "",
     older_note: str = "",
     conflict: str = "",
+    source: str = "",
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -350,6 +357,7 @@ def _row(
         declaration=declaration,
         older_note=older_note,
         conflict=conflict,
+        source=source,
     )
 
 
@@ -360,6 +368,8 @@ def row_state(row: ParityRecordRow) -> str:
         return "ERROR"
     if status == "no_report":
         return "NO REPORT"
+    if status == "imported":
+        return "IMPORTED, NOT USED"
     if status == "conflict" or row["conflict"]:
         return "CONFLICT"
     if not row["verified"]:
@@ -382,6 +392,13 @@ def row_note(row: ParityRecordRow) -> str:
             "that formats badges differently. Regrade it to tell which."
         )
     parts.extend([row["conflict"], row["older_note"]])
+    if row["status"] == "imported":
+        parts.append(
+            "An imported copy. This store has its own report or result for this "
+            "declaration, so this one is not used."
+        )
+    elif row["source"] == "imported":
+        parts.append("This report was imported from a bundle.")
     return " ".join(p for p in parts if p)
 
 
@@ -508,7 +525,10 @@ def _newest_declarations(store: ParityStore) -> tuple[dict[str, str], set[tuple[
     The ledger's append order decides, not the order of files in ``declarations/``. When the
     ledger cannot be read, *problem* says so, and then no report may be called LATEST.
     """
+    ledger_dir = store.root / LEDGER_DIRNAME
     try:
+        if ledger_dir.is_dir() and not os.access(ledger_dir, os.R_OK | os.X_OK):
+            raise PermissionError("ledger directory is not readable")
         entries = read_entries(store.root)
         latest = latest_per_record(entries)
     except Exception as exc:
@@ -519,6 +539,7 @@ def _newest_declarations(store: ParityStore) -> tuple[dict[str, str], set[tuple[
 
 def _build_index(
     store: ParityStore,
+    project_root: Path | str | None = None,
 ) -> tuple[list[ParityRecordRow], dict[tuple[str, str], list[tuple[int, Path]]]]:
     """Index report files. Returns ``(rows, versions)``; versions are ascending by version.
 
@@ -530,8 +551,15 @@ def _build_index(
     rows: list[ParityRecordRow] = []
     cands: dict[str, tuple[Path, int, set[str]]] = {}
     known: dict[str, str] = {}
+    local: set[str] = set()  # candidate paths reached other than through imported/
+    declared: set[tuple[str, str]] = set()  # declared or registered (record, sha)
+    decl_paths: dict[str, list[str]] = {}
+    result_paths: dict[str, list[str]] = {}
+    recorded_results: dict[tuple[str, str], str] = {}
 
-    def add(path: Path, version: int, expected_rid: str) -> None:
+    def add(path: Path, version: int, expected_rid: str, *, imported: bool = False) -> None:
+        if not imported and not is_imported_file(path, store.root / _IMPORTED_DIR):
+            local.add(str(path))
         # Records that share a declaration stem discover each other's reports, so keep every claimant.
         _path, _version, expected = cands.setdefault(str(path), (path, version, set()))
         if expected_rid:
@@ -556,6 +584,9 @@ def _build_index(
                     meta = _parse_json_obj(meta_file.read_bytes(), source=meta_file.name)
                     dsha = str(meta.get("declaration_sha256") or meta_file.stem).lower()
                     src = meta.get("source_path")
+                    declared.add((rid, dsha))
+                    if src:
+                        decl_paths.setdefault(rid, []).append(str(src))
                     found = (
                         discover_record_reports(Path(str(src)), rid)
                         if src and Path(str(src)).is_file()
@@ -578,6 +609,15 @@ def _build_index(
                 )
                 known[rid] = str(meta.get("declaration_sha256") or known.get(rid, "")).lower()
                 decl = meta.get("decl_path")
+                rsha_reg = str(meta.get("declaration_sha256") or "").lower()
+                if rsha_reg:
+                    declared.add((rid, rsha_reg))
+                    if meta.get("result_sha256"):
+                        recorded_results[rid, rsha_reg] = str(meta["result_sha256"]).lower()
+                if decl:
+                    decl_paths.setdefault(rid, []).append(str(decl))
+                if meta.get("result_path"):
+                    result_paths.setdefault(rid, []).append(str(meta["result_path"]))
                 found = (
                     discover_record_reports(Path(str(decl)), rid)
                     if decl and Path(str(decl)).is_file()
@@ -604,7 +644,25 @@ def _build_index(
                 rows.append(_row("error", file=_IMPORTED_DIR, reason="invalid record_id directory"))
                 continue
             for path in _glob(rec_dir, f"*{_REPORT_SUFFIX}", rows, rec_dir.name):
-                add(path.resolve(), _version_from_name(path.name), rid)
+                add(path.resolve(), _version_from_name(path.name), rid, imported=True)
+
+    # The declaration the project names, where ``parity report show --record`` looks.
+    start = project_root if project_root is not None else Path.cwd()
+    imported_rids = (
+        {p.name for p in _glob(imp_root, "*", [], _IMPORTED_DIR) if p.is_dir()}
+        if imp_root.is_dir()
+        else set()
+    )
+    for rid in sorted(set(known) | imported_rids):
+        configured = configured_declaration(rid, start)
+        if configured and Path(configured).is_file():
+            decl_paths.setdefault(rid, []).append(configured)
+            try:
+                found = discover_record_reports(Path(configured), rid)
+            except _READ_ERRORS:
+                continue
+            for version, path in found:
+                add(path.resolve(), version, rid)
 
     reports_dir = store.root / _REPORTS_DIR
     if reports_dir.is_dir():
@@ -614,17 +672,66 @@ def _build_index(
             add(path.resolve(), _version_from_name(path.name), "")
 
     entries: list[tuple[Path, ParityRecordRow, tuple[str, str]]] = []
-    for key_str in sorted(cands):
+    unreadable_local: set[str] = set()
+    # The store's own reports first, so that they are the ones kept and served.
+    for key_str in sorted(cands, key=lambda k: (k not in local, k)):
         path, version, expected = cands[key_str]
         if not path.is_file():
             continue
         row, key = _read_report(path, expected, version)
+        row["source"] = "local" if key_str in local else "imported"
         if key is None:
             rows.append(row)
+            if key_str in local and row["record_id"]:
+                unreadable_local.add(row["record_id"])
         else:
             entries.append((path, row, key))
 
+    # (record, declaration) pairs for which this store has its own report or result.
+    own: set[tuple[str, str]] = {key for p, _r, key in entries if str(p) in local}
+    own_results: set[tuple[str, str]] = set()
+    imp = store.root / _IMPORTED_DIR
+    stored_results: list[tuple[str, str]] = []  # (record, sha) of the results in results/
+    for path in sorted((store.root / "results").glob("*.json")):
+        try:
+            obj = _parse_json_obj(path.read_bytes(), source=path.name)
+        except _READ_ERRORS:
+            continue  # a stray file in results/ names no record
+        if not is_imported_file(path, imp):
+            stored_results.append(
+                (str(obj.get("record_id") or ""), str(obj.get("record_sha256") or "").lower())
+            )
+    own_results.update(stored_results)
+    for rid in sorted(set(decl_paths) | set(result_paths) | {k[0] for _p, _r, k in entries}):
+        _reports, found_results = local_record_files(
+            rid, decl_paths.get(rid, []), result_paths.get(rid, [])
+        )
+        for path in [p for _v, p in found_results if not is_imported_file(p, imp)]:
+            try:
+                obj = _parse_json_obj(path.read_bytes(), source=path.name)
+            except _READ_ERRORS:
+                unreadable_local.add(rid)
+                continue
+            if str(obj.get("record_id") or "") == rid:
+                own_results.add((rid, str(obj.get("record_sha256") or "").lower()))
+
+    def not_used(path: Path, key: tuple[str, str]) -> bool:
+        """True for an imported report beside this store's own report or result."""
+        if str(path) in local:
+            return False
+        if key in own or key in own_results or key[0] in unreadable_local:
+            return True
+        recorded = recorded_results.get(key)
+        if recorded is None:
+            return False
+        try:
+            obj = _parse_json_obj(path.read_bytes(), source=path.name)
+        except _READ_ERRORS:
+            return False
+        return str(obj.get("result_sha256") or "").lower() != recorded
+
     newest_decl, listed, ledger_problem = _newest_declarations(store)
+    unledgered = {rid for rid, _sha in declared - listed}
     first_path: dict[tuple[str, str, int], Path] = {}
     first_row: dict[tuple[str, str, int], ParityRecordRow] = {}
     clashes: dict[tuple[str, str, int], list[ParityRecordRow]] = {}
@@ -633,6 +740,10 @@ def _build_index(
         triple = (rid, rsha, row["version"])
         if triple in first_path and _same_content(first_path[triple], path):
             continue  # the same report reached by two routes (e.g. an import beside its source)
+        if not_used(path, (rid, rsha)):
+            row["status"] = "imported"
+            rows.append(row)
+            continue
         if triple in first_path:
             clashes.setdefault(triple, []).append(row)
             continue
@@ -659,8 +770,14 @@ def _build_index(
             row["status"] = "ok" if idx == len(members) - 1 else "superseded"
             if idx == len(members) - 1 and blocking:
                 row["reason"] = _newest_readable_note(blocking)
-            elif idx == len(members) - 1 and (ledger_problem or (key[0] in known and not newest)):
-                why = ledger_problem or "the parity ledger has no entry for this declared record"
+            elif idx == len(members) - 1 and (
+                ledger_problem or not newest or key[0] in unledgered
+            ):
+                why = ledger_problem or (
+                    "the parity ledger has no entry for a declaration of this record"
+                    if newest
+                    else "the parity ledger has no entry for this record"
+                )
                 row["reason"] = f"{why}, so a newer declaration may exist"
             if newest and (key == (key[0], newest) or key in listed):
                 row["declaration"] = "newest" if newest == key[1] else "older"
@@ -684,17 +801,23 @@ def _build_index(
             continue
         if rid in have and rid not in newest_decl:
             continue  # no ledger entry to say this declaration is newer than the reported one
+        why = (
+            "the newest declaration of this record has no report yet"
+            if rid in have
+            else "declared or registered, but no report file was found"
+        )
+        if (rid, dsha) in own_results:
+            why = "a local result exists but no local report file; an imported report is not used"
+        if ledger_problem or rid in unledgered:
+            gap = ledger_problem or "the parity ledger has no entry for a declaration of this record"
+            why += f" ({gap})"
         rows.append(
             _row(
                 "no_report",
                 file="",
                 record_id=rid,
                 record_sha256=dsha if _SHA_RE.fullmatch(dsha) else "",
-                reason=(
-                    "the newest declaration of this record has no report yet"
-                    if rid in have
-                    else "declared or registered, but no report file was found"
-                ),
+                reason=why,
             )
         )
 
@@ -745,7 +868,7 @@ def list_parity_records(
         return ParityRecordListing(
             status=status, store=info, records=[], total=0, shown=0, truncated=False, reason=reason
         )
-    rows, _versions = _build_index(store)
+    rows, _versions = _build_index(store, project_root)
     shown = rows[:MAX_LISTED_RECORDS]
     return ParityRecordListing(
         status="ok",
@@ -786,7 +909,7 @@ def list_parity_record_rows(
         return ParityRecordRowsView(
             status=status, store=info, record_id=rid, rows=[], unattributed=[], reason=reason
         )
-    rows, _versions = _build_index(store)
+    rows, _versions = _build_index(store, project_root)
     return ParityRecordRowsView(
         status="ok",
         store=info,
@@ -841,7 +964,7 @@ def load_parity_record_report(
     )
     if store is None:
         return view
-    _rows, versions = _build_index(store)
+    _rows, versions = _build_index(store, project_root)
     sel_status, chosen, sel_reason = _select(versions, rid, want, ver)
     if chosen is None:
         view["status"] = sel_status
@@ -898,7 +1021,11 @@ def list_parity_record_history(
             status=status, store=info, record_id=rid, count=0, records=[], reason=reason
         )
     try:
-        history = query_parity_history(record_id=rid, parity_store=str(store.root))
+        history = query_parity_history(
+            record_id=rid,
+            parity_store=str(store.root),
+            start_dir=Path(project_root) if project_root is not None else None,
+        )
     except _READ_ERRORS as exc:
         return ParityHistoryView(
             status="error", store=info, record_id=rid, count=0, records=[], reason=str(exc)
@@ -911,6 +1038,7 @@ def list_parity_record_history(
             for u in history.get("unreadable_files") or []
             if u.get("affects_requested")
         )
+    note = str(history.get("ledger_note") or "")
     return ParityHistoryView(
         status="ok" if records else "not_found",
         store=info,
@@ -918,7 +1046,9 @@ def list_parity_record_history(
         count=len(records),
         records=records,
         partial=bool(history.get("partial")),
-        reason=partial if records else f"no history for record {rid!r}",
+        reason=" ".join(p for p in (note, partial) if p)
+        if records
+        else f"no history for record {rid!r}",
     )
 
 
@@ -974,7 +1104,7 @@ def diff_parity_record_reports(
     )
     if store is None:
         return view
-    index_rows, versions = _build_index(store)
+    index_rows, versions = _build_index(store, project_root)
     st_a, chosen_a, why_a = _select(versions, rid, sha_a, ver_a)
     st_b, chosen_b, why_b = _select(versions, rid, sha_b, ver_b)
     if chosen_a is None or chosen_b is None:
@@ -1076,7 +1206,7 @@ def summarise_parity_bundle_members(
     )
     if store is None:
         return view
-    _rows, versions = _build_index(store)
+    _rows, versions = _build_index(store, project_root)
     sel_status, chosen, sel_reason = _select(versions, rid, want, ver)
     if chosen is None:
         view["status"] = sel_status

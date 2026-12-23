@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bathos.errors import ParityRecordConfigError
 from bathos.parity.badge import (
     format_reference_qualifier,
     render_t0,
@@ -29,8 +30,13 @@ from bathos.parity.badge import (
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
-    ParityLedgerError,
+    LEDGER_DIRNAME,
     read_entries,
+)
+from bathos.parity.record_config import (
+    discover_record_reports,
+    discover_record_results,
+    load_record_config,
 )
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
@@ -101,6 +107,7 @@ def _read_toml_bytes(raw: bytes, *, source: str) -> dict[str, Any]:
 
 
 IMPORTED_DIR = "imported"
+IMPORT_MARKER_SUFFIX = ".imported"
 _REPORT_SUFFIX = ".parity.report.json"
 _RESULT_SUFFIX = ".parity.result.json"
 
@@ -108,6 +115,88 @@ _RESULT_SUFFIX = ".parity.result.json"
 def _name_version(name: str) -> int:
     match = re.search(r"\.v(\d+)\.parity\.(?:report|result)\.json$", name)
     return int(match.group(1)) if match else 1
+
+
+def is_imported_file(path: Path, imported_root: Path) -> bool:
+    """True when *path* came from a bundle rather than from this store's own grading.
+
+    That is a file under ``imported/``, or one written by ``parity import --out-dir``, which
+    leaves a marker holding its sha256. A later local regrade under the same name differs
+    from the marker and counts as local.
+    """
+    if path.resolve().is_relative_to(imported_root.resolve()):
+        return True
+    marker = path.with_name(path.name + IMPORT_MARKER_SUFFIX)
+    try:
+        if not marker.is_file():
+            return False
+        return marker.read_text(encoding="utf-8").strip() == hashlib.sha256(path.read_bytes()).hexdigest()
+    except (OSError, UnicodeDecodeError):
+        return True  # it was imported and cannot be shown to have changed since
+
+
+def configured_declaration(record_id: str, start_dir: Path | str | None) -> str:
+    """The declaration the project's ``[parity.records.<id>]`` names, or ``""``.
+
+    This is where ``parity report show --record`` looks, and an import can leave the store
+    holding only the exporter's paths.
+    """
+    try:
+        cfg = load_record_config(record_id, start_dir=start_dir)
+    except (ParityRecordConfigError, OSError):
+        return ""
+    return str(cfg.declaration) if cfg is not None and cfg.declaration is not None else ""
+
+
+def local_record_files(
+    record_id: str,
+    decl_paths: Sequence[str],
+    result_paths: Sequence[str] = (),
+) -> tuple[list[tuple[int, Path]], list[tuple[int, Path]]]:
+    """``(reports, results)`` on this host beside a declaration or a registered result.
+
+    Each entry is ``(version, path)``, ascending. The caller checks that a file's own
+    record id and declaration match, and whether it was imported (:func:`is_imported_file`).
+    """
+    reports: dict[Path, int] = {}
+    results: dict[Path, int] = {}
+    for decl in decl_paths:
+        try:
+            if not decl or not Path(decl).is_file():
+                continue
+            for ver, p in discover_record_reports(Path(decl), record_id):
+                reports[p.resolve()] = ver
+            for ver, p in discover_record_results(Path(decl), record_id):
+                results[p.resolve()] = ver
+        except (OSError, ValueError):
+            continue
+    for raw in result_paths:
+        if not raw:
+            continue
+        res = Path(raw)
+        if res.name.endswith(_RESULT_SUFFIX):
+            sibling = res.parent / f"{res.name[: -len(_RESULT_SUFFIX)]}{_REPORT_SUFFIX}"
+        else:
+            sibling = res.parent / f"{record_id}{_REPORT_SUFFIX}"
+        if res.is_file():
+            results.setdefault(res.resolve(), _name_version(res.name))
+        if sibling.is_file():
+            reports.setdefault(sibling.resolve(), _name_version(sibling.name))
+    def ordered(found: dict[Path, int]) -> list[tuple[int, Path]]:
+        return sorted(((v, p) for p, v in found.items()), key=lambda e: (e[0], str(e[1])))
+
+    return ordered(reports), ordered(results)
+
+
+def ledger_gap_note(gaps: set[str]) -> str:
+    """Say which records have a declaration or registration that the ledger does not list."""
+    if not gaps:
+        return ""
+    return (
+        "the parity ledger has no entry for a declared or registered version of "
+        f"{', '.join(sorted(gaps))}; the ledger may be missing or damaged, so history may be "
+        "incomplete or out of order and a newer declaration may exist"
+    )
 
 
 @dataclass(frozen=True)
@@ -353,6 +442,7 @@ def _scan_json_artifacts(
     skips: list[_Unreadable],
 ) -> tuple[
     dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]],
+    dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]],
     dict[tuple[str, str], tuple[dict[str, Any], str, dict[str, Any]]],
     dict[str, str],
 ]:
@@ -361,10 +451,10 @@ def _scan_json_artifacts(
     An artifact that cannot be read is appended to *skips* and left out; the scan goes on.
     """
     reports_by_key: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    imported_by_key: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
     results_by_key: dict[tuple[str, str], tuple[dict[str, Any], str, dict[str, Any]]] = {}
     schema_notes: dict[str, str] = {}
 
-    # Imported reports come first so that the store's own reports/ and results/ win a key clash.
     candidates: list[tuple[Path, str]] = []
     imp_root = store.root / IMPORTED_DIR
     rec_dirs: list[Path] = []
@@ -385,9 +475,9 @@ def _scan_json_artifacts(
         d = store.root / sub
         if d.is_dir():
             candidates.extend((p, kind) for p in sorted(d.glob("*.json")) if p.name != "portable_manifest.json")
-    # One report is kept per record and declaration: the last one read. Order each directory by the
-    # version in the file name, so v10 wins over v2.
-    candidates.sort(key=lambda c: (c[0].parent.parent != imp_root, _name_version(c[0].name)))
+    # One report is kept per record and declaration (imported and own apart): the last one read.
+    # Order by the version in the file name, so v10 wins over v2.
+    candidates.sort(key=lambda c: (_name_version(c[0].name), str(c[0])))
 
     for p, kind in candidates:
         try:
@@ -426,12 +516,22 @@ def _scan_json_artifacts(
         if meta.get("label"):
             schema_notes[f"{rid}:{rsha}"] = str(meta["label"])
         if kind == "report" or obj_up.get("schema_version") == REPORT_SCHEMA_VERSION:
-            reports_by_key[key] = (obj_up, {**meta, "imported": p.parent.parent == imp_root})
+            target = imported_by_key if is_imported_file(p, imp_root) else reports_by_key
+            earlier = target.get(key)
+            version = _name_version(p.name)
+            if (
+                earlier is not None
+                and earlier[1]["version"] == version
+                and (earlier[0] != obj_up or earlier[1].get("rival"))
+            ):
+                meta = {**meta, "rival": True}
+            target[key] = (obj_up, {**meta, "version": version})
         else:
             res_sha = hashlib.sha256(raw_bytes).hexdigest()
-            results_by_key[key] = (obj_up, res_sha, meta)
+            if not is_imported_file(p, imp_root):
+                results_by_key[key] = (obj_up, res_sha, meta)
 
-    return reports_by_key, results_by_key, schema_notes
+    return reports_by_key, imported_by_key, results_by_key, schema_notes
 
 
 def _parity_metadata_mode(rep_obj: Mapping[str, Any] | None) -> str:
@@ -468,18 +568,51 @@ def _imported_withheld(
     return [dict(w) for w in manifest.get("withheld") or () if isinstance(w, Mapping)]
 
 
+def _read_local(
+    found: Sequence[tuple[int, Path]],
+    *,
+    kind: str,
+    record_id: str,
+    declaration_sha: str,
+    own_version: str,
+    skips: list[_Unreadable],
+) -> tuple[list[tuple[int, Path, dict[str, Any], dict[str, Any], bytes]], bool]:
+    """The files that belong to this version, and whether any file could not be read."""
+    out: list[tuple[int, Path, dict[str, Any], dict[str, Any], bytes]] = []
+    unreadable = False
+    for ver, path in found:
+        try:
+            raw = _read_file_bytes(path, source=str(path))
+            obj, meta = _upgrade_if_needed(
+                _parse_json_obj(raw, source=str(path)), own_version=own_version
+            )
+            if kind == "report":
+                _validate_report_shape(obj, source=str(path))
+        except (ParityHistoryError, SchemaVersionError, OSError, ValueError, TypeError, KeyError) as exc:
+            skips.append(_unreadable_from_error(path, kind, record_id, exc))
+            unreadable = True
+            continue
+        if str(obj.get("record_id") or "") == record_id and (
+            not declaration_sha or str(obj.get("record_sha256") or "").lower() == declaration_sha
+        ):
+            out.append((ver, path, obj, meta, raw))
+    return out, unreadable
+
+
 def _collect_versions(
     store: ParityStore,
     *,
     own_version: str,
-) -> tuple[list[dict[str, Any]], list[_Unreadable]]:
+    start_dir: Path | str | None = None,
+) -> tuple[list[dict[str, Any]], list[_Unreadable], list[tuple[str, str]]]:
     """Collect and order every parity record version in *store*.
 
-    Returns ``(records, unreadable)``. A version or artifact that cannot be read is listed in
+    Returns ``(records, unreadable, unledgered)``; the last lists ``(record_id, sha)`` pairs
+    that are declared or registered but have no ledger entry. A version or artifact that cannot be read is listed in
     *unreadable* and left out of *records*; the ledger is store-wide and still fails the whole call.
     """
     skips: list[_Unreadable] = []
-    reports_by_key, results_by_key, _notes = _scan_json_artifacts(
+    reports_by_key, imported_by_key, results_by_key, _notes = _scan_json_artifacts(
         store, own_version=own_version, skips=skips
     )
 
@@ -496,6 +629,7 @@ def _collect_versions(
                 "supersedes": "",
                 "pair_key": "",
                 "decl_path": None,
+                "decl_paths": [],
                 "result_path": None,
                 "result_sha256": "",
                 "head_commit": "",
@@ -504,11 +638,16 @@ def _collect_versions(
             }
         return entries_by_key[key]
 
+    ledger_dir = store.root / LEDGER_DIRNAME
     try:
+        if ledger_dir.is_dir() and not os.access(ledger_dir, os.R_OK | os.X_OK):
+            raise PermissionError(f"ledger directory is not readable: {ledger_dir}")
         ledger_entries = read_entries(store.root)
-    except (OSError, ParityLedgerError, ValueError) as exc:
+    except Exception as exc:  # a damaged entry can raise more than ParityLedgerError
         raise ParityHistoryError(f"Failed reading parity ledger in {store.root}: {exc}") from exc
 
+    ledgered: set[tuple[str, str]] = set()
+    declared: set[tuple[str, str]] = set()
     for le in ledger_entries:
         if le.kind not in (KIND_DECLARATION, KIND_REGISTRATION):
             continue
@@ -518,6 +657,7 @@ def _collect_versions(
             payload = {}
         if not isinstance(payload, Mapping):
             payload = {}
+        ledgered.add((le.record_id, le.declaration_sha256.lower()))
         slot = _ensure_slot(le.record_id, le.declaration_sha256.lower())
         if not slot["entry_id"] or le.entry_id < slot["entry_id"]:
             slot["entry_id"] = le.entry_id
@@ -530,6 +670,7 @@ def _collect_versions(
             slot["pair_key"] = le.pair_key
         if payload.get("head_commit"):
             slot["head_commit"] = str(payload["head_commit"])
+        slot["decl_paths"] += [str(payload[k]) for k in ("source_path", "decl_path") if payload.get(k)]
         if payload.get("source_path"):
             slot["decl_path"] = str(payload["source_path"])
         if payload.get("decl_path"):
@@ -560,7 +701,10 @@ def _collect_versions(
                     skips.append(_unreadable_from_error(meta_file, "declaration_meta", rec_id, exc))
                     continue
                 dsha = str(meta.get("declaration_sha256") or meta_file.stem).strip().lower()
+                declared.add((rec_id, dsha))
                 slot = _ensure_slot(rec_id, dsha)
+                if meta.get("source_path"):
+                    slot["decl_paths"].append(str(meta["source_path"]))
                 if not slot["timestamp"] and meta.get("declared_at"):
                     slot["timestamp"] = str(meta["declared_at"])
                 if not slot["decl_path"] and meta.get("source_path"):
@@ -590,8 +734,11 @@ def _collect_versions(
                     )
                 )
                 continue
+            declared.add((rec_id, dsha))
             slot = _ensure_slot(rec_id, dsha)
             slot["registered"] = True
+            if rmeta.get("decl_path"):
+                slot["decl_paths"].append(str(rmeta["decl_path"]))
             if not slot["result_sha256"] and rmeta.get("result_sha256"):
                 slot["result_sha256"] = str(rmeta["result_sha256"]).lower()
             if not slot["result_path"] and rmeta.get("result_path"):
@@ -601,7 +748,7 @@ def _collect_versions(
             if not slot["timestamp"] and rmeta.get("registered_at"):
                 slot["timestamp"] = str(rmeta["registered_at"])
 
-    for (rec_id, dsha) in sorted(set(reports_by_key) | set(results_by_key)):
+    for (rec_id, dsha) in sorted(set(reports_by_key) | set(imported_by_key) | set(results_by_key)):
         _ensure_slot(rec_id, dsha)
 
     records: list[dict[str, Any]] = []
@@ -648,7 +795,11 @@ def _collect_versions(
                 res_obj, res_meta = _upgrade_if_needed(raw_r, own_version=own_version)
             elif key in results_by_key:
                 res_obj, res_sha, res_meta = results_by_key[key]
-            elif slot["result_path"] and Path(slot["result_path"]).is_file():
+            elif (
+                slot["result_path"]
+                and Path(slot["result_path"]).is_file()
+                and not is_imported_file(Path(slot["result_path"]), store.root / IMPORTED_DIR)
+            ):
                 where = str(slot["result_path"])
                 rpath = Path(slot["result_path"])
                 raw_bytes = _read_file_bytes(rpath, source=str(rpath))
@@ -661,9 +812,7 @@ def _collect_versions(
 
             # An imported report never stands in for this store's own report or result.
             rep_entry = reports_by_key.get(key)
-            imported_entry = None
-            if rep_entry is not None and rep_entry[1].get("imported"):
-                imported_entry, rep_entry = rep_entry, None
+            imported_entry = imported_by_key.get(key)
             rep_obj: dict[str, Any] | None = rep_entry[0] if rep_entry is not None else None
             rep_meta: dict[str, Any] = (
                 dict(rep_entry[1])
@@ -675,44 +824,86 @@ def _collect_versions(
                     "upgraded_from": None,
                 }
             )
+
+            decl_paths = list(slot["decl_paths"])
+            configured = configured_declaration(rec_id, start_dir)
+            if configured:
+                decl_paths.append(configured)
+            found_reports, found_results = local_record_files(
+                rec_id, decl_paths, [slot["result_path"] or ""]
+            )
+            imp_root = store.root / IMPORTED_DIR
+            beside_imports = [e for e in found_reports if is_imported_file(e[1], imp_root)]
+            found_reports = [e for e in found_reports if e not in beside_imports]
+            found_results = [e for e in found_results if not is_imported_file(e[1], imp_root)]
+            if imported_entry is None and beside_imports:
+                read, _bad = _read_local(
+                    beside_imports, kind="report", record_id=rec_id, declaration_sha=decl_sha,
+                    own_version=own_version, skips=skips,
+                )
+                if read:
+                    imported_entry = (read[-1][2], read[-1][3])
+            local_reports, bad_report = _read_local(
+                found_reports, kind="report", record_id=rec_id, declaration_sha=decl_sha,
+                own_version=own_version, skips=skips,
+            )
+            local_results, bad_result = _read_local(
+                found_results, kind="result", record_id=rec_id, declaration_sha=decl_sha,
+                own_version=own_version, skips=skips,
+            )
+            notes: list[str] = []
+            # The report beside the registered result is the registered version's report.
             if rep_obj is None and slot["result_path"]:
-                rp = Path(slot["result_path"])
-                if rp.name.endswith(".parity.result.json"):
-                    cand_rep = (
-                        rp.parent / f"{rp.name[: -len('.parity.result.json')]}.parity.report.json"
-                    )
-                else:
-                    cand_rep = rp.parent / f"{rec_id}.parity.report.json"
-                if cand_rep.is_file():
-                    try:
-                        cand_obj = _parse_json_obj(
-                            _read_file_bytes(cand_rep, source=str(cand_rep)), source=str(cand_rep)
-                        )
-                        _validate_report_shape(cand_obj, source=str(cand_rep))
-                        if str(cand_obj.get("record_id") or "") == rec_id and (
-                            not decl_sha
-                            or str(cand_obj.get("record_sha256") or "").lower() == decl_sha
-                        ):
-                            rep_obj, rep_meta = _upgrade_if_needed(
-                                cand_obj, own_version=own_version
-                            )
-                    except (ParityHistoryError, SchemaVersionError, OSError, ValueError) as exc:
-                        # The sibling report is unreadable; the version stays without it.
-                        skips.append(_unreadable_from_error(cand_rep, "report", rec_id, exc))
+                registered = local_record_files(rec_id, [], [slot["result_path"]])[0]
+                for _v, p, obj, meta, _raw in local_reports:
+                    if registered and p == registered[0][1]:
+                        rep_obj, rep_meta = obj, meta
 
             # From here on nothing is read from a file: a failure is in building this version.
             where = f"{store.root} (building record {rec_id!r})"
+            report_source = "local" if rep_obj is not None else ""
+            imported_result = str(imported_entry[0].get("result_sha256") or "") if imported_entry else ""
+            own_result = bool(res_sha and imported_entry and res_sha != imported_result)
+            if rep_obj is None and res_obj is None and local_reports:
+                _v, _p, rep_obj, rep_meta, _raw = local_reports[-1]
+                report_source = "local"
+                if res_sha and str(rep_obj.get("result_sha256") or "") != res_sha:
+                    notes.append("the recorded result is missing; this report grades another one")
+            if rep_obj is None and res_obj is None and local_results:
+                _v, _p, res_obj, res_meta, raw = local_results[-1]
+                res_sha = hashlib.sha256(raw).hexdigest()
+                own_result = bool(imported_entry and res_sha != imported_result)
+            has_local = bool(local_reports or local_results or bad_report or bad_result or own_result)
+            if rep_obj is None and imported_entry is not None and not has_local:
+                rep_obj, rep_meta = imported_entry[0], dict(imported_entry[1])
+                report_source = "imported"
             if rep_obj is None and res_obj is not None and decl_obj is not None:
                 rep_obj = _synthesize_report_from_result(
                     result_obj=res_obj,
                     declaration=decl_obj,
                     result_sha256=res_sha or ("0" * 64),
                 )
-
-            report_source = "local" if rep_obj is not None else ""
-            if rep_obj is None and res_obj is None and imported_entry is not None:
-                rep_obj, rep_meta = imported_entry[0], dict(imported_entry[1])
-                report_source = "imported"
+                report_source = "local_result"
+            if rep_obj is None and imported_entry is not None:
+                notes.append(
+                    "an imported report exists but is not used: this store has its own result "
+                    "or report for this version, and it could not be shown"
+                )
+            elif (
+                report_source != "imported"
+                and imported_entry is not None
+                and imported_entry[0] != rep_obj
+            ):
+                t0 = (imported_entry[0].get("badge") or {}).get("t0") or "(no badge)"
+                notes.append(f"an imported report for this version is not used: {t0}")
+            if report_source != "imported" and local_reports:
+                newest_version, _p, newest, _m, _raw = local_reports[-1]
+                if newest != rep_obj:
+                    t0 = (newest.get("badge") or {}).get("t0") or "(no badge)"
+                    notes.append(
+                        "this row does not show the newest local report beside the declaration "
+                        f"(version {newest_version}): {t0}"
+                    )
 
             # Merge upgrade/version metadata across declaration, result, and report views
             eff_meta = next(
@@ -767,7 +958,17 @@ def _collect_versions(
                 # Preserve canonical badge hashes while exposing the upgrade label on the view
                 pass
 
+            # Withheld members describe the imported bundle, so show them only with its report.
+            from_import = report_source == "imported" or (
+                imported_entry is not None and imported_entry[0] == rep_obj
+            )
+            if rep_meta.get("rival"):
+                notes.append(
+                    "two different reports claim the version shown; do not rely on this badge"
+                )
             withheld = _imported_withheld(store, rec_id, decl_sha, skips)
+            if not from_import:
+                withheld = []
             records.append(
                 {
                     "revision": f"{rec_id}@{decl_sha[:12]}" if decl_sha else rec_id,
@@ -801,6 +1002,7 @@ def _collect_versions(
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
                     "report_source": report_source,
+                    "report_note": "; ".join(notes),
                     "_report_obj": rep_obj,
                 }
             )
@@ -826,7 +1028,7 @@ def _collect_versions(
             r["declaration_sha256"],
         )
     )
-    return records, skips
+    return records, skips, sorted(declared - ledgered)
 
 
 def query_parity_history(
@@ -843,7 +1045,9 @@ def query_parity_history(
     _ = catalog_dir  # accepted for signature parity with other bth parity commands
     eff_start = resolve_start_dir(start_dir) if parity_store is None else start_dir
     store, store_res = require_parity_store(explicit=parity_store, start_dir=eff_start)
-    all_records, skips = _collect_versions(store, own_version=own_version)
+    all_records, skips, unledgered = _collect_versions(
+        store, own_version=own_version, start_dir=start_dir
+    )
 
     want_tool = tool.strip()
     want_ref = reference.strip()
@@ -892,6 +1096,9 @@ def query_parity_history(
         "unreadable_files": unreadable,
         "partial": bool(unreadable),
         "unreadable_other_records": other_count,
+        "ledger_note": ledger_gap_note(
+            {rid for rid, _sha in unledgered if not want_rec or rid == want_rec}
+        ),
     }
 
 
@@ -1006,7 +1213,9 @@ def diff_parity_history(
     _ = catalog_dir
     eff_start = resolve_start_dir(start_dir) if parity_store is None else start_dir
     store, store_res = require_parity_store(explicit=parity_store, start_dir=eff_start)
-    all_records, skips = _collect_versions(store, own_version=own_version)
+    all_records, skips, unledgered = _collect_versions(
+        store, own_version=own_version, start_dir=start_dir
+    )
 
     want_tool = tool.strip()
     want_ref = reference.strip()
@@ -1059,6 +1268,7 @@ def diff_parity_history(
         "unreadable_files": unreadable,
         "partial": bool(unreadable),
         "unreadable_other_records": other_count,
+        "ledger_note": ledger_gap_note({rid for rid, _sha in unledgered if rid in wanted}),
     }
 
 

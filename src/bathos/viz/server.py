@@ -136,21 +136,23 @@ def _render_body(report: dict[str, Any]) -> tuple[str | None, str]:
         return None, f"renderer raised {type(exc).__name__}"
 
 
-_BAD_OUTCOMES = frozenset({"fail", "invariant_fail", "invalid_measurement"})
-
-
 def _evidence_run_needs_check(item: dict[str, Any]) -> bool:
-    """True unless the report says the run completed, did not fail, is current and had a clean tree."""
+    """True unless every field of the report's evidence-run entry is known to be good.
+
+    An outcome that is empty (no sidecar outcome was recorded) or ``pass`` counts as good.
+    """
     git_hash = item.get("git_hash")
+    source = item.get("git_provenance_source")
     return (
         item.get("status") != "completed"
-        or item.get("outcome") in _BAD_OUTCOMES
+        or item.get("outcome") not in (None, "", "pass")
         or item.get("validity_state") != "current"
-        or bool(item.get("is_hidden"))
-        or bool(item.get("git_dirty"))
-        or not (isinstance(git_hash, str) and re.fullmatch(r"[0-9a-f]{40}", git_hash))
-        or item.get("git_provenance_source") == "none"
-        or str(item.get("git_group_status") or "").startswith("failed:")
+        or item.get("is_hidden") is not False
+        or item.get("git_dirty") is not False
+        or not (isinstance(git_hash, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", git_hash))
+        or not isinstance(source, str)
+        or source in ("", "none")
+        or item.get("git_group_status") not in (None, "ok")
     )
 
 
@@ -334,6 +336,7 @@ def _register_parity_routes(
                 view=view,
                 rows=[r for r in rows if r["status"] not in ("error", "conflict")],
                 error_rows=[r for r in rows if r["status"] in ("error", "conflict")],
+                imported_rows=[],
                 unattributed=unattributed,
                 store=view["store"],
                 store_status="error" if view["status"] == "error" else "ok",
@@ -413,6 +416,7 @@ def _register_parity_routes(
             superseded=view["version"] != latest,
             latest_reason=latest_reason,
             error_rows=[r for r in rows if r["status"] in ("error", "conflict")],
+            imported_rows=[r for r in rows if r["status"] == "imported"],
             unattributed=unattributed,
             tier=view["tier_chain"],
             members=members,
@@ -450,6 +454,7 @@ def _register_parity_routes(
             history=history,
             report_groups=groups,
             error_rows=[r for r in rows if r["status"] in ("error", "conflict")],
+            imported_rows=[r for r in rows if r["status"] == "imported"],
             unattributed=rows_view["unattributed"],
             store=history["store"],
             store_status="not_configured" if history["status"] == "not_configured" else "ok",

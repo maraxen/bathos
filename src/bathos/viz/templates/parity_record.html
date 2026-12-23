@@ -10,7 +10,15 @@
   {% endfor %}
 </ul>
 {% endif %}
-{% if unattributed %}
+{% if imported_rows %}
+  <h2>Imported reports that are not used</h2>
+  <ul>
+    {% for r in imported_rows %}
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if unattributed %}
 <h2>Unreadable files that cannot be tied to a record</h2>
 <p>These files may or may not belong to this record. Their contents could not be read far enough to name a record.</p>
 <ul>
@@ -21,10 +29,13 @@
 {% endif %}
 {% if view.status == "ok" %}
   <p class="mono">Report version {{ view.version }} · file {{ view.file }} · record sha256 {{ view.record_sha256 }}</p>
+  {% if chosen and chosen.source == "imported" %}
+  <p class="banner" role="status">IMPORTED REPORT: this report came from a bundle; it was not graded in this store.</p>
+  {% endif %}
   {% if chosen and chosen.conflict %}
   <p class="banner banner-bad" role="alert">CONFLICT: {{ chosen.conflict }}. This page shows {{ view.file }}; do not rely on it.</p>
   {% elif not tier.verified %}
-  <p class="banner banner-bad" role="alert">NOT VERIFIED: this report failed its integrity check and may have been edited or damaged after it was written. Do not rely on the verdicts below.{% if tier.reason %} ({{ tier.reason }}){% endif %}</p>
+  <p class="banner banner-bad" role="alert">NOT VERIFIED: this report failed its integrity check. It was changed after it was written, or was written by a bathos version that formats badges differently (regrade it to tell which). Do not rely on the verdicts below.{% if tier.reason %} ({{ tier.reason }}){% endif %}</p>
   {% elif chosen and chosen.declaration == "older" %}
   <p class="banner" role="status">OLDER DECLARATION: {{ chosen.older_note }}</p>
   {% elif superseded %}

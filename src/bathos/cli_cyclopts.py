@@ -6048,6 +6048,17 @@ parity_history_app = cyclopts.App(
 parity_app.command(parity_history_app)
 
 
+_HISTORY_SOURCE_TAGS = {
+    "imported": " [imported report]",
+    "local_result": " [rebuilt from a result; no report file]",
+}
+
+
+def _one_line(value: object) -> str:
+    """Text taken from a file, kept on one line."""
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
 def _report_unreadable_history(res: dict, *, json_out: bool, record: str = "") -> None:
     """Show each unreadable file that may belong to this request, once, on one stream.
 
@@ -6060,6 +6071,8 @@ def _report_unreadable_history(res: dict, *, json_out: bool, record: str = "") -
     def _clean(value: object) -> str:
         return "".join(c if c.isprintable() else " " for c in str(value))
 
+    if res.get("ledger_note"):
+        print(f"WARNING: {_clean(res['ledger_note'])}", file=stream)
     if files:
         print(
             f"PARTIAL: {len(files)} unreadable file(s) may belong to "
@@ -6140,16 +6153,20 @@ def parity_history_cmd(
         badge_t0 = (rec.get("badge") or {}).get("t0") or "(no badge)"
         label_suffix = f" [{rec['schema_label']}]" if rec.get("schema_label") else ""
         ref_rel = f" ref={rec['reference_release']}" if rec.get("reference_release") else ""
+        source = _HISTORY_SOURCE_TAGS.get(str(rec.get("report_source") or ""), "")
         print(
-            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}{' [imported report]' if rec.get('report_source') == 'imported' else ''}: {badge_t0}"
+            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel})"
+            f"{label_suffix}{source}: {badge_t0}"
         )
+        if rec.get("report_note"):
+            print(f"    note: {_one_line(rec['report_note'])}")
         for member in rec.get("withheld") or ():
             line = (
                 f"    withheld {member.get('section') or 'member'} "
                 f"{str(member.get('sha256') or '')[:12]}: {member.get('reason') or ''}"
             )
             # The reason comes from an imported bundle: keep it on one line.
-            print("".join(c if c.isprintable() else " " for c in line))
+            print(_one_line(line))
 
 
 @parity_history_app.command(name="diff")
@@ -6213,6 +6230,11 @@ def parity_history_diff_cmd(
         return
 
     print(f"diff: {diff['rev_a']['revision']} -> {diff['rev_b']['revision']}")
+    for side in ("rev_a", "rev_b"):
+        rec = diff[side]
+        source = _HISTORY_SOURCE_TAGS.get(str(rec.get("report_source") or ""), "")
+        if source or rec.get("report_note"):
+            print(f"  {side}{source}: {_one_line(rec.get('report_note') or '')}")
     if diff["has_regressions"]:
         print(f"regressions ({len(diff['regressions'])}):")
         for reg in diff["regressions"]:

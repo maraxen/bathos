@@ -548,8 +548,9 @@ def test_record_beyond_the_1000_row_cap_is_served_from_the_full_index(
     assert older.status_code == 200
     assert "SUPERSEDED: this is report version 1" in older.text
     assert "version_b=2" in older.text
+    # These synthetic reports have no ledger entry, so version 2 is not called LATEST.
     assert (
-        "LATEST: report version 2"
+        "NEWEST READABLE: report version 2"
         in client.get("/parity/records/zzz", params={"record_sha256": rec_sha}).text
     )
 
@@ -845,21 +846,24 @@ def test_b2_edited_report_is_not_verified_everywhere(tmp_path: Path) -> None:
 
 def test_b2_diff_of_an_edited_report_is_marked(tmp_path: Path) -> None:
     client, rid, sha, rep_path, _store = _graded_client(tmp_path)
-    _write_version(rep_path, rid, 2)  # a copy with a marker key: its hashes no longer match
-    diff = pd.diff_parity_record_reports(
-        rid, sha, sha, version_a=1, version_b=2, parity_store=_store
-    )
-    assert diff["status"] == "ok"
-    page = client.get(
-        f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
-    ).text
-    if diff["unverified"]:
-        assert "NOT VERIFIED: report B" in page
+    second = _write_version(rep_path, rid, 2)  # a regraded copy: its hashes match
+
+    def diff_page() -> str:
+        return client.get(
+            f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
+        ).text
+
+    assert "NOT VERIFIED" not in diff_page()
+    _edit_cell_to_pass(second)
+    page = diff_page()
+    assert "NOT VERIFIED: report B" in page
+    assert "NOT VERIFIED: report A" not in page
+    assert "written by a bathos version that formats badges differently" in page
     _edit_cell_to_pass(rep_path)
-    page = client.get(
-        f"/parity/records/{rid}/diff/{sha}..{sha}", params={"version_a": 1, "version_b": 2}
-    ).text
-    assert "NOT VERIFIED: report A" in page
+    assert "NOT VERIFIED: report A" in diff_page()
+    record_page = client.get(f"/parity/records/{rid}", params={"record_sha256": sha}).text
+    assert "NOT VERIFIED:" in record_page
+    assert "written by a bathos version that formats badges differently" in record_page
 
 
 def test_b3_two_different_reports_at_one_version_are_a_conflict(tmp_path: Path) -> None:
@@ -887,43 +891,96 @@ def test_b3_two_different_reports_at_one_version_are_a_conflict(tmp_path: Path) 
     assert "other.json" in page
 
 
-def test_b4_evidence_runs_show_outcome_validity_and_dirty(tmp_path: Path) -> None:
+_GOOD_RUN: dict[str, object] = {
+    "status": "completed",
+    "outcome": "pass",
+    "validity_state": "current",
+    "is_hidden": False,
+    "git_hash": "a" * 40,
+    "git_dirty": False,
+    "git_provenance_source": "git",
+    "git_group_status": None,
+}
+_DROP = object()
+
+
+def _evidence_items(tmp_path: Path, runs: dict[str, dict[str, object]]) -> dict[str, str]:
+    """Render a record page with *runs* as evidence; return each run's list item."""
     store_dir = tmp_path / "store"
     project = tmp_path / "project"
     project.mkdir()
     ParityStore(store_dir)
+    entries = [
+        {"run_id": rid, **{k: v for k, v in fields.items() if v is not _DROP}}
+        for rid, fields in runs.items()
+    ]
     _write_report(
         store_dir / "reports",
         "rec_e.json",
         "rec_e",
         _sha("rec-e"),
-        environment={
-            "evidence_runs": [
-                {
-                    "run_id": "r_bad",
-                    "status": "completed",
-                    "outcome": "fail",
-                    "validity_state": "superseded",
-                    "git_dirty": True,
-                },
-                {"run_id": "r_good", "status": "completed", "outcome": "pass"},
-            ]
-        },
+        environment={"evidence_runs": entries},
     )
     client = TestClient(create_app([_run()], workspace_root=project, parity_store=str(store_dir)))
     text = client.get("/parity/records/rec_e").text
-    bad = re.search(r"<li>[^<]*<span class=\"mono\">r_bad</span>.*?</li>", text, re.S)
-    assert bad is not None
-    item = html.unescape(bad.group(0))
-    assert "status completed" in item
-    assert "outcome fail" in item
-    assert "superseded" in item
-    assert "uncommitted changes" in item
-    assert "CHECK" in item
-    good = re.search(r"<li>[^<]*<span class=\"mono\">r_good</span>.*?</li>", text, re.S)
-    assert good is not None
-    assert "outcome pass" in good.group(0)
-    assert "CHECK" not in good.group(0) or "validity unknown" in good.group(0)
+    items = {}
+    for rid in runs:
+        found = re.search(rf"<li>[^<]*<span class=\"mono\">{rid}</span>.*?</li>", text, re.S)
+        assert found is not None, rid
+        items[rid] = html.unescape(found.group(0))
+    return items
+
+
+def test_b4_evidence_runs_show_outcome_validity_and_dirty(tmp_path: Path) -> None:
+    bad = {**_GOOD_RUN, "outcome": "fail", "validity_state": "superseded", "git_dirty": True}
+    items = _evidence_items(tmp_path, {"r_bad": bad, "r_good": dict(_GOOD_RUN)})
+    for part in ("status completed", "outcome fail", "superseded", "uncommitted changes", "CHECK"):
+        assert part in items["r_bad"]
+    assert "outcome pass" in items["r_good"]
+    assert "CHECK" not in items["r_good"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("status", "failed"),
+        ("status", "crashed"),
+        ("status", "unknown"),
+        ("status", _DROP),
+        ("outcome", "fail"),
+        ("outcome", "marginal"),
+        ("outcome", "error"),
+        ("outcome", "invariant_fail"),
+        ("outcome", "invalid_measurement"),
+        ("validity_state", "unknown"),
+        ("validity_state", "superseded"),
+        ("validity_state", _DROP),
+        ("is_hidden", True),
+        ("is_hidden", _DROP),
+        ("git_dirty", True),
+        ("git_dirty", _DROP),
+        ("git_hash", None),
+        ("git_hash", "abc123"),
+        ("git_provenance_source", "none"),
+        ("git_provenance_source", None),
+        ("git_group_status", "failed:corrupt_env_blob"),
+        ("git_group_status", "unavailable"),
+    ],
+)
+def test_each_run_not_known_to_be_good_is_flagged(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    items = _evidence_items(tmp_path, {"r_x": {**_GOOD_RUN, field: value}})
+    assert "CHECK" in items["r_x"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("outcome", ""), ("git_group_status", "ok"), ("git_hash", "b" * 64), ("status", "completed")],
+)
+def test_a_good_run_is_not_flagged(tmp_path: Path, field: str, value: object) -> None:
+    items = _evidence_items(tmp_path, {"r_x": {**_GOOD_RUN, field: value}})
+    assert "CHECK" not in items["r_x"]
 
 
 def test_report_body_response_sends_nosniff(tmp_path: Path) -> None:

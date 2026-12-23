@@ -5,7 +5,7 @@
 {% include "_parity_store.html" %}
 {% if store_status != "not_configured" %}
   {% if history.status == "ok" %}
-  {% if history.partial %}<p class="banner banner-bad" role="alert">{{ history.reason }}</p>{% endif %}
+  {% if history.reason %}<p class="banner banner-bad" role="alert">{{ history.reason }}</p>{% endif %}
   <h2>Declarations</h2>
   <p>{{ history.count }} declaration(s) in the store, oldest first.</p>
   {% for rec in history.records %}
@@ -29,6 +29,14 @@
   <ul>
     {% for r in error_rows %}
     <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ row_note(r) }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if imported_rows %}
+  <h2>Imported reports that are not used</h2>
+  <ul>
+    {% for r in imported_rows %}
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
     {% endfor %}
   </ul>
   {% endif %}

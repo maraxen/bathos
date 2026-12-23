@@ -40,6 +40,7 @@ from bathos.parity.grader import (
     _resolve_record_project_slug,
     _resolve_weights_artifact_path,
 )
+from bathos.parity.history import IMPORT_MARKER_SUFFIX
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -1385,6 +1386,35 @@ def read_imported_manifest(record_dir: Path | str) -> dict[str, Any] | None:
     return _validate_manifest_structure(obj)
 
 
+class _InstallUndo:
+    """Remember what an import writes, so that a refused import can be taken back."""
+
+    def __init__(self, store_root: Path) -> None:
+        self._prior: dict[Path, bytes | None] = {}
+        # Verification indexes a sealed dump it has not seen, beside the files written here.
+        self._indexes = store_root / "sealed_dumps"
+        self._indexed = set(self._indexes.glob("*.json"))
+
+    def write(self, path: Path, data: bytes) -> None:
+        if path not in self._prior:
+            self._prior[path] = path.read_bytes() if path.is_file() else None
+        atomic_write_bytes(path, data)
+
+    def undo(self, store_root: Path) -> None:
+        """Restore replaced files and delete new ones; new content-addressed blobs stay."""
+        for path in set(self._indexes.glob("*.json")) - self._indexed:
+            self._prior.setdefault(path, None)
+        for path, old in reversed(list(self._prior.items())):
+            is_blob = path.parent.parent == store_root and path.name[:2] == path.parent.name
+            try:
+                if old is not None:
+                    atomic_write_bytes(path, old)
+                elif not is_blob:
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.error("could not undo a refused import at %s: %s", path, exc)
+
+
 def import_portable_record(
     tar_path: Path | str,
     *,
@@ -1395,9 +1425,28 @@ def import_portable_record(
 
     Never creates evidence runs or mutates any bathos catalog. Refuses invalid/tampered/unsafe
     archives in a single-pass pre-scan before touching *parity_store* or *out_dir*.
+
+    A refusal or failure at any point after the first write takes back every file written,
+    so history and the explorer never read a refused record. A process killed mid-import
+    can still leave files behind.
     """
-    tar_p = Path(tar_path).resolve()
     store_root = Path(parity_store).resolve()
+    tx = _InstallUndo(store_root)
+    try:
+        return _import_portable_record(tar_path, store_root=store_root, out_dir=out_dir, tx=tx)
+    except BaseException:
+        tx.undo(store_root)
+        raise
+
+
+def _import_portable_record(
+    tar_path: Path | str,
+    *,
+    store_root: Path,
+    out_dir: Path | str | None,
+    tx: _InstallUndo,
+) -> dict[str, Any]:
+    tar_p = Path(tar_path).resolve()
 
     with tempfile.TemporaryDirectory(prefix="bth_portable_import_") as tmp_dir_str:
         staging_dir = Path(tmp_dir_str)
@@ -1448,7 +1497,7 @@ def import_portable_record(
         # The validated manifest is saved beside the imported report as portable_manifest.json,
         # so the report view and history can say which members were withheld at export. It is
         # written with the record files it describes: a later import of the same record replaces
-        # both, as the record files already do. Importing the same bundle twice is idempotent.
+        # the manifest, and replaces a record file only when the file name is the same. Importing the same bundle twice is idempotent.
         # A record file must not take the manifest's name: the manifest is written after the record
         # files and would silently replace one. Names come from the archive's own manifest.
         for rf_key in ("declaration", "result", "report"):
@@ -1492,14 +1541,10 @@ def import_portable_record(
 
         # Install atomically into parity_store and out_dir
         for staged_path, dst, _sha in store_writes:
-            atomic_write_bytes(dst, staged_path.read_bytes())
+            tx.write(dst, staged_path.read_bytes())
 
         rf = manifest["record_files"]
         installed_record_paths: dict[str, Path] = {}
-        # Kept so that a record that fails verification below is not left installed.
-        prior_bytes: dict[Path, bytes | None] = {
-            manifest_dst: manifest_dst.read_bytes() if manifest_dst.is_file() else None
-        }
         for rf_key in ("declaration", "result", "report"):
             rf_entry = rf[rf_key]
             fname = _safe_filename(str(rf_entry["filename"]), rf_key)
@@ -1507,10 +1552,18 @@ def import_portable_record(
             if dst_rf.parent != target_out_dir:
                 raise PortableSecurityError(f"Record file path escapes out_dir: {fname!r}")
             staged_path, _sha, _sz = staged[str(rf_entry["tar_path"])]
-            prior_bytes[dst_rf] = dst_rf.read_bytes() if dst_rf.is_file() else None
-            atomic_write_bytes(dst_rf, staged_path.read_bytes())
+            tx.write(dst_rf, staged_path.read_bytes())
             installed_record_paths[rf_key] = dst_rf
-        atomic_write_bytes(manifest_dst, manifest_bytes_v)
+        tx.write(manifest_dst, manifest_bytes_v)
+        if out_dir is not None:
+            # Outside imported/, mark the report and result as imported so that history and the
+            # explorer never read them as this store's own.
+            for rf_key in ("result", "report"):
+                written = installed_record_paths[rf_key]
+                tx.write(
+                    written.with_name(written.name + IMPORT_MARKER_SUFFIX),
+                    (_sha256_bytes(written.read_bytes()) + "\n").encode("utf-8"),
+                )
 
         weights_obj = manifest["weights"]
         weights_included = bool(weights_obj.get("included"))
@@ -1520,7 +1573,7 @@ def import_portable_record(
             wname = _safe_filename(posixpath.basename(wtp), "weights")
             weights_local_path = (target_out_dir / "weights" / wname).resolve()
             staged_path, _sha, _sz = staged[wtp]
-            atomic_write_bytes(weights_local_path, staged_path.read_bytes())
+            tx.write(weights_local_path, staged_path.read_bytes())
 
     # Build clean-shell PortableReplayContext and run verify_parity_report
     ctx = portable_replay_context_from_manifest(
@@ -1529,21 +1582,13 @@ def import_portable_record(
         weights_local_path=weights_local_path,
     )
 
-    try:
-        verify_info = verify_parity_report(
-            installed_record_paths["report"],
-            result_path=installed_record_paths["result"],
-            decl_path=installed_record_paths["declaration"],
-            parity_store=store_root,
-            portable_context=ctx,
-        )
-    except BaseException:
-        for path, old in prior_bytes.items():
-            if old is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic_write_bytes(path, old)
-        raise
+    verify_info = verify_parity_report(
+        installed_record_paths["report"],
+        result_path=installed_record_paths["result"],
+        decl_path=installed_record_paths["declaration"],
+        parity_store=store_root,
+        portable_context=ctx,
+    )
 
     report_obj = json.loads(installed_record_paths["report"].read_text(encoding="utf-8"))
     result_obj = json.loads(installed_record_paths["result"].read_text(encoding="utf-8"))
