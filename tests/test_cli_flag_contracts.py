@@ -325,6 +325,8 @@ DOC_SURFACES = [
     "agent_assets/skills/bathos-cluster/SKILL.md",
     "agent_assets/skills/bathos-trust-ledger/SKILL.md",
     "agent_assets/agents/experiment-runner.md",
+    "agent_assets/skills/iterating-deterministic-signals/SKILL.md",
+    "agent_assets/skills/iterating-deterministic-signals/references/worked-example.md",
     "docs/source/user-guide.rst",
     "docs/source/slurm-integration.rst",
 ]
