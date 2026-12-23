@@ -12,6 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +41,7 @@ def _popen_rsync_watchdog(cmd: list[str]) -> tuple[subprocess.Popen, threading.E
         stderr=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        errors="replace",  # file names need not be UTF-8; a decode error would stop the reader
     )
     fired = threading.Event()
 
@@ -122,7 +124,8 @@ def _communicate_rsync(
                 on_progress(progress)
 
     readers = [
-        threading.Thread(target=read, args=(name, pipe), daemon=True)
+        # The copied context keeps run and request ids on events sent from the callback.
+        threading.Thread(target=copy_context().run, args=(read, name, pipe), daemon=True)
         for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr))
         if pipe is not None
     ]
@@ -141,6 +144,11 @@ def _communicate_rsync(
             files_transferred=latest.files or 0,
             progress_seen=seen,
         )
+
+
+def _rsync_failure(output: RsyncOutput) -> str:
+    detail = output.stderr.strip()
+    return f"rsync failed with exit code {output.exit_code}" + (f": {detail}" if detail else "")
 
 
 @dataclass
@@ -269,11 +277,11 @@ def sync_catalog(
     # BatchMode=yes: never prompt for a password — fail immediately instead
     ssh_opts = "ssh -o ConnectTimeout=10 -o BatchMode=yes"
 
-    # Build rsync command with --info=progress2 for streaming progress
+    # Build rsync command with --info=progress2 for streaming progress. No --partial: it saves a
+    # cut-off file under its final name, and --ignore-existing then never completes it.
     cmd = [
         "rsync",
         "-az",
-        "--partial",
         f"-e{ssh_opts}",
         "--ignore-existing",
         "--info=progress2",
@@ -390,10 +398,7 @@ def sync_catalog(
     )
 
     if exit_code != 0:
-        detail = output.stderr.strip()
-        raise RuntimeError(
-            f"rsync failed with exit code {exit_code}" + (f": {detail}" if detail else "")
-        )
+        raise RuntimeError(_rsync_failure(output))
 
     local_campaigns = catalog_dir / "campaigns"
     local_campaigns.mkdir(parents=True, exist_ok=True)
@@ -423,7 +428,8 @@ def sync_catalog(
     )
     camp_proc, camp_watchdog_fired = _popen_rsync_watchdog(camp_cmd)
 
-    camp_exit = _communicate_rsync(camp_proc).exit_code
+    camp_output = _communicate_rsync(camp_proc)
+    camp_exit = camp_output.exit_code
     if camp_watchdog_fired.is_set() or camp_exit == -9:
         raise RuntimeError(f"rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
     event(
@@ -434,7 +440,7 @@ def sync_catalog(
         files_transferred=0,
     )
     if camp_exit != 0:
-        raise RuntimeError(f"rsync failed with exit code {camp_exit}")
+        raise RuntimeError(_rsync_failure(camp_output))
 
     _sync_shadow_dir(host, remote_cat, catalog_dir, pull, ssh_opts, remote_name, direction)
 

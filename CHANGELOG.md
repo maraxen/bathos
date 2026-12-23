@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Large pulls no longer hang:** `bth sync` and `bth parity sync` read rsync's progress from the stream it is printed on. Before, a transfer of a few thousand files filled an unread pipe and stopped. File counts are now correct, rsync's own error text is reported, and the 120 s limit ends the wait even when the ssh child outlives rsync.
+- **Interrupted syncs no longer leave truncated files:** a file cut off by the time limit kept its final name, and later syncs skipped it. It is now discarded and sent again. Files truncated by earlier versions are not repaired: delete the short copy and sync again.
 - **First pull into a fresh catalog:** `bth sync --pull` creates the local runs directory instead of failing with rsync exit 11.
-- **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. Entries that exist only on the remote are reported (`remote_ahead`).
+- **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. It also refuses when either copy is unreadable, edited or missing an entry. Entries that exist only on the remote are reported (`remote_ahead`).
 - **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
 
 ## [0.24.0] - 2026-12-21

@@ -25,7 +25,12 @@ from typing import Any
 from bathos.cluster_catalog import _quote_remote_dest
 from bathos.config import ProjectConfig, find_project_config, load_project_config
 from bathos.errors import ParityLedgerForkError, ParityStoreError
-from bathos.parity.ledger import KIND_DECLARATION, ParityLedgerEntry, read_entries
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    ParityLedgerEntry,
+    read_entries,
+    verify_chain,
+)
 from bathos.parity.store import (
     _HEX64_RE,
     ParityBundleIntegrityError,
@@ -369,7 +374,6 @@ def _build_rsync_cmd(
         "rsync",
         "-rlptgz",
         "--no-links",
-        "--partial",
         f"-e{_RSYNC_SSH_OPTS}",
         "--ignore-existing",
         "--info=progress2",
@@ -381,10 +385,18 @@ def _build_rsync_cmd(
 
 
 def _read_chain(store_root: Path, *, where: str) -> list[ParityLedgerEntry]:
+    """Read one copy of a chain, refusing a copy that does not verify on its own."""
     try:
-        return read_entries(store_root)
+        entries = read_entries(store_root)
+        verdict = verify_chain(store_root)
     except Exception as exc:
-        raise ParityStoreError(f"{where} parity ledger is unreadable: {exc}") from exc
+        raise ParityStoreError(f"{where} is unreadable: {exc}. Nothing was pushed.") from exc
+    if not verdict.ok:
+        raise ParityStoreError(
+            f"{where} is broken at entry {verdict.first_broken}: {verdict.reason}. "
+            "Nothing was pushed."
+        )
+    return entries
 
 
 def _compare_chain(
@@ -429,7 +441,7 @@ def sync_parity_store(
     """Sync out-of-repo parity store with *remote_name*.
 
     Refuses with :class:`ParityLedgerForkError`, before pushing anything, when a ledger chain was
-    appended to on both sides. Otherwise pushes declaration blobs, ``declarations/``, ``ledger/``,
+    appended to on both sides, and with :class:`ParityStoreError` when either copy is broken. Otherwise pushes declaration blobs, ``declarations/``, ``ledger/``,
     and ``judgements/`` out to the remote. Remote entries that are missing here are counted in
     ``remote_ahead`` and are not pulled. Then pulls ``evidence/`` and all referenced
     content-addressed blobs into a staging directory, verifying symlink-safety and SHA-256 digests
@@ -523,8 +535,8 @@ def sync_parity_store(
                 dst=f"{staged}/",
             )
             _collect_and_verify_staged_tree(staged, label=chain)
-            ours = _read_chain(local_store.root / chain_root, where="Local")
-            theirs = _read_chain(remote_copy / chain_root, where=f"{host} copy of the")
+            ours = _read_chain(local_store.root / chain_root, where=f"The local {chain}/ chain")
+            theirs = _read_chain(remote_copy / chain_root, where=f"The {host} {chain}/ chain")
             ahead = _compare_chain(chain, ours, theirs, host=host)
             if ahead:
                 remote_ahead[chain] = ahead

@@ -9,6 +9,7 @@ command on this machine.
 from __future__ import annotations
 
 import json
+import random
 import shutil
 import time
 from pathlib import Path
@@ -97,6 +98,49 @@ def test_timeout_returns_even_when_a_child_keeps_the_pipes_open(
     with pytest.raises(RuntimeError, match="timed out"):
         _pull_catalog(tmp_path, 1)
     assert time.monotonic() - t0 < 15
+
+
+def test_undecodable_rsync_output_does_not_hide_the_error(tmp_path: Path) -> None:
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.write_text(
+        "#!/bin/bash\nprintf 'bad name \\xff\\n' >&2\n"
+        "head -c 300000 /dev/zero | tr '\\0' 'x' | fold -w 100 >&2\n"
+        "echo 'disk quota exceeded' >&2\nexit 11\n",
+        encoding="utf-8",
+    )
+    rsync.chmod(0o755)
+    with pytest.raises(RuntimeError, match="disk quota exceeded"):
+        _pull_catalog(tmp_path, 1)
+
+
+@pytest.mark.parametrize("pull", [True, False])
+def test_a_file_cut_off_by_the_timeout_is_completed_by_the_next_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pull: bool
+) -> None:
+    remote, catalog = tmp_path / "remote", tmp_path / "catalog"
+    ends = [catalog / "runs" / "demo", remote / ".bth" / "catalog" / "runs" / "demo"]
+    src, dst = reversed(ends) if pull else ends
+    src.mkdir(parents=True)
+    content = random.Random(0).randbytes(8_000_000)
+    (src / "run_big.parquet").write_bytes(content)
+    config = _config(tmp_path, remote_root=str(remote))
+
+    slow = tmp_path / "bin" / "rsync"
+    slow.write_text(
+        f'#!/bin/bash\n[[ $1 == --server ]] || set -- --bwlimit=1000 "$@"\n'
+        f'exec {shutil.which("rsync")} "$@"\n',
+        encoding="utf-8",
+    )
+    slow.chmod(0o755)
+    monkeypatch.setattr("bathos.sync._SYNC_TIMEOUT_S", 2)
+    with pytest.raises(RuntimeError, match="timed out"):
+        sync_catalog("box", config, catalog, pull=pull)
+    time.sleep(1)  # the surviving rsync process saves what it has
+    slow.unlink()
+    monkeypatch.setattr("bathos.sync._SYNC_TIMEOUT_S", 20)
+
+    sync_catalog("box", config, catalog, pull=pull)
+    assert (dst / "run_big.parquet").read_bytes() == content
 
 
 # --- parity sync -----------------------------------------------------------
@@ -225,6 +269,26 @@ def test_parity_sync_reports_a_remote_chain_that_is_ahead(
     assert result.remote_ahead == {"ledger": 1}
     assert json.loads(json.dumps(result.to_dict()))["remote_ahead"] == {"ledger": 1}
     assert _records(ours) == ["one"]
+
+
+@pytest.mark.parametrize("broken", ["ours", "theirs"])
+def test_parity_sync_refuses_a_chain_with_a_missing_entry(
+    tmp_path: Path, stores: tuple[ParityStore, ParityStore], broken: str
+) -> None:
+    ours, theirs = stores
+    _declare(ours, "one")
+    _sync(tmp_path, ours, theirs)
+    for name in ("two", "three"):
+        _declare(ours if broken == "ours" else theirs, name)
+    store = ours if broken == "ours" else theirs
+    (store.root / "ledger" / "entry_000000000002.parquet").unlink()
+    before = sorted(p.name for p in (theirs.root / "ledger").iterdir())
+
+    with pytest.raises(ParityStoreError, match="broken") as err:
+        _sync(tmp_path, ours, theirs)
+
+    assert type(err.value).__name__ == "ParityStoreError", "a gap is not a fork"
+    assert sorted(p.name for p in (theirs.root / "ledger").iterdir()) == before
 
 
 def test_parity_sync_refuses_an_unreadable_remote_entry(
