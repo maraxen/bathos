@@ -364,6 +364,11 @@ def _collect_and_verify_staged_tree(stage_dir: Path, *, label: str) -> list[tupl
     return regular_files
 
 
+# Blobs are pushed from a private temporary folder into the root of a store that a group may share.
+# These keep the modes and group of folders that exist, and give new files the store's defaults.
+_BLOB_PUSH_FLAGS = ("--no-perms", "--chmod=ugo=rwX", "--no-group", "--omit-dir-times")
+
+
 def _build_rsync_cmd(
     src: str,
     dst: str,
@@ -555,7 +560,7 @@ def sync_parity_store(
             blob_src = f"{blob_stage.root}/"
             blob_dst = _format_rsync_remote(host, f"{remote_store_path}/")
             transferred += _run_rsync_cmd(
-                _build_rsync_cmd(blob_src, blob_dst),
+                _build_rsync_cmd(blob_src, blob_dst, extra_flags=_BLOB_PUSH_FLAGS),
                 direction="push",
                 remote_name=chosen_remote,
                 src=blob_src,

@@ -9,6 +9,7 @@ command on this machine.
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import time
@@ -224,6 +225,44 @@ def test_parity_push_sends_the_declaration_blobs_its_entries_name(
     assert _sync(tmp_path, ours, theirs).ok
     assert theirs.get_bytes(entry.declaration_sha256) == b'record_id = "rec"\n'
     assert not theirs.has(unrelated)
+
+
+def test_parity_push_keeps_the_modes_of_a_shared_remote_store(
+    tmp_path: Path, stores: tuple[ParityStore, ParityStore]
+) -> None:
+    ours, theirs = stores
+    first = _declare(ours, "rec")
+    assert _sync(tmp_path, ours, theirs).ok
+    blob = theirs.blob_path(first.declaration_sha256)
+    folders = [theirs.root, *(d for d in blob.parents if theirs.root in d.parents)]
+    for folder in folders:
+        folder.chmod(0o2775)
+
+    _declare(ours, "rec_2")
+    assert _sync(tmp_path, ours, theirs).ok
+
+    assert {d: oct(d.stat().st_mode & 0o7777) for d in folders} == dict.fromkeys(folders, "0o2775")
+    umask = os.umask(0)
+    os.umask(umask)
+    assert blob.stat().st_mode & 0o777 == 0o666 & ~umask, "readable as any new file there is"
+
+
+def test_parity_push_sends_blobs_before_the_ledger(
+    tmp_path: Path, stores: tuple[ParityStore, ParityStore]
+) -> None:
+    ours, theirs = stores
+    entry = _declare(ours, "rec")
+    real = shutil.which("rsync")
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.write_text(
+        '#!/bin/bash\n[[ "${@: -1}" == box:*/ledger/ ]] && { echo "link down" >&2; exit 12; }\n'
+        f'exec {real} "$@"\n',
+        encoding="utf-8",
+    )
+    rsync.chmod(0o755)
+    with pytest.raises(RuntimeError, match="link down"):
+        _sync(tmp_path, ours, theirs)
+    assert theirs.has(entry.declaration_sha256)
 
 
 def test_parity_sync_is_not_ok_when_a_declaration_blob_is_missing_here(
