@@ -87,8 +87,10 @@ bth sync --status                            # what arrived, offline
 ```
 
 Use this when a cluster run is missing locally, or its project has no configured remote. `<name>` is a
-myxcel profile name. It brings the run log only, not output files. Both commands exit 1 if a log file is
-missing, cut short, rewritten or has a gap. The first pull from a busy machine takes several minutes to index.
+myxcel profile name that is also an ssh host. It brings the run log only, not output files. Both commands
+exit 1 if a log file is missing, cut short, rewritten or has events missing inside it, or if the sync did not
+finish; `--machine` also exits 1 if the `--run` is not found. An event lost at the very end of a file is not
+detected. The first pull from a busy machine takes several minutes to index.
 
 ### Full Workflow
 

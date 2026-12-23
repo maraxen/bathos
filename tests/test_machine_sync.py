@@ -48,7 +48,7 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     def pull(remote: str, remote_path: str, local_dest: str) -> None:
         assert remote == "box"
         src = remote_path.replace("~", str(home), 1)
-        subprocess.run(["rsync", "-az", "--safe-links", src, local_dest], check=True)
+        subprocess.run(["rsync", "-azP", "--safe-links", src, local_dest], check=True)
 
     monkeypatch.setattr("bathos.cluster.pull_path", pull)
     return home
@@ -116,7 +116,10 @@ def test_runs_from_unconfigured_projects_arrive_in_one_sync(cluster: Path, catal
 def test_second_sync_adds_nothing(cluster: Path, catalog: Path) -> None:
     _write_run(cluster, PROJECT_A, "run-a")
     sync_machine("box", catalog)
+    received = next(machine_root("box").rglob("*.jsonl"))
+    inode = received.stat().st_ino
     again = sync_machine("box", catalog)
+    assert received.stat().st_ino == inode, "rsync replaces a file that it sends again"
     assert again["validation_ok"]
     assert (again["new_segments"], again["new_events"]) == (0, 0)
 
@@ -124,10 +127,12 @@ def test_second_sync_adds_nothing(cluster: Path, catalog: Path) -> None:
 def test_events_appended_to_a_known_segment_arrive(cluster: Path, catalog: Path) -> None:
     path = _write_run(cluster, PROJECT_A, "run-a")
     full = path.read_bytes()
-    path.write_bytes(full.splitlines(keepends=True)[0] + b'{"half a li')
+    path.write_bytes(full[:-40])
     assert sync_machine("box", catalog)["validation_ok"], "an unfinished last line is normal"
     path.write_bytes(full)
-    assert sync_machine("box", catalog)["new_events"] == 1
+    result = sync_machine("box", catalog)
+    assert result["validation_ok"], result
+    assert result["new_events"] == 1
     run = get_run("run-a", catalog)
     assert run is not None and run.status == "completed"
 
@@ -338,3 +343,154 @@ def test_options_that_would_be_ignored_are_refused(
 
     error = sync_tool(catalog_dir=str(catalog), **options)["error"]
     assert "combine only" in error or "does not look up runs" in error
+
+
+def test_a_problem_stays_reported_after_the_segment_is_removed_there(
+    cluster: Path, catalog: Path
+) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    path.write_bytes(path.read_bytes().splitlines(keepends=True)[1])
+    sync_machine("box", catalog)
+    path.unlink()
+    result = sync_machine("box", catalog)
+    assert [p["problem"] for p in result["problems"]] == ["gap"]
+
+
+def test_a_damaged_line_is_shown_and_does_not_hide_a_gap(cluster: Path, catalog: Path) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    path.write_bytes(path.read_bytes() + b"\0\0\0\n")
+    assert sync_machine("box", catalog)["validation_ok"], "the damaged line arrived as written"
+    status = machine_status(catalog)
+    assert status["machines"][0]["unindexed_lines"] == 1
+    assert "1 line received but not indexed" in status["message"]
+
+    gapped = _write_run(cluster, PROJECT_B, "run-b")
+    gapped.write_bytes(gapped.read_bytes().splitlines(keepends=True)[1] + b"\0\0\0\n")
+    result = sync_machine("box", catalog)
+    assert [p["problem"] for p in result["problems"]] == ["gap"]
+
+
+@pytest.mark.parametrize("synced_before", [True, False])
+def test_a_killed_pull_is_not_reported_as_received(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch, synced_before: bool
+) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    if synced_before:
+        sync_machine("box", catalog)
+
+    def killed(*_args: str) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("bathos.cluster.pull_path", killed)
+        with pytest.raises(KeyboardInterrupt):
+            sync_machine("box", catalog)
+    status = machine_status(catalog)
+    assert not status["validation_ok"]
+    assert "did not finish" in status["message"]
+
+
+def test_a_failed_index_step_is_reported(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+
+    def broken(*_args: object) -> None:
+        raise MemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr("bathos.runlog.ingest.run_ingest", broken)
+        with pytest.raises(MachineSyncError, match="MemoryError"):
+            sync_machine("box", catalog)
+    assert "not indexed" in machine_status(catalog)["message"]
+    assert not machine_status(catalog)["validation_ok"]
+
+
+def test_the_longer_copy_survives_a_kill_before_it_was_put_back(
+    cluster: Path, catalog: Path
+) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    full = path.read_bytes()
+    sync_machine("box", catalog)
+    short = full.splitlines(keepends=True)[0]
+    path.write_bytes(short)
+    local = machine_root("box") / PROJECT_A / path.name
+    kept = local.with_name(f"{local.name}.kept")
+    local.rename(kept)
+    local.write_bytes(short)
+
+    result = sync_machine("box", catalog)
+
+    assert [p["problem"] for p in result["problems"]] == ["shrunk"]
+    assert local.read_bytes() == full
+    assert not kept.exists()
+
+
+def test_status_notices_a_received_segment_that_is_gone_here(cluster: Path, catalog: Path) -> None:
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    (machine_root("box") / PROJECT_A / path.name).unlink()
+    assert not machine_status(catalog)["validation_ok"]
+    assert sync_machine("box", catalog)["validation_ok"], "the next sync fetches it again"
+
+
+def test_a_pulled_run_is_not_treated_as_local(cluster: Path, catalog: Path) -> None:
+    from bathos.output_tiers.run_context import (
+        _run_events_in_remote_or_imported_root as from_elsewhere,
+    )
+
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    sync_machine("box", catalog)
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert from_elsewhere(catalog, events)
+
+
+def test_a_pull_killed_midway_ends_the_same_as_a_clean_one(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    whole = _write_run(cluster, PROJECT_A, "run-a")
+    partial = _write_run(cluster, PROJECT_B, "run-b")
+
+    def killed(_remote: str, _src: str, dst: str) -> None:
+        for path, size in ((whole, None), (partial, 100)):
+            local = Path(dst) / path.parent.name / path.name
+            local.parent.mkdir(parents=True)
+            local.write_bytes(path.read_bytes()[:size])
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("bathos.cluster.pull_path", killed)
+        with pytest.raises(KeyboardInterrupt):
+            sync_machine("box", catalog)
+    result = sync_machine("box", catalog)
+
+    assert result["validation_ok"], result
+    assert result["new_events"] == 4
+    assert _quarantined(catalog) == []
+    for path in (whole, partial):
+        local = machine_root("box") / path.parent.name / path.name
+        assert local.read_bytes() == path.read_bytes()
+
+
+def test_cli_exits_1_when_a_segment_has_a_problem(
+    cluster: Path, catalog: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bathos.cli_cyclopts import app
+
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    path.write_bytes(path.read_bytes().splitlines(keepends=True)[1])
+    for command in (["sync", "--machine", "box"], ["sync", "--status"]):
+        with pytest.raises(SystemExit) as exit_info:
+            app([*command, "--catalog-dir", str(catalog)], exit_on_error=False)
+        assert exit_info.value.code == 1
+        assert "events missing inside it" in capsys.readouterr().out
+
+
+def test_requested_run_with_indexing_off_is_not_called_unrecorded(
+    cluster: Path, catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_run(cluster, PROJECT_A, "run-a")
+    monkeypatch.setenv("BTH_NO_INGEST", "1")
+    message = sync_machine("box", catalog, run_ids=["run-a"])["message"]
+    assert "not indexed" in message
+    assert "not recorded" not in message

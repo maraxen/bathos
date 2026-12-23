@@ -7490,6 +7490,9 @@ async def mcp_sync_tool(
 ) -> dict:
     """Sync catalog to/from remote.
 
+    machine= pulls every project's run log from that machine; status=True reports, offline, what
+    has arrived from each. validation_ok is false when something is missing.
+
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841)."""
     return sync_tool(
         catalog_dir=catalog_dir,

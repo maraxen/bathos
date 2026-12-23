@@ -55,7 +55,7 @@ bth sync --machine engaging --run d68a7884
 - Ingest gains one root kind, `machine-mirror`, listing each `<project_id>/` and `_null/<slug>/`.
   Copies that also arrive by the old route are dropped by event id.
 - `--run` pulls first, then looks in the **local** index. The cluster's index is not consulted.
-- `<machine>` is a myxcel profile name, so no `.bth.toml` entry is needed.
+- `<machine>` is a myxcel profile name that is also an ssh host, so no `.bth.toml` entry is needed.
 
 ### 2. Receipts
 
@@ -65,13 +65,19 @@ After pulling, write `~/.bth/log-remote/<machine>/receipt.json` atomically:
 ```json
 {"v": 1, "machine": "engaging", "listed_at": "...", "completed_at": "...",
  "segments": {"<project_id>/<segment>.jsonl":
-   {"remote_bytes": 18231, "local_bytes": 18231, "last_seq": 42, "sha256": "..."}}}
+   {"remote_bytes": 18231, "local_bytes": 18231, "events": 42, "last_seq": 42, "gap": false,
+    "sha256": "...", "mtime_ns": 0}},
+ "problems": [{"segment": "...", "problem": "gap"}]}
 ```
+
+`failed_at` and `error` are written before the pull and removed only after indexing, so a sync that is
+killed at any point reads as unfinished.
 
 A segment is **received** when `local_bytes >= remote_bytes` as listed. Files still being written may
 be longer by the time they are copied; that is fine, and ingest already ignores an unfinished last line.
 If a segment that was received before gets shorter, or its already-received bytes change, sync reports
-it and keeps the old copy's hash in the receipt.
+it and keeps the old copy's hash in the receipt. A problem stays reported until the receipt is deleted,
+even if the file is later removed from the machine.
 
 ### 3. Make lost tails visible
 
@@ -84,23 +90,25 @@ that dies has no successor; a started run with no finish event is the signal the
 ### 4. `bth sync --status`
 
 ```
-engaging   synced 2h ago   412 segments, all received
-           1 gap: naurmalade node1234.881.*.jsonl holds seq 40, writer reached 41
-           3 runs started over 7 days ago with no finish event
-titanix    never synced
+engaging: synced 2h ago, 412 segments, 1 problem
+  <project_id>/node1234.881.1.jsonl: events missing inside it
+  to accept these as they are, delete ~/.bth/log-remote/engaging/receipt.json and sync again
+  2 lines received but not indexed (damaged or conflicting): see `bth verify`
+  3 runs started over 7 days ago with no finish event: ...
 ```
 
-Reads local files only, so it is instant and works offline. Exits 1 on a gap or an incomplete pull,
+Reads local files only, so it is instant and works offline. Exits 1 on a problem or an unfinished sync, not for
+unfinished runs or lines that were set aside,
 and `bth sync --machine` prints the same summary when it ends.
 
 ### 5. First pull
 
 Measured on Engaging's mirror on 2026-12-23 (1.66 GB, 3,455 files), importing into a copy of the local index:
-pull 71 s, receipt 11 s, first import about 6 minutes and 5 GB of memory. It found 964 runs and 4,330 events that
+pull 71 s, receipt 11 s, first import 6 to 7 minutes and 5.5 GB of memory (on a heavily loaded machine). It found 964 runs and 4,330 events that
 the local index did not have. Later pulls move only new data. While the first import runs, other `bth`
 commands wait up to 60 s for the index, then carry on without refreshing it; their events are not lost.
 
-The import writes run rows one at a time, which is now its largest cost. Batching that touches the fold code
+The import writes run rows one at a time, which is its largest cost. Batching that touches the fold code
 and is left for later. Pre-seeding from earlier per-project pulls was dropped: the pull is not the slow part.
 
 ## Failure behaviour
@@ -141,8 +149,8 @@ and is left for later. Pre-seeding from earlier per-project pulls was dropped: t
    updated, are found locally after one `bth sync --machine`.
 2. Killing the pull midway, then rerunning, gives the same index as one clean pull.
 3. A second pull with nothing new transfers no files and adds no events.
-4. A withheld segment, a truncated segment and a dropped mirror event are each reported by
-   `bth sync --status` with exit 1.
+4. A withheld segment, a truncated segment and a hole inside a segment are each reported by
+   `bth sync --status` with exit 1. A dropped mirror event starts a new file, so it needs step 4.
 5. Tests use a real rsync, not a mock of its output.
 
 ## Order of work
