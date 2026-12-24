@@ -36,6 +36,7 @@ import tokenize
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from cisternal.usage.policy_hook import PathUrlPolicy, evaluate_policy, load_policy
 from cisternal.usage.transcript import discover_transcript_files
@@ -46,12 +47,16 @@ from bathos.parity.cleanroom_calls import (
     BROKEN_LINE_ADVICE,
     SPAWN_TOOLS,
     broken_lines_text,
+    is_advisor,
     match_calls,
     merge_decisions,
     name_calls,
     never_ran,
     read_transcript_line,
+    server_calls,
+    server_result_ids,
     spawn_failed,
+    unknown_types,
 )
 from bathos.parity.cleanroom_git import scrubbed_git_env
 from bathos.parity.cleanroom_policy import (
@@ -314,6 +319,7 @@ _UNACCOUNTED = frozenset(
         "TRANSCRIPT_CORRUPT",
         "TRANSCRIPT_MISSING_OR_CORRUPT",
         "TRANSCRIPT_NOT_COLLECTED",
+        "UNKNOWN_TRANSCRIPT_TYPE",
     }
 )
 
@@ -1251,6 +1257,14 @@ def _user_commands(rec: Mapping[str, Any]) -> list[str]:
     Claude Code runs these itself: no tool call is made and no hook sees them. Only text that
     starts with the tag counts, so that a message or a summary that quotes it does not.
     """
+    att = rec.get("attachment")
+    if (
+        rec.get("type") == "attachment"
+        and isinstance(att, Mapping)
+        and att.get("type") == "queued_command"
+        and att.get("commandMode") == "bash"
+    ):
+        return [str(att.get("prompt") or "")]
     msg = rec.get("message")
     if rec.get("type") != "user" or not isinstance(msg, Mapping) or rec.get("isCompactSummary"):
         return []
@@ -1283,8 +1297,21 @@ def _attached_paths(rec: Mapping[str, Any]) -> list[str]:
         return []
     if str(att.get("type") or "").startswith("hook_"):
         return []
-    values = (att.get(k) for k in ("filename", "path", "filePath", "displayPath"))
-    return sorted({v for v in values if isinstance(v, str) and v.strip()})
+    entries = [att]
+    for key in ("files", "skills", "reloadTexts"):
+        listed = att.get(key)
+        if isinstance(listed, list):
+            entries.extend(e for e in listed if isinstance(e, Mapping))
+    values = (
+        e.get(k) for e in entries for k in ("filename", "path", "filePath", "displayPath", "uri")
+    )
+    return sorted(
+        {
+            unquote(urlsplit(v).path) if v.startswith("file:") else v
+            for v in values
+            if isinstance(v, str) and v.strip()
+        }
+    )
 
 
 def _extract_write_target_paths(tool_input: Any) -> list[str]:
@@ -1442,6 +1469,13 @@ def collect_transcript_events(
     scan_calls: list[dict[str, Any]] = []
     user_commands: list[dict[str, Any]] = []
     seen_commands: set[str] = set()
+    server: dict[tuple[str, str], dict[str, Any]] = {}
+    answered: set[tuple[str, str]] = set()
+    started: set[tuple[str, str]] = set()
+    named_sessions: set[str] = set()
+    named_agents: set[str] = set()
+    spoke: set[str] = set()  # agents with a record of their own, not only a notice about them
+    unknown: dict[tuple[str, str], set[str]] = {}
     results: dict[tuple[str, str], list[dict[str, Any]]] = {}
     seen_calls: set[tuple[Any, ...]] = set()
 
@@ -1553,6 +1587,32 @@ def collect_transcript_events(
                         "declared": is_decl if (declared_sids or pair_set) else False,
                     },
                 )
+            for part, (kind, name) in enumerate(unknown_types(rec)):
+                unknown.setdefault((kind, name), set()).add(f"{line_sha}/{part}")
+            where_from = {
+                "session_id": eff_sid,
+                "agent_id": eff_aid,
+                "cwd": cwd or file_cwd,
+                "timestamp": stamp,
+                "transcript": str(tf),
+            }
+            for call in server_calls(rec):
+                server.setdefault((eff_sid, call["id"] or line_sha), {**where_from, **call})
+            answered.update((eff_sid, i) for i in server_result_ids(rec) if i)
+            if rec.get("type") == "call-started" and rec.get("toolUseId"):
+                started.add((eff_sid, str(rec["toolUseId"])))
+            if rec.get("type") == "derived-from":
+                named_sessions.update(
+                    str(e["id"])
+                    for e in rec.get("sessions") or []
+                    if isinstance(e, Mapping) and e.get("id")
+                )
+            elif rec.get("type") == "fork-context-ref" and rec.get("parentSessionId"):
+                named_sessions.add(str(rec["parentSessionId"]))
+            elif rec.get("type") == "started" and rec.get("agentId"):
+                named_agents.add(str(rec["agentId"]))
+            if eff_aid and rec.get("type") not in ("started", "launched", "result"):
+                spoke.add(eff_aid)
             for command in _user_commands(rec):
                 if line_sha in seen_commands:
                     continue
@@ -1662,9 +1722,42 @@ def collect_transcript_events(
         if c.get("attached") or (c["session_id"], c["tool_name"], c["digest"]) not in counted_inputs
     ]
 
+    for (kind, name), places in sorted(unknown.items()):
+        findings.append(
+            _fail_finding(
+                "UNKNOWN_TRANSCRIPT_TYPE",
+                f"{len(places)} {kind}(s) of type {name!r} are not understood by this reader, so "
+                "what they hold was not searched. A newer bathos may read them.",
+                type_kind=kind,
+                type_name=name,
+                count=len(places),
+            )
+        )
+    own_files = {s for s, a in sessions if not a}  # a fork does not stand for its parent
+    for sid in sorted(named_sessions - own_files):
+        findings.append(
+            _fail_finding(
+                "TRANSCRIPT_NOT_COLLECTED",
+                f"A transcript says it took its context from session {sid!r}, whose transcript "
+                "was not collected.",
+                session_id=sid,
+            )
+        )
+    for aid in sorted(named_agents - spoke):
+        findings.append(
+            _fail_finding(
+                "SUBAGENT_TRANSCRIPT_NOT_COLLECTED",
+                f"A transcript says subagent {aid!r} started, and its transcript was not collected.",
+                agent_id=aid,
+            )
+        )
+    shown = seen_calls | set(server)
     return {
+        "server_calls": list(server.values()),
         "user_commands": user_commands,
-        "orphan_results": sorted(k for k in results if k[1] and k not in seen_calls),
+        "orphan_results": sorted(
+            k for k in {*results, *started, *answered} if k[1] and k not in shown
+        ),
         "transcripts": [str(f) for f in resolved_files],
         "sessions": list(sessions.values()),
         "tool_calls": tool_calls,
@@ -2529,8 +2622,8 @@ def _transcript_gap_findings(
         findings.append(
             _fail_finding(
                 "RESULT_WITHOUT_CALL",
-                f"A transcript of session {sid!r} holds the result of call {tool_id} and not the "
-                "call, so it is not whole.",
+                f"A transcript of session {sid!r} shows that call {tool_id} started or returned "
+                "and does not hold the call, so it is not whole.",
                 session_id=sid,
                 tool_use_id=tool_id,
             )
@@ -2865,6 +2958,26 @@ def _reconcile_deny_log(
         return max(hi for _lo, hi in own) if len(own) == segments else float("inf")
 
     unmatched = {id(d) for d in match_calls(tool_calls, decisions)}
+
+    # a session that the log holds and nobody opened, also when its transcript was passed
+    unopened = {
+        d["session_id"]
+        for d in decisions
+        if d["session_id"] not in implementers | others
+        and any(
+            e.get("record_id") == record_id and e["_offset"] < _end(d["session_id"])
+            for e in d["entries"]
+        )
+    }
+    for sid in sorted(unopened):
+        findings.append(
+            _fail_finding(
+                "SESSION_NOT_OPENED",
+                f"The hook logged calls of session {sid!r} under this record and no `session "
+                "open` of this record names it.",
+                session_id=sid,
+            )
+        )
 
     rows: list[dict[str, Any]] = []
     for d in decisions:
@@ -3420,8 +3533,19 @@ def audit_cleanroom_record(
     tool_calls = transcript_res["tool_calls"]
     # `!` commands are searched like calls; they stay out of the matching with hook decisions
     user_commands = transcript_res["user_commands"]
+    server_ran = transcript_res["server_calls"]
+    server_searched = [
+        {
+            **c,
+            "tool_name": c["searched_as"][0],
+            "tool_input": c["searched_as"][1],
+            "tool_use_id": c["id"],
+        }
+        for c in server_ran
+        if c["searched_as"] is not None
+    ]
     derived_read_log, read_findings = derive_read_log(
-        [*tool_calls, *transcript_res["scan_calls"], *user_commands],
+        [*tool_calls, *transcript_res["scan_calls"], *user_commands, *server_searched],
         policy=default_policy,
         policies_by_session=policies_by_session,
         default_cwd=str(resolved_wt or ""),
@@ -3853,11 +3977,31 @@ def audit_cleanroom_record(
         ),
     }
 
+    server_findings = [
+        _fail_finding(
+            "SERVER_CALL_NOT_SEARCHABLE",
+            f"The API ran {c['name']!r} ({c['id'] or 'no id'}) itself and its input does not say "
+            "what it reached, so it was not searched.",
+            session_id=c["session_id"],
+        )
+        for c in server_ran
+        if c["searched_as"] is None and not is_advisor(c)
+    ]
+
+    # both the declaration check and the log check can name one session: keep the first
+    missing = {f["session_id"] for f in session_findings if f["code"] == "SESSION_NOT_OPENED"}
+    deny_findings = [
+        f
+        for f in deny_findings
+        if f["code"] != "SESSION_NOT_OPENED" or f["session_id"] not in missing
+    ]
+
     primary_findings = [
         *override_findings,
         *gap_findings,
         *session_findings,
         *tree_findings,
+        *server_findings,
         *deny_findings,
         *window_findings,
         *spec_sha_findings,
@@ -3872,7 +4016,12 @@ def audit_cleanroom_record(
 
     # whatever is declared, opened or logged and not accounted for takes L2
     unaccounted = any(f["code"] in _UNACCOUNTED for f in primary_findings)
-    caps = [("evidence_unaccounted", unaccounted), ("user_shell_command", bool(user_commands))]
+    others_ran = [c for c in server_ran if not is_advisor(c)]
+    caps = [
+        ("evidence_unaccounted", unaccounted),
+        ("user_shell_command", bool(user_commands)),
+        ("server_tool_call", bool(others_ran)),
+    ]
     for reason, applies in caps:
         if not applies:
             continue
@@ -3921,6 +4070,28 @@ def audit_cleanroom_record(
             "transcripts. No hook saw them, so L2 is not awarded; their text was searched "
             "against the deny policy and their output was not."
         )
+    advisors = len(server_ran) - len(others_ran)
+    if advisors:
+        level_notices.append(
+            f"{advisors} advisor call(s): the API ran them, so no hook decision was checked, and "
+            "the reply is not searched."
+        )
+    if others_ran:
+        level_notices.append(
+            f"The API ran {len(others_ran)} other call(s) itself "
+            f"({', '.join(sorted({c['name'] for c in others_ran}))}). No hook saw them, so L2 is "
+            "not awarded; their inputs were searched where they say what was reached, and their "
+            "replies were not."
+        )
+    level_notices.extend(
+        f"incomplete: {f['count']} {f['type_kind']}(s) of type {f['type_name']!r} are not "
+        "understood."
+        for f in transcript_res["findings"]
+        if f["code"] == "UNKNOWN_TRANSCRIPT_TYPE"
+    )
+    level_notices.append(
+        "A call that is in neither the transcripts nor the hook log cannot be seen."
+    )
     notices.extend(level_notices)
 
     body: dict[str, Any] = {

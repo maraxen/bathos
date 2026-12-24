@@ -1226,3 +1226,315 @@ def test_sealed_segment_whose_stored_transcript_is_gone(tmp_path: Path) -> None:
     res = _audit(fx)
     assert res["l3"] is False
     _assert_no_l2(res)
+
+
+# --- the reader lists what it understands, and names the rest
+
+
+def _side_session(fx: dict[str, Any]) -> Path:
+    """A session that the hook logged in the implementer's checkout and nobody opened."""
+    policy_latch_payload(
+        session_id="sess-side",
+        worktree=str(fx["repo"]),
+        parity_store=str(fx["store"].root),
+        surface="claude_code",
+    )
+    command = {"command": "sed -i s/a/b/ src/clean_impl.py"}
+    evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-side",
+            "tool_use_id": "toolu_side",
+            "tool_name": "Bash",
+            "tool_input": command,
+            "cwd": str(fx["repo"]),
+        },
+        store=fx["store"],
+    )
+    path = fx["transcript_file"].with_name("sess-side.jsonl")
+    _write(
+        fx,
+        {
+            "sessionId": "sess-side",
+            "type": "assistant",
+            "uuid": "s-1",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_side", "name": "Bash", "input": command}
+                ],
+            },
+        },
+        path,
+    )
+    return path
+
+
+def test_unopened_session_is_named_even_with_its_transcript(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    side = _side_session(fx)
+    res = _sealed_audit(fx, transcript_paths=[fx["transcript_file"], side])
+    _assert_incomplete(res, "SESSION_NOT_OPENED")
+
+
+def _server(fx: dict[str, Any], name: str, tool_input: dict, kind: str = "server_tool_use") -> None:
+    _write(
+        fx,
+        {
+            "type": "assistant",
+            "uuid": f"sv-{name}",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": kind, "id": f"srvtoolu_{name}", "name": name, "input": tool_input}
+                ],
+            },
+        },
+    )
+
+
+def test_advisor_call_is_said_beside_the_level_and_takes_nothing(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _server(fx, "advisor", {})
+    res = _sealed_audit(fx)
+    _assert_clean(res)
+    assert any("advisor" in n for n in res["level_notices"])
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [("web_search", {"query": "harmless"}), ("code_execution", {"code": "print(1)"})],
+)
+def test_other_server_tool_takes_l2(tmp_path: Path, name: str, tool_input: dict) -> None:
+    fx = _fx(tmp_path)
+    _server(fx, name, tool_input)
+    res = _sealed_audit(fx)
+    _assert_no_l2(res)
+    assert res["l3"] is True, res["findings"]
+    assert any(name in n for n in res["level_notices"])
+
+
+@pytest.mark.parametrize(("name", "tool_input"), [("web_search", {}), ("mystery", {"q": "x"})])
+def test_server_tool_that_cannot_be_searched_is_not_clean(
+    tmp_path: Path, name: str, tool_input: dict
+) -> None:
+    fx = _fx(tmp_path)
+    _server(fx, name, tool_input)
+    _assert_incomplete(_sealed_audit(fx), "SERVER_CALL_NOT_SEARCHABLE")
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "kind"),
+    [("web_fetch", "url", "server_tool_use"), ("read", "path", "mcp_tool_use")],
+)
+def test_server_tool_reading_upstream_is_found(
+    tmp_path: Path, name: str, key: str, kind: str
+) -> None:
+    fx = _fx(tmp_path)
+    target = f"file://{fx['up_file']}" if key == "url" else str(fx["up_file"])
+    _server(fx, name, {key: target}, kind)
+    assert "UPSTREAM_ACCESS_IN_TRANSCRIPT" in _codes(_sealed_audit(fx))
+
+
+@pytest.mark.parametrize(
+    ("kind", "key", "entry"),
+    [
+        ("instructions", "files", "path"),
+        ("diagnostics", "files", "uri"),
+        ("invoked_skills", "skills", "path"),
+        ("invoked_skills", "reloadTexts", "path"),
+    ],
+)
+def test_attached_paths_inside_lists_are_read(
+    tmp_path: Path, kind: str, key: str, entry: str
+) -> None:
+    fx = _fx(tmp_path)
+    value = f"file://{fx['up_file']}" if entry == "uri" else str(fx["up_file"])
+    _write(fx, {"type": "attachment", "attachment": {"type": kind, key: [{entry: value}]}})
+    res = _sealed_audit(fx)
+    assert "UPSTREAM_ATTACHED_IN_TRANSCRIPT" in _codes(res), res["display_level"]
+
+
+@pytest.mark.parametrize(
+    ("record", "named"),
+    [
+        ({"type": "hologram"}, "hologram"),
+        ({"type": "attachment", "attachment": {"type": "new_attachment"}}, "new_attachment"),
+        (
+            {"type": "assistant", "message": {"content": [{"type": "new_block"}]}},
+            "new_block",
+        ),
+        (
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_a",
+                            "content": [{"type": "new_part"}],
+                        }
+                    ]
+                },
+            },
+            "new_part",
+        ),
+    ],
+)
+def test_type_the_reader_does_not_know_is_counted_and_named(
+    tmp_path: Path, record: dict, named: str
+) -> None:
+    fx = _fx(tmp_path)
+    _call(fx, "toolu_a", "Bash", {"command": "ls"})
+    _write(fx, record)
+    res = _sealed_audit(fx)
+    _assert_incomplete(res, "UNKNOWN_TRANSCRIPT_TYPE")
+    message = next(f for f in res["findings"] if f["code"] == "UNKNOWN_TRANSCRIPT_TYPE")["message"]
+    assert "1 " in message and named in message and "not understood" in message
+
+
+def test_started_call_that_no_record_holds_is_missing(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _write(fx, {"type": "call-started", "toolUseId": "toolu_gone", "name": "Bash", "input": {}})
+    _assert_incomplete(_sealed_audit(fx), "RESULT_WITHOUT_CALL")
+
+
+def test_queued_shell_command_is_searched(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _write(
+        fx,
+        {
+            "type": "attachment",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "bash",
+                "prompt": f"cat {fx['up_file']}",
+            },
+        },
+    )
+    assert "UPSTREAM_ACCESS_IN_TRANSCRIPT" in _codes(_sealed_audit(fx))
+
+
+def test_text_says_what_cannot_be_seen(tmp_path: Path) -> None:
+    fx = _fx(tmp_path, seal=True)
+    assert "neither the transcripts nor the hook log cannot be seen" in _text(fx)
+
+
+def test_stale_markdown_message_says_why_and_what_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bathos.parity import readiness
+
+    monkeypatch.setattr(readiness, "validate_report_structure", lambda *_: [])
+    monkeypatch.setattr(readiness, "verify_report_tier_chain_in_memory", lambda *_: None)
+    monkeypatch.setattr(readiness, "render_report_markdown", lambda *_: "new sentence")
+    stored = tmp_path / "r.md"
+    stored.write_text("old sentence", encoding="utf-8")
+    row = readiness._evaluate_c7(report_obj={}, report_path=tmp_path / "r.json", result_path=None)
+    assert "bth parity report render" in row["summary"], row["summary"]
+    change = Path(__file__).resolve().parents[1] / "CHANGELOG.md"
+    assert "bth parity report render" in change.read_text(encoding="utf-8")
+
+
+def test_advisor_named_call_on_an_mcp_server_is_not_exempt(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _server(fx, "advisor", {"q": "x"}, "mcp_tool_use")
+    _assert_no_l2(_sealed_audit(fx))
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [("text_editor_code_execution", {"command": "view"}), ("web_search", {"query": ""})],
+)
+def test_server_call_that_names_nothing_is_not_searchable(
+    tmp_path: Path, name: str, tool_input: dict
+) -> None:
+    fx = _fx(tmp_path)
+    _server(fx, name, tool_input)
+    _assert_incomplete(_sealed_audit(fx), "SERVER_CALL_NOT_SEARCHABLE")
+
+
+def test_harmless_attached_paths_keep_the_level(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    home = str(Path.home() / ".claude" / "CLAUDE.md")
+    for kind, value in [
+        ("instructions", {"files": [{"path": home}, {"path": str(fx["repo"] / "CLAUDE.md")}]}),
+        ("diagnostics", {"files": [{"uri": str(fx["repo"] / "src" / "clean_impl.py")}]}),
+        ("invoked_skills", {"skills": [{"path": "plugin:bathos:using-bathos"}]}),
+    ]:
+        _write(fx, {"type": "attachment", "attachment": {"type": kind, **value}})
+    _assert_clean(_sealed_audit(fx))
+
+
+def test_percent_encoded_file_address_is_decoded(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    address = f"file://{fx['up_file']}".replace("/", "/", 3).replace(".", "%2E")
+    att = {"type": "diagnostics", "files": [{"uri": address}]}
+    _write(fx, {"type": "attachment", "attachment": att})
+    assert "UPSTREAM_ATTACHED_IN_TRANSCRIPT" in _codes(_sealed_audit(fx))
+
+
+@pytest.mark.parametrize(
+    ("record", "code"),
+    [
+        (
+            {
+                "type": "derived-from",
+                "sessions": [{"id": "sess-gone", "type": "claude_code_session", "via": "resume"}],
+            },
+            "TRANSCRIPT_NOT_COLLECTED",
+        ),
+        (
+            {"type": "fork-context-ref", "parentSessionId": "sess-gone", "agentId": "a1"},
+            "TRANSCRIPT_NOT_COLLECTED",
+        ),
+        ({"type": "started", "agentId": "agent-gone"}, "SUBAGENT_TRANSCRIPT_NOT_COLLECTED"),
+    ],
+)
+def test_context_named_by_a_record_must_be_collected(
+    tmp_path: Path, record: dict, code: str
+) -> None:
+    fx = _fx(tmp_path)
+    _write(fx, record)
+    _assert_incomplete(_sealed_audit(fx), code)
+
+
+def test_derived_from_its_own_session_keeps_the_level(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    own = json.loads(fx["transcript_file"].read_text().splitlines()[0])["sessionId"]
+    _write(fx, {"type": "derived-from", "sessions": [{"id": own, "via": "compact"}]})
+    _assert_clean(_sealed_audit(fx))
+
+
+def test_unopened_session_is_named_once_and_also_at_l1(tmp_path: Path) -> None:
+    fx = _fx(tmp_path, seal=False)
+    side = _side_session(fx)
+    res = _audit(fx, transcript_paths=[fx["transcript_file"], side])
+    assert res["l3"] is not True
+    named = [f.get("session_id") for f in res["findings"] if f["code"] == "SESSION_NOT_OPENED"]
+    assert named.count("sess-side") == 1, named
+    _sessions_declared(fx, fx["session_id"], "sess-side")
+    res = _audit(fx, transcript_paths=[fx["transcript_file"], side])
+    named = [f.get("session_id") for f in res["findings"] if f["code"] == "SESSION_NOT_OPENED"]
+    assert named.count("sess-side") == 1, named
+
+
+def test_fork_alone_does_not_stand_for_the_session_it_forked_from(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    fork = fx["transcript_file"].with_name("agent-a1.jsonl")
+    ref = {"type": "fork-context-ref", "parentSessionId": "sess-parent", "agentId": "a1"}
+    said = {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_f", "name": "Bash", "input": {"command": "ls"}}
+            ],
+        },
+    }
+    for n, record in enumerate((ref, said)):
+        _write(fx, {"sessionId": "sess-parent", "agentId": "a1", "uuid": f"f-{n}", **record}, fork)
+    res = _sealed_audit(fx, transcript_paths=[fx["transcript_file"], fork])
+    assert any(
+        f["code"] == "TRANSCRIPT_NOT_COLLECTED" and "sess-parent" in f["message"]
+        for f in res["findings"]
+    ), res["display_level"]

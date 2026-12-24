@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Everything must be accounted for:** a declared implementer session that was never opened, a session with hook decisions under the record that was never opened, a hook decision before a session's last seal (also between segments) that no transcript holds, a tool result without its call, and a subagent transcript that its result names and that was not passed, each give no L2 and no clean search.
 - **A shell command that the user ran with `!`** in any collected transcript is searched like a call and takes L2, because no hook sees it.
 - **A request copy that compaction numbered again** (`earliercard_`) no longer counts as a second call.
+- **The reader names what it does not understand:** it keeps one list of record, content-block and attachment types. Any other type gives no L2 and no clean search, with its count and name.
+- **Calls that the API runs itself** are listed and searched. `advisor` gets a notice beside the level; every other one takes L2, and a clean search when its input does not say what it reached.
+- **Attached paths inside lists** (instruction files, diagnostics, skills) are read.
+- **A session that the hook logged and nobody opened** gives no L2 and no clean search also when its transcript is passed.
+- **Named sources and children:** a session or subagent that a transcript names as its source or its child must be collected, or there is no L2 and no clean search.
+- **Old Markdown reports:** a stored `.md` of a clean-room record from 0.24.0 reads as stale in readiness, because the level sentence changed. Render it again with `bth parity report render <report.json> --out <report.md>`.
 - **Known limits:** nobody has run the hook in a live session yet. A merge commit after the first implementer open gives `UNMAPPED_COMMIT` even if it touched no declared path.
 - **Parity report:** for a clean-room record, the rendered provenance section names `bth cleanroom audit` as the source of the level instead of "not computed".
 - **Limits:** the deny log is not tamper-evident. The audit shows that violations were looked for in the records it was given, not that the author was independent.

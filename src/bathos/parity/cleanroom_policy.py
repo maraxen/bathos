@@ -1852,6 +1852,7 @@ L2_REASON_TEXT = {
         "something declared, opened or logged is not in the evidence (see the findings)"
     ),
     "user_shell_command": "the user ran a shell command with `!`, which no hook sees",
+    "server_tool_call": "the API ran a tool itself, which no hook sees",
     "no_declared_spec": (
         "no declaration names a specification for this session (provenance.spec_sha256)"
     ),
