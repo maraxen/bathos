@@ -103,7 +103,7 @@ Rerun `bth cleanroom audit` for any record audited with an older bathos. `bth pa
 |---|---|---|
 | `none` | The store holds no readable declaration, or the declaration names no specification | Anything |
 | `L1` | The record declares a specification (provenance.spec_sha256) | That the specification existed before the code, or what the implementer was given; that the implementer did not read upstream |
-| `L2-hook` | A denied probe read, and a hook decision in enforce mode, between session open and seal by position in the log, for every tool call in the collected transcripts that ran | That the deny policy covers the reference; that the hook ran for a call that no transcript holds; reads by scripts or unlisted routes |
+| `L2-hook` | A denied probe read, and a hook decision in enforce mode, between session open and seal by position in the log, for every tool call in the collected transcripts that ran; no `!` command, no call the API ran itself (`advisor` apart), no transcript type the reader does not know | That the deny policy covers the reference; that the hook ran for a call that no transcript holds; reads by scripts or unlisted routes |
 | `L2-os` | Not awarded. `canary verify` tests a sandbox that it starts itself, not the session's | |
 
 The transcript search is separate from the L levels: it is not a level and does not raise one. It is written after the level, for example `L1; transcript search clean (arguments of 6 of 6 tool calls searched)`.
@@ -125,6 +125,8 @@ Read the level from `bth cleanroom audit`. `bth cleanroom policy evidence` does 
 **Everything must be accounted for.** Each session in `provenance.implementer_sessions` needs an implementer `session open` with that id or key; each segment a seal and a transcript; each hook decision up to the session's last seal, and each denial anywhere, a call in a transcript; each tool result its call; each subagent its own transcript. A session with hook decisions under the record that was never opened counts too. Anything missing gives no L2, and the search is not clean.
 
 **A shell command that the user runs with `!`** in any transcript passed to the audit is seen by no hook, so it takes L2. Its text is searched like a call; its output is not. Run `bth` commands for the record from a separate terminal.
+
+**What the reader does not know.** It keeps one list of the record, content-block and attachment types it understands. A transcript with any other type gets no L2 and no clean search, and the type is named. A call that the API runs itself (`server_tool_use`) is seen by no hook: `advisor` is said beside the level, every other one takes L2, and a clean search when its input does not say what it reached. A session or subagent that a transcript names as its source or its child must be collected. `system` records are not checked by subtype, and a launch that names no id has nothing to collect. A call that is in neither the transcripts nor the hook log cannot be seen.
 
 **Known limits.** No live Claude Code session has run the hook yet: it has only been fed JSON by hand, so try one live run before quoting L2. A merge commit after the first implementer open gives `UNMAPPED_COMMIT` even if the other branch touched no declared path; audit the sealed commit in its own worktree (`git worktree add`, then `--worktree`). Text that a person pasted into the conversation is not searched.
 
