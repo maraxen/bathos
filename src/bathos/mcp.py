@@ -3110,6 +3110,7 @@ def blast_radius_assess_tool(
     import_closure: str = "",
     parity_store: str = "",
     where: str | None = None,
+    save_unknown: bool = False,
 ) -> dict:
     """Assess which runs a bug/fix implicates (backlog #4551/#4552, #2686, #2683, #3833; real).
 
@@ -3128,7 +3129,10 @@ def blast_radius_assess_tool(
         project: Optional project_slug filter (empty = whole catalog).
         flag: If True (default), also durably record affected/unverifiable runs
             in the blast_radius_ledger (AC-6), and propagate to campaign/claim
-            records (AC-7/AC-8).
+            records (AC-7/AC-8). `unknown` runs are NOT recorded by this.
+        save_unknown: If True, also record `unknown` runs (commit/commit_range
+            anchors). Each then reads as `unverifiable`: gates require
+            `--ack-unverifiable` and passing parity cells turn inconclusive.
         sidecar: Non-code anchor (#2686): sidecar path, `<path>#<clause>`, or
             sidecar sha256 (prefix or full).
         input_artifact: Non-code anchor (#2686): input artifact path, digest, or
@@ -3151,7 +3155,8 @@ def blast_radius_assess_tool(
     Returns:
         Dict with anchor_kind/anchor_value/changed_files/affected/unverifiable/
         unverifiable_run_ids/unverifiable_count/unknown/unknown_run_ids/
-        unknown_count/unrecorded_run_ids/unaffected_run_ids/warnings,
+        unknown_count/unknown_changed_files/unrecorded_run_ids/unaffected_run_ids/warnings,
+        plus unknown_notice/unknown_saved when any run is unknown,
         plus flagged_count/campaign_flagged_count/claim_flagged_count if flag=True.
         Or {"error": ...} if the anchor arguments are malformed.
     """
@@ -3188,6 +3193,9 @@ def blast_radius_assess_tool(
                 "tolerance_basis, package, or import_closure is required"
             )
         }
+
+    if save_unknown and not flag:
+        return {"error": "save_unknown writes to the ledger, so it cannot be used with flag=False"}
 
     proj_root = _require_project_root(project_root)
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=proj_root)
@@ -3226,13 +3234,55 @@ def blast_radius_assess_tool(
 
         # One unit of work across flag + both propagations: the mode is read once.
         with unit_of_work(Path(cat_dir)):
-            records = flag_blast_radius(report, cat_dir)
+            records = flag_blast_radius(report, cat_dir, save_unknown=save_unknown)
             result["flagged_count"] = len(records)
-            campaign_records = propagate_to_campaigns(report, cat_dir)
+            campaign_records = propagate_to_campaigns(report, cat_dir, save_unknown=save_unknown)
             result["campaign_flagged_count"] = len(campaign_records)
-            claim_records = propagate_to_claims(report, cat_dir, workspace_root=proj_root)
+            claim_records = propagate_to_claims(
+                report, cat_dir, workspace_root=proj_root, save_unknown=save_unknown
+            )
             result["claim_flagged_count"] = len(claim_records)
+    if report.unknown:
+        # First in the payload, so it is read before any bucket.
+        result = {
+            "unknown_notice": _unknown_notice(report, saved=save_unknown, flag=flag),
+            "unknown_saved": save_unknown,
+            **result,
+        }
     return result
+
+
+def _unknown_notice(report, *, saved: bool, flag: bool) -> str:
+    """What an assessment with `unknown` runs did about them, and what to do next."""
+    n = report.unknown_count
+    files = ", ".join(report.unknown_changed_files[:5])
+    if len(report.unknown_changed_files) > 5:
+        files += f" and {len(report.unknown_changed_files) - 5} more"
+    effect = (
+        "each reads as unverifiable, gates require --ack-unverifiable, and passing parity "
+        "cells turn inconclusive"
+    )
+    if not saved:
+        rerun = "rerun with --save-unknown (MCP: save_unknown=true)"
+        if not flag:
+            rerun += " and without --no-flag (MCP: flag=true)"
+        return (
+            f"{n} UNKNOWN run(s) NOT SAVED. They may have run {files} without the fix. They are "
+            "not cleared, but nothing was recorded for them: verdicts, gates and parity cells "
+            "do not change. NEXT: check whether the runs in unknown_run_ids use those files. To "
+            f"make them count, {rerun}: then {effect}."
+        )
+    notice = (
+        f"{n} UNKNOWN run(s) SAVED. They may have run {files} without the fix, so {effect}. "
+        "NEXT: check whether the runs in unknown_run_ids use those files, and clear each one "
+        "that does not: bth blast-radius clear run <run_id> --reason <why>."
+    )
+    if report.unrecorded_run_ids:
+        notice += (
+            f" {len(report.unrecorded_run_ids)} of them belong to another project and were "
+            "not saved."
+        )
+    return notice
 
 
 @cisternal.tool(
@@ -3263,10 +3313,11 @@ def blast_radius_clear_tool(
 
     Returns:
         Dict with the appended ledger record, or {"error": ...} if reason is empty.
+        Has `still_unknown` if a saved `unknown` for another anchor remains.
     """
     import dataclasses
 
-    from bathos.blast_radius import clear_blast_radius_flag
+    from bathos.blast_radius import clear_blast_radius_flag, latest_ledger_record
 
     if not entity_type or not entity_id:
         return {"error": "entity_type and entity_id are required"}
@@ -3282,7 +3333,14 @@ def blast_radius_clear_tool(
         )
     except ValueError as e:
         return {"error": str(e)}
-    return dataclasses.asdict(record)
+    result = dataclasses.asdict(record)
+    latest = latest_ledger_record(cat_dir, entity_type, entity_id)
+    if latest is not None and latest.to_state == "unknown":
+        result["still_unknown"] = (
+            f"{entity_type} {entity_id} is still unknown for {latest.anchor_kind} "
+            f"{latest.anchor_value}. If that does not apply either, clear it again."
+        )
+    return result
 
 
 @cisternal.tool(
@@ -6970,6 +7028,7 @@ async def mcp_blast_radius_assess_tool(
     import_closure: str = "",
     parity_store: str = "",
     where: str | None = None,
+    save_unknown: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Assess which runs a bug/fix implicates, then flag + propagate to
@@ -6977,7 +7036,11 @@ async def mcp_blast_radius_assess_tool(
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841) — gated because
     flag=True by default performs a durable ledger write (security-audit finding,
-    PR #54: this was previously the only mutating tool in this file without the gate)."""
+    PR #54: this was previously the only mutating tool in this file without the gate).
+
+    `unknown` runs are reported (`unknown_notice`) and not recorded unless save_unknown=True;
+    recorded, they read as unverifiable, gates need an acknowledgement and passing parity
+    cells turn inconclusive."""
     return blast_radius_assess_tool(
         catalog_dir=catalog_dir,
         project_root=project_root,
@@ -6997,6 +7060,7 @@ async def mcp_blast_radius_assess_tool(
         import_closure=import_closure,
         parity_store=parity_store,
         where=where,
+        save_unknown=save_unknown,
     )
 
 

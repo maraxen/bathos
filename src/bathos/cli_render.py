@@ -79,6 +79,8 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
         _print_supersession_banner_block(result["supersession_banners"])
 
     _render_success_payload(result, success_template)
+    if _is_blast_radius_report(result) and result.get("unknown_notice"):
+        _print_unknown_block(result)
     if result.get("validation_ok") is False:
         raise SystemExit(1)
 
@@ -113,6 +115,20 @@ def _print_warning_block(warnings: list[str]) -> None:
     for w in warnings:
         print(f"  WARNING: {w}", file=sys.stderr)
     print(file=sys.stderr)
+
+
+def _print_unknown_block(result: dict) -> None:
+    """Printed after the payload, so it is the last thing on the screen. stderr, so stdout
+    stays parseable JSON."""
+    sys.stdout.flush()
+    ids = result.get("unknown_run_ids") or []
+    bar = "!" * 78
+    print(f"\n{bar}\nWARNING: {result['unknown_notice']}", file=sys.stderr)
+    for run_id in ids[:20]:
+        print(f"  unknown: {run_id}", file=sys.stderr)
+    if len(ids) > 20:
+        print(f"  ... {len(ids) - 20} more in unknown_run_ids above", file=sys.stderr)
+    print(bar, file=sys.stderr)
 
 
 def _print_supersession_banner_block(banners: list[Any]) -> None:
