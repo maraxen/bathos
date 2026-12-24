@@ -44,7 +44,7 @@ from bathos.index import _LOCK_ERROR_MARKER as _DUCKDB_LOCK_MARKER
 from bathos.index import catalog_readable, connect_read
 from bathos.ledger import AppendOnlyLedger, now_iso
 from bathos.lock_ref import read_lock_bytes
-from bathos.query import get_run, list_runs
+from bathos.query import hidden_run_ids, list_runs
 from bathos.schema import Run
 from bathos.telemetry import event
 
@@ -357,8 +357,10 @@ class BlastRadiusReport:
     #: Changed files that the ``unknown`` runs may have run without the fix.
     unknown_changed_files: list[str] = field(default_factory=list)
     #: Runs assessed although an earlier anchor hid them as ``affected``. A weaker match on
-    #: one of these is reported but not recorded, so it cannot un-hide the run.
+    #: one of these is recorded behind the flag, so it cannot un-hide the run.
     already_affected_run_ids: list[str] = field(default_factory=list)
+    # Hidden runs (superseded, void, archived) left out of this assessment.
+    not_assessed_run_ids: list[str] = field(default_factory=list)
 
     @property
     def unknown_run_ids(self) -> list[str]:
@@ -402,14 +404,14 @@ def _git_diff_name_only(a: str, b: str, project_root: Path) -> list[str]:
     _reject_flag_like(a)
     _reject_flag_like(b)
     result = subprocess.run(
-        ["git", "diff", "--name-only", a, b],
+        ["git", "diff", "--name-only", "--no-renames", "-z", a, b],
         cwd=project_root,
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         raise ValueError(f"git diff --name-only {a} {b} failed: {result.stderr.strip()}")
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [name for name in result.stdout.split("\0") if name]
 
 
 def _git_diff_name_only_range(commit_range: str, project_root: Path) -> list[str]:
@@ -418,14 +420,29 @@ def _git_diff_name_only_range(commit_range: str, project_root: Path) -> list[str
     _reject_flag_like(base)
     _reject_flag_like(tip.lstrip("."))  # tolerate a three-dot A...B range
     result = subprocess.run(
-        ["git", "diff", "--name-only", commit_range],
+        ["git", "diff", "--name-only", "--no-renames", "-z", commit_range],
         cwd=project_root,
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         raise ValueError(f"git diff --name-only {commit_range} failed: {result.stderr.strip()}")
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [name for name in result.stdout.split("\0") if name]
+
+
+def _resolve_commit(rev: str, project_root: Path) -> str:
+    """The full hash of the commit *rev* names now. A ref or a short hash stored as typed
+    would make two commits look like one anchor, or one commit like two."""
+    _reject_flag_like(rev)
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"],
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"{rev!r} does not name a commit in {project_root}")
+    return result.stdout.strip()
 
 
 def _is_ancestor(candidate_sha: str, boundary_sha: str, project_root: Path) -> bool | None:
@@ -2252,6 +2269,7 @@ def assess_blast_radius(
         current_lock_hash = hash_dependency_lock(project_root)
         anchor_value = current_lock_hash or "no-uv.lock-present"
     elif commit is not None:
+        commit = _resolve_commit(commit, project_root)
         anchor_kind, anchor_value = "commit", commit
         changed_files = _git_diff_name_only(f"{commit}^", commit, project_root)
         boundary = f"{commit}^"
@@ -2263,6 +2281,10 @@ def assess_blast_radius(
                 f"commit_range must use two-dot '<base>..<tip>' syntax, not "
                 f"three-dot (symmetric-difference) syntax: got {commit_range!r}"
             )
+        base, _, tip = commit_range.partition("..")
+        commit_range = "..".join(
+            _resolve_commit(end or "HEAD", project_root) for end in (base, tip)
+        )
         anchor_kind, anchor_value = "commit_range", commit_range
         changed_files = _git_diff_name_only_range(commit_range, project_root)
         boundary = commit_range.split("..")[0]
@@ -2388,7 +2410,9 @@ def assess_blast_radius(
             "The cool tier can differ from the warm tier until the next compact."
         )
     visible = {r.id for r in all_runs}
-    all_runs = _with_blast_affected_runs(all_runs, Path(catalog_dir), project, warnings)
+    all_runs, not_assessed = _with_blast_affected_runs(
+        all_runs, Path(catalog_dir), project, warnings
+    )
     already_affected = [r.id for r in all_runs if r.id not in visible]
     check_results = (
         {
@@ -2902,6 +2926,7 @@ def assess_blast_radius(
         unknown=unknown,
         unknown_changed_files=sorted(unknown_files),
         already_affected_run_ids=already_affected,
+        not_assessed_run_ids=not_assessed,
         unrecorded_run_ids=unrecorded,
     )
 
@@ -2951,7 +2976,7 @@ def flag_blast_radius(
         return _flag_blast_radius_impl(report, catalog_dir, save_unknown)
 
 
-_STRONG_STATES = ("affected", "unverifiable")
+_RANK = {"unknown": 0, "unverifiable": 1, "affected": 2}
 
 
 def _ledger_history(
@@ -3000,15 +3025,40 @@ def _ledger_history(
     return history
 
 
-def _pending_unknowns(history: list[BlastRadiusRecord]) -> dict[tuple, BlastRadiusRecord]:
-    """``unknown`` records not cleared since, by anchor."""
-    pending: dict[tuple, BlastRadiusRecord] = {}
-    for rec in history:
-        if rec.to_state == "unknown":
-            pending[(rec.anchor_kind, rec.anchor_value)] = rec
-        elif rec.to_state == "cleared" and rec.anchor_kind != "dependency_range":
-            pending.clear()
-    return pending
+def _latest(history: list[BlastRadiusRecord]) -> BlastRadiusRecord | None:
+    """The record that gives the entity its state. A `dependency_range` clear exempts one
+    instrument defect and leaves every flag standing, so it is passed over."""
+    for rec in reversed(history):
+        if not (rec.to_state == "cleared" and rec.anchor_kind == "dependency_range"):
+            return rec
+    return None
+
+
+def _since_clear(history: list[BlastRadiusRecord]) -> list[BlastRadiusRecord]:
+    """The records after the last real clear, oldest first."""
+    for i in range(len(history) - 1, -1, -1):
+        if history[i].to_state == "cleared" and history[i].anchor_kind != "dependency_range":
+            return history[i + 1 :]
+    return history
+
+
+def open_marks(history: list[BlastRadiusRecord]) -> dict[tuple, BlastRadiusRecord]:
+    """The strongest record of each anchor that has not been cleared, keyed by anchor."""
+    marks: dict[tuple, BlastRadiusRecord] = {}
+    for rec in _since_clear(history):
+        rank = _RANK.get(rec.to_state or "")
+        if rank is None:
+            continue
+        anchor = (rec.anchor_kind, rec.anchor_value)
+        if anchor not in marks or rank >= _RANK[marks[anchor].to_state]:
+            marks[anchor] = rec
+    return marks
+
+
+def entity_history(
+    catalog_dir: Path | str, entity_type: str, entity_id: str
+) -> list[BlastRadiusRecord]:
+    return _ledger_history(catalog_dir, entity_type).get(entity_id, [])
 
 
 def _after(record: BlastRadiusRecord, history: list[BlastRadiusRecord]) -> BlastRadiusRecord:
@@ -3036,7 +3086,8 @@ def _again(record: BlastRadiusRecord, from_state: str) -> BlastRadiusRecord:
 
 def _already_flagged(history: list[BlastRadiusRecord], state: str, anchor: tuple) -> bool:
     """True for an ``affected`` run that already has this flag for this anchor."""
-    if not history or history[-1].to_state != "affected":
+    latest = _latest(history)
+    if latest is None or latest.to_state != "affected":
         return False
     for rec in reversed(history):
         if rec.to_state == "cleared" and rec.anchor_kind != "dependency_range":
@@ -3048,53 +3099,67 @@ def _already_flagged(history: list[BlastRadiusRecord], state: str, anchor: tuple
 
 def _with_blast_affected_runs(
     runs: list[Run], catalog_dir: Path, project: str | None, warnings: list[str]
-) -> list[Run]:
-    """*runs* plus those hidden because an earlier anchor flagged them ``affected``.
+) -> tuple[list[Run], list[str]]:
+    """*runs* plus those hidden because an earlier anchor flagged them ``affected``, and the
+    ids of the other hidden runs, which are not assessed and are named in a warning.
 
     One commit's flag must not stop a second commit from being assessed against the run:
     clearing the first would then leave it reading clean.
     """
     try:
+        hidden = hidden_run_ids(catalog_dir, project=project) - {r.id for r in runs}
+        if not hidden:
+            return runs, []
         history = _ledger_history(catalog_dir, "run")
-        missing = {rid for rid, past in history.items() if past[-1].to_state == "affected"}
-        missing -= {r.id for r in runs}
-        if not missing:
-            return runs
-        every = list_runs(
-            catalog_dir, project=project, limit=_UNBOUNDED_SCAN_LIMIT, include_superseded=True
-        )
+        affected = {
+            rid
+            for rid in hidden
+            if (latest := _latest(history.get(rid, []))) is not None
+            and latest.to_state == "affected"
+        }
+        if affected:
+            every = list_runs(
+                catalog_dir, project=project, limit=_UNBOUNDED_SCAN_LIMIT, include_superseded=True
+            )
+            runs = runs + [r for r in every if r.id in affected]
     except duckdb.Error as exc:
         warnings.append(
-            f"runs already flagged `affected` could not be read ({type(exc).__name__}) and "
-            "were not assessed again. Unverified, not clean."
+            f"hidden runs could not be read ({type(exc).__name__}): neither those already "
+            "flagged `affected` nor the others were assessed. Unverified, not clean."
         )
-        return runs
-    return runs + [r for r in every if r.id in missing]
+        return runs, []
+    skipped = sorted(hidden - affected)
+    if skipped:
+        warnings.append(
+            f"{len(skipped)} hidden run(s) (superseded, void or archived) were NOT assessed: "
+            f"{_shorten(skipped)}. Nothing is known about them for this anchor; see "
+            "not_assessed_run_ids."
+        )
+    return runs, skipped
 
 
-def _append_unknown(
+def _append_weaker(
     record: BlastRadiusRecord,
     history: list[BlastRadiusRecord],
     catalog_dir: Path | str,
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> BlastRadiusRecord | None:
-    """Record an ``unknown`` without weakening a stronger flag. None if it adds nothing.
+    """Record a match without weakening a stronger flag. None if it adds nothing.
 
-    Behind an ``affected``/``unverifiable`` flag the unknown is written and that flag is
-    written again after it, so the state is unchanged and clearing the flag can bring the
-    unknown back (see `clear_blast_radius_flag`).
+    Behind a stronger flag the match is written and that flag is written again after it,
+    so the state is unchanged and clearing the flag can bring the match back (see
+    `clear_blast_radius_flag`).
     """
-    anchor = (record.anchor_kind, record.anchor_value)
-    latest = history[-1] if history else None
-    strong = latest if latest is not None and latest.to_state in _STRONG_STATES else None
-    if anchor in _pending_unknowns(history):
+    rank = _RANK[record.to_state]
+    marked = open_marks(history).get((record.anchor_kind, record.anchor_value))
+    if marked is not None and _RANK[marked.to_state] >= rank:
         return None
-    if strong is not None and (strong.anchor_kind, strong.anchor_value) == anchor:
-        return None
+    latest = _latest(history)
+    strong = latest if latest is not None and _RANK.get(latest.to_state, -1) > rank else None
     written = append_ledger_record(_after(record, history), catalog_dir, con=con)
     history.append(written)
     if strong is not None:
-        again = _after(_again(strong, "unknown"), history)
+        again = _after(_again(strong, record.to_state), history)
         history.append(append_ledger_record(again, catalog_dir, con=con))
     return written
 
@@ -3120,7 +3185,7 @@ def _flag_blast_radius_impl(
     batch (used for both the from_state fold and the ledger insert of every
     record), instead of a fresh connection per record. Opened lazily on first
     use rather than up front, so the point at which bathos.db springs into
-    existence (a `_connect()` side effect -- see the get_run() comment below)
+    existence (a `_connect()` side effect)
     is unchanged from before this connection was shared.
     """
     from bathos.runlog.emit import current_mode, in_unit_of_work, unit_of_work
@@ -3131,7 +3196,29 @@ def _flag_blast_radius_impl(
     history: dict[str, list[BlastRadiusRecord]] | None = None
     unrecorded = set(report.unrecorded_run_ids)
     unknown = report.unknown if save_unknown else []
+    anchor = (report.anchor_kind, report.anchor_value)
     con: duckdb.DuckDBPyConnection | None = None
+    # The runs that need a shadow verdict, read in one query: one read per run is slow in
+    # log mode. Read before `_connect` below creates bathos.db.
+    runs_by_id: dict[str, Run] = {}
+    if report.affected:
+        flagged = _ledger_history(catalog_dir, "run")
+        needed = {
+            m.run_id
+            for m in report.affected
+            if not _already_flagged(flagged.get(m.run_id, []), "affected", anchor)
+        }
+        if needed:
+            try:
+                runs_by_id = {
+                    r.id: r
+                    for r in list_runs(
+                        Path(catalog_dir), limit=_UNBOUNDED_SCAN_LIMIT, include_superseded=True
+                    )
+                    if r.id in needed
+                }
+            except duckdb.Error:
+                runs_by_id = {}
     # One unit of work for the whole batch: log mode refreshes its index once, not per record.
     unit = unit_of_work(Path(catalog_dir)) if log_mode else contextlib.nullcontext()
     with unit:
@@ -3142,14 +3229,9 @@ def _flag_blast_radius_impl(
                 *((m, "unknown") for m in unknown if m.run_id not in unrecorded),
             ]:
                 shadow_verdict_json = None
-                if to_state == "affected":
-                    try:
-                        # include_superseded: a run already flagged `affected` is hidden
-                        run = get_run(match.run_id, Path(catalog_dir), include_superseded=True)
-                    except duckdb.Error:
-                        run = None
-                    if run is not None:
-                        shadow_verdict_json = json.dumps(compute_shadow_auto_clear_verdict(run))
+                if to_state == "affected" and match.run_id in runs_by_id:
+                    verdict = compute_shadow_auto_clear_verdict(runs_by_id[match.run_id])
+                    shadow_verdict_json = json.dumps(verdict)
 
                 if history is None:
                     if not log_mode and con is None:
@@ -3169,18 +3251,14 @@ def _flag_blast_radius_impl(
                     shadow_verdict=shadow_verdict_json,
                     match_reason=match.reason,
                 )
-                if to_state != "unknown" and _already_flagged(
-                    past, to_state, (report.anchor_kind, report.anchor_value)
-                ):
-                    continue
                 # A weaker match must not replace `affected`: that would un-hide the run.
-                if to_state == "unverifiable" and match.run_id in report.already_affected_run_ids:
-                    continue
-                if to_state == "unknown":
-                    written = _append_unknown(record, past, catalog_dir, con)
+                if to_state == "unknown" or (
+                    to_state == "unverifiable" and match.run_id in report.already_affected_run_ids
+                ):
+                    written = _append_weaker(record, past, catalog_dir, con)
                     if written is not None:
                         records.append(written)
-                else:
+                elif not _already_flagged(past, to_state, anchor):
                     records.append(append_ledger_record(_after(record, past), catalog_dir, con=con))
                     past.append(records[-1])
             for rec_id in getattr(report, "affected_records", ()) or ():
@@ -3206,6 +3284,25 @@ def _flag_blast_radius_impl(
             if con is not None:
                 con.close()
     return records
+
+
+def _stored_anchor(
+    kind: str | None, value: str | None, history: list[BlastRadiusRecord]
+) -> str | None:
+    """*value* as the ledger stores it: a short hash names the one full-hash anchor it starts."""
+    if kind not in ("commit", "commit_range") or not value:
+        return value
+    typed = value.split("..")
+    matches = set()
+    for rec in history:
+        stored = (rec.anchor_value or "").split("..")
+        if (
+            rec.anchor_kind == kind
+            and len(stored) == len(typed)
+            and all(len(t) >= 7 and s.startswith(t) for t, s in zip(typed, stored, strict=True))
+        ):
+            matches.add(rec.anchor_value)
+    return matches.pop() if len(matches) == 1 else value
 
 
 def clear_blast_radius_flag(
@@ -3234,29 +3331,36 @@ def clear_blast_radius_flag(
         )
     from bathos.runlog.emit import unit_of_work
 
-    current = fold_blast_radius_state(catalog_dir, entity_type, entity_id)
-    record = BlastRadiusRecord(
-        entity_type=entity_type,
-        entity_id=entity_id,
-        to_state="cleared",
-        from_state=current,
-        reason=reason,
-        anchor_kind=anchor_kind,
-        anchor_value=anchor_value,
-    )
+    from_state = fold_blast_radius_state(catalog_dir, entity_type, entity_id)
     with unit_of_work(Path(catalog_dir)):
-        past = _ledger_history(catalog_dir, entity_type).get(entity_id, [])
+        past = entity_history(catalog_dir, entity_type, entity_id)
+        anchor_value = _stored_anchor(anchor_kind, anchor_value, past)
+        record = BlastRadiusRecord(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            to_state="cleared",
+            from_state=from_state,
+            reason=reason,
+            anchor_kind=anchor_kind,
+            anchor_value=anchor_value,
+        )
         restore: list[BlastRadiusRecord] = []
-        if current in (*_STRONG_STATES, "unknown") and anchor_kind != "dependency_range":
-            # An unknown recorded for another anchor is not answered by clearing this one.
-            cleared = {(anchor_kind, anchor_value)}
-            if past:
-                cleared.add((past[-1].anchor_kind, past[-1].anchor_value))
-            restore = [r for a, r in _pending_unknowns(past).items() if a not in cleared]
+        latest = _latest(past)
+        if latest is not None and latest.to_state in _RANK and anchor_kind != "dependency_range":
+            # A weaker match of another anchor is not answered by clearing this one.
+            cleared = {(anchor_kind, anchor_value), (latest.anchor_kind, latest.anchor_value)}
+            restore = sorted(
+                (
+                    r
+                    for a, r in open_marks(past).items()
+                    if a not in cleared and r.to_state != "affected"
+                ),
+                key=lambda r: _RANK[r.to_state],
+            )
         written = append_ledger_record(_after(record, past), catalog_dir)
         past.append(written)
-        for unknown in restore:
-            again = _after(_again(unknown, "cleared"), past)
+        for mark in restore:
+            again = _after(_again(mark, "cleared"), past)
             past.append(append_ledger_record(again, catalog_dir))
     return written
 
@@ -3278,7 +3382,7 @@ def propagate_to_campaigns(
         if m.campaign_id:
             by_campaign.setdefault(m.campaign_id, []).append((m, "affected"))
     for m in report.unverifiable:
-        if m.campaign_id and m.run_id not in report.already_affected_run_ids:
+        if m.campaign_id:
             by_campaign.setdefault(m.campaign_id, []).append((m, "unverifiable"))
     skipped = set(report.unrecorded_run_ids)
     for m in report.unknown if save_unknown else []:
@@ -3301,14 +3405,13 @@ def propagate_to_campaigns(
             matched_files=json.dumps(matched_files),
             match_reason=f"{len(entries)} member run(s) implicated",
         )
-        if to_state == "unknown":
-            past = _ledger_history(catalog_dir, "campaign").get(campaign_id, [])
-            written = _append_unknown(record, past, catalog_dir)
+        past = entity_history(catalog_dir, "campaign", campaign_id)
+        if to_state == "affected":
+            records.append(append_ledger_record(_after(record, past), catalog_dir))
+        else:
+            written = _append_weaker(record, past, catalog_dir)
             if written is not None:
                 records.append(written)
-        else:
-            past = _ledger_history(catalog_dir, record.entity_type).get(campaign_id, [])
-            records.append(append_ledger_record(_after(record, past), catalog_dir))
     return records
 
 
@@ -3450,13 +3553,12 @@ def propagate_to_claims(
                 f"{'affected' if to_state == 'affected' else 'unknown'} run"
             ),
         )
+        past = entity_history(catalog_dir, "claim", campaign_id)
         if to_state == "unknown":
-            past = _ledger_history(catalog_dir, "claim").get(campaign_id, [])
-            written = _append_unknown(record, past, catalog_dir)
+            written = _append_weaker(record, past, catalog_dir)
             if written is not None:
                 records.append(written)
         else:
-            past = _ledger_history(catalog_dir, record.entity_type).get(campaign_id, [])
             records.append(append_ledger_record(_after(record, past), catalog_dir))
     return records
 

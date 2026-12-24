@@ -28,7 +28,6 @@ from typing import Any
 import duckdb
 
 from bathos.config import default_catalog_dir
-from bathos.runlog.mode import is_log_mode
 from bathos.runlog.project_id import list_registered_roots
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.version_resolver import (
@@ -181,20 +180,28 @@ def _validity_db_state(
         tables = {
             r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
         }
-        # Legacy mode updates run rows in place (compact, reap, epistemic), and a defect
-        # predicate may name any column, so hash whole rows. Not `output_metadata`: it is
-        # gigabytes across a real catalog. In log mode every change is a new event.
+        # Run rows change in place (compact, reap, epistemic), and a defect predicate may
+        # name any column, so hash whole rows. Not `output_metadata`: it is gigabytes
+        # across a real catalog. In log mode a change to it is a new event of the run.
         runs_sql = "SELECT count(*) FROM runs"
-        if "runs" in tables and not is_log_mode(cd):
+        if "runs" in tables:
             runs_sql = (
                 "SELECT count(*), sum(hash(t)::HUGEINT) FROM "
                 f"(SELECT {_run_columns(con)} FROM runs) AS t"  # noqa: S608 -- catalog columns
             )
         queries = (
-            ("events", "SELECT count(*), max(eid) FROM events"),
+            # Of the events, only what `resolve_validity` reads: the checkouts, and every
+            # event of a run. An event of anything else (a bearings reading) must not make
+            # the next read-only query rewrite the cache.
             (
-                "ingest_watermarks",
-                "SELECT root_kind, root_id, path, byte_offset FROM ingest_watermarks ORDER BY 1,2,3",
+                "events",
+                "SELECT DISTINCT project, main_root FROM events "
+                "WHERE main_root IS NOT NULL ORDER BY 1, 2",
+            ),
+            (
+                "run_events",
+                "SELECT count(*), max(eid) FROM events WHERE kind LIKE 'run%' "
+                "OR entity_key IN (SELECT to_json([id])::VARCHAR FROM runs)",
             ),
             ("runs", runs_sql),
             ("blast_radius_ledger", "SELECT count(*), max(amended_at) FROM blast_radius_ledger"),
@@ -202,7 +209,9 @@ def _validity_db_state(
             ("supersession_edges", "SELECT count(*), max(declared_at) FROM supersession_edges"),
         )
         state = [
-            f"{name}:{con.execute(sql).fetchall()}" for name, sql in queries if name in tables
+            f"{name}:{con.execute(sql).fetchall()}"
+            for name, sql in queries
+            if (name if name != "run_events" else "events") in tables
         ]
         main_roots: list[str] = []
         if "events" in tables:
@@ -230,7 +239,7 @@ def compute_validity_inputs_hash(
 ) -> str:
     """Compute 64-char hex SHA256 over:
     (1) sorted instrument registries (canonical_path, sha256) + use_user_registry
-    (2) catalog state: log mode (events rowid/count, watermarks, runs count) or legacy warm mode
+    (2) catalog state: run rows, and in log mode the checkouts the events name
     (3) cool-tier run fragments (count, total_size, max_mtime)
     (4) ledger states: blast_radius, archived_items, supersession_edges.
 

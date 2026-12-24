@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import sys
 import time
 from collections.abc import Iterable
 from contextlib import suppress
@@ -321,6 +322,25 @@ def list_runs(
     return _cool_list_runs(
         catalog_dir, project=project, status=status, limit=limit, include_superseded=include_superseded
     )
+
+
+def hidden_run_ids(catalog_dir: Path, project: str | None = None) -> set[str]:
+    """Ids `list_runs` leaves out unless `include_superseded` (superseded, void, affected,
+    archived), without loading the runs."""
+    if _resolve_backend(catalog_dir) == "cool":
+        every = _cool_list_runs(catalog_dir, project=project, limit=sys.maxsize, include_superseded=True)
+        shown = _cool_list_runs(catalog_dir, project=project, limit=sys.maxsize)
+        return {r.id for r in every} - {r.id for r in shown}
+    sql = "SELECT id FROM runs WHERE id NOT IN (SELECT id FROM runs_current)"
+    params = []
+    if project:
+        sql += " AND project_slug = ?"
+        params.append(project)
+    con = connect_read(catalog_dir)
+    try:
+        return {r[0] for r in con.execute(sql, params).fetchall()}
+    finally:
+        con.close()
 
 
 def _index_list_runs(

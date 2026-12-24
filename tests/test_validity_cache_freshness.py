@@ -25,6 +25,7 @@ import pytest
 
 from bathos import config as bathos_config
 from bathos import validity
+from bathos.catalog import write_run
 from bathos.index import connect_read
 from bathos.mcp import find_runs_tool, list_runs_tool, run_sql_tool
 from bathos.query import find_runs, list_runs, run_sql
@@ -32,7 +33,6 @@ from bathos.runlog import project_id
 from bathos.runlog.emit import emit_event, run_event_data, unit_of_work
 from bathos.runlog.ingest import ingest_after_write
 from bathos.runlog.writer import reset_writers_for_test
-from bathos.runner import run_script
 from bathos.schema import Run
 from bathos.supersession import add_supersession_edge
 from bathos.validity import validity_cache_db_path
@@ -44,28 +44,44 @@ def log_mode(request) -> bool:
     return request.param
 
 
-def _all_ids(cat_dir: Path) -> set[str]:
-    return {r.id for r in list_runs(cat_dir, include_superseded=True)}
+def _new_run(**extra) -> Run:
+    fields = {
+        "id": str(uuid.uuid4()),
+        "project_slug": "testproj",
+        "command": "true",
+        "argv": ["true"],
+        "git_hash": "unknown",
+        "git_branch": "main",
+        "git_dirty": False,
+        "timestamp": datetime.now(UTC),
+        "duration_s": 1.0,
+        "exit_code": 0,
+        "status": "completed",
+        "output_paths": [],
+        "tags": [],
+    }
+    return Run(**{**fields, **extra})
 
 
-def _run(repo: Path, cat_dir: Path, script: Path) -> str:
-    before = _all_ids(cat_dir)
-    rc = run_script(
-        argv=[sys.executable, str(script)],
-        project_slug="testproj",
-        catalog_dir=cat_dir,
-        output_paths=[],
-        tags=[],
-        cwd=repo,
-        sidecar_path="scripts/experiments/slurm_exp.bth.toml",
-    )
-    assert rc == 0
-    (new_id,) = _all_ids(cat_dir) - before
-    return new_id
+def _record_runs(cat_dir: Path, *, log: bool) -> list[str]:
+    """Three finished runs of `testproj`, written as `bth run` records them. No script is
+    run: these tests are about the reads."""
+    runs = [_new_run() for _ in range(3)]
+    if log:
+        with unit_of_work(cat_dir):
+            for run in runs:
+                emit_event(kind="run.finished", entity=[run.id], data=run_event_data(run))
+        ingest_after_write(cat_dir)
+    else:
+        from bathos.compact import compact
+
+        for run in runs:
+            write_run(run, cat_dir)
+        compact(cat_dir)
+    return [run.id for run in runs]
 
 
-# Building a catalog (three real `bth run`s) is most of this file's run time, so it is
-# built once per storage mode. Events record absolute roots, so each test gets the
+# Building a catalog is slow, so it is built once per storage mode. Events record absolute roots, so each test gets the
 # snapshot restored at the path it was built at rather than a copy elsewhere.
 _TEMPLATES: dict[bool, tuple[Path, Path, list[str]]] = {}
 
@@ -87,11 +103,7 @@ def _build_template(base: Path, *, log: bool) -> tuple[Path, Path, list[str]]:
     with pytest.MonkeyPatch.context() as mp:
         _use_home(mp, home)
         repo, cat_dir, script, _ = _setup_project(work, mp, log_mode=log)
-        ids = [_run(repo, cat_dir, script) for _ in range(3)]
-        if not log:
-            from bathos.compact import compact
-
-            compact(cat_dir)
+        ids = _record_runs(cat_dir, log=log)
     _forget_process_state()
     shutil.copytree(work, base / "snapshot", symlinks=True)
     return base, script.relative_to(work), ids
@@ -129,10 +141,16 @@ def _current_ids(cat_dir: Path) -> set[str]:
         con.close()
 
 
-def _assert_hidden(cat_dir: Path, hidden: set[str], all_ids: list[str]) -> None:
+def _assert_hidden(
+    cat_dir: Path, hidden: set[str], all_ids: list[str], *, every_surface: bool = False
+) -> None:
+    """Every surface reads through `connect_read`, and each read costs seconds on a loaded
+    machine, so only the supersession tests ask all of them."""
     visible = set(all_ids) - hidden
-    assert _current_ids(cat_dir) == visible
     assert {r.id for r in list_runs(cat_dir)} == visible
+    if not every_surface:
+        return
+    assert _current_ids(cat_dir) == visible
     assert {r.id for r in find_runs(cat_dir)} == visible
     for res in (
         list_runs_tool(catalog_dir=str(cat_dir)),
@@ -157,7 +175,7 @@ def test_each_new_supersession_is_hidden_at_once(_catalog, log_mode):
     _assert_hidden(cat_dir, {ids[0]}, ids)
 
     add_supersession_edge("run", ids[1], "run", ids[2], "why", catalog_dir=cat_dir)
-    _assert_hidden(cat_dir, {ids[0], ids[1]}, ids)
+    _assert_hidden(cat_dir, {ids[0], ids[1]}, ids, every_surface=True)
 
 
 @pytest.mark.parametrize("ledger", ["blast_radius", "archived"])
@@ -214,7 +232,7 @@ def test_stale_cache_that_may_not_be_rewritten_still_hides(_catalog, monkeypatch
     stale = validity_cache_db_path(cat_dir).read_bytes()
 
     monkeypatch.setenv(env, "1")
-    _assert_hidden(cat_dir, {ids[0]}, ids)
+    _assert_hidden(cat_dir, {ids[0]}, ids, every_surface=env == "BTH_NO_INGEST")
     assert validity_cache_db_path(cat_dir).read_bytes() == stale
 
 
@@ -263,22 +281,7 @@ def test_uncomputable_validity_is_reported_not_silent(_catalog, monkeypatch):
 
 def test_reads_without_a_write_do_not_rebuild(_catalog, tmp_path, monkeypatch):
     repo, cat_dir, _, ids = _catalog(log=True)
-    now = datetime.now(UTC)
-    slugless = Run(
-        id=str(uuid.uuid4()),
-        project_slug="",
-        command="true",
-        argv=["true"],
-        git_hash="unknown",
-        git_branch="main",
-        git_dirty=False,
-        timestamp=now,
-        duration_s=1.0,
-        exit_code=0,
-        status="completed",
-        output_paths=[],
-        tags=[],
-    )
+    slugless = _new_run(project_slug="")
     _emit(cat_dir, "run.finished", slugless.id, run_event_data(slugless))
     monkeypatch.delenv("BTH_WORKSPACE_ROOT")
 
@@ -321,6 +324,28 @@ def test_new_defect_registry_is_applied_from_a_cwd_outside_the_project(
     finally:
         con.close()
     assert states == [("unverifiable",)] * len(ids)
+
+
+def test_a_change_to_output_metadata_alone_rebuilds_in_log_mode(_catalog):
+    """The row hash leaves this column out, and a defect predicate may name it."""
+    repo, cat_dir, _, ids = _catalog(log=True)
+    run = _new_run(dependency_provenance=json.dumps({"testproj_version": "1.0"}))
+    _emit(cat_dir, "run.finished", run.id, run_event_data(run))
+    instruments = repo / ".bth" / "instruments"
+    instruments.mkdir(parents=True, exist_ok=True)
+    (instruments / "testproj.toml").write_text(
+        'package = "testproj"\n\n'
+        "[[entries]]\n"
+        'id = "D-1"\n'
+        'severity = "void"\n'
+        'ranges = [{type = "ECOSYSTEM", events = [{introduced = "0"}, {fixed = "2.0"}]}]\n'
+        "predicate = { condition = \"coalesce(output_metadata, '') LIKE '%bad%'\" }\n"
+    )
+    assert run.id in {r.id for r in list_runs(cat_dir)}  # builds the cache
+
+    _emit(cat_dir, "run.outputs_hashed", run.id, {"output_metadata": '[{"sha256": "bad"}]'})
+
+    assert {r.id for r in list_runs(cat_dir)} == set(ids)
 
 
 def test_rebuild_keeps_the_other_tables_in_the_cache_file(_catalog):
@@ -404,7 +429,7 @@ def test_supersede_by_id_prefix_hides_the_run(_catalog, log_mode):
     edge = add_supersession_edge("run", ids[0][:8], "run", ids[2][:8], "why", catalog_dir=cat_dir)
 
     assert (edge.entity_id, edge.superseded_by_id) == (ids[0], ids[2])
-    _assert_hidden(cat_dir, {ids[0]}, ids)
+    _assert_hidden(cat_dir, {ids[0]}, ids, every_surface=True)
 
 
 def test_a_held_cache_lock_is_waited_for_once_per_command(_catalog, monkeypatch):

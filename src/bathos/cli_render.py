@@ -81,6 +81,8 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
     _render_success_payload(result, success_template)
     if _is_blast_radius_report(result) and result.get("unknown_notice"):
         _print_unknown_block(result)
+    if result.get("also_cleared"):
+        _print_also_cleared_block(result)
     if result.get("validation_ok") is False:
         raise SystemExit(1)
 
@@ -129,6 +131,22 @@ def _print_unknown_block(result: dict) -> None:
     if len(ids) > 20:
         print(f"  ... {len(ids) - 20} more in unknown_run_ids above", file=sys.stderr)
     print(bar, file=sys.stderr)
+
+
+def _print_also_cleared_block(result: dict) -> None:
+    """After a `clear`: the other anchors whose marks went with it. stderr, like the above."""
+    sys.stdout.flush()
+    print(
+        "\nWARNING: this clear also cleared marks of other anchors. If your reason does not "
+        "cover one, assess it again:",
+        file=sys.stderr,
+    )
+    for mark in result["also_cleared"]:
+        print(
+            f"  {mark['state']}: {mark['anchor_kind']} {mark['anchor_value']}\n"
+            f"    {mark['assess_again']}",
+            file=sys.stderr,
+        )
 
 
 def _print_supersession_banner_block(banners: list[Any]) -> None:

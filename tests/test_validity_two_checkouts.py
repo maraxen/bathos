@@ -13,14 +13,36 @@ import duckdb
 
 from bathos import validity
 from bathos.mcp import list_runs_tool
+from bathos.query import list_runs
 from bathos.runlog.project_id import assign_project_id, register_main_root
+from bathos.runner import run_script
 from bathos.validity import (
     compute_validity_inputs_hash,
     resolve_validity,
     validity_cache_db_path,
 )
 from tests.test_runner_slurm_ingest import _setup_project
-from tests.test_validity_cache_freshness import _run
+
+
+def _all_ids(cat_dir: Path) -> set[str]:
+    return {r.id for r in list_runs(cat_dir, include_superseded=True)}
+
+
+def _run(repo: Path, cat_dir: Path, script: Path) -> str:
+    before = _all_ids(cat_dir)
+    rc = run_script(
+        argv=[sys.executable, str(script)],
+        project_slug="testproj",
+        catalog_dir=cat_dir,
+        output_paths=[],
+        tags=[],
+        cwd=repo,
+        sidecar_path="scripts/experiments/slurm_exp.bth.toml",
+    )
+    assert rc == 0
+    (new_id,) = _all_ids(cat_dir) - before
+    return new_id
+
 
 _VOID_REGISTRY = """\
 package = "testproj"

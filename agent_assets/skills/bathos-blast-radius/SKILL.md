@@ -136,7 +136,8 @@ contains the fix is `unaffected`. bathos records no imports.
   reads as `unverifiable`: gates ask for `--ack-unverifiable` and passing parity cells turn
   inconclusive. A recorded `unknown` does not weaken an `affected`/`unverifiable` flag, and
   clearing that flag brings it back (`still_unknown` in the `clear` result); clear again to
-  clear the `unknown`.
+  clear the `unknown`. An `unverifiable` match behind an `affected` flag is kept the same way
+  (`still_unverifiable`).
 - Runs of another project whose commit is not in this repository are never recorded.
 - Shadow triggers and the post-commit hook record no `unknown` marks.
 
@@ -160,6 +161,13 @@ bth blast-radius clear run <run_id> --anchor-kind instrument --anchor-value "ami
 # Clearing an instrument defect exemption (per-revision):
 bth blast-radius clear run <run_id> --anchor-kind dependency_range --anchor-value AMINX-2026-001@r1 --reason "predicate verified clean"
 ```
+
+One `clear` still clears every `affected` flag on the entity, including another commit's.
+The result lists them in `also_cleared` (and on stderr), each with the command that assesses it
+again. Read it: if your reason does not cover one, run that command.
+
+Superseded, void and archived runs are not assessed. They are listed in `not_assessed_run_ids`
+with a warning; do not report them as unaffected.
 
 Unlike **bathos-trust-ledger**'s `graduate_product`, clearing here is **not**
 attestation-gated — it requires only a non-empty `--reason` string.

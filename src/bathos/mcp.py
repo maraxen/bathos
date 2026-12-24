@@ -3156,6 +3156,7 @@ def blast_radius_assess_tool(
         Dict with anchor_kind/anchor_value/changed_files/affected/unverifiable/
         unverifiable_run_ids/unverifiable_count/unknown/unknown_run_ids/
         unknown_count/unknown_changed_files/unrecorded_run_ids/unaffected_run_ids/warnings,
+        not_assessed_run_ids (hidden runs: superseded, void or archived),
         plus unknown_notice/unknown_saved when any run is unknown,
         plus flagged_count/campaign_flagged_count/claim_flagged_count if flag=True.
         Or {"error": ...} if the anchor arguments are malformed.
@@ -3229,12 +3230,14 @@ def blast_radius_assess_tool(
     result["unverifiable_count"] = report.unverifiable_count
     result["unknown_run_ids"] = report.unknown_run_ids
     result["unknown_count"] = report.unknown_count
+    unknown_written = 0
     if flag:
         from bathos.runlog.emit import unit_of_work
 
         # One unit of work across flag + both propagations: the mode is read once.
         with unit_of_work(Path(cat_dir)):
             records = flag_blast_radius(report, cat_dir, save_unknown=save_unknown)
+            unknown_written = sum(r.to_state == "unknown" for r in records)
             result["flagged_count"] = len(records)
             campaign_records = propagate_to_campaigns(report, cat_dir, save_unknown=save_unknown)
             result["campaign_flagged_count"] = len(campaign_records)
@@ -3244,15 +3247,19 @@ def blast_radius_assess_tool(
             result["claim_flagged_count"] = len(claim_records)
     if report.unknown:
         # First in the payload, so it is read before any bucket.
+        saveable = len(set(report.unknown_run_ids) - set(report.unrecorded_run_ids))
         result = {
-            "unknown_notice": _unknown_notice(report, saved=save_unknown, flag=flag),
-            "unknown_saved": save_unknown,
+            "unknown_notice": _unknown_notice(
+                report, saved=save_unknown, flag=flag, written=unknown_written
+            ),
+            # True when the runs are on record, not merely when saving was asked for.
+            "unknown_saved": save_unknown and saveable > 0,
             **result,
         }
     return result
 
 
-def _unknown_notice(report, *, saved: bool, flag: bool) -> str:
+def _unknown_notice(report, *, saved: bool, flag: bool, written: int) -> str:
     """What an assessment with `unknown` runs did about them, and what to do next."""
     n = report.unknown_count
     files = ", ".join(report.unknown_changed_files[:5])
@@ -3272,17 +3279,68 @@ def _unknown_notice(report, *, saved: bool, flag: bool) -> str:
             "do not change. NEXT: check whether the runs in unknown_run_ids use those files. To "
             f"make them count, {rerun}: then {effect}."
         )
+    skipped = len(set(report.unknown_run_ids) & set(report.unrecorded_run_ids))
+    already = n - skipped - written
     notice = (
-        f"{n} UNKNOWN run(s) SAVED. They may have run {files} without the fix, so {effect}. "
-        "NEXT: check whether the runs in unknown_run_ids use those files, and clear each one "
-        "that does not: bth blast-radius clear run <run_id> --reason <why>."
+        f"{written} UNKNOWN run(s) SAVED. The {n} UNKNOWN run(s) may have run {files} without "
+        "the fix."
     )
-    if report.unrecorded_run_ids:
+    if already:
+        notice += f" {already} more were already on record for this anchor; nothing new was written."
+    if written or already:
         notice += (
-            f" {len(report.unrecorded_run_ids)} of them belong to another project and were "
-            "not saved."
+            f" On the saved runs, {effect}. NEXT: check whether the runs in unknown_run_ids use "
+            "those files, and clear each one that does not: bth blast-radius clear run <run_id> "
+            "--reason <why>."
         )
+    if skipped:
+        notice += f" {skipped} of them belong to another project and were not saved."
     return notice
+
+
+def _also_cleared(record, before, marked: dict, after) -> list[dict]:
+    """The marks of other anchors that *record* cleared, each with how to assess it again."""
+    import shlex
+
+    from bathos.blast_radius import open_marks
+
+    if record.anchor_kind == "dependency_range" or not marked:
+        return []
+    named = (record.anchor_kind, record.anchor_value)
+    if named not in marked:
+        # No anchor, or one that matches no mark: the newest mark is the one being answered.
+        newest = next(r for r in reversed(before) if r in marked.values())
+        named = (newest.anchor_kind, newest.anchor_value)
+    left = open_marks(after)
+    out = []
+    for anchor, mark in marked.items():
+        kind, value = anchor
+        if anchor == named or anchor in left:
+            continue
+        if kind == "dependency":
+            flag = "--dependency"
+        elif kind == "instrument" and value and value.endswith("]") and " [where: " in value:
+            spec, _, where = value[:-1].partition(" [where: ")
+            flag = f"--instrument {shlex.quote(spec)} --where {shlex.quote(where)}"
+        elif kind in (
+            "commit", "commit_range", "file", "sidecar", "input_artifact", "instrument",
+            "reference", "registry", "tolerance_basis", "package", "import_closure",
+        ):  # fmt: skip
+            option = "files" if kind == "file" else kind.replace("_", "-")
+            flag = f"--{option} {shlex.quote(value or '')}"
+        else:
+            flag = f"with the same {kind} anchor"
+        if mark.to_state == "unknown":
+            flag += " --save-unknown"
+        out.append(
+            {
+                "anchor_kind": kind,
+                "anchor_value": value,
+                "state": mark.to_state,
+                "assess_again": f"bth blast-radius assess {flag}",
+            }
+        )
+    return out
 
 
 @cisternal.tool(
@@ -3313,15 +3371,24 @@ def blast_radius_clear_tool(
 
     Returns:
         Dict with the appended ledger record, or {"error": ...} if reason is empty.
-        Has `still_unknown` if a saved `unknown` for another anchor remains.
+        Has `still_unknown` or `still_unverifiable` if a saved match for another anchor
+        remains, and `also_cleared` (anchor, state, command to assess it again) if marks of
+        other anchors were cleared with this one.
     """
     import dataclasses
 
-    from bathos.blast_radius import clear_blast_radius_flag, latest_ledger_record
+    from bathos.blast_radius import (
+        clear_blast_radius_flag,
+        entity_history,
+        latest_ledger_record,
+        open_marks,
+    )
 
     if not entity_type or not entity_id:
         return {"error": "entity_type and entity_id are required"}
     cat_dir = _get_catalog_dir(catalog_dir or None)
+    before = entity_history(cat_dir, entity_type, entity_id)
+    marked = open_marks(before)
     try:
         record = clear_blast_radius_flag(
             cat_dir,
@@ -3334,10 +3401,13 @@ def blast_radius_clear_tool(
     except ValueError as e:
         return {"error": str(e)}
     result = dataclasses.asdict(record)
+    also = _also_cleared(record, before, marked, entity_history(cat_dir, entity_type, entity_id))
+    if also:
+        result["also_cleared"] = also
     latest = latest_ledger_record(cat_dir, entity_type, entity_id)
-    if latest is not None and latest.to_state == "unknown":
-        result["still_unknown"] = (
-            f"{entity_type} {entity_id} is still unknown for {latest.anchor_kind} "
+    if latest is not None and latest.to_state in ("unknown", "unverifiable"):
+        result[f"still_{latest.to_state}"] = (
+            f"{entity_type} {entity_id} is still {latest.to_state} for {latest.anchor_kind} "
             f"{latest.anchor_value}. If that does not apply either, clear it again."
         )
     return result

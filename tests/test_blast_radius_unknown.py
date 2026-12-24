@@ -14,8 +14,10 @@ from bathos.blast_radius import (
     BlastRadiusMatch,
     BlastRadiusRecord,
     BlastRadiusReport,
+    _after,
     append_ledger_record,
     clear_blast_radius_flag,
+    entity_history,
     fold_blast_radius_state,
     propagate_to_campaigns,
     read_ledger_fragments,
@@ -55,8 +57,7 @@ def _record(cat: Path, run: Run) -> None:
     ingest_after_write(cat)
 
 
-def _add(cat: Path, sha: str, command: str, **extra) -> str:
-    """Catalog one run in whichever storage mode *cat* is in; return its id."""
+def _new_run(sha: str, command: str, **extra) -> Run:
     fields = {
         "project_slug": "p",
         "command": command,
@@ -66,7 +67,12 @@ def _add(cat: Path, sha: str, command: str, **extra) -> str:
         "git_dirty": False,
         **extra,
     }
-    run = Run(**fields)
+    return Run(**fields)
+
+
+def _add(cat: Path, sha: str, command: str, **extra) -> str:
+    """Catalog one run in whichever storage mode *cat* is in; return its id."""
+    run = _new_run(sha, command, **extra)
     if cutover_marker_path(cat).exists():
         _record(cat, run)
     else:
@@ -105,6 +111,8 @@ def world(request, tmp_path, monkeypatch):
             )
         )
     runs = {}
+    # One unit of work: in log mode each separate run costs its own index refresh.
+    pending: list[Run] = []
     for name, sha, extra in (
         ("pre", pre, {}),
         ("post", post, {}),
@@ -112,8 +120,22 @@ def world(request, tmp_path, monkeypatch):
         ("dirty", post, {"git_dirty": True}),
         ("foreign", "0" * 40, {"project_slug": "elsewhere"}),
     ):
-        runs[name] = _add(cat, sha, "python scripts/exp.py", **extra)
+        run = _new_run(sha, "python scripts/exp.py", **extra)
+        runs[name] = run.id
+        pending.append(run)
+    if log_mode:
+        with unit_of_work(cat):
+            for run in pending:
+                emit_event(kind="run.finished", entity=[run.id], data=run_event_data(run))
+        ingest_after_write(cat)
+    else:
+        for run in pending:
+            write_run(run, cat)
     return repo, cat, fix, runs
+
+
+# For behaviour that does not depend on how the catalog is stored: one mode is enough.
+one_mode = pytest.mark.parametrize("world", [False], indirect=True, ids=["legacy"])
 
 
 def _assess(commit: str, *flags: str) -> tuple[dict, str]:
@@ -140,16 +162,15 @@ def _clear(run_id: str) -> dict:
 
 
 def _flag_affected(cat: Path, run_id: str, anchor: str = "scripts/exp.py") -> None:
-    append_ledger_record(
-        BlastRadiusRecord(
-            entity_type="run",
-            entity_id=run_id,
-            to_state="affected",
-            anchor_kind="file",
-            anchor_value=anchor,
-        ),
-        cat,
+    record = BlastRadiusRecord(
+        entity_type="run",
+        entity_id=run_id,
+        to_state="affected",
+        anchor_kind="file",
+        anchor_value=anchor,
     )
+    # Dated after what is on record, as bathos writes it: the clock here can step back.
+    append_ledger_record(_after(record, entity_history(cat, "run", run_id)), cat)
 
 
 def _state(cat: Path, run_id: str) -> str:
@@ -239,6 +260,7 @@ def test_a_run_naming_the_changed_file_from_a_side_branch_is_unknown(world):
     assert _status(side) == "clean"
 
 
+@one_mode
 def test_a_documentation_change_cannot_be_imported(world):
     repo, _, _, runs = world
     doc = _commit(repo, "docs/guide.md", "words\n")
@@ -441,3 +463,245 @@ def test_clearing_works_on_a_ledger_without_the_newer_columns(tmp_path):
         )
     clear_blast_radius_flag(cat, "run", "r", reason="checked")
     assert fold_blast_radius_state(cat, "run", "r") == "cleared"
+
+
+# -- hidden runs, anchors written by name, and what `clear` clears --
+
+
+def _supersede(run_id: str, by: str) -> None:
+    res = runner.invoke(
+        app,
+        ["supersede", "add", "run", run_id, "run", by, "--reason", "rerun"],
+    )
+    assert res.exit_code == 0, res.output
+
+
+def _clear_anchor(run_id: str, kind: str, value: str) -> dict:
+    res = runner.invoke(
+        app,
+        ["blast-radius", "clear", "run", run_id, "--reason", "checked",
+         "--anchor-kind", kind, "--anchor-value", value],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    return json.loads(res.stdout)
+
+
+def _run_assess(*args: str) -> dict:
+    res = runner.invoke(app, ["blast-radius", "assess", *args])
+    assert res.exit_code == 0, res.output
+    return json.loads(res.stdout)
+
+
+def test_a_superseded_run_is_listed_and_warned_about(world):
+    _, _, fix, runs = world
+    _supersede(runs["pre"], runs["post"])
+
+    out, err = _assess(fix)
+
+    assert out["not_assessed_run_ids"] == [runs["pre"]]
+    assert any("NOT assessed" in w for w in out["warnings"])
+    assert runs["pre"] in err and "NOT assessed" in err
+
+
+def test_a_commit_named_by_a_ref_is_stored_as_the_commit_it_was(world):
+    repo, cat, _, runs = world
+    run = runs["pre"]
+    first = _git(repo, "rev-parse", "HEAD~1")
+    out, _ = _assess("HEAD~1", "--save-unknown")
+    assert out["anchor_value"] == first
+
+    second = _commit(repo, "lib/signal.py", "x = 3\n")
+    out, _ = _assess("HEAD", "--save-unknown")
+
+    assert out["anchor_value"] == second
+    assert out["flagged_count"] == 4
+    assert "4 UNKNOWN run(s) SAVED" in out["unknown_notice"]
+    _clear(run)
+    assert _state(cat, run) == "unverifiable"
+
+
+def test_the_saved_notice_counts_what_was_written(world):
+    _, _, fix, _ = world
+    _save(fix)
+    out, _ = _save(fix[:10])
+
+    assert out["anchor_value"] == fix
+    assert out["flagged_count"] == 0
+    assert "0 UNKNOWN run(s) SAVED" in out["unknown_notice"]
+    assert "3 more were already on record" in out["unknown_notice"]
+
+
+@one_mode
+def test_a_range_is_stored_with_full_hashes(world):
+    repo, _, fix, _ = world
+    out = _run_assess("--commit-range", "HEAD~2..HEAD")
+    assert (
+        out["anchor_value"]
+        == f"{_git(repo, 'rev-parse', 'HEAD~2')}..{_git(repo, 'rev-parse', 'HEAD')}"
+    )
+
+
+def test_an_unverifiable_match_behind_affected_survives_the_clear(world):
+    _, cat, _, runs = world
+    run = runs["pre"]
+    _flag_affected(cat, run)
+
+    out = _run_assess("--package", "numpy==1.0")
+    assert run in out["unverifiable_run_ids"]
+    assert _state(cat, run) == "affected"
+
+    cleared = _clear(run)
+    assert "numpy" in cleared["still_unverifiable"]
+    assert _state(cat, run) == "unverifiable"
+    _clear(run)
+    assert _state(cat, run) == "current"
+
+
+def test_an_exempted_affected_run_is_still_assessed_against_a_later_commit(world):
+    repo, cat, fix, runs = world
+    run = runs["pre"]
+    _flag_affected(cat, run)
+    _clear_anchor(run, "dependency_range", "d1@r1")
+    assert _state(cat, run) == "affected"
+
+    second = _commit(repo, "scripts/exp.py", "import lib.signal  # 2\n")
+    out, _ = _assess(second)
+
+    assert run in [m["run_id"] for m in out["affected"]]
+
+
+def test_an_exemption_does_not_lose_a_saved_unknown(world):
+    _, cat, fix, runs = world
+    run = runs["pre"]
+    _save(fix)
+    _flag_affected(cat, run)
+    _clear_anchor(run, "dependency_range", "d1@r1")
+    _clear(run)
+    assert _status(run) == "unknown"
+
+
+def test_a_campaign_stays_affected_after_a_weaker_match(world):
+    _, cat, _, runs = world
+    append_ledger_record(
+        BlastRadiusRecord(
+            entity_type="campaign",
+            entity_id="c1",
+            to_state="affected",
+            anchor_kind="file",
+            anchor_value="scripts/exp.py",
+        ),
+        cat,
+    )
+    report = BlastRadiusReport(
+        anchor_kind="package",
+        anchor_value="numpy==1.0",
+        changed_files=[],
+        affected=[],
+        unverifiable=[BlastRadiusMatch("r9", "abc", "python x.py", [], "no env", "c1")],
+        unaffected_run_ids=[],
+        warnings=[],
+    )
+    propagate_to_campaigns(report, cat)
+
+    assert fold_blast_radius_state(cat, "campaign", "c1") == "affected"
+    clear_blast_radius_flag(cat, "campaign", "c1", reason="checked")
+    assert fold_blast_radius_state(cat, "campaign", "c1") == "unverifiable"
+
+
+@one_mode
+def test_a_renamed_file_still_matches_its_old_name(world):
+    repo, cat, _, _ = world
+    old = _add(cat, _git(repo, "rev-parse", "HEAD"), "python scripts/exp.py lib/signal.py")
+    _git(repo, "mv", "lib/signal.py", "lib/signal_notes.md")
+    _git(repo, "commit", "-m", "rename")
+
+    out, _ = _assess(_git(repo, "rev-parse", "HEAD"))
+
+    assert "lib/signal.py" in out["changed_files"]
+    assert old in [m["run_id"] for m in out["affected"]]
+
+
+@one_mode
+def test_a_non_english_file_name_is_not_quoted(world):
+    repo, _, _, _ = world
+    sha = _commit(repo, "lib/données.py", "x = 1\n")
+    out, _ = _assess(sha)
+    assert out["changed_files"] == ["lib/données.py"]
+
+
+def test_clear_lists_the_other_commits_it_clears(world):
+    repo, cat, fix, runs = world
+    run = _add(cat, _git(repo, "rev-parse", f"{fix}^"), "python lib/signal.py")
+    second = _commit(repo, "lib/signal.py", "x = 3\n")
+    _assess(fix)
+    _assess(second)
+
+    res = runner.invoke(
+        app,
+        ["blast-radius", "clear", "run", run, "--reason", "checked",
+         "--anchor-kind", "commit", "--anchor-value", fix[:10]],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+
+    assert out["anchor_value"] == fix
+    assert [(m["anchor_kind"], m["anchor_value"]) for m in out["also_cleared"]] == [
+        ("commit", second)
+    ]
+    assert out["also_cleared"][0]["assess_again"] == f"bth blast-radius assess --commit {second}"
+    assert f"--commit {second}" in res.stderr
+
+
+def test_clear_of_a_single_mark_lists_nothing_else(world):
+    _, cat, fix, runs = world
+    _flag_affected(cat, runs["pre"])
+    out = _clear(runs["pre"])
+    assert "also_cleared" not in out
+
+
+def test_a_voided_run_is_listed_as_not_assessed(world):
+    repo, _, fix, runs = world
+    register_main_root(repo)  # where the resolver looks for the registry
+    instruments = repo / ".bth" / "instruments"
+    instruments.mkdir(parents=True)
+    (instruments / "p.toml").write_text(
+        'package = "p"\n\n[[entries]]\nid = "D-1"\nseverity = "void"\n'
+        'ranges = [{type = "ECOSYSTEM", events = [{introduced = "0"}, {fixed = "2.0"}]}]\n'
+    )
+    voided = _add(
+        repo.parent / "catalog",
+        fix,
+        "python scripts/exp.py",
+        dependency_provenance=json.dumps({"p_version": "1.0"}),
+    )
+    out, _ = _assess(fix)
+    assert voided in out["not_assessed_run_ids"]
+
+
+def test_assess_again_splits_a_where_predicate():
+    from bathos.mcp import _also_cleared
+
+    mark = BlastRadiusRecord(
+        entity_type="run",
+        entity_id="r",
+        to_state="affected",
+        anchor_kind="instrument",
+        anchor_value="aminx<0.5.6 [where: seed = 1]",
+    )
+    other = BlastRadiusRecord(
+        entity_type="run",
+        entity_id="r",
+        to_state="cleared",
+        anchor_kind="file",
+        anchor_value="a.py",
+    )
+    out = _also_cleared(
+        other,
+        [mark],
+        {("instrument", mark.anchor_value): mark, ("file", "a.py"): mark},
+        [mark, other],
+    )
+    assert (
+        "--instrument 'aminx<0.5.6' --where 'seed = 1'"
+        in out[-1]["assess_again"] + out[0]["assess_again"]
+    )
