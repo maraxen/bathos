@@ -9,7 +9,7 @@
 
 Declaring checks the form of ids and hashes, not whether they are real. **Never fill in an invented one.** If a value does not exist yet, stay in draft.
 
-**Check the commit on the report.** The report names the commit that was checked out, in the repository holding the declaration, when that version of the declaration was recorded. So keep the declaration in the port's repository. If the port changes, run `bth parity amend` at the new commit, rerun the evidence there, and confirm that the commit on the badge contains the port. Running `declare` again on an unchanged file prints the new commit but keeps the old one. After results, an amendment needs an `amend` judgement and an observation.
+**Check the commit on the report.** The report names the commit the evidence ran on. It is the port's own commit only when every counted run imported the port from an editable checkout recorded by `bth run`: install the port editable, give the package the name in `[implementation].name`, and launch the run from outside the port's repository. Otherwise the badge says `run-script checkout`: the commit is that of the repository holding the run script, and nothing confirms it is the port's. Running `declare` again on an unchanged file keeps the commit stored the first time.
 
 `bth parity dialogue` walks a person through confirming a declaration at a terminal. Ask the user to run it; never supply their confirmation.
 

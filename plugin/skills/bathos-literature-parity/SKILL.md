@@ -138,6 +138,7 @@ Once a parity run completes successfully:
    and re-anchors the claim's recorded SHA. It works by text-replacing that exact empty string —
    if you fill it in by hand first there is nothing left to bind, and the command refuses with
    "parity_run_id already set or TOML format mismatch."
+   A parity *record* (`parity_record = "<id>@<sha12>"`) is refused by the same gate while any required cell is `not_run`: the graded result shows `partial (N not run)`. Run the missing cells, grade and register again (see **parity-report**, step 6).
 3. **At campaign conclude** (F2 gate) — the Union Gate reads the parity run's verdict and regime compatibility:
    - PARITY or PARTIAL and `[parity.regime]` compatible → confound marked controlled (`regime_status = "compatible"` or `"not_declared"`); campaign proceeds
    - FAIL, missing/hidden run, SHA drift, or regime `scope-differs` → confound uncontrolled (`regime_status = "scope-differs"` on mismatch); confirmation/sequential campaign downgrades to `confounded`

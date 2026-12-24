@@ -386,6 +386,8 @@ hypothesis_ids = ["H_main_effect", "H_null_misspec"]      # cross-ref to [[hypot
 
 **Distinction between sidecar and parity manifest:** Declare per-run `[parity.regime]` in `<script-stem>.bth.toml` (not `parity.bth.toml`, which configures the 5-phase C2 protocol inputs). `bth campaign attest-parity` (F4), `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 fail closed (`scope-differs`) when an attested parity run omits or narrows an active production regime axis. If the parity run's sidecar declares `[port_provenance]` (`#2314`, WP22), `bth cite` and `claim.py` surface `port_provenance` with the reminder **"parity proves behaviour, never independence"**, fail closed on upstream `revision` mismatches against `[confounds.reference_parity]`, and refuse independence/`clean_room` claims contradicted by `relationship` or `read_upstream_source = true`.
 
+**A parity record with required cells that never ran is refused.** A `parity_record` whose graded result has required cells with verdict `not_run` (`partial (N not run)`) cannot back a claim, whatever its clause result says. `bth campaign attest-parity` (and MCP `claim_attest_parity`) refuse it; `bth claim validate` and `parity_confound_check` report it as uncontrolled; `bth campaign conclude` downgrades a confirmation or sequential campaign to `confounded` (exploration mode only warns). Coverage that is partial only because knobs are uncovered is not refused. A `decision_scope` does not exempt a missing cell. Stored grades do not change, so a claim that already cites such a record is flagged at its next validate. To clear it, run the missing cells, grade again, and register the new result.
+
 Confirmatory **sidecars** cross-reference the claim by short id:
 
 ```toml

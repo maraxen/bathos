@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up (the run log must be on: `bth migrate --to-log`), and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1, also when files are received but not indexed yet. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk` and it refuses to rebuild the index: upgrade it; nothing is lost.
+- **`iterating-deterministic-signals` skill:** a method for improving a rule, filter or scoring function in pre-registered cycles (held-out cases, controls, stop rules, exit dossier), with an invented worked example.
 - **`porting-with-parity` skill:** a staged process for ports and reimplementations: agree the goal with the user, analyse the reference, read the target's docs, seal golden fixtures or build an on-the-fly harness, argue the benchmark's fairness, then port and compare, with an adversarial check at each stage. Includes a port-plan template and guidance on numerical shortcuts.
 
 ### Changed
@@ -18,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Verify needs a regrade for older results:** `bth parity grade --verify` refuses a result without `grade_inputs.implementation_revision`. Older bathos cannot verify or import the new reports, so upgrade every host.
 
 ### Fixed
+- **Large pulls no longer hang:** `bth sync` and `bth parity sync` read rsync's progress from the stream it is printed on. Before, a transfer of a few thousand files filled an unread pipe and stopped. File counts are now correct, rsync's own error text is reported, and the 120 s limit ends the wait even when the ssh child outlives rsync.
+- **Interrupted syncs no longer leave truncated files:** a file cut off by the time limit kept its final name, and later syncs skipped it. It is now discarded and sent again. Files truncated by earlier versions are not repaired: delete the short copy and sync again.
+- **Less repeated work when indexing:** events indexed by older versions have their hash saved once instead of recomputed on every import (about 6 s of CPU time each, with 67,000 events).
+- **Legacy records imported on two machines** are recognised as the same record instead of quarantined as `eid_conflict`.
+- **First pull into a fresh catalog:** `bth sync --pull` creates the local runs directory instead of failing with rsync exit 11.
+- **Parity ledgers cannot fork silently:** `bth parity sync` compares the ledger and judgement chains first, and refuses with `parity_ledger_fork`, pushing nothing, when both hosts appended. It also refuses when either copy is unreadable, edited or missing an entry. Entries that exist only on the remote are reported (`remote_ahead`).
+- **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
+- **Shared parity stores keep their permissions:** `bth parity sync` no longer copies the sender's folder modes and group into the remote store, which could close a group's store to its other members.
 - **`bth run` passthrough campaign mistake (`#4299`):** `--campaign` and case, underscore or hyphen variants of a real `bth run` option are still passed to the script, but `bth run`, the MCP `run` tool and `bth submit` now warn and name the real option. A `--` on the command line silences the warning, and a failure inside the check does not stop the run.
 - **Crashed runs keep no passing outcome:** a run that exits non-zero with a pass-direction label (`pass`, or a custom name that is not a fail, marginal, rejected, residual or negative-control label) is stored as `error`, with the exit code and label in `outcome_error_reason`. Older runs are not rewritten, so a query on such a label no longer finds new crashed runs. The `outcome_failed` and `adversarial_check_fired` reminders are keyed as before.
 - **Refused remote outputs and run-log launch failure:** both now store the run as failed with outcome `error` and no tentative `pass`. If the run log cannot be written at all, the run stays `running`.
