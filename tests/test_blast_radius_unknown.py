@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -652,11 +653,16 @@ def test_clear_lists_the_other_commits_it_clears(world):
     assert f"--commit {second}" in res.stderr
 
 
-def test_clear_of_a_single_mark_lists_nothing_else(world):
-    _, cat, fix, runs = world
+def test_clear_naming_the_only_mark_lists_nothing_else(world):
+    _, cat, _, runs = world
     _flag_affected(cat, runs["pre"])
-    out = _clear(runs["pre"])
-    assert "also_cleared" not in out
+    res = runner.invoke(
+        app,
+        ["blast-radius", "clear", "run", runs["pre"], "--reason", "checked",
+         "--anchor-kind", "file", "--anchor-value", "scripts/exp.py"],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    assert "also_cleared" not in json.loads(res.stdout)
 
 
 def test_a_voided_run_is_listed_as_not_assessed(world):
@@ -697,7 +703,6 @@ def test_assess_again_splits_a_where_predicate():
     )
     out = _also_cleared(
         other,
-        [mark],
         {("instrument", mark.anchor_value): mark, ("file", "a.py"): mark},
         [mark, other],
     )
@@ -705,3 +710,103 @@ def test_assess_again_splits_a_where_predicate():
         "--instrument 'aminx<0.5.6' --where 'seed = 1'"
         in out[-1]["assess_again"] + out[0]["assess_again"]
     )
+
+
+def _clear_printed(command: str, run_id: str):
+    """Run the `clear` command a notice prints, with its placeholders filled in."""
+    words = shlex.split(command.replace("<run_id>", run_id).replace("<why>", "checked"))
+    res = runner.invoke(app, words[1:])
+    assert res.exit_code == 0, res.output
+    return res
+
+
+def _marks(out: dict) -> set[tuple[str, str]]:
+    return {(m["anchor_kind"], m["anchor_value"]) for m in out.get("also_cleared", [])}
+
+
+def test_clear_without_an_anchor_lists_every_mark_it_removed(world):
+    """`affected` for one commit, `unknown` saved for another: the flag must be named."""
+    _, cat, fix, runs = world
+    run = runs["pre"]
+    _flag_affected(cat, run, "a.py")
+    _flag_affected(cat, run, "b.py")
+    _save(fix)
+    res = runner.invoke(app, ["blast-radius", "clear", "run", run, "--reason", "about the fix"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert _marks(out) == {("file", "a.py"), ("file", "b.py")}
+    assert "a.py" in res.stderr and "b.py" in res.stderr
+
+
+def test_clear_naming_an_anchor_with_no_mark_lists_every_mark_it_removed(world):
+    _, cat, _, runs = world
+    run = runs["pre"]
+    _flag_affected(cat, run, "a.py")
+    _flag_affected(cat, run, "b.py")
+    res = runner.invoke(
+        app,
+        ["blast-radius", "clear", "run", run, "--reason", "checked",
+         "--anchor-kind", "file", "--anchor-value", "nothing.py"],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    assert _marks(json.loads(res.stdout)) == {("file", "a.py"), ("file", "b.py")}
+
+
+def test_the_clear_command_in_the_notice_names_its_anchor(world):
+    _, cat, fix, runs = world
+    run = runs["pre"]
+    _flag_affected(cat, run, "a.py")
+    out, _ = _save(fix)
+    notice = out["unknown_notice"]
+    assert "unless" in notice  # a run with a stronger flag does not read as unverifiable
+    command = notice[notice.index("bth blast-radius clear run") :].split("<why>")[0] + "<why>"
+    assert "--anchor-kind commit" in command and fix in command
+    cleared = json.loads(_clear_printed(command, run).stdout)
+    assert cleared["anchor_value"] == fix
+    assert _marks(cleared) == {("file", "a.py")}
+
+
+def _query_status(run_id: str) -> tuple[int, dict]:
+    res = runner.invoke(app, ["query", "blast-status", "run", run_id])
+    return res.exit_code, json.loads(res.stdout)
+
+
+def test_status_and_clear_take_a_short_run_id(world):
+    _, cat, _, runs = world
+    run = runs["pre"]
+    _flag_affected(cat, run)
+    code, out = _query_status(run[:8])
+    assert code == 0 and out["status"] == "affected" and out["entity_id"] == run
+
+    cleared = _clear(run[:8])
+    assert cleared["entity_id"] == run and cleared["from_state"] == "affected"
+    assert _state(cat, run) == "current"
+
+
+def test_status_and_clear_refuse_an_unknown_or_ambiguous_run_id(world):
+    _, cat, fix, _ = world
+    for prefix in ("ab000000-1", "ab000000-2"):
+        _add(cat, fix, "python x.py", id=f"{prefix}111-4111-8111-111111111111")
+    for bad, word in (("nonsense", "nonsense"), ("ab000000", "ambiguous")):
+        for command in (
+            ["query", "blast-status", "run", bad],
+            ["blast-radius", "clear", "run", bad, "--reason", "x"],
+        ):
+            res = runner.invoke(app, command)
+            assert res.exit_code != 0 and not res.stdout.strip(), res.output
+            assert word in res.stderr.lower(), res.stderr
+        assert entity_history(cat, "run", bad) == []
+
+
+def test_show_says_a_superseded_run_is_superseded(world):
+    _, cat, _, runs = world
+    _supersede(runs["pre"], runs["post"])
+
+    res = runner.invoke(app, ["show", runs["pre"], "--include-superseded"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["is_superseded"] is True
+    res = runner.invoke(app, ["show", runs["post"]])
+    assert json.loads(res.stdout)["is_superseded"] is False
+
+    refused = runner.invoke(app, ["show", runs["pre"]])
+    assert "--include-superseded" in refused.output + refused.stderr

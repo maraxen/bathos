@@ -738,7 +738,8 @@ def run_stepback_triggers_nonblocking(
         print(
             f"WARNING: step-back triggers fired on campaign {str(res.get('campaign_id', campaign_id))[:8]}"
             f" ({', '.join(res.get('active_triggers') or []) or 'no named trigger'}): "
-            f"advisory raised to Level {level}. Review with `bth stepback review`.",
+            f"advisory raised to Level {level}. Review with "
+            f"`bth stepback review --campaign-id {res.get('campaign_id', campaign_id)}`.",
             file=sys.stderr,
         )
     return res
@@ -1607,7 +1608,8 @@ def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> 
     )
     rows = db.execute(
         f"""
-        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN 0 ELSE LN(cr.evalue) END)
+        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
+            ELSE LN(cr.evalue) END)
             FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
@@ -3502,7 +3504,8 @@ def review_campaign(
                     AND NOT list_contains($1, cr.run_id)) AS n_effective,
                 COUNT(*) FILTER (WHERE r.outcome IN ({excluded})
                     OR list_contains($1, cr.run_id)) AS n_excluded,
-                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN 0 ELSE LN(cr.evalue) END)
+                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
+                    ELSE LN(cr.evalue) END)
                     FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id

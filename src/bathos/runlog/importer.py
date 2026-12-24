@@ -273,6 +273,57 @@ def _warm_edge_candidates(
     return out
 
 
+def supersession_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Warm `supersession_edges` rows in today's columns; old ones use `record_id`/`from_*`/`to_*`."""
+    out = []
+    for row in rows:
+        edge = {
+            "id": row.get("id") or row.get("record_id"),
+            "entity_type": row.get("entity_type") or row.get("from_type"),
+            "entity_id": row.get("entity_id") or row.get("from_id"),
+            "superseded_by_type": row.get("superseded_by_type") or row.get("to_type"),
+            "superseded_by_id": row.get("superseded_by_id") or row.get("to_id"),
+            "reason": row.get("reason") or "",
+            "declared_by": row.get("declared_by") or "unknown",
+            "declared_at": row.get("declared_at") or "",
+        }
+        if edge["id"] and edge["entity_id"] and edge["superseded_by_id"]:
+            out.append(edge)
+    return out
+
+
+def _warm_supersession_candidates(
+    rows: list[dict[str, Any]], source_class: str, locator_prefix: str
+) -> list[ImportCandidate]:
+    locator = f"{locator_prefix}:supersession_edges"
+    return [
+        ImportCandidate(
+            "supersession.imported",
+            [edge["id"]],
+            edge,
+            edge["declared_at"],
+            source_class,
+            locator,
+        )
+        for edge in supersession_rows(rows)
+    ]
+
+
+def warm_supersession_ids(catalog_dir: Path) -> set[str]:
+    """Edge ids in the warm (or frozen) database. `OSError` if one cannot be read."""
+    ids: set[str] = set()
+    for path, _source_class, _prefix in _warm_sources(catalog_dir):
+        opened = connect_legacy(path)
+        if isinstance(opened, dict):
+            raise OSError(f"{path}: {opened.get('status')}")
+        try:
+            rows = _read_table_rows(opened, "supersession_edges")
+        finally:
+            opened.close()
+        ids |= {edge["id"] for edge in supersession_rows(rows)}
+    return ids
+
+
 def _warm_anchor_candidates(
     rows: list[dict[str, Any]], source_class: str, locator_prefix: str
 ) -> list[ImportCandidate]:
@@ -690,6 +741,11 @@ def _warm_candidates(catalog_dir: Path, report: ImportReport) -> list[ImportCand
                     locator_prefix,
                     table="run_edges",
                     etype="run",
+                )
+            )
+            out.extend(
+                _warm_supersession_candidates(
+                    _read_table_rows(con, "supersession_edges"), source_class, locator_prefix
                 )
             )
             out.extend(

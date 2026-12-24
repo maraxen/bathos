@@ -933,7 +933,7 @@ def _hidden_fields(cat_dir: Path, include_superseded: bool) -> dict:
         res["notice"] = f"{unavailable}; nothing was checked for superseded, void or archived runs"
     elif hidden_count and not include_superseded:
         res["notice"] = (
-            f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
+            f"{hidden_count} superseded/void/affected/archived results hidden — --include-superseded to show"
         )
     ignored = _ignored_registry_notices(cat_dir)
     if ignored:
@@ -1116,6 +1116,13 @@ def find_runs_tool(
     return {"runs": runs_json, "count": len(runs_json), **hidden}
 
 
+def _has_successor(run_id: str, cat_dir: Path) -> bool:
+    """Whether a `supersede add` edge replaces the run (banners cover decision docs only)."""
+    from bathos.supersession import get_superseded_by
+
+    return bool(get_superseded_by("run", run_id, cat_dir))
+
+
 @cisternal.tool(registry="bathos-cli", name="get_run", cli_name="show")
 def get_run_tool(
     run_id: str = "",
@@ -1247,7 +1254,7 @@ def get_run_tool(
             superseded_claims = _collect_claims_from_banners(supersession_banners)
     run_dict["supersession_banners"] = supersession_banners
     run_dict["superseded_claims"] = superseded_claims
-    run_dict["is_superseded"] = bool(supersession_banners)
+    run_dict["is_superseded"] = bool(supersession_banners) or _has_successor(run.id, cat_dir)
     if getattr(run, "epistemic_class", None) == "calibrating":
         try:
             from bathos.calibration_probe import summarize_calibration_probe
@@ -3261,6 +3268,8 @@ def blast_radius_assess_tool(
 
 def _unknown_notice(report, *, saved: bool, flag: bool, written: int) -> str:
     """What an assessment with `unknown` runs did about them, and what to do next."""
+    import shlex
+
     n = report.unknown_count
     files = ", ".join(report.unknown_changed_files[:5])
     if len(report.unknown_changed_files) > 5:
@@ -3289,28 +3298,26 @@ def _unknown_notice(report, *, saved: bool, flag: bool, written: int) -> str:
         notice += f" {already} more were already on record for this anchor; nothing new was written."
     if written or already:
         notice += (
-            f" On the saved runs, {effect}. NEXT: check whether the runs in unknown_run_ids use "
-            "those files, and clear each one that does not: bth blast-radius clear run <run_id> "
-            "--reason <why>."
+            f" On the saved runs, unless already affected, {effect}. NEXT: check whether the "
+            "runs in unknown_run_ids use those files, and clear each one that does not: "
+            f"bth blast-radius clear run <run_id> --anchor-kind {report.anchor_kind} "
+            f"--anchor-value {shlex.quote(report.anchor_value)} --reason <why>."
         )
     if skipped:
         notice += f" {skipped} of them belong to another project and were not saved."
     return notice
 
 
-def _also_cleared(record, before, marked: dict, after) -> list[dict]:
-    """The marks of other anchors that *record* cleared, each with how to assess it again."""
+def _also_cleared(record, marked: dict, after) -> list[dict]:
+    """The marks *record* removed without naming them, each with how to assess it again."""
     import shlex
 
     from bathos.blast_radius import open_marks
 
-    if record.anchor_kind == "dependency_range" or not marked:
+    if record.anchor_kind == "dependency_range":
         return []
+    # Only an exact anchor counts as named; what the caller meant is not guessed.
     named = (record.anchor_kind, record.anchor_value)
-    if named not in marked:
-        # No anchor, or one that matches no mark: the newest mark is the one being answered.
-        newest = next(r for r in reversed(before) if r in marked.values())
-        named = (newest.anchor_kind, newest.anchor_value)
     left = open_marks(after)
     out = []
     for anchor, mark in marked.items():
@@ -3343,6 +3350,28 @@ def _also_cleared(record, before, marked: dict, after) -> list[dict]:
     return out
 
 
+def _resolve_blast_entity(cat_dir: Path, entity_type: str, entity_id: str) -> str:
+    """The full run id for a unique prefix. `ValueError` if it matches no run or several.
+
+    A run no longer in the catalog is still found by its full id while it carries a mark.
+    Other entity types are returned as given.
+    """
+    from bathos.blast_radius import entity_history, open_marks
+    from bathos.query import AmbiguousRunId, lookup_run
+
+    if entity_type != "run":
+        return entity_id
+    try:
+        run = lookup_run(entity_id, cat_dir)
+    except AmbiguousRunId as exc:
+        raise ValueError(str(exc)) from exc
+    if run is not None:
+        return run.id
+    if open_marks(entity_history(cat_dir, entity_type, entity_id)):
+        return entity_id
+    raise ValueError(f"no run matches id {entity_id!r}")
+
+
 @cisternal.tool(
     registry="bathos-cli", name="blast_radius_clear", cli_group="blast-radius", cli_name="clear"
 )
@@ -3372,8 +3401,8 @@ def blast_radius_clear_tool(
     Returns:
         Dict with the appended ledger record, or {"error": ...} if reason is empty.
         Has `still_unknown` or `still_unverifiable` if a saved match for another anchor
-        remains, and `also_cleared` (anchor, state, command to assess it again) if marks of
-        other anchors were cleared with this one.
+        remains, and `also_cleared` (anchor, state, command to assess it again) listing
+        every mark removed that `anchor_kind` and `anchor_value` did not name.
     """
     import dataclasses
 
@@ -3387,8 +3416,11 @@ def blast_radius_clear_tool(
     if not entity_type or not entity_id:
         return {"error": "entity_type and entity_id are required"}
     cat_dir = _get_catalog_dir(catalog_dir or None)
-    before = entity_history(cat_dir, entity_type, entity_id)
-    marked = open_marks(before)
+    try:
+        entity_id = _resolve_blast_entity(cat_dir, entity_type, entity_id)
+    except ValueError as e:
+        return {"error": str(e)}
+    marked = open_marks(entity_history(cat_dir, entity_type, entity_id))
     try:
         record = clear_blast_radius_flag(
             cat_dir,
@@ -3401,7 +3433,7 @@ def blast_radius_clear_tool(
     except ValueError as e:
         return {"error": str(e)}
     result = dataclasses.asdict(record)
-    also = _also_cleared(record, before, marked, entity_history(cat_dir, entity_type, entity_id))
+    also = _also_cleared(record, marked, entity_history(cat_dir, entity_type, entity_id))
     if also:
         result["also_cleared"] = also
     latest = latest_ledger_record(cat_dir, entity_type, entity_id)
@@ -3444,7 +3476,10 @@ def get_blast_radius_status_tool(
         return {"error": "entity_type and entity_id are required"}
     cat_dir = _get_catalog_dir(catalog_dir or None)
     try:
+        entity_id = _resolve_blast_entity(cat_dir, entity_type, entity_id)
         status = fold_blast_radius_state(cat_dir, entity_type, entity_id)
+    except ValueError as exc:
+        return {"entity_type": entity_type, "entity_id": entity_id, "error": str(exc)}
     except (duckdb.Error, OSError) as exc:
         return {
             "entity_type": entity_type,
@@ -10571,15 +10606,31 @@ def doctor_tool(
     project_root: str = "",
 ) -> dict:
     """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`."""
+    import duckdb
+
     from bathos.doctor import run_doctor
+    from bathos.runlog.migrate import missing_supersessions
 
     root = _resolve_project_root(project_root or None)
-    return run_doctor(
+    result = run_doctor(
         fix_ignores=fix_ignores,
         dry_run=dry_run,
         ignore_outputs=ignore_outputs,
         project_root=root,
     )
+    try:
+        missing = missing_supersessions(_get_catalog_dir(None))
+    except (duckdb.Error, OSError) as exc:
+        result["supersession_warning"] = f"could not check for supersessions lost at cut-over: {exc}"
+        return result
+    if missing:
+        result["missing_supersessions"] = missing
+        result["supersession_warning"] = (
+            f"{missing} supersession(s) declared before `bth migrate --to-log` are not in the run "
+            "log, so the runs they replace are listed again. Restore them with: "
+            "bth migrate --import-legacy (--dry-run previews it)."
+        )
+    return result
 
 
 @cisternal.tool(registry="bathos", name="doctor")

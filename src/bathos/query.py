@@ -594,7 +594,8 @@ def get_run(
         if v and v.is_hidden:
             exc_cls = HIDDEN_STATE_TO_EXCEPTION.get(v.state, ResultHiddenError)
             raise exc_cls(
-                f"Result {run.id} is hidden ({v.state}): {v.reason or ''}",
+                f"Result {run.id} is hidden ({v.state}): {v.reason or ''} "
+                "(`bth show --include-superseded` shows it)",
                 run_id=run.id,
                 state=v.state,
                 defect_id=v.defect_id,

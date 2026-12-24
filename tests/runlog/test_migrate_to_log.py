@@ -1922,3 +1922,105 @@ def test_no_scheduler_ignores_finished_runs_and_old_submit_records(tmp_path: Pat
         lambda _cd: [SimpleNamespace(status="finished", slurm_job_id="424242")],
     )
     assert _check_squeue(tmp_path, no_scheduler=True) == ([], None)
+
+
+# --------------------------------------------------------------------------
+# Supersessions
+# --------------------------------------------------------------------------
+
+_NEW_SCHEMA_EDGE = (
+    "INSERT INTO supersession_edges VALUES "
+    "('e1', 'run', 'run-a', 'run', 'run-b', 'rerun', 't', '2020-01-02T00:00:00+00:00')"
+)
+
+
+def _two_runs(tmp_path: Path):
+    backend = _simple_backend(tmp_path)
+    write_run(
+        Run(
+            id="run-b",
+            project_slug="proj",
+            command="scripts/experiments/run-b.py",
+            argv=["python", "run-b.py"],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+            timestamp=BASE_TS + timedelta(seconds=5),
+            duration_s=1.0,
+            exit_code=0,
+            status="completed",
+        ),
+        backend.catalog_dir,
+    )
+    compact(backend.catalog_dir)
+    return backend
+
+
+def _supersede_legacy(db_path: Path) -> None:
+    from bathos.supersession import SUPERSESSION_EDGES_DDL
+
+    with duckdb.connect(str(db_path)) as con:
+        con.execute(SUPERSESSION_EDGES_DDL)
+        con.execute(_NEW_SCHEMA_EDGE)
+
+
+def _listed(catalog_dir: Path) -> set[str]:
+    from bathos.query import list_runs
+
+    return {r.id for r in list_runs(catalog_dir)}
+
+
+def _doctor(catalog_dir: Path, monkeypatch) -> tuple[dict, str]:
+    from bathos.cli_cyclopts import app
+    from tests._cyclopts_runner import CyclopticRunner
+
+    monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
+    res = CyclopticRunner().invoke(app, ["doctor"])
+    assert res.exit_code == 0, res.output
+    return json.loads(res.stdout), res.stderr
+
+
+@pytest.mark.parametrize("old_schema", [False, True], ids=["current", "from_to"])
+def test_migration_carries_supersessions_over(tmp_path: Path, old_schema: bool):
+    backend = _two_runs(tmp_path)
+    if old_schema:
+        with duckdb.connect(str(backend.catalog_dir / "bathos.db")) as con:
+            con.execute("DROP TABLE IF EXISTS supersession_edges")
+            con.execute(
+                "CREATE TABLE supersession_edges (record_id VARCHAR, from_type VARCHAR, "
+                "from_id VARCHAR, to_type VARCHAR, to_id VARCHAR, reason VARCHAR, "
+                "declared_at VARCHAR)"
+            )
+            con.execute(
+                "INSERT INTO supersession_edges VALUES ('e1', 'run', 'run-a', 'run', 'run-b', "
+                "'rerun', '2020-01-02T00:00:00+00:00')"
+            )
+    else:
+        _supersede_legacy(backend.catalog_dir / "bathos.db")
+
+    assert _converge(backend.catalog_dir).status == "switched"
+    assert _listed(backend.catalog_dir) == {"run-b"}
+
+
+def test_supersessions_lost_by_an_earlier_migration_are_reported_and_restored(
+    tmp_path: Path, monkeypatch
+):
+    from bathos.runlog.migrate import import_legacy_post_cutover
+
+    backend = _two_runs(tmp_path)
+    cat = backend.catalog_dir
+    assert _converge(cat).status == "switched"
+    assert "missing_supersessions" not in _doctor(cat, monkeypatch)[0]
+    # As 0.24.0 left it: the edge is in the frozen database and nowhere else.
+    _supersede_legacy(cat / "bathos.db.frozen")
+    assert _listed(cat) == {"run-a", "run-b"}
+
+    out, err = _doctor(cat, monkeypatch)
+    assert out["missing_supersessions"] == 1
+    assert "bth migrate --import-legacy" in out["supersession_warning"]
+    assert "bth migrate --import-legacy" in err
+
+    assert import_legacy_post_cutover(cat).status == "imported"
+    assert _listed(cat) == {"run-b"}
+    assert "missing_supersessions" not in _doctor(cat, monkeypatch)[0]
+    assert "appended=0 " in import_legacy_post_cutover(cat).detail

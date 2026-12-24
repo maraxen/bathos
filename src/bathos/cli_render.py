@@ -83,6 +83,9 @@ def render_or_exit(result: dict, success_template: str | None = None) -> None:
         _print_unknown_block(result)
     if result.get("also_cleared"):
         _print_also_cleared_block(result)
+    if result.get("supersession_warning"):
+        sys.stdout.flush()
+        print(f"\nWARNING: {result['supersession_warning']}", file=sys.stderr)
     if result.get("validation_ok") is False:
         raise SystemExit(1)
 
@@ -111,7 +114,7 @@ def _print_warning_block(warnings: list[str]) -> None:
     parseable and the caveats are read before any bucket counts."""
     print(
         "WARNING: this blast-radius assessment has unverified coverage. "
-        "Zero matches below are not evidence of a clean result.",
+        "An empty bucket below is not evidence of a clean result.",
         file=sys.stderr,
     )
     for w in warnings:
@@ -134,11 +137,11 @@ def _print_unknown_block(result: dict) -> None:
 
 
 def _print_also_cleared_block(result: dict) -> None:
-    """After a `clear`: the other anchors whose marks went with it. stderr, like the above."""
+    """After a `clear`: the marks it removed without being named. stderr, like the above."""
     sys.stdout.flush()
     print(
-        "\nWARNING: this clear also cleared marks of other anchors. If your reason does not "
-        "cover one, assess it again:",
+        "\nWARNING: this clear removed marks you did not name. If your reason does not cover "
+        "one, assess it again (that also re-flags runs cleared earlier for that anchor):",
         file=sys.stderr,
     )
     for mark in result["also_cleared"]:
