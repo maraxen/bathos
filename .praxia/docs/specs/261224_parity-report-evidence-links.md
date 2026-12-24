@@ -5,11 +5,11 @@ status: draft
 task_id: 261224_parity-report-evidence-links
 date: '261224'
 backlog_ids: '7336, 7376, 7437, 7439, 7440, 7444'
-adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender pending'
+adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender dsp_1c47e21efc0945ce applied in draft 3'
 ---
 # Parity report: from a sentence to its evidence and code
 
-**Draft 2.** Draft 1 was reviewed twice; section 11 lists what changed.
+**Draft 3,** after three reviews. Section 11 lists what changed.
 
 ## 1. Summary
 
@@ -68,22 +68,24 @@ In this order:
 5. **Limits**, with the distance to each. An author's published claim stays separate.
 6. The existing L1 to L3 layers, unchanged.
 
-**The status is computed by the grader's own function,** run on the cells of one use. The grader groups by
-kind of comparison, not by use, so its stored words cannot be copied. [V] The grader's word is always
-printed next to the reader's word.
+**The status is computed from the grade, never written.** The grader groups results by kind of comparison, not by
+use [V], so the builder replays the grade and takes the cells the grader counted for one use. A stored report is
+not enough: it lacks the list of cells that were registered as exploratory, and without that list a failing cell
+could drop out. [V] The first row that fits decides:
 
-| Grader's result for the use | Reader sees |
-|---|---|
-| `PASSES`, everything covered, and no hard rule of section 9 open | Supported |
-| `PASSES`, with cells not run, not covered or waived, or an open hard rule | Supported in part, with counts and the open rule |
-| `PASSES EXCEPT DECLARED DEVIATIONS` | Supported except for declared differences, with links |
-| `FAILS` | Not supported |
-| `INCONCLUSIVE`, `CONTESTED` | Inconclusive |
-| `NO RESULT`, including when every cell is waived | No result |
-| An entry in the notes that names no declared use | Described only, no limit set |
+| | When | Reader sees |
+|---|---|---|
+| 1 | The grade cannot be replayed | Status not available |
+| 2 | No counted cell of the use has a result, for example when every cell is waived or none ran | No result |
+| 3 | A counted cell fails | Not supported |
+| 4 | A counted cell is inconclusive or contested | Inconclusive |
+| 5 | A hard rule of section 9 is broken | Not established, and which rule |
+| 6 | Anything is missing: cells not run, not covered or waived, declared deviations, stale results, or a hard rule the tool could not check | Supported, with gaps, and each gap named |
+| 7 | None of the above | Supported |
 
-A provisional or stale report shows that word in the status itself. The rows are tested against every
-combination of cell verdicts.
+An entry in the notes that names no declared use reads "Described only, no limit set". The grader's own words for
+the whole record, including "provisional", stay in the badge above. If the record's result is worse than every
+use's status, the page says which cells cause that.
 
 **Distances** use the metric's unit, and natural units where the notes give a conversion ("two more wrong
 residues would have missed it"). There is no computed "narrow margin" label; its cutoff would be arbitrary.
@@ -118,10 +120,13 @@ The pack names the record, the report's `t2_sha256`, the notes' hash, and the bu
 nodes of kind `answer`, `difference`, `judgement`, `cell`, `run`, `data` or `code`. A node has an id, a body,
 links, a state (`shown`, `withheld` with a reason, `not recorded`), and a source path and hash where a source
 exists. The tool fills all of it. Backlinks are computed.
+Limits and waivers appear as judgement nodes with their values. Each answer links the runs that tested a planted
+error for that use, because they show whether a pass means anything.
 
 **Data nodes** hold the stored metric values, plus the path, hash, shape and command for the raw data. The
-report does not know which row is which residue, so it cannot pick rows itself. If the run wrote a table of
-per-item differences, the notes can name that file and its difference column. The tool then shows the ten
+report does not know which row is which residue, so it cannot pick rows itself. If a counted run
+recorded a table of per-item differences as an output, the notes can name that file and its difference column. A file
+that is not a recorded output is refused, since it could be hand-written. The tool then shows the ten
 largest and says how many are left out. The agent does not pick rows.
 
 The same inputs and options give the same bytes. The builder never uses the network.
@@ -137,11 +142,14 @@ The same inputs and options give the same bytes. The builder never uses the netw
 
 **What the hashes prove.** They show which report a pack belongs to. They do not stop someone from editing the
 pack. `bth parity report pack check` rebuilds it from the sources and compares bytes. An offline page says
-"Built from the sources on <date>. Not rechecked here."
+"Checked when it was built. Not rechecked here." The pack holds no build date, which would break the comparison. If
+the builder's version differs, the check says that instead of reporting an edit.
 
 ## 5. The trace panel
 
 **Sentence → Limit and reason → Checks → Run → Data → Code**
+
+The Checks step shows both the comparison and the planted error, with its size against the limit.
 
 Two chains work in the mock: one for a failed limit, one for a dropped residue.
 
@@ -179,10 +187,10 @@ original and port stand side by side on a wide screen.
 | `not_checked` | "Nobody has checked that this code is responsible" | None. The default |
 | `read` | "Found by reading the code" | The notes say who read it. Shown as a statement, not a proof |
 | `loaded` | "This file was loaded in the run" | Computed: the file's hash is among the run's loaded modules |
-| `tested` | "Changing this changed the result" | Computed: a linked attribution arm or run exists and shows it |
 
-"Loaded" does not mean that these lines ran, and the page does not say so. `tested` applies to a difference's
-cause; the arm must name the difference, not the line. [V] In the mock's case the port ran in its own process
+"Loaded" does not mean that these lines ran, and the page does not say so. **"Tested" belongs to the difference, not
+to a code block:** "Changing this cause changed the result" appears only with a linked attribution arm, and an arm
+names a difference, not a line. [V] In the mock's case the port ran in its own process
 and none of its files is among the 341 recorded modules [V], so its code can be `read` at most. A block from a
 run with uncommitted changes carries a warning.
 
@@ -193,13 +201,14 @@ run with uncommitted changes carries a warning.
 - An excerpt is embedded for repositories the builder is told to include: `--with-code port,harness`. The tool
   does not judge licences. It prints the recorded licence with the block, or "licence not recorded".
 - The existing secret check runs on every excerpt; a hit leaves the excerpt out and says so.
-- Older records have no commit and lines for their locations [V], so they show "Not recorded".
+- Older records hold a location as free text [V]. It is shown as text, without a link.
 
 ## 7. Clean-room ports and export
 
 **The pack and the reader view are for the verifier's side only.** For a clean-room record the file and page
-carry that label. There is **no implementer version**. Implementers keep getting what bathos already allows:
-pass and fail counts per component, plus cells released by a judgement. [V] `project_implementer_result`
+carry that label. There is **no implementer version**. The existing rule stands: implementers get pass
+and fail counts per component, plus cells released by a judgement. The function for it exists, but no command uses
+it yet. [V] `project_implementer_result`
 
 Draft 1 proposed a filtered copy for the implementer. The review showed it would leak: the report itself names
 the original, and the leak check only knows code-shaped text. Three near misses in the campaign were names and
@@ -218,14 +227,14 @@ embedded.
 |---|---|
 | One or two sentences per use | Status, counts, distances, marks |
 | What a difference means for a use, and whether it is silent | Linked cells, runs, reasons, hashes |
-| Code references: role, commit, file, lines | Excerpt, file hash, `loaded` and `tested` |
+| Code references: role, commit, file, lines | Excerpt, file hash, `loaded`; "tested" on the difference |
 
 A record without notes still gets a full view with computed content. Blanks show as "Consequence not stated" or
 "Not recorded whether the port warns".
 
-**Acceptance.** The page says "Owner's decision: not recorded" for every difference. Recording it is left for
-later. An actor marked as a person is accepted without proof in judgement records [V], so a record would today
-show only that someone typed the owner's name.
+**Acceptance.** One line above the differences says "No decision by the owner is recorded here." Recording it is left
+for later. An actor marked as a person is accepted without proof in judgement records [V], so a record would today show
+only that someone typed the owner's name.
 
 **Messages.** A refusal prints what is missing, why it matters, and the next command. The JSON error has the same
 parts. Tests run each printed command, and check that it clears the refusal, wherever that needs no person and
@@ -235,7 +244,8 @@ no long run. Elsewhere they check that the command parses. Several messages in P
 
 | Kind | What it does |
 |---|---|
-| **Hard rule** | Blocks "Supported" for the use. Names a real fault. Never blocks work or the report |
+| **Hard rule** | Broken: the use reads "Not established". Could not be checked: "Supported, with gaps". Never blocks work or the report. Names a real fault |
+| **Label rule** | Blocks one label, such as "clean room" |
 | **Mark** | The tool shows the gap in the answer. Nothing to write |
 | **Free** | The agent's choice |
 
@@ -252,7 +262,7 @@ This is the master list for this spec and its companion. **The owner approves th
 | 4 | A limit or metric set after the port's results cannot make a use "Supported" | Hard | A limit was widened after a failure (epic, F8) |
 | 5 | The code and weights of both sides are identified | Hard | None recorded for identity alone |
 | 6 | Numbers behind a status come from a recorded run with its raw outputs, or their hash and the command | Hard | Stub scripts that never called either side (epic, F3) |
-| 7 | The implementer of a clean-room port sees nothing of the original | Hard: refuses the clean-room label | Clean room claimed where the original was visible (epic, F10); three near misses |
+| 7 | The implementer of a clean-room port sees nothing of the original | Label | Clean room claimed where the original was visible (epic, F10); three near misses |
 | 8 | Tested range against stated range | Mark | Scope from 6 residues, shortest tested 266 |
 | 9 | Independent check | Mark: "Not independently checked" | Audits found the most faults, but a refusal cannot produce a good audit |
 | 10 | Consequence of each difference | Mark: "Consequence not stated" | |
@@ -264,34 +274,44 @@ This is the master list for this spec and its companion. **The owner approves th
   some subset of variants". How to size the error is the companion spec's subject.
 - **Rules 9 and 10 are softer than in the campaign strategy,** which lists both as holding for every port. That is
   for the owner to decide.
-- **Rules 3, 8 and 11 need data the tool may not have.** Until it does, the page says "not checked by the tool".
-  For rule 3, "Supported" is not given for a statistical claim in that case.
 - The status uses these rules only in the reader view. It cannot change a grade.
 
-**Unused fields.** `parity.strictness` is validated and shown but never graded, and nothing was found to read
-`secondary`. [V] Remove both. `independent_unit` stays and gets used (rule 3).
+**What the tool can check today:**
+
+| Rule | From stored records |
+|---|---|
+| 1 | Yes, with the declaration |
+| 2 | Whether the error was caught: yes. Its size against the limit: not stored, so a gap until the companion spec records it |
+| 3 | No statistic uses the unit. For a statistical claim the rule counts as broken until the grader uses it (4477) |
+| 4 | Yes for a limit loosened by amendment. A record that was never registered in advance is a gap |
+| 5 | Mostly. A missing revision is stored as forty zeros [V] and must count as not recorded |
+| 6 | Run and commit: yes. Command and output hashes need the catalog and the evidence bundle |
+
+So most existing records will read "Supported, with gaps" at first. That is accurate, and each gap says what would
+close it.
 
 ## 10. Delivery
 
 | Step | Contents | Needs |
 |---|---|---|
-| 1 | Notes, pack builder, `pack check`; answer, difference, judgement, cell and run nodes | 0.24.1 with PR 282 |
+| 1 | Notes, pack builder, `pack check`; answer, difference, judgement, cell and run nodes | 0.24.1 with PR 282; owner's approval of rules 1 to 7 |
 | 2 | Reader view and trace panel | Step 1 |
 | 3 | Code and data nodes | Step 1 |
-| 4 | `--trace`; the explorer reads the pack; export | Steps 1 and 3 |
-| 5 | Rules in skills and refusal messages; unused fields removed | Owner's approval of section 9; the campaign's final regrade |
+| 4 | `--trace` and export | Steps 1 and 3 |
+| 5 | Rules in skills and refusal messages | The campaign's final regrade |
 
 Steps 1 to 4 read existing records and cannot change a verdict. Printing and PDF stay in backlog 7376. The
-maraxiom page can read the pack later (7336).
+explorer and the maraxiom page can read the pack later (7336).
 
 ### Done when
 
 1. A fixture shaped like the mock's case, with made-up names, goes from every answer and difference to its data
    and code. Each step is one click from the open panel.
 2. Without a pack, HTML and Markdown of stored 0.24.1 reports are byte-identical to before.
-3. Status is tested over all combinations of cell verdicts. No combination reads better than the grader's word.
+3. Status is tested over all combinations of cell verdicts, coverage and rule states. A use never reads "Supported"
+   when the grader would not pass its cells, and a failing cell always shows.
 4. An edited body, link or sentence makes `pack check` fail. So does a changed source.
-5. A `tested` or `loaded` label without proof is lowered, and the page says so.
+5. A "tested" or `loaded` label without proof is lowered, and the page says so.
 6. For a clean-room record, no command writes a pack or page without the verifier label, and the implementer's
    view is unchanged.
 7. With scripts off, every node is readable. With keyboard only, every step can be reached.
@@ -303,23 +323,24 @@ the page alone. The owner judges both.
 ### Risks
 
 - **Polish can look like proof.** "Not checked" and "Not recorded" must be as visible as the rest.
-- **Reader's words can drift from the grade.** The grader's word is always beside them.
+- **Reader's words can drift from the grade.** They are computed from the same cells, and the badge stays on top.
 - **The notes can grow into a new form to fill in.** Nothing in them is required. If most ports leave a field
   empty, remove it.
 
 ## 11. What the reviews changed
 
-| Draft 1 | Draft 2 | Why |
+| Draft 1 | Now | Why |
 |---|---|---|
 | New fields in the discrepancy register | Separate notes file | They would change hashes that date a prediction |
-| Own status table | The grader's function, per use | All-waived cells could read "Supported" |
+| Status from verdicts in the report | Replayed grade, ordered list, any gap lowers it | Waived cells could read "Supported", and a failing cell could drop out |
 | Filtered copy for implementers | None | It would leak |
 | "Pack not included" line | Today's bytes | Contradicted its own criterion |
 | Agent types `loaded` and `tested` | Computed | A label could be claimed without proof |
 | Tool picks "rows that matter" | Uses a table the run wrote | The report cannot map rows to items |
 | Owner's acceptance by judgement | Left for later | A person is not proven |
 | Skippable defaults with a sentence | Marks | The sentence would become boilerplate |
-| Hard rules refuse | Hard rules block "Supported" | Exploration must stay free |
+| Hard rules refuse | Hard rules lower the status | Exploration must stay free |
+| Removal of two unused fields | Dropped from this spec | Verifying old reports needs `strictness` |
 | Planted error near the limit: default | Hard (rule 2) | The owner had already said "must" |
 
 Not taken: the challenger advised never embedding code. The owner asked for related code blocks, so excerpts stay,
