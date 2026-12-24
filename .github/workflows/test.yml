@@ -52,7 +52,7 @@ jobs:
         run: uv run ty check src
       - name: Verify test shard partition
         if: ${{ !cancelled() }}
-        run: python3 scripts/ci/shard_tests.py --verify-partition --total 6
+        run: python3 scripts/ci/shard_tests.py --verify-partition --total 8
       - name: Check CHANGELOG placement
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -102,10 +102,10 @@ jobs:
         run: uv python install 3.13
       - name: Install dependencies
         run: uv sync --all-extras --dev
-      - name: Run test shard ${{ matrix.shard }}/6
+      - name: Run test shard ${{ matrix.shard }}/8
         run: |
           set -euo pipefail
-          files=$(python3 scripts/ci/shard_tests.py --shard ${{ matrix.shard }} --total 6)
+          files=$(python3 scripts/ci/shard_tests.py --shard ${{ matrix.shard }} --total 8)
           uv run pytest -o addopts= -o junit_family=xunit1 --junitxml=junit.xml -q $files
       # Shard balance (debt #4396): shard_tests.py weighs files by
       # scripts/ci/test_durations.json. That file is refreshed by hand from a green run:
