@@ -210,6 +210,8 @@ def test_submit_override_works_on_the_node(
     write(node / "scripts/analysis/_version.py", "V = 2\n")  # rebuilt there, other bytes
     res = on_node(node, tmp_path, token)
     assert res.returncode == 0, res.stderr
+    assert "differs from the code that was submitted" in res.stderr, res.stderr
+    assert "differs from the code" in shown(tmp_path / "node_cat")
 
 
 def test_stale_file_on_the_node_is_named(
@@ -457,3 +459,33 @@ def test_unknown_default_branch_is_not_pushed_by_name(pushed: Path, cat: Path) -
     assert res.returncode == 1
     assert "HEAD:refs/heads/bth-run-" in res.stderr, res.stderr
     assert "push -u origin trunk" not in res.stderr, res.stderr
+
+
+@pytest.mark.parametrize("start", ["origin/main", "HEAD"])
+def test_push_names_both_sides(pushed: Path, cat: Path, start: str) -> None:
+    """push.default = upstream must not send a feature branch to main."""
+    git(pushed, "remote", "set-head", "origin", "main")
+    git(pushed, "config", "push.default", "upstream")
+    git(pushed, "checkout", "-q", "-b", "feat2", start)
+    if start == "HEAD":
+        git(pushed, "branch", "-q", "--set-upstream-to=origin/main")
+    before = remote_heads(pushed)["refs/heads/main"]
+    script = commit_new(pushed)
+    err = refused(pushed, cat, script)
+    paste(err, pushed, cat)
+    assert remote_heads(pushed)["refs/heads/main"] == before, err
+    assert "refs/heads/feat2" in remote_heads(pushed), err
+
+
+def test_unfetched_default_branch_is_not_pushed(pushed: Path, cat: Path, tmp_path: Path) -> None:
+    """A remote with no HEAD and no tracking ref: its default may be the current branch."""
+    fork = tmp_path / "fork.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(fork)], check=True)
+    git(pushed, "checkout", "-q", "-b", "trunk")
+    git(pushed, "remote", "add", "fork", str(fork))
+    settings = '[project]\nslug = "gateproj"\nroot = "."\n\n[run.pushed]\nremote = "fork"\n'
+    write(pushed / ".bth.toml", settings)
+    script = commit_new(pushed)
+    err = refused(pushed, cat, script)
+    assert "HEAD:refs/heads/bth-run-" in err, err
+    assert "push -u fork" not in err, err

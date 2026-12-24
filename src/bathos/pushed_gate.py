@@ -1190,15 +1190,14 @@ def _in_progress(root: Path) -> str:
 
 def _is_default_branch(root: Path, remote: str, branch: str) -> bool:
     """main, master, or what `<remote>/HEAD` points at. A hint never pushes to one of these.
-    Without `<remote>/HEAD` (usual after `git remote add`) a branch that already exists on the
-    remote may be its default, so it counts as one too."""
+    Without `<remote>/HEAD` (usual after `git remote add`) the default is unknown, so every
+    branch counts as it."""
     if branch in _DEFAULT_BRANCHES:
         return True
     rc, out, _ = _git(root, ["symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD"])
     if rc == 0:
         return os.fsdecode(out).strip() == f"refs/remotes/{remote}/{branch}"
-    rc, _out, _err = _git(root, ["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{branch}"])
-    return rc == 0
+    return True
 
 
 def _has_remote_head(root: Path, remote: str) -> bool:
@@ -1291,7 +1290,9 @@ def _publish_hint(
             tracked = _tracks(root, remote, "bth-run-0000000")
         else:
             target = shlex.quote(branch)
-            commands.append(f"{git_c} push -u {name} {target}")
+            # Both sides named in full: push.default = upstream must not send it elsewhere.
+            refspec = shlex.quote(f"refs/heads/{branch}:refs/heads/{branch}")
+            commands.append(f"{git_c} push -u {name} {refspec}")
             tracked = _tracks(root, remote, branch)
         if not tracked:
             commands.append(
@@ -2163,6 +2164,9 @@ def _status_accepted_for_finding(status: str, config: PushedGateConfig) -> bool:
     return False
 
 
+_BYTES_DIFFER = "the code on this host differs from the code that was submitted"
+
+
 def match_attestation(
     value: str,
     entries: Sequence[Entry],
@@ -2191,6 +2195,8 @@ def match_attestation(
         att = decoded.get(rel)
         if att is None or (att.digest != digest and not att.overridden):
             return None
+        if att.digest != digest:
+            att = replace(att, limits=(*att.limits, _BYTES_DIFFER))
         if level == "finding" and (
             att.level != "finding" or not _status_accepted_for_finding(att.status, config)
         ):
@@ -2438,7 +2444,9 @@ def gate_state_line(record: dict) -> str:
     if str(record.get("status")) == "exempt":
         exempt = str(record.get("exempt_reason", ""))
         if exempt.startswith("cli:"):
-            return f"not checked: one-off reason '{exempt[4:]}' recorded"
+            differs = _BYTES_DIFFER in (record.get("limits") or [])
+            tail = f"; {_BYTES_DIFFER}" if differs else ""
+            return f"not checked: one-off reason '{exempt[4:]}' recorded{tail}"
         return "not checked: spike stage"
     status = str(record.get("status"))
     if status == "off":
@@ -2459,7 +2467,9 @@ def unchecked_note(config: PushedGateConfig, record: dict) -> str:
     committed (M5, M8). "" when the run was checked as written."""
     exempt = str(record.get("exempt_reason", ""))
     if str(record.get("status")) == "exempt" and exempt.startswith("cli:"):
-        return "pushed-gate: this run was not checked; the one-off reason is recorded"
+        differs = _BYTES_DIFFER in (record.get("limits") or [])
+        tail = f"; {_BYTES_DIFFER}" if differs else ""
+        return f"pushed-gate: this run was not checked; the one-off reason is recorded{tail}"
     if str(record.get("status")) == "exempt":
         return "pushed-gate: spike stage: this run was not checked"
     if config.policy == "off":

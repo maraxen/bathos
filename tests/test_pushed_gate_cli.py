@@ -226,10 +226,11 @@ def test_no_upstream_prefers_origin_over_the_first_remote(
     subprocess.run(["git", "init", "-q", "--bare", str(alpha)], check=True)
     git(pushed, "remote", "add", "alpha", str(alpha))
     git(pushed, "push", "-q", "alpha", "main")
+    git(pushed, "remote", "set-head", "origin", "main")  # as in a clone
     git(pushed, "checkout", "-q", "--no-track", "-b", "feat")
     script = commit_new(pushed)
     first = bth_run(pushed, cat, script)
-    assert " push -u origin feat" in first.stderr, first.stderr
+    assert " push -u origin refs/heads/feat:refs/heads/feat" in first.stderr, first.stderr
     converge(pushed, cat, script)
 
 

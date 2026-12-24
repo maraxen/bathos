@@ -23,6 +23,10 @@ Then record the result:
     bth run -- uv run python scripts/validation/pushed_gate_cluster.py check \\
         --logs <myxcel workspace>/bth-gate-scratch --catalog-dir <myxcel workspace>/bth-gate-scratch/node-catalog
 
+`pass` also needs four numeric job ids on a SLURM cluster, a host that is not this machine, and
+the same bathos commit on the node as here, so a local rehearsal cannot pass. A lost attestation
+is `fail` wherever it ran.
+
 Expected: every boolean true, and `head_match` = "claimed" for a node copy without `.git` that
 has `.myxcel_provenance.json`, "none" without it. If the node has `.git`, a correct gate checks
 locally and several expectations do not apply: the outcome is then "inconclusive".
@@ -34,6 +38,7 @@ import argparse
 import json
 import logging
 import os
+import platform
 import re
 import shlex
 import subprocess
@@ -99,9 +104,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 try:
     from gatepkg import _version  # noqa: F401
+    found = True
 except ImportError:
-    pass
-print("GENERATED ran", flush=True)
+    found = False
+print(f"GENERATED ran, ignored module found: {found}", flush=True)
 with open(os.environ["BTH_RESULTS_PATH"], "w", encoding="utf-8") as fh:
     json.dump({"ok": True}, fh)
 """
@@ -125,7 +131,14 @@ LIMITS = " ".join(
         "--sbatch-arg=--nice=10000",
     )
 )
-NODE_CATALOG = "export BTH_CATALOG_DIR=$PWD/node-catalog; "
+# Every bth call in a job uses a throwaway HOME and catalog, never the node's real ~/.bth.
+NODE_SETUP = (
+    'export HOME="$PWD/node-home" BTH_CATALOG_DIR="$PWD/node-catalog"; mkdir -p "$HOME"; '
+    'echo "NODE job=$SLURM_JOB_ID host=$(hostname) cluster=$SLURM_CLUSTER_NAME"; '
+    "bth capability-probe; "
+)
+# Job 3 needs the ignored module to be absent, whatever the push copied.
+DROP_IGNORED = "rm -f src/gatepkg/_version.py; "
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -146,7 +159,7 @@ def make(directory: Path) -> int:
     (package / "_version.py").write_text('VERSION = "generated"\n')
     (analysis / "hlp.py").write_text('VERSION = "1"\n')
     (root / ".gitignore").write_text(
-        ".bth/\noutputs/\nattest.args\n*.log\n_version.py\nnode-catalog/\nlocal-catalog/\n"
+        ".bth/\noutputs/\nattest.args\n*.log\n_version.py\nnode-catalog/\nnode-home/\nlocal-catalog/\n"
     )
     (root / ".bth.toml").write_text('[project]\nslug = "bth-gate-scratch"\nroot = "."\n')
     scripts = {analysis / "probe.py": PROBE, analysis / "gen.py": GENERATED}
@@ -177,8 +190,8 @@ def make(directory: Path) -> int:
 def procedure(root: Path, origin: Path) -> list[str]:
     """The commands to run, in order. Each job's output is kept as jobN.log."""
     submit = f"BTH_CATALOG_DIR=$PWD/local-catalog bth submit --wait --remote <remote> --preset <cpu-preset> {LIMITS}"
-    run = NODE_CATALOG + "bth run -- python scripts/analysis/"
-    job1 = f"{run}probe.py; bash job.sh; bash job_unattested.sh"
+    run = "bth run -- python scripts/analysis/"
+    job1 = f"{NODE_SETUP}{run}probe.py; bash job.sh; bash job_unattested.sh"
     return [
         f"cd {root}",
         "# job 1 (points 1, 2, 3). It should exit 1, on the unattested step.",
@@ -186,19 +199,21 @@ def procedure(root: Path, origin: Path) -> list[str]:
         "# job 2 (point 4): change an imported module, do not send it to the node",
         "echo 'VERSION = \"2\"' > src/gatepkg/helper.py",
         "git commit -q -am v2 && git push -q",
-        f"{submit} --no-push-first -- '{run}probe.py'   # job2.log, should exit 1",
+        f"{submit} --no-push-first -- '{NODE_SETUP}{run}probe.py'   # job2.log, should exit 1",
         "# job 3 (point 5): the one-off reason covers a git-ignored module",
-        f"{submit} --bth-allow-unpushed-reason generated -- '{run}gen.py'   # job3.log",
+        f"{submit} --bth-allow-unpushed-reason generated "
+        f"-- '{NODE_SETUP}{DROP_IGNORED}{run}gen.py'   # job3.log",
         "# job 4 (point 6): move a module; a push never deletes, so the old copy stays",
         "git mv scripts/analysis/hlp.py src/hlp.py && git commit -q -m move && git push -q",
-        f"{submit} -- '{run}probe.py'   # job4.log, should exit 1",
+        f"{submit} -- '{NODE_SETUP}{run}probe.py'   # job4.log, should exit 1",
         "# bring the node's records back (node-catalog/ is git-ignored, so copy it explicitly):",
         "mkdir -p node-catalog",
         "myxcel pull-path <remote> <remote directory the push named>/node-catalog --dest node-catalog",
-        "# then run `check`",
+        "# save each job's complete log, then run `check` on this machine",
         "# cleanup, after `check`:",
         f"#   on the cluster: rm -rf <the remote directory the push named for {root.name}>",
         f"#   here: rm -rf {shlex.quote(str(root))} {shlex.quote(str(origin))}",
+        "#   the node's records stay in that directory; bth here may add telemetry to ~/.bth",
     ]
 
 
@@ -222,7 +237,34 @@ def _records(text: str, catalog_dir: Path) -> dict[str, dict]:
     return out
 
 
-def evaluate(logs: list[str], catalog_dir: Path) -> dict:
+def _node_facts(logs: list[str], submit_host: str, commit: str) -> dict:
+    """Where the jobs ran and which bathos ran them. A rehearsal on this machine cannot give
+    `on_cluster`: its host is the submitting host."""
+    nodes = [
+        re.findall(r"^NODE job=(\S*) host=(\S*) cluster=(\S*)$", text, flags=re.MULTILINE)
+        for text in logs
+    ]
+    seen = [found[-1] for found in nodes if found]
+    jobs = [job for job, _host, _cluster in seen]
+    hosts = sorted({host for _job, host, _cluster in seen})
+    ran = sorted({c for t in logs for c in re.findall(r"\bbathos_commit=([0-9a-f]{7,40})\b", t)})
+    return {
+        "node_job_ids": ",".join(jobs),
+        "node_hosts": ",".join(hosts),
+        "node_bathos_commit": ",".join(ran),
+        "on_cluster": len(seen) == len(logs)
+        and len(set(jobs)) == len(logs)
+        and all(
+            job.isdigit() and host and host != submit_host and cluster
+            for job, host, cluster in seen
+        ),
+        "commit_matches": bool(commit)
+        and len(ran) == 1
+        and (commit.startswith(ran[0]) or ran[0].startswith(commit)),
+    }
+
+
+def evaluate(logs: list[str], catalog_dir: Path, submit_host: str, commit: str) -> dict:
     job1, job2, job3, job4 = logs
     facts = _probe_facts(job1)
     records = _records(job1, catalog_dir)
@@ -234,6 +276,7 @@ def evaluate(logs: list[str], catalog_dir: Path) -> dict:
         want = "verified"
     mismatch = "the attestation does not cover this code"
     return {
+        **_node_facts(logs, submit_host, commit),
         "attestation_intact": facts.get("entries") == N_EXTRA + 2 and facts.get("chars", 0) > 4000,
         "node_has_git": bool(facts.get("has_git")),
         "node_has_provenance": bool(facts.get("has_provenance")),
@@ -244,7 +287,7 @@ def evaluate(logs: list[str], catalog_dir: Path) -> dict:
         "head_match": str(probe.get("head_match", "")),
         "head_match_right": probe.get("head_match") == want,
         "stale_refused": mismatch in job2 and "helper.py" in job2 and not _probe_facts(job2),
-        "override_ran": "GENERATED ran" in job3
+        "override_ran": "GENERATED ran, ignored module found: False" in job3
         and generated.get("checked_by") == "attestation"
         and generated.get("status") == "exempt",
         "moved_module_named": mismatch in job4
@@ -266,7 +309,10 @@ def main() -> int:
     if args.command == "make":
         return make(args.dir)
     logs = [(args.logs / f"job{i}.log").read_text(errors="replace") for i in range(1, 5)]
-    result = evaluate(logs, args.catalog_dir.expanduser())
+    from bathos.runtime_info import get_bathos_identity
+
+    commit = get_bathos_identity().commit or ""
+    result = evaluate(logs, args.catalog_dir.expanduser(), platform.node(), commit)
     log.info("%s", json.dumps(result))
     out = os.environ.get("BTH_RESULTS_PATH")
     if out:
