@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,12 @@ from bathos.parity.cleanroom_policy import (
     write_cleanroom_marker,
 )
 from bathos.parity.cleanroom_session import CleanroomSessionError
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    append_entry,
+    pair_identity_key,
+    pair_key_string,
+)
 from bathos.parity.store import ParityStore
 from tests._cyclopts_runner import CyclopticRunner
 from tests.test_cleanroom_session import RECORD, S_A, Env, _init_repo, env  # noqa: F401
@@ -766,7 +773,9 @@ def test_os_layer_off_vs_on_runtime_built_path_and_egress(tmp_path: Path) -> Non
         canary_result=canary_dict,
         egress_probe={"restricted": False, "probed": False, "denied": False},
     )
-    assert ev_no_egress["level_achieved"] == "L2-os"
+    # canary verify tests its own sandbox, not the session's, so it gives no L2-os
+    assert ev_no_egress["level_achieved"] == "L2-hook"
+    assert "os_layer_not_tied_to_session" in ev_no_egress["reasons"]
     assert "network fetches by child processes" in ev_no_egress["does_not_prove"]
 
     # With egress restriction + denied probe: covered in proves, omitted from does_not_prove
@@ -797,17 +806,41 @@ def test_os_layer_off_vs_on_runtime_built_path_and_egress(tmp_path: Path) -> Non
         detail=str(egress_dict.get("detail") or ""),
     )
     ev_with_egress = build_l2_evidence_bundle(store, session_id="s-os")
-    assert ev_with_egress["level_achieved"] == "L2-os"
-    assert "network fetches by child processes" not in ev_with_egress["does_not_prove"]
-    assert any("egress denied" in p.lower() for p in ev_with_egress["proves"])
+    assert ev_with_egress["level_achieved"] == "L2-hook"
+    assert "network fetches by child processes" in ev_with_egress["does_not_prove"]
+    assert ev_with_egress["os_layer"]["egress_denied"] is True
     cleanup_canaries(manifest)
 
 
 # --------------------------------------------------------------------------- 5. CLI & MCP integration
 
 
+def _declare_with_spec(store: ParityStore, record_id: str) -> None:
+    decl = f"""\
+[parity]
+record_id = "{record_id}"
+
+[implementation]
+name = "impl"
+repo = "https://github.com/bathos-tests/impl"
+paths = ["src/impl.py"]
+
+[provenance]
+spec_sha256 = ["{"a" * 64}"]
+"""
+    append_entry(
+        store,
+        kind=KIND_DECLARATION,
+        record_id=record_id,
+        declaration_sha256=store.put_bytes(decl.encode("utf-8")),
+        pair_key=pair_key_string(pair_identity_key(tomllib.loads(decl))),
+        payload={"record_id": record_id},
+    )
+
+
 def test_cli_and_mcp_wp24_round_trip(tmp_path: Path) -> None:
     fx = _setup_cleanroom_fixture(tmp_path)
+    _declare_with_spec(fx["store"], "rec-cli")
     pol_out = tmp_path / "pol.toml"
     manifest_out = tmp_path / "canary.json"
 
@@ -951,7 +984,8 @@ def test_cli_and_mcp_wp24_round_trip(tmp_path: Path) -> None:
         store=fx["store"],
     )
     mcp_ev = cleanroom_policy_evidence(session_id="sess-mcp-1", parity_store=str(fx["store"].root))
-    assert mcp_ev["ok"] is True and mcp_ev["level_achieved"] == "L2-hook"
+    assert mcp_ev["ok"] is True and mcp_ev["level_achieved"] is None
+    assert "no_declared_spec" in mcp_ev["reasons"]
     mcp_plant = cleanroom_canary_plant(session_id="sess-mcp-1", roots=[str(fx["upstream_real"])])
     assert mcp_plant["ok"] is True and len(mcp_plant["entries"]) == 1
 

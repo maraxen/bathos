@@ -389,9 +389,9 @@ def test_wp25_clean_session_achieves_l3_and_persists_record(tmp_path: Path) -> N
         base_commit=fx["base_sha"],
     )
 
-    assert res["level_achieved"] == "L2-os"
+    assert res["level_achieved"] == "L2-hook"
     assert res["l3"] is True
-    assert res["display_level"] == "L2-os + L3"
+    assert res["display_level"] == "L2-hook; transcript search clean (1 of 1 calls covered)"
     assert res["primary_finding_count"] == 0
     assert any(
         s["session_id"] == fx["session_id"]
@@ -785,7 +785,7 @@ def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     audit_data = json.loads(audit_cli.stdout)
     assert audit_data["ok"] is True
     assert audit_data["l3"] is True
-    assert audit_data["display_level"] == "L2-os + L3"
+    assert audit_data["display_level"] == "L2-hook; transcript search clean (1 of 1 calls covered)"
 
     mcp_scan = asyncio.run(
         mcp_cleanroom_spec_scan_tool(
@@ -1287,6 +1287,7 @@ repo = "https://github.com/bathos-tests/cross"
 paths = ["src/clean_impl.py"]
 
 [provenance]
+spec_sha256 = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 implementer_sessions = ["sess-cross-rec"]
 """
     d_sha = cross_store.put_bytes(decl_cross.encode("utf-8"))

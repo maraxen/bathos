@@ -2,7 +2,7 @@
 
 The commands for a port whose implementer must not read the reference. `parity-report` covers grading. Check flags with `--help`.
 
-**How this was tested.** Steps 1 to 10 ran once from a cold start on a toy package and ended at `L2-hook + L3`. All transcripts and person judgements were **synthetic**, and the hook was fed JSON by hand. No live Claude Code hook has been exercised. So it is untested whether a live hook logs the same argument digest that the transcript gives; where they differ, the audit withholds L2. The reference identities in the toy declaration were invented. The OS layer (`L2-os`) was not tested.
+**How this was tested.** Steps 1 to 10 ran once from a cold start on a toy package and ended at `L2-hook` with a clean transcript search. All transcripts and person judgements were **synthetic**, and the hook was fed JSON by hand. No live Claude Code hook has been exercised. The audit matches calls to hook decisions by `tool_use_id`, which the hook logs and the transcript carries, and checks the argument digest second. That the record shapes match was checked read-only on stored transcripts, not on a live clean-room run. The reference identities in the toy declaration were invented.
 
 ## Before the implementer starts
 
@@ -23,8 +23,8 @@ None of this can be added afterwards.
 Run `session open` and `session seal` from **outside** the implementer's checkout.
 
 1. In the implementer's checkout, commit an interface stub, the spec, `.bth.toml` (`[project]` with `slug` and `root`), `registry.toml` (at least `repo`) and a `.gitignore` that names `.bathos-cleanroom.toml`. `registry extract` refuses a checkout with uncommitted files.
-2. `bth cleanroom spec-scan --spec SPEC.md --upstream-root <upstream> --fail-on-flags`. It exits 1 while there are flags. Remove what should not be in the spec; a flag that stays (a public interface name, say) is decided in step 7.
-3. Build the registry, from the checkout. Write `surface.json` **outside** it: a new file inside makes drift record `not_run(dirty_checkout)`. Without a drift record the parity audit fails.
+2. `bth cleanroom spec-scan --spec SPEC.md --upstream-root <upstream> --fail-on-flags`. It exits 1 while there are flags. Add `--json` to get each flag's `flag_id`, which step 7 needs. Plain English can be flagged (`code_expression`). Remove what should not be in the spec; a flag that stays (a public interface name, say) is decided in step 7.
+3. Commit everything you mean to commit first, and nothing more until drift has run: drift compares the checkout's HEAD with the registry's commit (`head_mismatch`) and refuses uncommitted files (`dirty_checkout`). Build the registry, from the checkout. Write `surface.json` **outside** it: a new file inside makes drift record `not_run(dirty_checkout)`. Without a drift record the parity audit fails.
    - `bth registry extract . --commit <sha> --repo <url> --config registry.toml --out <outside impl>/surface.json`
    - `bth registry build --surface <outside impl>/surface.json --config registry.toml`
    - `bth registry drift <registry_id> --checkout .`
@@ -33,7 +33,7 @@ Run `session open` and `session seal` from **outside** the implementer's checkou
    Repeat the upstream flags for each copy.
 6. Put the policy's sha256 (step 5 prints it) in `[provenance].deny_policy_sha256` (see below), then `bth parity declare <decl> --verifier-toml <file> --require-verifier-toml`.
 7. A person decides each spec flag: a judgement with step `issue_clean_room`, subject `spec_flag:<flag_id>`. Any edit to the spec changes every flag id.
-8. Open the sessions, then latch:
+8. Open the sessions, then latch. Choose the implementer's session id before it starts (`claude --session-id <uuid>`), so that it is opened and latched before its first tool call; a call made earlier can never be matched:
    - `bth cleanroom session open --record <record> --role spec_author --session-id <id> --upstream <upstream url> --opened-by-person <name>` (and the same for `verifier`). Without `--upstream` this stops with `record_has_no_modules` unless the declaration lists module upstreams.
    - `bth cleanroom session open --record <record> --role implementer --session-id <sid> --segment 0 --worktree <impl> --prompt-author <name> --deny-policy-sha256 <sha> --spec-sha256 <sha> --opened-by-person <name>`
    - `bth cleanroom policy latch --session-id <sid> --worktree <impl>`
@@ -45,7 +45,7 @@ Run `session open` and `session seal` from **outside** the implementer's checkou
     - `bth cleanroom session seal <key> --record <record> --role implementer --segment 0 --transcript <file>` (seal the other roles too)
     - `bth cleanroom audit <record> --worktree <impl> --upstream-checkout <upstream> --spec <impl>/SPEC.md --transcript <each subagent or other implementer transcript> --require-l3`
 
-`<key>` is what `session open` printed. `--spec` and `--upstream-checkout` are required: without them L3 is withheld, and `<upstream>` must be one of the directories the deny policy denies. Do not pass `--base-commit`, `--impl-path` or `--policy`. The audit takes these from the ledger and declaration, and a different value withholds L3. It prints the values it used.
+`<key>` is what `session open` printed. `--spec` and `--upstream-checkout` are required: without them the transcript search is `incomplete`, and `<upstream>` must be one of the directories the deny policy denies. Do not pass `--base-commit`, `--impl-path` or `--policy`. The audit takes these from the ledger and declaration, and a different value leaves the search not clean. It prints the values it used.
 
 ### The two things the commands need written
 
@@ -74,9 +74,9 @@ verifier_only_toml_sha256 = "<sha256 of the verifier TOML>"
 
 A scaffold from `bth parity scaffold` also holds placeholder hashes, ids and `@deadbeef`; `declare` refuses them until each is replaced with a real value.
 
-**Do not test the hook with a denied call in the implementer session.** The audit then fails L3: the call is either an upstream access in the transcript, or a denial that no transcript has. Test denial in a throwaway session and record.
+**Do not test the hook with a denied call in the implementer session.** The transcript search is then not clean: the call is either an upstream access in the transcript, or a denial that no transcript has. Test denial in a throwaway session and record.
 
-A change to the declared paths after the seal needs a new segment, or a person's judgement on each commit. Do not amend or rebase sealed commits: the audit requires each sealed commit in the history of HEAD.
+A change to the declared paths after the seal needs a new segment, or a person's judgement on each commit. Do not amend or rebase sealed commits: the audit requires each sealed commit in the history of HEAD. After a squash merge, check out the sealed commit (`git worktree add <dir> <commit>`) and audit with `--worktree <dir>`. Keep that checkout: without it the stored audit reads as not checked and shows no current level.
 
 ## Changing the spec or adding components
 
@@ -88,7 +88,7 @@ A change to the declared paths after the seal needs a new segment, or a person's
 
 ## After the run: check by hand
 
-1. Every implementer session, and every subagent it started, has a transcript in the audit. The audit counts `Agent` calls against subagent transcripts, but cannot tell that a transcript is complete.
+1. Every implementer session, and every subagent it started, has a transcript in the audit. The audit counts `Agent` calls that did not fail against subagent transcripts, but cannot tell that a transcript is complete.
 2. The read log in the audit JSON matches those transcripts.
 3. Every denial in `deny_log` is explained.
 4. Read `git log` for the declared paths from before the first open. The audit does not check code that was already there.
@@ -101,12 +101,25 @@ Rerun `bth cleanroom audit` for any record audited with an older bathos. `bth pa
 
 | Label | It shows | It does not show |
 |---|---|---|
-| `none` | The store holds no readable declaration | Anything |
-| `L1` | A declaration exists. With no `NO_DECLARED_SPEC` finding, it also names a spec | That the implementer did not read upstream |
-| `L2-hook` | A denied probe read, and a hook decision in enforce mode, between session open and seal, for every tool call in the collected transcripts | That the hook ran for a call that no transcript holds; reads by scripts or unlisted routes |
-| `L2-os` | `L2-hook`, and a logged canary check found the denied files invisible | That no read was attempted; access outside the policy |
-| `L3` (beside a level) | The audit looked for violations in the commits, transcripts, spec and deny log it was given, and found none | That the author was independent; that transcripts are complete; who authored a commit; that code was not copied |
+| `none` | The store holds no readable declaration, or the declaration names no specification | Anything |
+| `L1` | The record declares a specification (provenance.spec_sha256) | That the specification existed before the code, or what the implementer was given; that the implementer did not read upstream |
+| `L2-hook` | A denied probe read, and a hook decision in enforce mode, between session open and seal by position in the log, for every tool call in the collected transcripts that ran | That the deny policy covers the reference; that the hook ran for a call that no transcript holds; reads by scripts or unlisted routes |
+| `L2-os` | Not awarded. `canary verify` tests a sandbox that it starts itself, not the session's | |
+
+The transcript search is separate from the L levels: it is not a level and does not raise one. It is written after the level, for example `L1; transcript search clean (6 of 6 calls covered)`.
+
+| Search result | What it means |
+|---|---|
+| `clean` | The search looked for violations in the commits, transcripts, attached files, spec and deny log it was given, found none, and found each hook decision's call. It does not show that the author was independent, that transcripts are complete, who authored a commit, or that code was not copied |
+| `not clean` | Something was found. The reasons are named |
+| `incomplete` | Evidence is missing. The reasons are named |
+
+A call that was rejected before it ran (a validation error, `File has not been read yet`, a user refusal) needs no hook decision. The audit lists these (`calls_never_run`). Read the lines marked `beside the level`: they say when no transcript call could have written the code, and which commits held code before the implementer started. A record opened or sealed by an older bathos has no log position, and gets `L1` and an `incomplete` search.
 
 **The deny log is not tamper-evident.** It is a plain file in the store. Removing or adding a line changes what the audit finds, and `bth cleanroom policy hook-eval` writes the same entry as the hook. The audit shows that violations were looked for, not that the author was independent.
 
 Read the level from `bth cleanroom audit`. `bth cleanroom policy evidence` does not see transcripts or the seal, so it can say `L2-hook` where the audit says `L1`. Report a level together with these limits.
+
+## A broken transcript line
+
+Claude Code sometimes writes a record that is cut off, at times with the next record on the same line. The audit and `session seal` name the file and each broken line. Complete records on the line are read; the cut one may hold a tool call, so the audit gives no L2 and no clean search, and `seal` refuses the file. If the session was still running, end it and pass the finished file. A line that was written broken cannot be repaired, and a sealed copy cannot be replaced: do the work again under a new record. Do not edit the transcript.

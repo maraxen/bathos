@@ -1990,7 +1990,10 @@ def _level_achieved_text(prov: Mapping[str, Any]) -> str:
     grader does not write it; the clean-room audit is a separate record that no report pins."""
     level = prov.get("level_achieved", "not computed")
     if level == "not computed" and prov.get("clean_room"):
-        return "not in this report (`bth cleanroom audit <record_id>` computes it)"
+        return (
+            "not in this report (`bth cleanroom audit` with this record's id computes it, and "
+            "states the transcript search beside it; the search is separate from the L levels)"
+        )
     return str(level)
 
 

@@ -233,8 +233,8 @@ def test_old_record_without_seal_or_hook_decision_audits_and_says_why(tmp_path: 
         ],
     )
     assert out.exit_code == 0, out.output
-    assert "display_level=L1 l3=False" in out.stdout
-    assert "L3 needs a `session seal` for segment 0" in out.stdout
+    assert "level: L1; transcript search incomplete" in out.stdout
+    assert "needs a `session seal` for segment 0" in out.stdout
     assert "the deny log holds no PreToolUse hook decision" in out.stdout
     assert "SPEC_NOT_SUPPLIED" in out.stdout
 
@@ -278,7 +278,7 @@ def test_require_l3_passes_on_full_evidence_without_overrides(tmp_path: Path) ->
     fx = _setup_wp25_workspace(tmp_path)
     out = _cli_audit(fx, "--spec", str(fx["spec_file"]))
     assert out.exit_code == 0, out.output
-    assert "display_level=L2-os + L3 l3=True" in out.stdout
+    assert "level: L2-hook; transcript search clean (1 of 1 calls covered)" in out.stdout
     assert "1 hook decisions for 1 tool calls" in out.stdout
     assert f"base_commit={fx['base_sha']}" in out.stdout
     assert "impl_paths=src/clean_impl.py" in out.stdout
@@ -291,7 +291,7 @@ def test_c1_require_l3_fails_without_a_spec_to_compare(tmp_path: Path, declared_
     extra = () if declared_spec else ("--spec", str(fx["spec_file"]))
     out = _cli_audit(fx, *extra)
     assert out.exit_code == 1, out.output
-    assert "l3=False" in out.stdout
+    assert "transcript search incomplete" in out.stdout
 
 
 # --- C2: an override cannot replace what the ledger and declaration record
@@ -420,6 +420,8 @@ def test_w3_transcript_without_tool_calls_withholds_l3(tmp_path: Path) -> None:
 def test_w3_agent_call_needs_the_subagent_transcript(tmp_path: Path) -> None:
     fx = _setup_wp25_workspace(tmp_path, seal=False)
     _record_call(fx, "toolu_agent", "Agent", {"prompt": "add a docstring"})
+    # the subagent's own call is decided before the seal, as it would be in a real session
+    _hook(fx, "Bash", {"command": "ls"}, agent_id="a1")
     _seal_fixture_session(fx)
     res = _audit(fx)
     assert res["l3"] is False
@@ -441,10 +443,9 @@ def test_w3_agent_call_needs_the_subagent_transcript(tmp_path: Path) -> None:
         },
     }
     sub.write_text(json.dumps(record) + "\n", encoding="utf-8")
-    _hook(fx, "Bash", {"command": "ls"}, agent_id="a1")
     res = _audit(fx, transcript_paths=[fx["transcript_file"], sub])
     assert res["l3"] is True, res["findings"]
-    assert res["level_achieved"] == "L2-os"
+    assert res["level_achieved"] == "L2-hook"
     assert res["hook_coverage"] == {"decisions": 3, "tool_calls": 3, "matched": 3}
 
 
@@ -455,7 +456,7 @@ def test_w5_unknown_record_has_no_level(tmp_path: Path) -> None:
     store = ParityStore(tmp_path / "store")
     res = audit_cleanroom_record("nothing-here", store=store)
     assert res["level_achieved"] is None
-    assert res["display_level"] == "none"
+    assert res["display_level"].startswith("none (no readable declaration")
     assert res["l3"] is False
     assert "NO_DECLARATION" in _codes(res)
     stored = load_cleanroom_audit(store, "nothing-here")
