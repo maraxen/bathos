@@ -9,11 +9,12 @@
 5. a git-ignored module, submitted with `--bth-allow-unpushed-reason`, runs on the node;
 6. a moved module leaves its old copy on the node, and the refusal names it.
 
-Preconditions: this commit's bathos is installed here and on the node (`bth --version` on each),
-and a myxcel remote and a CPU preset exist.
+Preconditions: this commit is pushed, `bth` here runs it (`bth capability-probe`), the node has `uv`
+and network access, and a myxcel remote and a CPU preset exist. The node's own bathos is not used:
+job 1 installs the commit into the scratch directory, and the later jobs use that copy.
 
 Procedure: `python scripts/validation/pushed_gate_cluster.py make --dir
-<myxcel workspace>/bth-gate-scratch` (myxcel pushes the directory named after the project slug),
+<myxcel workspace>/bth-gate-scratch --bathos-commit <40 hex digits>` (myxcel pushes the directory named after the project slug),
 then follow the commands `make` prints. They use throwaway catalogs on both sides, one CPU, 2 GB,
 5 minutes a job and low priority, and end with the cleanup commands. Nothing is sent to a real git remote: the scratch "origin" is a local bare
 repository, and the gate reads only local remote-tracking refs.
@@ -137,6 +138,22 @@ NODE_SETUP = (
     'echo "NODE job=$SLURM_JOB_ID host=$(hostname) cluster=$SLURM_CLUSTER_NAME"; '
     "bth capability-probe; "
 )
+BATHOS_URL = "https://github.com/maraxen/bathos"
+
+
+def node_install(commit: str) -> str:
+    """Put this commit's `bth` first on PATH. Installed once, with its caches, inside the scratch
+    directory, so that removing the directory removes everything. A failed install ends the job:
+    the node's own bathos must never stand in for it."""
+    return (
+        'export UV_CACHE_DIR="$PWD/node-uv-cache" UV_PYTHON_INSTALL_DIR="$PWD/node-python"; '
+        "[ -x node-venv/bin/bth ] || { uv venv -q --python 3.13 node-venv && "
+        f'uv pip install -q -p node-venv/bin/python "bathos @ git+{BATHOS_URL}@{commit}"; }} '
+        '|| { echo "NODE install failed"; exit 3; }; '
+        'export PATH="$PWD/node-venv/bin:$PATH"; '
+    )
+
+
 # Job 3 needs the ignored module to be absent, whatever the push copied.
 DROP_IGNORED = "rm -f src/gatepkg/_version.py; "
 
@@ -145,7 +162,7 @@ def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(cwd), *args], check=True)
 
 
-def make(directory: Path) -> int:
+def make(directory: Path, commit: str) -> int:
     """Write the scratch project, commit it and push it to a local bare origin."""
     root = directory.resolve()
     if root.exists() and any(root.iterdir()):
@@ -160,6 +177,7 @@ def make(directory: Path) -> int:
     (analysis / "hlp.py").write_text('VERSION = "1"\n')
     (root / ".gitignore").write_text(
         ".bth/\noutputs/\nattest.args\n*.log\n_version.py\nnode-catalog/\nnode-home/\nlocal-catalog/\n"
+        "node-venv/\nnode-uv-cache/\nnode-python/\n"
     )
     (root / ".bth.toml").write_text('[project]\nslug = "bth-gate-scratch"\nroot = "."\n')
     scripts = {analysis / "probe.py": PROBE, analysis / "gen.py": GENERATED}
@@ -183,15 +201,16 @@ def make(directory: Path) -> int:
     _git(root, "commit", "-q", "-m", "fixture")
     _git(root, "remote", "add", "origin", str(origin))
     _git(root, "push", "-q", "-u", "origin", "main")
-    print("\n".join(procedure(root, origin)))
+    print("\n".join(procedure(root, origin, commit)))
     return 0
 
 
-def procedure(root: Path, origin: Path) -> list[str]:
+def procedure(root: Path, origin: Path, commit: str) -> list[str]:
     """The commands to run, in order. Each job's output is kept as jobN.log."""
     submit = f"BTH_CATALOG_DIR=$PWD/local-catalog bth submit --wait --remote <remote> --preset <cpu-preset> {LIMITS}"
     run = "bth run -- python scripts/analysis/"
-    job1 = f"{NODE_SETUP}{run}probe.py; bash job.sh; bash job_unattested.sh"
+    setup = node_install(commit) + NODE_SETUP
+    job1 = f"{setup}{run}probe.py; bash job.sh; bash job_unattested.sh"
     return [
         f"cd {root}",
         "# job 1 (points 1, 2, 3). It should exit 1, on the unattested step.",
@@ -199,13 +218,13 @@ def procedure(root: Path, origin: Path) -> list[str]:
         "# job 2 (point 4): change an imported module, do not send it to the node",
         "echo 'VERSION = \"2\"' > src/gatepkg/helper.py",
         "git commit -q -am v2 && git push -q",
-        f"{submit} --no-push-first -- '{NODE_SETUP}{run}probe.py'   # job2.log, should exit 1",
+        f"{submit} --no-push-first -- '{setup}{run}probe.py'   # job2.log, should exit 1",
         "# job 3 (point 5): the one-off reason covers a git-ignored module",
         f"{submit} --bth-allow-unpushed-reason generated "
-        f"-- '{NODE_SETUP}{DROP_IGNORED}{run}gen.py'   # job3.log",
+        f"-- '{setup}{DROP_IGNORED}{run}gen.py'   # job3.log",
         "# job 4 (point 6): move a module; a push never deletes, so the old copy stays",
         "git mv scripts/analysis/hlp.py src/hlp.py && git commit -q -m move && git push -q",
-        f"{submit} -- '{NODE_SETUP}{run}probe.py'   # job4.log, should exit 1",
+        f"{submit} -- '{setup}{run}probe.py'   # job4.log, should exit 1",
         "# bring the node's records back (node-catalog/ is git-ignored, so copy it explicitly):",
         "mkdir -p node-catalog",
         "myxcel pull-path <remote> <remote directory the push named>/node-catalog --dest node-catalog",
@@ -301,13 +320,18 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     mk = sub.add_parser("make")
     mk.add_argument("--dir", type=Path, required=True)
+    mk.add_argument(
+        "--bathos-commit", required=True, help="pushed commit (40 hex digits) the node installs"
+    )
     chk = sub.add_parser("check")
     chk.add_argument("--logs", type=Path, required=True, help="directory with job1.log..job4.log")
     chk.add_argument("--catalog-dir", type=Path, required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if args.command == "make":
-        return make(args.dir)
+        if not re.fullmatch(r"[0-9a-f]{40}", args.bathos_commit):
+            parser.error("--bathos-commit needs the full 40-digit commit hash")
+        return make(args.dir, args.bathos_commit)
     logs = [(args.logs / f"job{i}.log").read_text(errors="replace") for i in range(1, 5)]
     from bathos.runtime_info import get_bathos_identity
 
