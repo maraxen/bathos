@@ -5044,8 +5044,9 @@ def implementation_revision_record(
       behind the box.
 
     ``commit`` is ``None`` for ``mixed`` and ``undetermined``. ``commit_source`` says where ``commit``
-    came from: ``run_script_checkout`` (the repository holding the run script, not checked to be the
-    implementation's), ``adapter_manifest`` (stated), or ``None``. An all-zero ``declared_commit`` is the
+    came from: ``implementation_checkout`` (every counted run imported the implementation from an
+    editable checkout, whose commit this is), ``run_script_checkout`` (the repository holding the run
+    script, not confirmed to be the implementation's), ``adapter_manifest`` (stated), or ``None``. An all-zero ``declared_commit`` is the
     placeholder ``parity ingest`` writes when nothing was declared, so it reads as not recorded.
     """
 
@@ -5065,9 +5066,13 @@ def implementation_revision_record(
     n_own = 0
     for entry in counted:
         own = entry.get("implementation_checkout")
-        if isinstance(own, Mapping):
-            # The implementation is an editable install from another repository: that checkout is the
-            # code under test, and the run script's commit is not.
+        if (
+            isinstance(own, Mapping)
+            and own.get("imported") is True
+            and instrumentation != "black_box"
+        ):
+            # The implementation is an editable install from another repository and import resolves
+            # into it: that checkout is the code under test, and the run script's commit is not.
             n_own += 1
             commit = _commit(own.get("commit"))
             if commit is None or not isinstance(own.get("dirty"), bool):
@@ -5076,7 +5081,9 @@ def implementation_revision_record(
                 commits.add(commit)
                 dirty = dirty or own["dirty"]
             continue
+        # A dirty installed implementation checkout is reported even when it was not confirmed.
         dirty = dirty or bool(entry.get("git_dirty"))
+        dirty = dirty or (isinstance(own, Mapping) and own.get("dirty") is True)
         commit = _commit(entry.get("git_hash"))
         group_status = entry.get("git_group_status")
         if (

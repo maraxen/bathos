@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,14 +15,16 @@ from typing import Any
 import pytest
 
 import tests.test_parity_report as rpt
+from bathos.errors import ParityVerifyError
 from bathos.parity import grader as grader_mod
 from bathos.parity.declare import declare_parity_record
-from bathos.parity.grader import grade_parity_record
+from bathos.parity.grader import grade_parity_record, serialize_result
 from bathos.parity.report import build_parity_report, verify_parity_report
 from bathos.schema import Run
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import install_declare_seed
+from tests.test_parity_wp04 import _append_amend_judgement
 
 FIXTURE_0240 = Path(__file__).parent / "fixtures" / "parity_result_0240"
 OTHER = "a" * 40
@@ -85,12 +88,13 @@ def test_one_clean_commit_that_differs_from_declared_is_named(tmp_path, seeds) -
     _verify_both(paths)
 
 
-def test_clean_commit_equal_to_declared_adds_no_token(tmp_path, seeds) -> None:
+def test_clean_commit_equal_to_declared_is_still_unconfirmed(tmp_path, seeds) -> None:
+    """Pinned "no token" until 0.24.1; a run-script commit is now said to be one, even here."""
     declared, result, report, _ = _graded(tmp_path, seeds, git_hash="HEAD")
     assert result["grade_inputs"]["implementation_revision"]["status"] == "observed"
     assert report["tool"]["revision"] == declared
     assert "declared at " not in report["badge"]["t1"]
-    assert "implementation commit" not in report["badge"]["t1"]
+    assert "implementation commit not confirmed: run-script checkout" in report["badge"]["t1"]
 
 
 @pytest.mark.parametrize(
@@ -196,40 +200,77 @@ def test_chained_lineage_does_not_agree_two_undetermined_revisions() -> None:
     assert _impl_rev_from_result(res) is None
 
 
-def test_result_and_report_graded_by_old_code_still_verify(tmp_path, monkeypatch) -> None:
-    """Fixture written by main at ff9482f1 (0.24.0); its run commit differs from the declared one."""
+def test_result_without_the_measured_commit_fails_verify(tmp_path, monkeypatch) -> None:
+    """Fixture written by main at ff9482f1 (0.24.0), replayed under its own grader version.
+
+    This pinned the opposite until 0.24.1: a result without the field verified, so deleting the
+    field from a new result also verified and the badge named the declared commit again.
+    """
     work = tmp_path / "old"
     shutil.copytree(FIXTURE_0240, work)
     decl = work / "repo" / "demo.parity.bth.toml"
     res = work / "repo" / "demo.parity.result.json"
-    rep = work / "repo" / "demo-report-v1.parity.report.json"
     old = json.loads(res.read_text(encoding="utf-8"))
     assert "implementation_revision" not in old["grade_inputs"]
-    assert (
-        old["evidence_runs"][0]["git_hash"]
-        != old["grade_inputs"]["target_revisions"]["implementation"]
-    )
-    # A release bump makes every older result need a regrade (spec 3.11); that is not under test.
     monkeypatch.setattr(grader_mod, "_package_version", lambda: old["grader_version"])
-    before = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (res, rep)]
 
-    out = grade_parity_record(
-        decl,
-        parity_store=work / "store",
-        catalog_dir=work / "catalog",
-        verify=True,
-        track_run=False,
+    with pytest.raises(ParityVerifyError, match="no grade_inputs.implementation_revision"):
+        grade_parity_record(
+            decl,
+            parity_store=work / "store",
+            catalog_dir=work / "catalog",
+            verify=True,
+            track_run=False,
+        )
+
+
+def test_deleting_the_measured_commit_from_a_new_result_fails_verify(tmp_path, seeds) -> None:
+    _, _, _, (decl, res, store, cat) = _graded(tmp_path, seeds, git_hash=OTHER)
+    edited = json.loads(res.read_text(encoding="utf-8"))
+    del edited["grade_inputs"]["implementation_revision"]
+    res.write_bytes(serialize_result(edited))
+    cli = rpt._run_bth_cli(
+        "parity", "grade", str(decl), "--parity-store", str(store),
+        "--catalog-dir", str(cat), "--verify",
+    )  # fmt: skip
+    assert cli.returncode != 0
+    assert "no grade_inputs.implementation_revision" in " ".join((cli.stdout + cli.stderr).split())
+
+
+def _skill_amend_command() -> list[str]:
+    """The ``bth parity amend`` line a reader would paste from the parity-report skill."""
+    skill = Path(__file__).parents[1] / "agent_assets" / "skills" / "parity-report" / "SKILL.md"
+    (line,) = [
+        ln
+        for ln in skill.read_text(encoding="utf-8").splitlines()
+        if ln.startswith("bth parity amend ")
+    ]
+    return shlex.split(line)[1:]
+
+
+@pytest.mark.usefixtures("seeds")
+@pytest.mark.parametrize("results_seen", [False, True], ids=["pre-results", "after-results"])
+def test_the_pasted_amend_command_runs(tmp_path, results_seen) -> None:
+    decl, _res, store, cat = rpt._build_graded_fixture(tmp_path, run_evidence=results_seen)
+    repo = decl.parent
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "--no-verify", "-m", "later"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
     )
-    assert out.verified
-    report_out = verify_parity_report(
-        rep,
-        result_path=res,
-        decl_path=decl,
-        parity_store=work / "store",
-        catalog_dir=work / "catalog",
-    )
-    assert report_out["result_verified"]
-    assert [hashlib.sha256(p.read_bytes()).hexdigest() for p in (res, rep)] == before
+    fill = {"decl.parity.bth.toml": str(decl), "<store_dir>": str(store), "<why>": "new commit"}
+    command = [fill.get(tok, tok) for tok in _skill_amend_command()]
+    command += ["--catalog-dir", str(cat)]
+    if results_seen:
+        assert 'mode = "confirmatory"' in decl.read_text(encoding="utf-8")
+        refused = rpt._run_bth_cli(*command)
+        assert refused.returncode != 0
+        assert "--judgement-id" in refused.stdout + refused.stderr
+        _append_amend_judgement(store, judgement_id="jdg_abcdef0000000001")
+        command += ["--judgement-id", "jdg_abcdef0000000001"]
+    cli = rpt._run_bth_cli(*command)
+    assert cli.returncode == 0, cli.stdout + cli.stderr
 
 
 @pytest.mark.usefixtures("seeds")
@@ -252,7 +293,9 @@ def test_redeclare_unchanged_file_reports_the_stored_commit(tmp_path) -> None:
     assert cli.returncode == 0, cli.stderr
     assert f"head={stored[:12]}" in cli.stdout
     assert f"current commit {_head(repo)[:12]} was not recorded" in cli.stdout
-    assert "bth parity amend" in cli.stdout
+    # The note used to recommend `bth parity amend` without the --reason it requires.
+    assert "Nothing needs to change" in cli.stdout
+    assert "bth parity amend" not in cli.stdout
 
 
 @pytest.mark.usefixtures("seeds")
@@ -344,13 +387,16 @@ def test_readiness_c8_checks_measured_and_labels_declared(
         report_obj=report,
         ci_status="green",
     )
-    text = json.dumps(criterion if isinstance(criterion, dict) else criterion.to_dict())
+    fields = criterion if isinstance(criterion, dict) else criterion.to_dict()
+    # CI cannot be green for a commit nobody can name (it used to be met with a note).
+    assert fields["met"] is (status == "observed")
+    text = json.dumps(fields)
     assert f'"implementation_revision_status": "{status}"' in text
     if status == "observed":
         assert f"at {OTHER[:12]}" in text and declared[:12] not in text
     else:
-        assert f"at {declared[:12]}" in text
-        assert "declared commit, not the measured code: undetermined" in text
+        assert "no single implementation commit (undetermined)" in text
+        assert declared[:12] not in fields["summary"]
 
 
 def test_stated_and_unknown_commits_name_their_source() -> None:
@@ -374,8 +420,9 @@ def test_foreign_checkout_commit_is_qualified_and_adapter_commit_is_not(tmp_path
     declared, _res, report, _ = _graded(tmp_path / "a", seeds, git_hash=OTHER)
     t1 = report["badge"]["t1"].split(" · ")
     assert f"run-script checkout, declared at {declared[:12]}" in t1
-    # the qualifier is informational, not a risk flag
-    assert not any("run-script checkout" in tok for tok in report["badge"]["t0"].split(" · "))
+    # T0 says it too and counts a risk flag (until 0.24.1 it was T1 only and informational).
+    assert "run-script checkout" in report["badge"]["t0"].split(" · ")
+    assert "risk flags (" in report["badge"]["t0"]
     declared2, _r, rep2, _ = _graded(
         tmp_path / "b",
         seeds,

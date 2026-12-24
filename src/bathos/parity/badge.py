@@ -316,6 +316,14 @@ def format_impl_revision(raw_rev: str) -> str:
     return str(raw_rev or "000000000000")[:12]
 
 
+_UNCONFIRMED_TOKEN = "implementation commit not confirmed: run-script checkout"
+
+
+def _unconfirmed_checkout(block: Any) -> bool:
+    """True when the named commit is the run script's, not confirmed as the implementation's."""
+    return isinstance(block, Mapping) and block.get("commit_source") == "run_script_checkout"
+
+
 def _implementation_revision_tokens(
     report_body: Mapping[str, Any],
 ) -> tuple[str | None, str | None]:
@@ -338,9 +346,9 @@ def _implementation_revision_tokens(
     elif status != "observed":
         risk = "implementation commit not determined"
     declared = block.get("declared_commit")
-    # A ``bth run`` commit is that of the run script's own repository, which bathos does not check is
-    # the implementation's, so a differing declared commit is shown with that caveat beside it.
-    prefix = "run-script checkout, " if block.get("commit_source") == "run_script_checkout" else ""
+    # A run-script commit is not confirmed to be the implementation's (see _unconfirmed_checkout_token),
+    # so a differing declared commit is shown with that caveat beside it.
+    prefix = "run-script checkout, " if _unconfirmed_checkout(block) else ""
     declared_tok = (
         f"{prefix}declared at {str(declared)[:12]}"
         if declared and declared != block.get("commit")
@@ -561,6 +569,8 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     if parity_meta.get("instrumentation") == "black_box":
         quals.append("black-box")
     quals.extend(t for t in _implementation_revision_tokens(report_body) if t is not None)
+    if _unconfirmed_checkout(report_body.get("implementation_revision")):
+        quals.append(_UNCONFIRMED_TOKEN)
     if any(c.get("incompatibility_class") == "rng_scheme" for c in cells):
         quals.append("no RNG injection")
 
@@ -978,6 +988,8 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
         reference_set=report_body.get("reference_set"),
     )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
+    if _unconfirmed_checkout(report_body.get("implementation_revision")):
+        parts.append("run-script checkout")
 
     if parity_meta.get("has_owner_stated_tolerance"):
         parts.append("owner-stated tolerance")
@@ -1120,6 +1132,11 @@ def validate_badge(
     for token in _implementation_revision_tokens(report_body):
         if token is not None and token not in t1_segs:
             errors.append(f"T1 missing {token!r} qualifier")
+    if _unconfirmed_checkout(report_body.get("implementation_revision")):
+        if "run-script checkout" not in t0_segs:
+            errors.append("T0 missing 'run-script checkout' qualifier")
+        if _UNCONFIRMED_TOKEN not in t1_segs:
+            errors.append(f"T1 missing {_UNCONFIRMED_TOKEN!r} qualifier")
 
     if parity_meta.get("has_owner_stated_tolerance"):
         if "owner-stated tolerance" not in t0_segs:

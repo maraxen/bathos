@@ -24,10 +24,13 @@ The real option names come from the signature of `mcp.run_cli_tool`, the functio
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
+
+logger = logging.getLogger(__name__)
 
 #: Set by the `bth run` CLI wrapper when the process command line holds an explicit `--`.
 #: cyclopts strips the first `--` before the wrapper sees its arguments, so the wrapper
@@ -102,11 +105,26 @@ def find_passthrough_mistakes(
     return found
 
 
+def _hints(tokens: Sequence[str]) -> list[PassthroughMistake]:
+    """Flag ``tokens``. A hint must never stop a run, so this never raises.
+
+    The option list comes from importing the MCP module, so it is built only when some token
+    looks like a long option.
+    """
+    if not any(tok.startswith("--") for tok in tokens):
+        return []
+    try:
+        return find_passthrough_mistakes(tokens, run_option_flags())
+    except Exception:  # noqa: BLE001 - advisory only
+        logger.debug("passthrough hint skipped", exc_info=True)
+        return []
+
+
 def passthrough_warnings(argv: Sequence[str]) -> list[PassthroughMistake]:
     """Mistakes in a `bth run` argv (script first). Silent when a separator is present."""
     if explicit_separator_var.get() or "--" in argv:
         return []
-    return find_passthrough_mistakes(argv, run_option_flags())
+    return _hints(argv)
 
 
 def submit_passthrough_warnings(command: Sequence[str]) -> list[PassthroughMistake]:
@@ -124,4 +142,4 @@ def submit_passthrough_warnings(command: Sequence[str]) -> list[PassthroughMista
     tail = list(command[script_idx + 1 :])
     if "--" in tail:
         return []
-    return find_passthrough_mistakes(tail, run_option_flags())
+    return _hints(tail)

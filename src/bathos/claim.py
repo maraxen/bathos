@@ -18,6 +18,7 @@ from typing import Any
 import duckdb
 
 from bathos.errors import LaunderingTripwireError
+from bathos.schema import lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
 
@@ -1636,15 +1637,6 @@ def _query_parity_run_rows(
     return [(r[0], r[1], r[2], r[3], None) for r in rows]
 
 
-def _parity_run_failed(db: duckdb.DuckDBPyConnection, run_id: str) -> bool:
-    """True when the stored run failed; a failed run never backs a claim, whatever its label."""
-    try:
-        row = db.execute("SELECT status FROM runs WHERE id = ?", [run_id]).fetchone()
-    except duckdb.BinderException:
-        return False
-    return bool(row) and row[0] not in (None, "", "completed")
-
-
 def _lookup_parity_run(
     db: duckdb.DuckDBPyConnection,
     run_ref: str,
@@ -2056,6 +2048,20 @@ def validate_claim(
                         )
                     )
 
+                failed_reason = lookup_run_failed_reason(db, str(resolved_run_id))
+                if failed_reason:
+                    errors.append(
+                        ValidationError(
+                            _cl(
+                                f"reference_parity run {resolved_run_id} is not counted: "
+                                f"{failed_reason}"
+                            )
+                        )
+                    )
+                    if asserts_independence:
+                        _refuse_without_parity_run(confound)
+                    continue
+
                 meta = _parse_metadata_dict(metadata_raw)
                 scope_err = _check_parity_scope_comparison_kind(meta, str(resolved_run_id))
                 if scope_err is not None:
@@ -2101,11 +2107,7 @@ def validate_claim(
                 # GRADED PATH (F-1): if the run is a literature_parity run, use graded verdict
                 # (controlled/controlled-by-protocol/uncontrolled). This fires beside the legacy path.
                 if run_parity_type == "literature_parity":
-                    if _parity_run_failed(db, str(resolved_run_id)):
-                        errors.append(
-                            ValidationError(_cl(f"reference_parity run {resolved_run_id} failed"))
-                        )
-                    elif run_outcome in ("pass", "partial"):
+                    if run_outcome in ("pass", "partial"):
                         cov_info: dict[str, Any] = {}
                         try:
                             prod_regime = resolve_production_regime(
@@ -3088,6 +3090,8 @@ def differential_confound_check(
                 _NON_VERDICT_OUTCOMES - {"", "unknown"}
             ):
                 continue
+            if lookup_run_failed_reason(db, run_id, runs_tbl):
+                continue
             try:
                 disc_list = json.loads(disc_json)
             except (json.JSONDecodeError, TypeError):
@@ -3120,6 +3124,8 @@ class UnionGateResult:
     exploratory_excluded_runs: list[str]
     laundering_tripwires: list[dict[str, Any]]
     shadow_emitted: bool = False
+    #: ``{"run_id", "reason"}`` for each member run that claims to discriminate but failed.
+    not_counted_runs: list[dict[str, str]] = field(default_factory=list)
 
 
 _EXPLICIT_FAILURE_OUTCOMES = frozenset(
@@ -3171,6 +3177,8 @@ def _fetch_member_run_records(
             "sidecar_path",
             "sidecar_sha256",
             "timestamp",
+            "exit_code",
+            "postmortem_verdict_override",
         )
         if not cols or c in cols
     ]
@@ -3203,6 +3211,8 @@ def _fetch_member_run_records(
             "sidecar_path": str(d.get("sidecar_path") or "").strip(),
             "sidecar_sha256": str(d.get("sidecar_sha256") or "").strip(),
             "timestamp": d.get("timestamp"),
+            "exit_code": d.get("exit_code"),
+            "override": d.get("postmortem_verdict_override"),
         }
 
     try:
@@ -3290,6 +3300,8 @@ def _fetch_member_run_records(
                             "sidecar_path": str(getattr(r, "sidecar_path", "") or "").strip(),
                             "sidecar_sha256": str(getattr(r, "sidecar_sha256", "") or "").strip(),
                             "timestamp": getattr(r, "timestamp", None),
+                            "exit_code": getattr(r, "exit_code", None),
+                            "override": getattr(r, "postmortem_verdict_override", None),
                         }
     return records
 
@@ -3700,7 +3712,14 @@ def run_union_gate_detailed(
             tripwires=laundering_tripwires,
         )
 
+    not_counted_runs = []
+    for rid, rec in member_records.items():
+        reason = run_failed_reason(rec.get("status"), rec.get("exit_code"), rec.get("override"))
+        if reason and rec["claim_discriminates"]:
+            not_counted_runs.append({"run_id": rid, "reason": reason})
+
     return UnionGateResult(
+        not_counted_runs=sorted(not_counted_runs, key=lambda item: item["run_id"]),
         verdict=verdict,
         legacy_verdict=legacy_verdict,
         uncovered_clauses=uncovered_clauses,
@@ -3953,8 +3972,9 @@ def _attest_parity_impl(
                 replacement_id=v.replacement_id,
             )
 
-        if _parity_run_failed(db, str(resolved_run_id)):
-            raise ValueError(f"Parity run '{clean_run_id}' failed, so it is not evidence")
+        failed_reason = lookup_run_failed_reason(db, str(resolved_run_id))
+        if failed_reason:
+            raise ValueError(f"Parity run '{clean_run_id}' is not evidence: {failed_reason}")
 
         # Validate outcome is pass or partial
         if outcome not in ("pass", "partial"):
@@ -4373,8 +4393,13 @@ def parity_confound_check(
                 parity_type = parity_run_type_col or ""
 
                 # Infer status from outcome and parity_type
-                if _parity_run_failed(db, str(resolved_run_id)):
+                failed_reason = lookup_run_failed_reason(db, str(resolved_run_id))
+                if failed_reason:
                     confound_info["status"] = "uncontrolled"
+                    confound_info["flagged"] = True
+                    confound_info["flag_reasons"] = [
+                        f"parity run {resolved_run_id} is not counted: {failed_reason}"
+                    ]
                 elif not is_hidden and parity_type == "literature_parity":
                     if outcome == "pass":
                         confound_info["status"] = "controlled"
@@ -5057,8 +5082,10 @@ def check_decision_scope(
     tested_by_axis: dict[str, set[str]] = {}
     label_hashes: dict[str, set[str]] = {}
 
-    for _run_id, outcome, metadata_json in rows:
+    for run_id, outcome, metadata_json in rows:
         if (outcome or "") in _NON_VERDICT_OUTCOMES:
+            continue
+        if lookup_run_failed_reason(db, run_id, runs_tbl):
             continue
         try:
             meta = json.loads(metadata_json or "{}")

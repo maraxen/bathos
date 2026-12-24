@@ -38,6 +38,7 @@ from typing import Any
 
 from bathos.runlog.fold_merge import dedup_import_snapshots, import_precedence_key, is_empty
 from bathos.runlog.fold_runs import fold_run
+from bathos.schema import run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 
 _INTERNAL_METADATA_KEYS = frozenset(
@@ -414,6 +415,7 @@ def fold_campaign(
             if isinstance(ra_decl, dict) and ra_decl:
                 decl = ra_decl
         sidecar_obj = _sidecar_from_declaration(decl)
+        failed = run_failed_reason(folded.get("status"), folded.get("exit_code")) is not None
         if sidecar_obj is not None:
             result_values = (
                 _extract_run_result_values(member_run_events.get(run_id, []))
@@ -424,11 +426,13 @@ def fold_campaign(
                 sidecar_obj,
                 outcome or "unknown",
                 result_values=result_values,
-                run_failed=folded.get("status") != "completed",
+                run_failed=failed,
             )
             threshold_candidate = sidecar_obj.popper_stopping_threshold
         else:
             evalue = imported_evalue.get(run_id)
+            if failed and evalue is not None:
+                evalue = min(1.0, evalue)
             threshold_candidate = None
 
         is_neutral = outcome in NEUTRAL_OUTCOMES

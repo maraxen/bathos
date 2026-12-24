@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from bathos.index import catalog_readable, connect_read
-from bathos.schema import Run
+from bathos.schema import Run, lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import Sidecar, find_sidecar, parse_sidecar, snapshot_sidecar_file
 from bathos.telemetry import event
 from bathos.validate import ValidationResult, validate_sidecar
@@ -411,13 +411,14 @@ def drift_only_under_other_project(
     if not project_slug or not current_sidecar_sha256:
         return False
     try:
-        if _drift_baseline(script_path, catalog_dir, project_slug) is not None:
-            return False
+        # Unscoped first: when it finds nothing different, the second scan is not needed.
         other = _drift_baseline(script_path, catalog_dir, None)
+        if other is None or other == current_sidecar_sha256:
+            return False
+        return _drift_baseline(script_path, catalog_dir, project_slug) is None
     except Exception as e:
         logger.warning(f"Sidecar drift check failed: {e}")
         return False
-    return other is not None and other != current_sidecar_sha256
 
 
 def _drift_baseline(script_path: Path, catalog_dir: Path, project_slug: str | None) -> str | None:
@@ -1068,20 +1069,22 @@ def check_reproduction_prerequisite(
                 like_pat = f"%{leaf}%"
                 try:
                     rows = conn.execute(
-                        "SELECT command, argv, sidecar_path, sidecar_sha256, script_sha256 "
+                        "SELECT command, argv, sidecar_path, sidecar_sha256, script_sha256, id "
                         "FROM runs WHERE outcome = 'pass' "
                         "AND (command LIKE ? OR sidecar_path LIKE ?)",
                         [like_pat, like_pat],
                     ).fetchall()
                 except Exception:
                     rows = [
-                        (cmd, None, "", "", "")
-                        for (cmd,) in conn.execute(
-                            "SELECT command FROM runs WHERE outcome = 'pass' AND command LIKE ?",
+                        (cmd, None, "", "", "", rid)
+                        for (cmd, rid) in conn.execute(
+                            "SELECT command, id FROM runs WHERE outcome = 'pass' AND command LIKE ?",
                             [like_pat],
                         ).fetchall()
                     ]
-                for cmd, argv_val, sp_val, sc_sha, sr_sha in rows:
+                for cmd, argv_val, sp_val, sc_sha, sr_sha, run_id in rows:
+                    if lookup_run_failed_reason(conn, run_id):
+                        continue
                     if _matches_exact_stem(
                         stem,
                         command=cmd or "",
@@ -1111,6 +1114,8 @@ def check_reproduction_prerequisite(
             "outcome",
             "sidecar_sha256",
             "script_sha256",
+            "status",
+            "exit_code",
         ]
         for parquet_file in sorted(runs_dir.glob("**/*.parquet")):
             try:
@@ -1124,7 +1129,10 @@ def check_reproduction_prerequisite(
                 data = table.to_pydict()
                 n_rows = len(data["outcome"])
                 for idx in range(n_rows):
-                    if data["outcome"][idx] != "pass":
+                    if data["outcome"][idx] != "pass" or run_failed_reason(
+                        data.get("status", [""] * n_rows)[idx],
+                        data.get("exit_code", [None] * n_rows)[idx],
+                    ):
                         continue
                     cmd = data.get("command", [""] * n_rows)[idx] or ""
                     argv_val = data.get("argv", [None] * n_rows)[idx]

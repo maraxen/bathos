@@ -15,7 +15,7 @@ from markupsafe import Markup
 
 from bathos.campaigns import Campaign
 from bathos.index import catalog_readable
-from bathos.schema import Run
+from bathos.schema import Run, capped_evalue_sql
 from bathos.viz.data import CampaignDisplay, RunDisplay, project_campaign, project_run
 
 logger = logging.getLogger(__name__)
@@ -110,8 +110,8 @@ def _project_campaigns(
                                 if thr_row and thr_row[0] is not None:
                                     stopping_threshold = float(thr_row[0])
                             seq_rows = conn.execute(
-                                """
-                                SELECT cr.seq_position, cr.run_id, r.outcome, cr.evalue
+                                f"""
+                                SELECT cr.seq_position, cr.run_id, r.outcome, {capped_evalue_sql()}
                                 FROM campaign_runs cr
                                 INNER JOIN runs r ON cr.run_id = r.id
                                 WHERE cr.campaign_id = ? AND cr.evalue IS NOT NULL

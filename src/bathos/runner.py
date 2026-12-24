@@ -3135,6 +3135,7 @@ def _run_script_body(
         cwd=cwd,
         git=git,
         lock_sha256=dependency_lock_sha256,
+        script_path=script_path,
         settings=env_settings,
         deadline=env_deadline,
         allow_off=epistemic_class == "exploratory",
@@ -4920,7 +4921,7 @@ def _run_script_body(
                     "run",
                     run.id,
                     "outcome_failed",
-                    detail=f"outcome={outcome!r}",
+                    detail=f"outcome={(crash_reminder_label or outcome)!r}",
                 )
             # Trigger 3 (§5.3): the stricter bar failed on a run that otherwise landed on
             # this branch — the outcome is not to be believed at face value.
@@ -4932,7 +4933,7 @@ def _run_script_body(
                     run.id,
                     "adversarial_check_fired",
                     detail=(
-                        f"outcome={outcome!r} but adversarial_check failed: "
+                        f"outcome={(crash_reminder_label or outcome)!r} but adversarial_check failed: "
                         f"{getattr(spec, 'adversarial_check', '') or ''}"
                     ),
                 )

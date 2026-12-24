@@ -61,7 +61,13 @@ bth parity declare decl.parity.bth.toml --parity-store <store_dir> --json
 
 Place `<store_dir>` **outside** the git checkout (or opt in explicitly with `BTH_ALLOW_IN_REPO_PARITY_STORE=1`). Anchoring records the canonical declaration SHA-256 and `HEAD` commit in the ledger before any evidence run starts (`G03`, `G05`). For `clean_room` records, also pass `--verifier-toml <verifier.toml> --require-verifier-toml`.
 
-Declaring an unchanged file again keeps the commit stored the first time and says so. `bth parity amend` records a new declaration version at the current commit; evidence run under the old version must then be run again.
+Declaring an unchanged file again keeps the commit stored the first time and says so. Nothing needs to change for the report, which takes the measured commit from the evidence runs. To record a new declaration version at the current commit anyway:
+
+```bash
+bth parity amend decl.parity.bth.toml --parity-store <store_dir> --reason "<why>"
+```
+
+In confirmatory mode after results, also pass `--judgement-id <id>` of a recorded `amend` judgement. Evidence run under the old version must then be run again.
 
 ### 4. Write adapter manifests and run `parity-run`
 

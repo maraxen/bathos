@@ -613,6 +613,9 @@ def test_check_reproduction_prerequisite_cool_tier_found(tmp_path):
         command="python scripts/experiments/alanine_dipeptide.py",
         argv=["python", "scripts/experiments/alanine_dipeptide.py"],
         outcome="pass",
+        # a run that never completed is not a passing run
+        status="completed",
+        exit_code=0,
         git_hash="abc123",
         git_branch="main",
         git_dirty=False,
@@ -961,6 +964,9 @@ def test_reproduction_prerequisite_exact_stem_and_hashpin_warm_and_cool(tmp_path
             git_branch="main",
             git_dirty=False,
             outcome=outcome,
+            # a run that never completed is not a passing run
+            status="completed",
+            exit_code=0,
             sidecar_sha256=sc_sha,
             script_sha256=sr_sha,
         )

@@ -356,6 +356,34 @@ def _resolve_git_dirty(cwd: Path) -> bool | None:
     return bool(res[1].strip())
 
 
+def _imports_from_checkout(dist: Any, name: str, root: str) -> bool | None:
+    """Whether ``import`` of this distribution's modules resolves inside its checkout.
+
+    An installed editable package is not proof that the script imports it: ``PYTHONPATH`` or a
+    second install can shadow it. None means no module could be found by name. Only the top-level
+    module spec is looked up, so path changes the script makes itself are not seen.
+    """
+    candidates = [*_top_level_modules(dist), _normalise(name).replace("-", "_")]
+    found: list[bool] = []
+    for module in dict.fromkeys(candidates):
+        if not module.isidentifier() or module.startswith("_"):
+            continue
+        try:
+            spec = importlib.util.find_spec(module)
+            if spec is None:
+                continue
+            locations = list(spec.submodule_search_locations or []) or [spec.origin]
+            for location in locations:
+                path = Path(location).resolve()
+                found.append(
+                    path.is_relative_to(Path(root).resolve())
+                    and "site-packages" not in path.parts[len(Path(root).resolve().parts) :]
+                )
+        except Exception:  # noqa: BLE001 - one odd module must not fail the probe
+            found.append(False)
+    return all(found) if found else None
+
+
 def _editable_packages() -> list[dict[str, Any]]:
     """Inspect editable distributions (PEP 610 direct_url.json) and their git root/commit/dirty state."""
     found: list[dict[str, Any]] = []
@@ -402,6 +430,9 @@ def _editable_packages() -> list[dict[str, Any]]:
                 "git_root": git_root,
                 "commit": commit,
                 "dirty": dirty,
+                "imports_from_checkout": _imports_from_checkout(
+                    dist, name, git_root or str(editable_path)
+                ),
             }
         )
     found.sort(key=lambda item: (str(item["package"]), str(item["path"])))

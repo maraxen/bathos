@@ -18,6 +18,7 @@ from uuid import uuid4
 import duckdb
 
 from bathos.index import connect_read
+from bathos.schema import capped_evalue_sql, lookup_run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS, NEUTRAL_OUTCOME_LABELS, compute_evalue
 from bathos.telemetry import event
 
@@ -802,15 +803,6 @@ def _parse_run_metadata_dict(raw_meta: object) -> dict[str, object]:
     return {}
 
 
-def _run_failed(db, run_id: str) -> bool:
-    """True when the stored run failed, so its e-value may not count for the hypothesis."""
-    try:
-        row = db.execute("SELECT status FROM runs WHERE id = ?", [run_id]).fetchone()
-    except duckdb.BinderException:
-        return False
-    return bool(row) and row[0] not in (None, "", "completed")
-
-
 def _read_run_metadata_for_evalue(db, run_id: str, raw_meta: object = None) -> dict[str, object]:
     """Resolve run result metadata for continuous e-value lookup.
 
@@ -1287,7 +1279,7 @@ def _add_run_to_campaign_impl(
                     resolved_sidecar,
                     run_outcome or "unknown",
                     result_values=result_values,
-                    run_failed=_run_failed(db, run_id),
+                    run_failed=lookup_run_failed_reason(db, run_id) is not None,
                 )
             )
             sidecar_stopping_threshold = resolved_sidecar.popper_stopping_threshold
@@ -1539,7 +1531,7 @@ def link_cool_runs_to_campaigns(
                             sidecar,
                             run.outcome or "unknown",
                             result_values=result_values,
-                            run_failed=_run_failed(db, run.id),
+                            run_failed=lookup_run_failed_reason(db, run.id) is not None,
                         )
                     )
                     sidecar_stopping_threshold = sidecar.popper_stopping_threshold
@@ -1607,7 +1599,7 @@ def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> 
     )
     rows = db.execute(
         f"""
-        SELECT EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded})))
+        SELECT EXP(SUM(LN({capped_evalue_sql()})) FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
         WHERE cr.campaign_id = ?
@@ -2691,6 +2683,11 @@ def _conclude_campaign_impl(
             print(
                 f"Union Gate: contradicted clause(s): {format_clause_list(claim, ug_res.contradicted_clauses)}"
             )
+        for excluded_run in ug_res.not_counted_runs:
+            print(
+                f"Union Gate: run {excluded_run['run_id'][:8]} is not counted: "
+                f"{excluded_run['reason']}"
+            )
         if ug_res.laundering_tripwires:
             print(
                 f"Union Gate: laundering tripwire flagged {len(ug_res.laundering_tripwires)} run(s)"
@@ -2777,6 +2774,7 @@ def _conclude_campaign_impl(
             clause_verdicts=ug_res.clause_verdicts,
             exploratory_excluded_runs=ug_res.exploratory_excluded_runs,
             laundering_tripwires=ug_res.laundering_tripwires,
+            not_counted_runs=ug_res.not_counted_runs,
         )
     else:
         from bathos.premises import check_campaign_premise_sensitivity
@@ -3502,7 +3500,7 @@ def review_campaign(
                 COALESCE(NULLIF(r.script_sha256, ''), r.sidecar_path, '_ungrouped') AS script_key,
                 COUNT(*) FILTER (WHERE r.outcome NOT IN ({excluded})) AS n_effective,
                 COUNT(*) FILTER (WHERE r.outcome IN ({excluded})) AS n_excluded,
-                EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
+                EXP(SUM(LN({capped_evalue_sql()})) FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id
             WHERE cr.campaign_id = ? AND cr.evalue IS NOT NULL
@@ -4034,6 +4032,7 @@ def emit_claim_coverage_report(
     clause_verdicts: dict[str, str] | None = None,
     exploratory_excluded_runs: list[str] | None = None,
     laundering_tripwires: list[dict] | None = None,
+    not_counted_runs: list[dict] | None = None,
 ) -> None:
     """Emit a claim-coverage JSON report to the catalog sidecar directory.
 
@@ -4088,6 +4087,8 @@ def emit_claim_coverage_report(
         payload["exploratory_excluded_runs"] = list(exploratory_excluded_runs)
     if laundering_tripwires is not None:
         payload["laundering_tripwires"] = list(laundering_tripwires)
+    if not_counted_runs:
+        payload["not_counted_runs"] = list(not_counted_runs)
 
     # Write to sidecar directory with atomic write-then-rename
     catalog_path = Path(catalog_dir)

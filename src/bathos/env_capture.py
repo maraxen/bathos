@@ -820,6 +820,24 @@ def _git_dirty_diff_bytes(repo_root: Path, timeout_s: float) -> tuple[bytes | No
         return diff_res[1], "ok"
 
 
+def _checkout_facts(directory: Path | None) -> dict[str, Any]:
+    """Root, commit and dirty flag of the git checkout holding *directory*."""
+    root = None if directory is None else _resolve_main_git_root(directory)
+    if root is None:
+        return {"status": "not_applicable"}
+    scrubbed = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    head = _run_git_bytes(root, ["rev-parse", "HEAD"], env=scrubbed, timeout_s=2.0)
+    tree = _run_git_bytes(root, ["status", "--porcelain"], env=scrubbed, timeout_s=2.0)
+    commit = head[1].decode("ascii", "replace").strip() if head and head[0] == 0 else None
+    dirty = bool(tree[1].strip()) if tree and tree[0] == 0 else None
+    return {
+        "status": "captured" if commit and dirty is not None else "failed:git_unverified",
+        "git_root": str(root),
+        "commit": commit,
+        "dirty": dirty,
+    }
+
+
 def _editable_siblings_group(
     state: dict[str, Any] | None,
     probe_status: str,
@@ -926,6 +944,7 @@ def _editable_siblings_group(
                 "git_root": root_key,
                 "commit": commit,
                 "dirty": dirty,
+                "imports_from_checkout": item.get("imports_from_checkout"),
                 "patch_status": patch_status,
                 "patch_sha256": patch_sha,
             }
@@ -1083,6 +1102,7 @@ def capture_env(
     plugin_timeout_s: float | None = None,
     tracked_packages: list[str] | None = None,
     store: Any = _UNSET,
+    script_path: Path | None = None,
 ) -> EnvCapture | None:
     """Capture, build and store the env blob for one run. Never raises.
 
@@ -1166,6 +1186,11 @@ def capture_env(
                 "sha256": lock_sha256,
             },
             "git": _git_group(git),
+            # The run script's repository and the working folder's, which can differ.
+            "checkouts": {
+                "script": _checkout_facts(None if script_path is None else script_path.parent),
+                "working_dir": _checkout_facts(cwd),
+            },
             "scheduler": _scheduler_group(env),
             "env": _env_group(env),
             "plugins": plugins_group,

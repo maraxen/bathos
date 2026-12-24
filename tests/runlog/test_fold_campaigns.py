@@ -14,6 +14,8 @@ asserted -- these are this suite's negative controls, called out inline.
 
 from __future__ import annotations
 
+import pytest
+
 from bathos.runlog.fold_campaigns import fold_campaign
 
 
@@ -730,3 +732,25 @@ def test_continuous_popper_extracts_result_values_from_run_finished_and_imported
     assert math.isclose(by_id["r-live"], math.exp(2.0), rel_tol=1e-6)
     assert math.isclose(by_id["r-imported"], math.exp(2.0), rel_tol=1e-6)
     assert by_id["r-err"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "expected"),
+    [("completed", 0, 8.0), ("failed", 3, 1.0), ("completed", 3, 1.0)],
+    ids=["completed-keeps-it", "failed", "nonzero-exit"],
+)
+def test_imported_evalue_of_a_failed_run_is_capped(status, exit_code, expected):
+    """An imported member carries its own e-value and has no sidecar declaration."""
+    member_events = {
+        "r1": [
+            run_started("r1", T1, "e1"),
+            run_finished("r1", T2, "e2", outcome="confirmed", status=status, exit_code=exit_code),
+        ]
+    }
+    _row, campaign_runs = _fold(
+        "c1",
+        [created(mode="sequential")],
+        imported_member_events=[campaign_run_imported("c1", "r1", T3, "e_ci", evalue=8.0)],
+        member_run_events=member_events,
+    )
+    assert [cr["evalue"] for cr in campaign_runs] == [expected]
