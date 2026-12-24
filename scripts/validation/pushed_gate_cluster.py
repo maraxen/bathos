@@ -207,7 +207,7 @@ def make(directory: Path, commit: str) -> int:
 
 def procedure(root: Path, origin: Path, commit: str) -> list[str]:
     """The commands to run, in order. Each job's output is kept as jobN.log."""
-    submit = f"BTH_CATALOG_DIR=$PWD/local-catalog bth submit --wait --remote <remote> --preset <cpu-preset> {LIMITS}"
+    submit = f"BTH_CATALOG_DIR=$PWD/local-catalog bth submit --wait --name bth-gate-scratch --remote <remote> --preset <cpu-preset> {LIMITS}"
     run = "bth run -- python scripts/analysis/"
     setup = node_install(commit) + NODE_SETUP
     job1 = f"{setup}{run}probe.py; bash job.sh; bash job_unattested.sh"

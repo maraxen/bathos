@@ -1205,6 +1205,7 @@ def submit(
         build_submit_command,
         capture_submit_env_snapshot,
         compare_submitted_job_env,
+        default_job_name,
         job_wait,
         pull_project,
         push_project,
@@ -1611,7 +1612,7 @@ def submit(
             raise SystemExit(1) from None
 
     # 5. Derive job_name
-    job_name = name or (command[0].split("/")[-1] if command else "bth-submit")
+    job_name = name or default_job_name(command)
 
     # 6. Push if requested
     if push_first:

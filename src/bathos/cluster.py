@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -345,6 +346,15 @@ def push_project(remote: str, project: str) -> None:
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr)
+
+
+def default_job_name(command: list[str]) -> str:
+    """Base name of the command's first word, in characters an `#SBATCH --job-name=` line accepts.
+
+    A command quoted as one string is a single list item, so only its first word is used."""
+    words = command[0].split() if command else []
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", words[0].rstrip("/").split("/")[-1]) if words else ""
+    return name.strip("-") or "bth-submit"
 
 
 def submit_job(
