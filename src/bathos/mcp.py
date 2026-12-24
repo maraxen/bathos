@@ -5570,7 +5570,9 @@ def run_tool(
                     with contextlib.suppress(ValueError):
                         response["resolution_hint"] = RESOLUTION_HINTS.get(BathosErrorCode(ec), "")
 
-    if interpreter_warning:
+    # Nothing ran when the pushed gate refused, so say nothing about the interpreter (#4272).
+    refused_unrun = response.get("error_code") == BathosErrorCode.UNPUSHED_RUN_CODE.value
+    if interpreter_warning and not refused_unrun:
         response["warning"] = interpreter_warning
     if run_id and os.environ.get("SLURM_JOB_ID", "").strip():
         response["ingest_skipped"] = True

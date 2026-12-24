@@ -172,7 +172,14 @@ def test_no_entry_hint_converges_with_spaces_rename_and_untracked_sidecar(
     args = ("run", "--project-slug", "gateproj", "--sidecar", str(side), "--", "echo", "hi")
     first = bth(pushed, cat, *args)
     assert first.returncode == 1, first.stderr
+    assert "gone.txt" in first.stderr and "new name.txt" in first.stderr, first.stderr
     paste(first.stderr, pushed, cat)
+    # Tracked changes are listed, not committed for the user (PR 283, C1): commit them, then
+    # the next hint pushes that commit.
+    git(pushed, "commit", "-q", "-a", "-m", "mine")
+    second = bth(pushed, cat, *args)
+    assert second.returncode == 1, second.stderr
+    paste(second.stderr, pushed, cat)
     again = bth(pushed, cat, *args)
     assert again.returncode == 0, again.stderr
 
@@ -183,12 +190,17 @@ def test_no_entry_hint_converges_with_spaces_rename_and_untracked_sidecar(
 def test_rejected_push_converges_after_the_fetch_line(
     pushed: Path, cat: Path, tmp_path: Path
 ) -> None:
+    git(pushed, "checkout", "-q", "-b", "feat")  # not the default branch: pushed by name
+    git(pushed, "push", "-q", "-u", "origin", "feat")
+    git(pushed, "remote", "set-head", "origin", "main")  # as in a clone
     other = tmp_path / "other"
-    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin.git"), str(other)], check=True)
+    subprocess.run(
+        ["git", "clone", "-q", "-b", "feat", str(tmp_path / "origin.git"), str(other)], check=True
+    )
     write(other / "theirs.txt", "x\n")
     git(other, "add", "theirs.txt")
     git(other, "commit", "-q", "-m", "colleague")
-    git(other, "push", "-q", "origin", "HEAD:main")
+    git(other, "push", "-q", "origin", "HEAD:feat")
     script = commit_new(pushed)
     first = bth_run(pushed, cat, script)
     assert first.returncode == 1
@@ -262,10 +274,21 @@ def test_git_error_text_is_shown(cat: Path, tmp_path: Path) -> None:
     write(broken / ".git", "gitdir: /nonexistent/gitdir\n")
     write(broken / "fin.py", SCRIPT)
     write(broken / "fin.bth.toml", FIN_SIDECAR)
+    # git's wording differs between versions: what matters is that this git's own text arrives.
+    said = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=broken,
+        env=_env(cat),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stderr
+    said = " ".join(said.split())
+    assert said
     res = bth_run(broken, cat, broken / "fin.py")
     assert res.returncode == 1
-    assert "not a git repository" in res.stderr, res.stderr
-    assert "not a git repository" in one_object(res.stdout)["error"]
+    assert said in res.stderr, res.stderr
+    assert said in one_object(res.stdout)["error"]
 
 
 def test_missing_git_is_not_reported_as_a_timeout(pushed: Path, monkeypatch) -> None:

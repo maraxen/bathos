@@ -568,7 +568,7 @@ def launch_remote_run(
     if gate.refused:
         payload = refusal_payload(gate.record or {})
         raise UnpushedRunCodeError(payload["error"], payload=payload)
-    attestation = encode_attestation(gate.attested) if gate.attested else ""
+    attestation = encode_attestation(gate.attested, gate.files) if gate.attested else ""
 
     # 3. Mint run_id locally and emit run.remote_dispatched stub
     run_id = str(uuid7())

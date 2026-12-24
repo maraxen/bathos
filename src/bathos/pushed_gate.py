@@ -27,6 +27,7 @@ import zlib
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, NoReturn
 
@@ -1002,7 +1003,7 @@ def classify(
 
 _NO_REMOTE_NOTICE = (
     'note: pushed-gate: no remote-tracking ref confirms this code is pushed (no_remote = "warn"); '
-    "running anyway"
+    'running anyway (no_remote = "off" silences this)'
 )
 _notice_printed = False
 
@@ -1051,6 +1052,7 @@ class CheckResult:
     external_files: tuple[str, ...] = ()
     dynamic_sites: tuple[str, ...] = ()
     parse_errors: tuple[str, ...] = ()
+    limits: tuple[str, ...] = ()
 
 
 class _GitError(Exception):
@@ -1166,44 +1168,143 @@ def _pathspec_args(root: Path, paths: Sequence[str], *, bounded: bool) -> str:
     return "-- " + " ".join(shlex.quote(p) for p in paths)
 
 
+_DEFAULT_BRANCHES = ("main", "master")
+_IN_PROGRESS = (
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+)
+_FINISH_FIRST = "# finish or abort the "
+
+
+def _in_progress(root: Path) -> str:
+    """The git operation left unfinished in ``root``: "merge", "rebase", ... or ""."""
+    rc, out, _ = _git(root, ["rev-parse", "--absolute-git-dir"])
+    if rc != 0:
+        return ""
+    git_dir = Path(os.fsdecode(out).strip())
+    return next((op for name, op in _IN_PROGRESS if (git_dir / name).exists()), "")
+
+
+def _is_default_branch(root: Path, remote: str, branch: str) -> bool:
+    """main, master, or what `<remote>/HEAD` points at. A hint never pushes to one of these.
+    Without `<remote>/HEAD` (usual after `git remote add`) a branch that already exists on the
+    remote may be its default, so it counts as one too."""
+    if branch in _DEFAULT_BRANCHES:
+        return True
+    rc, out, _ = _git(root, ["symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD"])
+    if rc == 0:
+        return os.fsdecode(out).strip() == f"refs/remotes/{remote}/{branch}"
+    rc, _out, _err = _git(root, ["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{branch}"])
+    return rc == 0
+
+
+def _has_remote_head(root: Path, remote: str) -> bool:
+    rc, _out, _err = _git(root, ["symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD"])
+    return rc == 0
+
+
+def _tracks(root: Path, remote: str, branch: str) -> bool:
+    """True when a push of ``branch`` updates a tracking ref: the remote's fetch refspecs cover
+    it. A single-branch clone covers one branch only."""
+    rc, out, _ = _git(root, ["config", "--get-all", f"remote.{remote}.fetch"])
+    specs = os.fsdecode(out).split() if rc == 0 else []
+    ref = f"refs/heads/{branch}"
+    return any(
+        fnmatchcase(ref, spec.lstrip("+").partition(":")[0])
+        for spec in specs
+        if not spec.startswith("^")
+    )
+
+
+def _unpushed_count(root: Path, remote: str) -> int:
+    rc, out, _ = _git(root, ["rev-list", "--count", "HEAD", "--not", f"--remotes={remote}"])
+    return int(os.fsdecode(out).strip() or 0) if rc == 0 else 0
+
+
 def _publish_hint(
     top: str,
     rels: Sequence[str],
     remote: str,
     branch: str,
     *,
+    new: Sequence[str] = (),
     dirty_paths: Sequence[str] = (),
-    non_ff: bool = False,
-    unshallow: bool = False,
+    push: bool = True,
     bounded: bool = False,
+    unshallow: bool = False,
 ) -> str:
-    """One repository's publish sequence: commit the listed files (named, so nothing else is
-    committed), then push. A branch that cannot fast-forward is pushed to a new `bth-run-<sha>`
-    branch, never forced. Explanations are `#` lines of their own, so the block can be pasted."""
+    """One repository's publish sequence. The commands are joined with `&&` on one line, so a
+    failed commit pushes nothing. Only the named files are committed: other changes are listed,
+    never committed. A default branch, a detached HEAD or a branch that cannot fast-forward goes
+    to a new `bth-run-<sha>` branch, never forced. Explanations are `#` lines of their own."""
     root = Path(top)
     repo = shlex.quote(top)
-    lines: list[str] = []
+    git_c = f"git -C {repo}"
+    name = shlex.quote(remote)
+    notes: list[str] = []
+    commands: list[str] = []
+    others = [p for p in dirty_paths if p not in rels]
+    if others:
+        more = len(others) - _INLINE_PATHS
+        listed = ", ".join(others[:_INLINE_PATHS]) + (f" (+{more} more)" if more > 0 else "")
+        notes.append(f"# uncommitted changes, commit what this run needs yourself: {listed}")
+    args = ""
     if rels:
-        lines.append(f"git -C {repo} add " + _pathspec_args(root, rels, bounded=bounded))
-    # A renamed or deleted path is committed, not added: `git add` would not match it.
-    commit = list(dict.fromkeys([*rels, *dirty_paths]))
-    if commit:
-        msg = "bth: commit tracked changes" if dirty_paths else "bth: commit run code"
-        lines.append(
-            f"git -C {repo} commit -m '{msg}' " + _pathspec_args(root, commit, bounded=bounded)
+        args = _pathspec_args(root, rels, bounded=bounded)
+        commands.append(f"{git_c} --literal-pathspecs add {args}")
+        commands.append(f"{git_c} --literal-pathspecs commit -m 'bth: commit run code' {args}")
+    if new:
+        warn = "check them for secrets"
+        source = re.match(r"--pathspec-from-file=(.+) --pathspec-file-nul", args)
+        if source:  # too many to print: show the command that lists what gets committed
+            notes.append(f"# {len(new)} new files, {warn}; list them: tr '\\0' '\\n' < {source[1]}")
+        else:
+            notes.append(f"# new files, {warn}: {', '.join(sorted(new))}")
+    side = False
+    if push or rels:
+        ahead = _unpushed_count(root, remote)
+        if ahead:
+            earlier = "earlier " if rels else ""
+            notes.append(f"# the push publishes {ahead} {earlier}unpushed commit(s) to {name}")
+        head = ""
+        if branch:
+            rc, out, _ = _git(root, ["rev-parse", "HEAD"])
+            head = os.fsdecode(out).strip() if rc == 0 else ""
+        side = (
+            not branch
+            or _is_default_branch(root, remote, branch)
+            or bool(head and _cannot_fast_forward(root, remote, branch, head))
         )
-    if branch and not non_ff:
-        lines.append(f"git -C {repo} push -u {shlex.quote(remote)} {shlex.quote(branch)}")
-        lines.append(
-            f"# if the push is rejected: git -C {repo} fetch {shlex.quote(remote)}, then rerun"
-        )
-    else:
-        sha = f"$(git -C {repo} rev-parse --short HEAD)"
-        lines.append(f"# push to a new branch bth-run-{sha}, nothing is forced")
-        lines.append(f"git -C {repo} push {shlex.quote(remote)} HEAD:refs/heads/bth-run-{sha}")
+        if side:
+            sha = f"$({git_c} rev-parse --short HEAD)"
+            target = f"bth-run-{sha}"
+            if branch and branch not in _DEFAULT_BRANCHES and not _has_remote_head(root, remote):
+                notes.append(
+                    f"# {name}'s default branch is unknown here, so {shlex.quote(branch)} is not "
+                    f"pushed by name (git remote set-head {name} -a records it)"
+                )
+            notes.append(f"# push to a new branch bth-run-{sha}, nothing is forced")
+            commands.append(f"{git_c} push {name} HEAD:refs/heads/{target}")
+            tracked = _tracks(root, remote, "bth-run-0000000")
+        else:
+            target = shlex.quote(branch)
+            commands.append(f"{git_c} push -u {name} {target}")
+            tracked = _tracks(root, remote, branch)
+        if not tracked:
+            commands.append(
+                f"{git_c} fetch {name} +refs/heads/{target}:refs/remotes/{name}/{target}"
+            )
     if unshallow:
-        lines.append("# shallow clone: HEAD may be pushed but not fetched")
-        lines.append(f"git -C {repo} fetch --unshallow")
+        notes.append("# shallow clone: HEAD may be pushed but not fetched")
+        commands.append(f"{git_c} fetch --unshallow")
+    lines = list(notes)
+    if commands:
+        lines.append(" && ".join(commands))
+    if (push or rels) and not side:
+        lines.append(f"# if the push is rejected: {git_c} fetch {name}, then rerun")
     return "\n".join(lines)
 
 
@@ -1414,20 +1515,33 @@ def _check_group(
         for i, p in enumerate(problems)
         if p.kind in _PUBLISH_KINDS and not p.hint and p.detail not in ignored
     ]
-    if needs_block:
-        not_pushed = any(p.kind == "head_not_pushed" for p in problems)
-        publish = _publish_remote(root, branch, config, shared)
-        non_ff = bool(branch) and bool(head) and _cannot_fast_forward(root, publish, branch, head)
-        block = _publish_hint(
-            top,
-            to_add,
-            publish,
-            branch,
-            dirty_paths=dirty_paths,
-            non_ff=non_ff,
-            unshallow=not_pushed and _is_shallow(root),
-            bounded=bounded,
-        )
+    operation = _in_progress(root) if problems else ""
+    if operation:
+        # Committing or pushing now would publish a half-finished state.
+        finish = f"{_FINISH_FIRST}{operation} in {shlex.quote(top)}, then rerun"
+        problems[0] = replace(problems[0], hint=finish)
+    elif needs_block:
+        rc, rout, _ = _git(root, ["remote"])
+        names = os.fsdecode(rout).split() if rc == 0 else []
+        if config.remote and config.remote not in names:
+            block = (
+                f"# [run.pushed] remote = '{config.remote}' is not a git remote of "
+                f"{shlex.quote(top)} (remotes: {', '.join(names) or 'none'}); fix .bth.toml"
+            )
+        else:
+            not_pushed = any(p.kind == "head_not_pushed" for p in problems)
+            publish = _publish_remote(root, branch, config, shared)
+            block = _publish_hint(
+                top,
+                to_add,
+                publish,
+                branch,
+                new=[p.detail for p in problems if p.kind == "untracked" and p.detail in to_add],
+                dirty_paths=dirty_paths,
+                push=not_pushed,
+                unshallow=not_pushed and _is_shallow(root),
+                bounded=bounded,
+            )
         # One block per repository: the first problem carries it, the rest name no commands.
         problems[needs_block[0]] = replace(problems[needs_block[0]], hint=block)
     return out
@@ -1472,7 +1586,10 @@ def _check_files(
             to_add.append(rel)
             problems.append(Problem(kind="modified", path=str(f), repo=top, detail=rel))
     if ignored:
-        override = "Run once with --bth-allow-unpushed-reason '<why>', or git add -f "
+        override = (
+            "Run once with --bth-allow-unpushed-reason '<why>', set [run.pushed] policy = warn "
+            "for this project, or git add -f "
+        )
         if len(ignored) == 1:
             hint = f"{ignored[0]} is git-ignored (generated?). {override}it if it is source."
         else:
@@ -1508,6 +1625,14 @@ def _check_head_pushed(
 
 
 def _outside_problem(path: Path, on_host: bool) -> Problem:
+    synced = any((d / ".myxcel_provenance.json").is_file() for d in path.parents)
+    if synced and not on_host:
+        return Problem(
+            kind="outside_repo",
+            path=str(path),
+            hint="this is a synced copy without git: run it with bth submit from the source "
+            "repository, or use the one-off reason",
+        )
     if on_host:
         return Problem(
             kind="unverifiable",
@@ -1681,6 +1806,9 @@ def check(
             no_remote_seen = True
 
     primary = next((o for o in outcomes if o.head), outcomes[0] if outcomes else None)
+    limits = _source_limits(entries, own | imported, config)
+    if any(o.remote_ref and _remote_is_local(Path(o.top), o.remote_ref) for o in outcomes):
+        limits.append("the remote is a local path, not a server")
 
     # 5. The outcome table (FR-1 level, policy, no_remote).
     if problems:
@@ -1700,7 +1828,96 @@ def check(
         external_files=tuple(sorted(external)),
         dynamic_sites=tuple(sorted(dynamic)),
         parse_errors=tuple(sorted(parse_errors)),
+        limits=tuple(limits),
     )
+
+
+_SYS_PATH_EDIT = re.compile(
+    r"sys\.path\s*(\.(insert|append|extend)\s*\(|\+=|=(?!=)|\[[^]]*\]\s*=(?!=))"
+    r"|site\.addsitedir\s*\("
+)
+
+
+def _is_python(path: Path) -> bool:
+    if path.suffix == ".py":
+        return True
+    try:
+        with path.open("rb") as fh:
+            first = fh.readline(200)
+    except OSError:
+        return False
+    return first.startswith(b"#!") and b"python" in first
+
+
+def _some(names: Sequence[str]) -> str:
+    more = len(names) - _SHOWN_PATHS
+    return ", ".join(names[:_SHOWN_PATHS]) + (f" (+{more} more)" if more > 0 else "")
+
+
+def _source_limits(
+    entries: Sequence[Entry], files: set[Path], config: PushedGateConfig
+) -> list[str]:
+    """What the import check cannot see in these files. A pass with a limit is a qualified pass:
+    `bth show` prints each one."""
+    if not config.check_imports:
+        return []
+    out: list[str] = []
+    if os.environ.get("PYTHONPATH") and any(_is_python(e.path) for e in entries):
+        out.append("imports found only through PYTHONPATH are not checked (it is set)")
+    other = sorted(e.path.name for e in entries if not _is_python(e.path))
+    if other:
+        out.append(f"imports not checked, not a Python file: {_some(other)}")
+    edits: list[str] = []
+    for f in sorted(files):
+        if f.suffix != ".py":
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        code = (ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+        if any(_SYS_PATH_EDIT.search(ln) for ln in code):
+            edits.append(f.name)
+    if edits:
+        out.append(f"imports found only through sys.path are not checked ({_some(edits)} edits it)")
+    return out
+
+
+def _remote_is_local(root: Path, remote_ref: str) -> bool:
+    name = remote_ref.removeprefix("refs/remotes/").split("/", 1)[0]
+    try:
+        rc, out, _ = _git(root, ["remote", "get-url", name])
+    except _GitError:
+        return False
+    url = os.fsdecode(out).strip()
+    if rc != 0 or not url:
+        return False
+    if url.startswith("file:"):
+        return True
+    return "://" not in url and not re.match(r"[^/]+:", url)
+
+
+def node_limits(entries: Sequence[Entry], *, cwd: Path, config: PushedGateConfig) -> list[str]:
+    """Imported files the submit check covers through git but the node never compares: those
+    outside the project directory, which the attestation digest leaves out."""
+    if not config.check_imports:
+        return []
+    outside: set[str] = set()
+    for entry in entries:
+        ep = entry.path.resolve()
+        base = _base_dir(ep)
+        inits = _package_inits(entry) if entry.via_module else []
+        try:
+            status, top = _toplevel(ep.parent)
+        except _GitError:
+            status, top = "error", ""
+        roots = _closure_roots(entry, cwd, base, top if status == "ok" else None)
+        for f in compute_closure([ep, *inits], roots=roots, follow_imports=True).files:
+            if not f.is_relative_to(base):
+                outside.add(os.path.relpath(f, base).replace(os.sep, "/"))
+    if not outside:
+        return []
+    return [f"imports not compared on the node, outside the project: {_some(sorted(outside))}"]
 
 
 def _base_dir(script: Path) -> Path:
@@ -1743,6 +1960,25 @@ def entry_digest(entry: Entry, *, cwd: Path, config: PushedGateConfig) -> tuple[
     is true, so both sides must share the config. The closure is seeded with the same inits as
     `check` (recheck 2).
     """
+    base, items = _digest_items(entry, cwd=cwd, config=config)
+    body = b"".join(
+        os.fsencode(rel) + b"\0" + hashlib.sha256(f.read_bytes()).hexdigest().encode() + b"\n"
+        for rel, f in items
+    )
+    digest = hashlib.sha256(body).hexdigest()
+    return os.path.relpath(entry.path.resolve(), base).replace(os.sep, "/"), digest
+
+
+def file_hashes(entry: Entry, *, cwd: Path, config: PushedGateConfig) -> dict[str, str]:
+    """relpath -> short hash of each file in ``entry``'s digest, so a node can name the file
+    that differs."""
+    _base, items = _digest_items(entry, cwd=cwd, config=config)
+    return {rel: hashlib.sha256(f.read_bytes()).hexdigest()[:12] for rel, f in items}
+
+
+def _digest_items(
+    entry: Entry, *, cwd: Path, config: PushedGateConfig
+) -> tuple[Path, list[tuple[str, Path]]]:
     ep = entry.path.resolve()
     base = _base_dir(ep)
     files: dict[Path, None] = {ep: None}
@@ -1757,13 +1993,7 @@ def entry_digest(entry: Entry, *, cwd: Path, config: PushedGateConfig) -> tuple[
         for f in closure.files:
             if f.is_relative_to(base):
                 files[f] = None
-    items = sorted((os.path.relpath(f, base).replace(os.sep, "/"), f) for f in files)
-    body = b"".join(
-        os.fsencode(rel) + b"\0" + hashlib.sha256(f.read_bytes()).hexdigest().encode() + b"\n"
-        for rel, f in items
-    )
-    digest = hashlib.sha256(body).hexdigest()
-    return os.path.relpath(ep, base).replace(os.sep, "/"), digest
+    return base, sorted((os.path.relpath(f, base).replace(os.sep, "/"), f) for f in files)
 
 
 @dataclass(frozen=True)
@@ -1773,6 +2003,12 @@ class Attested:
     status: str
     reason: str
     head_sha: str
+    limits: tuple[str, ...] = ()
+
+    @property
+    def overridden(self) -> bool:
+        """The user's one-off reason covers this entry, so its bytes are not compared."""
+        return self.status == "exempt" and self.reason.startswith("cli:")
 
 
 _ATT_LEVELS = frozenset({"finding", "advisory"})
@@ -1780,7 +2016,14 @@ _ATT_STATUSES = frozenset({"passed", "warned", "exempt", "no_remote", "off"})
 _STATUS_WEAKNESS = ("warned", "no_remote", "off", "exempt", "passed")
 
 
-def encode_attestation(entries: Mapping[str, Attested]) -> str:
+# Past this the per-file hashes are left out: they only serve to name a mismatch, and an
+# environment variable has a size limit.
+_MAX_ENCODED_WITH_FILES = 60_000
+
+
+def encode_attestation(
+    entries: Mapping[str, Attested], files: Mapping[str, str] | None = None
+) -> str:
     """``v1:`` + base64url (no padding) of zlib-compressed JSON (FR-7 transport)."""
     payload = {
         "v": 1,
@@ -1791,10 +2034,20 @@ def encode_attestation(entries: Mapping[str, Attested]) -> str:
                 "status": a.status,
                 "reason": a.reason,
                 "head_sha": a.head_sha,
+                **({"limits": list(a.limits)} if a.limits else {}),
             }
             for rel, a in sorted(entries.items())
         },
     }
+    if files:
+        payload["files"] = dict(files)
+        if len(_pack(payload)) <= _MAX_ENCODED_WITH_FILES:
+            return _pack(payload)
+        del payload["files"]
+    return _pack(payload)
+
+
+def _pack(payload: dict) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     body = base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode("ascii").rstrip("=")
     return "v1:" + body
@@ -1803,9 +2056,7 @@ def encode_attestation(entries: Mapping[str, Attested]) -> str:
 _MAX_ATTESTATION_BYTES = 1 << 20
 
 
-def decode_attestation(value: str) -> dict[str, Attested] | None:
-    """The attested entries, or None when the value is malformed, not version 1, or inflates
-    past ``_MAX_ATTESTATION_BYTES``."""
+def _unpack(value: str) -> dict | None:
     if not isinstance(value, str) or not value.startswith("v1:"):
         return None
     body = value[3:]
@@ -1820,6 +2071,15 @@ def decode_attestation(value: str) -> dict[str, Attested] | None:
         return None
     if not isinstance(data, dict) or type(data.get("v")) is not int or data.get("v") != 1:
         return None
+    return data
+
+
+def decode_attestation(value: str) -> dict[str, Attested] | None:
+    """The attested entries, or None when the value is malformed, not version 1, or inflates
+    past ``_MAX_ATTESTATION_BYTES``."""
+    data = _unpack(value)
+    if data is None:
+        return None
     raw_entries = data.get("entries")
     if not isinstance(raw_entries, dict):
         return None
@@ -1833,10 +2093,64 @@ def decode_attestation(value: str) -> dict[str, Attested] | None:
         digest, level, status, reason, head_sha = fields
         if level not in _ATT_LEVELS or status not in _ATT_STATUSES:
             return None
+        limits = item.get("limits", [])
+        if not isinstance(limits, list) or not all(isinstance(x, str) for x in limits):
+            return None
         out[rel] = Attested(
-            digest=digest, level=level, status=status, reason=reason, head_sha=head_sha
+            digest=digest,
+            level=level,
+            status=status,
+            reason=reason,
+            head_sha=head_sha,
+            limits=tuple(limits),
         )
     return out
+
+
+def attestation_mismatch(
+    value: str, entries: Sequence[Entry], *, cwd: Path, config: PushedGateConfig
+) -> list[str]:
+    """Lines naming the files that differ between this host and the submitted code."""
+    data = _unpack(value)
+    if data is None:
+        return []
+    sent = data.get("files")
+    if not isinstance(sent, dict):
+        return []
+    differs: list[str] = []
+    extra: list[str] = []
+    here: set[str] = set()
+    bases: list[Path] = []
+    for entry in entries:
+        try:
+            base, items = _digest_items(entry, cwd=cwd, config=config)
+            if os.path.relpath(entry.path.resolve(), base).replace(os.sep, "/") not in (
+                data.get("entries") or {}
+            ):
+                continue  # never attested: a wrapper ran it, so there is nothing to compare
+            bases.append(base)
+            for rel, f in items:
+                here.add(rel)
+                if rel not in sent:
+                    extra.append(str(f))
+                elif sent[rel] != hashlib.sha256(f.read_bytes()).hexdigest()[:12]:
+                    differs.append(rel)
+        except OSError:
+            continue
+    missing = sorted(
+        rel for rel in sent if rel not in here and bases and not (bases[0] / rel).is_file()
+    )
+    lines: list[str] = []
+    if differs:
+        lines.append(f"differs from the submitted code: {_some(sorted(set(differs)))}")
+    if extra:
+        lines.append(
+            "here but not submitted (a push never deletes, so an old copy stays; if it is "
+            f"one, remove it, then submit again): {_some(sorted(set(extra)))}"
+        )
+    if missing:
+        lines.append(f"submitted but not here: {_some(missing)}")
+    return lines
 
 
 def _status_accepted_for_finding(status: str, config: PushedGateConfig) -> bool:
@@ -1875,7 +2189,7 @@ def match_attestation(
         except OSError:
             return None
         att = decoded.get(rel)
-        if att is None or att.digest != digest:
+        if att is None or (att.digest != digest and not att.overridden):
             return None
         if level == "finding" and (
             att.level != "finding" or not _status_accepted_for_finding(att.status, config)
@@ -1909,6 +2223,7 @@ def gate_record(
     node_sha: str = "",
     node_sha_source: str = "",
     host_attestation: str = "",
+    mismatch: Sequence[str] = (),
 ) -> dict:
     """The `metadata["pushed_gate"]` fields for one decision (FR-10).
 
@@ -1923,6 +2238,7 @@ def gate_record(
     dynamic: list[str] = []
     parse: list[str] = []
     untracked_unchecked = False
+    limits: list[str] = []
     branch = remote_ref = ""
     exempt_reason = classification.exempt_reason
     if result is not None:
@@ -1936,6 +2252,13 @@ def gate_record(
         external = list(result.external_files)
         dynamic = list(result.dynamic_sites)
         parse = list(result.parse_errors)
+        limits = list(result.limits)
+        if dynamic:
+            limits.append(f"dynamic import sites are not checked: {_some(dynamic)}")
+        if external:
+            limits.append(f"files outside git are not checked: {_some(external)}")
+        if untracked_unchecked:
+            limits.append("no script file: untracked files are not checked")
     elif attested:
         chosen = None
         for want in _STATUS_WEAKNESS:
@@ -1951,6 +2274,7 @@ def gate_record(
         checked_by = "attestation"
         if status == "exempt":
             exempt_reason = chosen.reason
+        limits = list(dict.fromkeys(x for att in attested.values() for x in att.limits))
     else:
         status = "exempt" if classification.exempt_reason else "off"
         head_sha = ""
@@ -1976,8 +2300,13 @@ def gate_record(
         "parse_errors": parse,
         "check_imports": config.check_imports,
         # A matching attestation digest covers the closure when check_imports is on.
-        "imports_checked": bool(config.check_imports) and status not in ("exempt", "off"),
+        "imports_checked": bool(config.check_imports)
+        and status not in ("exempt", "off")
+        and not any(x.startswith("imports ") for x in limits),
+        "limits": limits,
     }
+    if mismatch:
+        record["mismatch"] = list(mismatch)
     if host_attestation:
         record["host_attestation"] = host_attestation
     return record
@@ -2038,8 +2367,18 @@ def refusal_payload(record: dict, surface: str = "cli") -> dict:
         for line in str(p.get("hint", "")).splitlines():
             if line and line not in commands:
                 commands.append(line)
+    commands.extend(record.get("mismatch") or [])
     if any(k != "attestation_conflict" for k in kinds):
+        if record.get("level") == "finding":
+            triggers = ", ".join(record.get("triggers") or []) or "finding"
+            commands.append(
+                f"this run is a finding ({triggers}), so its code must be pushed "
+                "([run.pushed] policy = warn or off)"
+            )
         commands.append(_OVERRIDE_CLI)
+    unfinished = [c for c in commands if c.startswith(_FINISH_FIRST)]
+    if unfinished:
+        commands = unfinished
     lines = commands
     if kinds != ["attestation_conflict"]:  # that one is advice only, with no command
         lines = [c if c.startswith(("git ", "#")) else f"# {c}" for c in commands]
@@ -2111,7 +2450,8 @@ def gate_state_line(record: dict) -> str:
         return "not verified as pushed: no remote-tracking ref"
     if record.get("check_imports") is False:
         return "imports not checked: check_imports = false"
-    return ""
+    limits = [str(x) for x in record.get("limits") or []]
+    return "limits: " + "; ".join(limits) if limits else ""
 
 
 def unchecked_note(config: PushedGateConfig, record: dict) -> str:
@@ -2161,7 +2501,8 @@ def gate_lines(
     elif level == "finding":
         msg = f"pushed-gate: not pushed ({_shown(paths) or kinds}); {anyway}"
     else:
-        msg = f"pushed-gate: {paths[0] if paths else kinds} not pushed; advisory run, not blocked"
+        what = f"{_shown(paths)} not pushed" if paths else "the commit is not pushed"
+        msg = f"pushed-gate: {what}; advisory run, not blocked"
     out.append((code, msg))
     return out
 
@@ -2181,6 +2522,7 @@ class InvocationGate:
     refused: bool
     attested: dict[str, Attested]
     lines: tuple[str, ...]
+    files: dict[str, str] = field(default_factory=dict)
 
 
 def decide_invocation(
@@ -2216,9 +2558,12 @@ def decide_invocation(
     # cannot be attested as checked. An unreadable entry attests nothing and says so once.
     digests: list[tuple[str, str]] = []
     unreadable: str = ""
+    hashes: dict[str, str] = {}
     if attest:
         try:
             digests = [entry_digest(e, cwd=cwd, config=config) for e in entries]
+            for e in entries:
+                hashes.update(file_hashes(e, cwd=cwd, config=config))
         except OSError as exc:
             digests = []
             unreadable = f"could not read {exc.filename or 'an entry'} ({exc.strerror or exc}); nothing attested"
@@ -2242,6 +2587,9 @@ def decide_invocation(
         lines.append(_NO_REMOTE_NOTICE)
     if unreadable:
         lines.append(f"pushed-gate: {unreadable}")
+    limits = [str(x) for x in record.get("limits") or []]
+    if digests and record.get("checked_by") == "local" and not record.get("exempt_reason"):
+        limits += node_limits(entries, cwd=cwd, config=config)
     attested: dict[str, Attested] = {}
     for rel, digest in digests:
         attested[rel] = Attested(
@@ -2250,8 +2598,9 @@ def decide_invocation(
             status=status,
             reason=str(record["exempt_reason"]),
             head_sha=str(record["head_sha"]),
+            limits=tuple(limits),
         )
-    return InvocationGate(cls.level, record, False, attested, tuple(lines))
+    return InvocationGate(cls.level, record, False, attested, tuple(lines), hashes)
 
 
 @dataclass(frozen=True)
@@ -2293,8 +2642,30 @@ def _merge_same_digest(items: Sequence[Attested]) -> Attested:
                     status=a.status,
                     reason=a.reason,
                     head_sha=a.head_sha,
+                    limits=tuple(dict.fromkeys(x for item in items for x in item.limits)),
                 )
     return items[0]
+
+
+def _expand_segments(segments: Sequence[Segment], cwd: Path) -> list[tuple[Segment, Path]]:
+    """Each segment with the directory it runs in: a literal `cd` moves the later ones, and the
+    string of `bash -c` (or `-lc`) is read as commands of its own."""
+    out: list[tuple[Segment, Path]] = []
+    here = cwd
+    for seg in segments:
+        argv = list(seg.argv)
+        if not seg.is_bth_run and argv:
+            if len(argv) == 2 and argv[0] == "cd" and not set("$`*?") & set(argv[1]):
+                moved = here / Path(argv[1]).expanduser()
+                if moved.is_dir():
+                    here = moved
+                    continue
+            flag = next((i for i, t in enumerate(argv[1:-1], 1) if re.fullmatch(r"-[a-z]*c", t)), 0)
+            if flag and PurePosixPath(argv[0]).name in _SHELLS:
+                out.extend(_expand_segments(parse_submit_command([argv[flag + 1]]), here))
+                continue
+        out.append((seg, here))
+    return out
 
 
 _SHELL_SUFFIXES = (".sh", ".bash", ".slurm")
@@ -2330,7 +2701,10 @@ def submit_gate(
     """
     from bathos.sidecar import parse_sidecar
 
-    segments = parse_submit_command(list(command))
+    placed = _expand_segments(parse_submit_command(list(command)), cwd)
+    segments = [seg for seg, _where in placed]
+    start = cwd
+    all_files: dict[str, str] = {}
     has_run = any(s.is_bth_run for s in segments)
     single = len(segments) == 1 and segments[0].is_bth_run
     token_list = len(command) > 1
@@ -2388,10 +2762,12 @@ def submit_gate(
             )
         for rel, att in gate.attested.items():
             collected.setdefault(rel, []).append(att)
+        all_files.update(gate.files)
         return None
 
     first_run = True
-    for seg in segments:
+    for seg, where in placed:
+        cwd = where  # run_one reads it: the directory this segment runs in
         if seg.is_bth_run:
             # The submit-level --sidecar is classified even when the inner run says --no-sidecar
             # (review W1): the inner flag only suppresses the adjacent sidecar.
@@ -2419,8 +2795,8 @@ def submit_gate(
                 name = " ".join(seg.argv) or "<unreadable>"
                 lines.append(
                     f"note: pushed-gate: bth run `{name}` has {', '.join(reasons)}; it gets no "
-                    "attestation, so the node checks it alone. An override must go on the inner "
-                    "bth run, not on submit."
+                    "attestation, so the node checks it alone and refuses a finding run. Name "
+                    "the script with --bth-attest, or put an override on the inner bth run."
                 )
             named_entry = named_entry or bool(entries)
             payload = run_one(
@@ -2455,6 +2831,7 @@ def submit_gate(
             if payload is not None:
                 return SubmitGate(None, payload, tuple(lines))
 
+    cwd = start
     for raw in attest_paths:
         path = Path(raw)
         path = path if path.is_absolute() else cwd / path
@@ -2497,5 +2874,5 @@ def submit_gate(
             )
             continue
         merged[rel] = _merge_same_digest(items)
-    attestation = encode_attestation(merged) if merged else None
+    attestation = encode_attestation(merged, all_files) if merged else None
     return SubmitGate(attestation, None, tuple(dict.fromkeys(lines)))

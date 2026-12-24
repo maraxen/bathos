@@ -502,8 +502,8 @@ def test_matrix_unpushed(tmp_path: Path) -> None:
     assert res.status == "refused"
     assert statuses(res) == {"head_not_pushed"}
     hint = res.problems[0].hint
-    assert "push -u origin main" in hint
-    assert " fetch origin, then rerun" in hint and hint.rstrip().splitlines()[-1].startswith("# ")
+    # A default branch is never pushed: the commit goes to a new branch.
+    assert "HEAD:refs/heads/bth-run-" in hint and "push -u origin main" not in hint
 
 
 def test_matrix_unpushed_advisory_warns(tmp_path: Path) -> None:
@@ -1765,7 +1765,14 @@ def test_no_entry_hints_run_in_order_end_in_passed(tmp_path: Path) -> None:
     record = gate_record(
         Classification(level="finding", triggers=("stage",), exempt_reason=""), CFG, result=res
     )
-    _run_hint_commands(refusal_payload(record)["resolution_hint"], tmp_path)
+    hint = refusal_payload(record)["resolution_hint"]
+    # A change the run did not name is listed for the user to commit, never committed for them.
+    assert "scripts/run.py" in hint, hint
+    assert not any(ln.startswith("git ") and " commit " in ln for ln in hint.splitlines()), hint
+    _run_hint_commands(hint, tmp_path)
+    commit_all(repo)
+    again = check([], cwd=repo, config=CFG, level="finding", on_host=False)
+    _run_hint_commands(again.problems[0].hint, tmp_path)
     assert check([], cwd=repo, config=CFG, level="finding", on_host=False).status == "passed"
 
 

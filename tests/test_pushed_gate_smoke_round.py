@@ -38,7 +38,8 @@ def _refusal_text(capsys) -> str:
 
 
 def _hint_commands(err: str) -> list[str]:
-    return [ln.strip() for ln in err.splitlines() if "git -C" in ln]
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip().startswith("git -C")]
+    return [command for ln in lines for command in ln.split(" && ")]
 
 
 # ── M2: one summary, commands once, compact stdout ──────────────────────────

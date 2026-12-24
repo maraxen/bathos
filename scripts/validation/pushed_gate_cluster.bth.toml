@@ -1,17 +1,22 @@
 [validation]
 property = "On a real cluster the pushed-branch gate (#4272) carries its attestation to the node intact, the node skips its check only for attested bytes, and the stored record says so"
-reference = "spec 261221_pushed-branch-provenance-gate-4272; PR 283 review dsp_7c1e4914c077134e, section on the cluster job (six points). Procedure: the script's docstring"
-tolerance = "exact: all booleans true; node_has_git, node_has_provenance and head_match are recorded facts"
+reference = "spec 261221_pushed-branch-provenance-gate-4272; PR 283 review dsp_7c1e4914c077134e, and dsp_7c73855082a38444, section on the cluster test. Procedure: the script's docstring"
+tolerance = "exact: all booleans true; node_has_provenance and head_match are recorded facts; node_has_git makes the result inconclusive"
 
 [outcomes.pass]
-condition = "attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused"
+condition = "NOT node_has_git AND attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused AND override_ran AND moved_module_named"
 decision = "The gate may ship with policy = refuse as the default for cluster projects"
 reasoning = "Each link is needed for a queued finding job to run when its code is pushed and to stop when it is not"
 
 [outcomes.fail]
-condition = "NOT (attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused)"
+condition = "NOT node_has_git AND NOT (attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused AND override_ran AND moved_module_named)"
 decision = "Keep policy = warn committed in cluster projects until the failing link is fixed"
 reasoning = "The gate fails closed, so a transport fault refuses jobs after they have queued"
+
+[outcomes.inconclusive]
+condition = "node_has_git"
+decision = "The node checks locally, so the attestation path was not exercised; test a copy without .git before changing the default"
+reasoning = "A correct gate passes pushed code on a node with .git, which several booleans read as failure"
 
 [outcomes.residual]
 condition = "TRUE"
@@ -29,3 +34,5 @@ unattested_refused = "bool"
 head_match = "str"
 head_match_right = "bool"
 stale_refused = "bool"
+override_ran = "bool"
+moved_module_named = "bool"

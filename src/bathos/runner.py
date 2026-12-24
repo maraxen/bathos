@@ -2124,6 +2124,29 @@ def _pushed_node_sha(script: Path | None, cwd: Path) -> tuple[str, str]:
     return "", ""
 
 
+def _adjacent_sidecar_of(script: Path) -> tuple[Sidecar | None, Path | None]:
+    """The sidecar next to ``script``, parsed; (None, None) when there is none or it is bad. A
+    bad one is reported, because the run is then classified without it."""
+    from bathos.pushed_gate import adjacent_sidecar
+
+    path = adjacent_sidecar(script)
+    if path is None:
+        return None, None
+    try:
+        return parse_sidecar(path), path
+    except Exception as exc:  # noqa: BLE001 - a bad sidecar here is not this run's sidecar error
+        print(
+            f"pushed-gate: {path} does not parse, so nothing was checked from it: {exc}",
+            file=sys.stderr,
+        )
+        return None, None
+
+
+def _is_quoted_command(argv: list[str]) -> bool:
+    shell = bool(argv) and Path(argv[0]).name in ("bash", "sh", "zsh")
+    return shell and any(re.fullmatch(r"-[a-z]*c", a) for a in argv[1:-1])
+
+
 def _pushed_gate_decide(
     *,
     argv: list[str],
@@ -2133,6 +2156,7 @@ def _pushed_gate_decide(
     campaign: str,
     deciding_check_for: str,
     override_reason: str,
+    use_adjacent: bool = False,
 ) -> tuple[dict | None, bool]:
     """Apply the pushed-branch gate to one `bth run`, before any worktree, subprocess or run record.
 
@@ -2141,6 +2165,7 @@ def _pushed_gate_decide(
     """
     from bathos.errors import BathosErrorCode, PushedGateConfigError
     from bathos.pushed_gate import (
+        attestation_mismatch,
         check,
         classify,
         emit_no_remote_notice,
@@ -2154,7 +2179,12 @@ def _pushed_gate_decide(
         surface_var,
     )
 
-    entries = [dataclasses.replace(e, sidecar=sidecar_file) for e in entry_files(argv, cwd)]
+    found = entry_files(argv, cwd)
+    if sidecar is None and use_adjacent and found:
+        # A launcher the sidecar binding does not know (`bin/launch fin.py`) must not skip the
+        # gate: take the sidecar next to the script, as `bth submit` does.
+        sidecar, sidecar_file = _adjacent_sidecar_of(found[0].path)
+    entries = [dataclasses.replace(e, sidecar=sidecar_file) for e in found]
     try:
         config = load_config(entries[0].path if entries else cwd)
     except PushedGateConfigError as exc:
@@ -2176,7 +2206,13 @@ def _pushed_gate_decide(
     )
     if cls.level == "none":
         # Locally the arguments are already resolved, so no notice here (Condition B covers
-        # submitted command lines only).
+        # submitted command lines only). A quoted command is the exception: nothing was read.
+        if not found and _is_quoted_command(argv):
+            _advise(
+                "pushed_gate_unchecked",
+                "pushed-gate: nothing was checked: the script is inside a quoted command; run it "
+                "as `bth run -- python <script.py>`",
+            )
         return None, False
 
     on_host = bool(os.environ.get("SLURM_JOB_ID", "").strip()) or (
@@ -2208,7 +2244,15 @@ def _pushed_gate_decide(
             host = ("mismatch" if value else "absent") if on_host else ""
             if host and not entries:
                 host = "no_entry"
-            record = gate_record(cls, config, result=result, host_attestation=host)
+            record = gate_record(
+                cls,
+                config,
+                result=result,
+                host_attestation=host,
+                mismatch=attestation_mismatch(value, entries, cwd=cwd, config=config)
+                if host == "mismatch"
+                else [],
+            )
 
     status = str(record["status"])
     # MCP collects advisories and must not write to stdout (its protocol channel).
@@ -2651,6 +2695,7 @@ def _run_script_impl(
         cwd=cwd,
         sidecar=sidecar,
         sidecar_file=bundle.path if bundle is not None and bundle.found else None,
+        use_adjacent=not no_sidecar,
         campaign=campaign_id or "",
         deciding_check_for=(deciding_check_for or "").strip(),
         override_reason=allow_unpushed_reason,
