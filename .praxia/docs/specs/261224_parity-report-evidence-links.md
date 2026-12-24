@@ -5,35 +5,41 @@ status: draft
 task_id: 261224_parity-report-evidence-links
 date: '261224'
 backlog_ids: '7336, 7376, 7437, 7439, 7440, 7444'
-adversarial_review: ''
+adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender pending'
 ---
 # Parity report: from a sentence to its evidence and code
+
+**Draft 2.** Draft 1 was reviewed twice; section 11 lists what changed.
 
 ## 1. Summary
 
 A reader opens a parity report to decide whether to use a port. They should get an answer per use on
-the first screen, and be able to click from any sentence to the reason, the run, the raw data and the
-code behind it.
+the first screen, and be able to click from any sentence to the reason, the run, the data and the code.
 
-This spec **extends debt 4253**. It keeps that design's rules: the report JSON holds no layout, the
-page is a pure projection of its inputs, the L0 to L3 layers, the `bth-*` anchors and the script policy.
-Phase 1 is on main (PR 279). Phase 2, the explorer, is in review (PR 282).
+This spec **extends debt 4253** and keeps its rules: the report JSON holds no layout, the page is a pure
+projection of its inputs, the L0 to L3 layers, the `bth-*` anchors, the script policy. Phase 1 is on main
+(PR 279). Phase 2, the explorer, is in review (PR 282).
 
-It adds four things:
+It adds:
 
 1. A **reader view**: an answer per use, then differences, what was not tested, and limits.
-2. An **evidence pack**: one extra file that holds the linked material, bound to the report by hash.
+2. An **evidence pack**: one extra file that holds the linked material.
 3. A **trace panel**: the interaction that walks from a sentence to data and code.
-4. **One list of rules** for agents, sorted into hard rule, reasoned default and free.
+4. **One list of rules** for agents, sorted by what they may block.
 
-Built after 0.24.1. The report schema, verdict names and registered limits do not change.
+**Two principles**
+
+- **Refuse the claim, not the work.** Missing evidence can block the word "Supported". It never blocks
+  exploring, running, or building a report.
+- **The tool marks gaps; the agent does not write excuses for them.** Where a program can see the gap, it
+  prints the gap.
 
 **Decided by the owner, 24 December 2026:** the first screen of the mock works; the spec must cover how
 things are linked and interactive for seeing the chain of evidence and related code; the parity report
-comes first. Everything else here is a proposal.
+comes first. Everything else is a proposal.
 
-**Not in this spec:** how evidence is designed up to the run of the original (the campaign's own spec),
-grading, campaign reports, `bth view` in general, and the review pages.
+**Not here:** evidence design up to the run of the original (the campaign's companion spec), grading,
+other reports. Nothing in steps 1 to 4 changes the report schema, a verdict, the register or a limit.
 
 Tags: **[V]** checked in code on main at `16a4cd76`, or in a real run's files. **[U]** not checked yet.
 
@@ -41,277 +47,287 @@ Tags: **[V]** checked in code on main at `16a4cd76`, or in a real run's files. *
 
 | From | What a reader gets | Gap |
 |---|---|---|
-| A difference | id, kind, reason, linked cells | The register can hold code `locations`, but the report leaves them out. [V] `report.py`, `_build_discrepancies_section` |
-| A judgement | its id, and for a difference also who made it | The reason, alternatives and "wrong if" are never shown. [V] |
-| An evidence run | id, status, outcome | No link to the command, script, commit or outputs. [V] The explorer adds `/runs/<id>`. |
-| A cell | metric values | No way to see the values that differ. [V] |
-| Code | nothing | No excerpt or link to a line. [V] |
-| A sentence | nothing | Prose is not tied to evidence, so a number can be typed wrong. [V] |
+| A difference | id, kind, reason, linked cells | The register can hold code `locations`; the report leaves them out [V] |
+| A judgement | its id | The reason, alternatives and "wrong if" are never shown [V] |
+| An evidence run | id, status, outcome | No link to the command, commit or outputs [V]. PR 282 adds a page per run |
+| A cell | metric values | No way to see the values that differ [V] |
+| Code | nothing | No excerpt or link to a line [V] |
+| A sentence | nothing | Prose is not tied to evidence, so a number can be typed wrong [V] |
 
 Why code matters, from the mock's case: a port drops modified residues without notice. One line of its
-reader explains it, because it keeps only lines that start with `ATOM`. The same file has a clear message
-for missing atoms that users never see: an array conversion three lines earlier fails first. [V] No table
-of numbers would have shown either.
+reader explains it, because it keeps only lines that start with `ATOM` [V]. No table of numbers shows that.
 
 ## 3. The reader view
 
-Sections, in order:
+In this order:
 
-1. **Answer per use.** Use, status, one or two sentences, "Show the evidence".
-2. **Where it differs, and what that means for you.** Silent differences first. Each has: consequence, seen
-   on, cause and how the cause is known, whether the port warns, and whether the owner accepts it.
-3. **What was not tested**, and **how far to trust this**.
-4. **Limits fixed in advance**, with the distance to each limit. An author's published claim stays separate.
-5. The existing L1 to L3 layers, unchanged, below.
+1. **The existing badge**, unchanged, including "provisional" and "stale".
+2. **Answer per use:** status, one or two sentences, marks, "Show the evidence".
+3. **Where it differs, and what that means for you.** Silent differences first.
+4. **What was not tested**, and **how far to trust this**.
+5. **Limits**, with the distance to each. An author's published claim stays separate.
+6. The existing L1 to L3 layers, unchanged.
 
-**The status is computed, never written by an agent:**
+**The status is computed by the grader's own function,** run on the cells of one use. The grader groups by
+kind of comparison, not by use, so its stored words cannot be copied. [V] The grader's word is always
+printed next to the reader's word.
 
-| Status | When |
+| Grader's result for the use | Reader sees |
 |---|---|
-| Supported | Every required cell for the use passes |
-| Supported in part | Required cells were not run or not covered; the rest pass |
-| Not supported | A required cell fails |
-| Inconclusive | A required cell is inconclusive or contested, and none fails |
-| No limit set | The use was only described. Counts are shown instead, such as "0 of 7 files handled fully" |
+| `PASSES`, everything covered, and no hard rule of section 9 open | Supported |
+| `PASSES`, with cells not run, not covered or waived, or an open hard rule | Supported in part, with counts and the open rule |
+| `PASSES EXCEPT DECLARED DEVIATIONS` | Supported except for declared differences, with links |
+| `FAILS` | Not supported |
+| `INCONCLUSIVE`, `CONTESTED` | Inconclusive |
+| `NO RESULT`, including when every cell is waived | No result |
+| An entry in the notes that names no declared use | Described only, no limit set |
 
-"No limit set" differs from the mock, which said "Not supported" for a use that had no limit.
+A provisional or stale report shows that word in the status itself. The rows are tested against every
+combination of cell verdicts.
 
-**The distance to a limit is always shown in natural units,** such as "two more wrong residues would have
-missed it". There is no computed "narrow margin" label, because any cutoff for it would be arbitrary.
+**Distances** use the metric's unit, and natural units where the notes give a conversion ("two more wrong
+residues would have missed it"). There is no computed "narrow margin" label; its cutoff would be arbitrary.
 
-**The sentences are written by the agent, but the numbers are filled in.** A number in reader text is a
-reference such as `{cell:a6d1.max_abs_diff|points}`. The renderer inserts the value and links it. A number
-typed by hand is allowed and gets a visible "not linked" mark.
+**Sentences are written by the agent; numbers are filled in.** A number is a reference such as
+`{cell:a6d1.max_abs_diff|points}`. The builder inserts the value and links it. A measurement typed by hand
+is allowed and marked "not linked".
 
-## 4. The evidence pack
+## 4. Reader notes and evidence pack
 
-### Three ways to carry the material
+**Reader notes** (`<record>.reader.toml`) are what the agent writes: sentences, consequences, whether a
+difference is silent, and code references. Everything in them is optional.
+
+They are a separate file because the discrepancy register cannot take new fields safely. Its entries are
+hashed to prove that a prediction was made before the results; adding a field later changes that hash. [V]
+The notes refer to register entries by id.
+
+**The evidence pack** (`<record>.evidence.json`, schema `parity_evidence_pack.v1`) is built by the tool from
+the report, the notes and stored records.
+
+### Why a separate file
 
 | Option | For | Against |
 |---|---|---|
-| A. Put it in the report JSON | One file | Changes the hashed body and the schema during the campaign |
-| B. Look it up live in the explorer | No new file | Nothing works in a file sent to a reviewer |
-| **C. A separate file bound by hash** | Report and default render stay byte-identical; works offline | One more file that can go missing or out of date |
-
-**Proposed: C.** The explorer reads the same pack, so there is one source of links.
+| Put it in the report JSON | One file | Changes the hashed body and schema during the campaign |
+| Look it up live in the explorer | No new file | Nothing works in a file sent to a reviewer |
+| **Separate pack** | Report and render stay as they are; works offline | One more file that can be missing or old |
 
 ### Contents
 
-`<record_id>.evidence.json`, schema `parity_evidence_pack.v1`. It names the record, the report's
-`t2_sha256`, the audience (section 7), and a list of nodes. Every node has:
+The pack names the record, the report's `t2_sha256`, the notes' hash, and the builder's version. It holds
+nodes of kind `answer`, `difference`, `judgement`, `cell`, `run`, `data` or `code`. A node has an id, a body,
+links, a state (`shown`, `withheld` with a reason, `not recorded`), and a source path and hash where a source
+exists. The tool fills all of it. Backlinks are computed.
 
-| Field | Meaning |
+**Data nodes** hold the stored metric values, plus the path, hash, shape and command for the raw data. The
+report does not know which row is which residue, so it cannot pick rows itself. If the run wrote a table of
+per-item differences, the notes can name that file and its difference column. The tool then shows the ten
+largest and says how many are left out. The agent does not pick rows.
+
+The same inputs and options give the same bytes. The builder never uses the network.
+
+### What the reader sees when something is off
+
+| Situation | Result |
 |---|---|
-| `id`, `kind` | `answer`, `difference`, `judgement`, `cell`, `run`, `data` or `code` |
-| `state` | `shown`, `withheld` (with a reason), or `not recorded` |
-| `title`, `body` | What the reader sees |
-| `source`, `sha256` | Where it came from, and the hash of the source bytes |
-| `links` | Ids of other nodes. Backlinks are computed |
+| No pack | Exactly today's report, byte for byte |
+| Pack belongs to another version of the report | No node is shown; one line says why |
+| A source changed after the pack was built, or is gone | `pack check` reports it. A rebuild marks the node |
+| A newer result exists | The explorer's existing banner |
 
-- **Data nodes hold the rows that matter to the claim,** for example the residues that differ, plus the
-  path, hash and command to get the rest. Never whole arrays.
-- **Existing records work.** Reader sentences live in the pack, not in the declaration. Without them the
-  view still shows computed statuses.
-- **The same inputs give the same bytes.**
-
-### When the pack is missing, old or wrong
-
-| Situation | What the reader sees |
-|---|---|
-| No pack | Today's report, with "Evidence pack not included" |
-| `t2_sha256` does not match the report | No node is shown. "This evidence belongs to another version of the report" |
-| A node's source no longer matches its hash | That node is shown as "changed since the report" without its body |
-| A newer result exists for the record | The banner the explorer already uses for reports that are out of date |
-
-`bth parity report render` without a pack stays byte-identical, so the readiness check, which re-renders
-and compares the Markdown, is not affected. [V] `readiness.py:1088`
+**What the hashes prove.** They show which report a pack belongs to. They do not stop someone from editing the
+pack. `bth parity report pack check` rebuilds it from the sources and compares bytes. An offline page says
+"Built from the sources on <date>. Not rechecked here."
 
 ## 5. The trace panel
 
-### The chain
-
-Every answer and difference opens the same six steps:
-
 **Sentence → Limit and reason → Checks → Run → Data → Code**
 
-- A step that does not apply is left out. A step that should exist but was not recorded stays visible as
-  "Not recorded". An empty reason is a finding, as in the mock.
-- Each step shows a short body first, then the source and its hash.
-- Every node lists what else rests on it: "Also used by: 2 answers". A reader who doubts a run can see
-  everything that depends on it.
+Two chains work in the mock: one for a failed limit, one for a dropped residue.
 
-### Behaviour
+- A step that does not apply is left out. One that should exist but was not recorded stays visible as
+  "Not recorded".
+- Each step shows a short body, then its source and hash.
+- Each node lists what else rests on it, so a reader who doubts a run sees everything that depends on it.
 
 | Topic | Rule |
 |---|---|
-| Opening | Click a sentence's link or a linked number. The panel opens at that step |
-| Wide screen (900 px and up) | Panel beside the text. The sentence stays visible and marked |
+| Opening | "Show the evidence" opens the first step. A linked number opens its data |
+| Moving | All steps show as a row of links, so each is one click away. Back and Next also work |
+| Wide screen (1,000 px and up) | Panel beside the text. The sentence stays visible and marked |
 | Narrow screen | The panel opens in place, under the sentence |
-| Address | Each step has a stable `#bth-...` anchor. Back returns to the previous step; Escape closes and puts focus back on the link |
-| Keyboard and screen reader | Everything works without a mouse. Nothing appears only on hover |
-| No script | The chain is ordinary nested `<details>` and links, so everything stays readable |
-| Print | Chains print as numbered notes at the end |
-| Offline | No network needed. Outside links are marked as such |
-| Copy | Commands and hashes are selectable text; no clipboard access is needed |
+| Address | Each step has a stable anchor. Browser Back returns to the previous step |
+| Keyboard | Everything works without a mouse. Escape closes and returns focus to the link. Nothing is hover-only |
+| No script | The chain is nested `<details>` and links |
+| Offline | No network needed. Outside links are marked |
 
-**Budget:** at most three clicks from a first-screen sentence to the data, and three to the code. A test
-walks the chain and counts.
+With the row of links, data and code are two clicks from the sentence. Anchor prefixes `answer`, `data` and
+`code` must be registered, because an unknown prefix silently becomes `cell`. [V]
 
-New anchor prefixes: `answer`, `data`, `code`. The rest exist. The script policy stays: one inline
-script, fixed by hash. The larger script needs a new hash, which is computed at render time today. [V]
-
-### The agent's view
-
-An agent does not click. `bth parity report show` gains `--trace <node id>` and returns the same chain as
-JSON, one step at a time or whole. The MCP tool gets the same option. Both read the pack, so person and
-agent see the same evidence.
+**For agents:** `bth parity report show --trace <node id>` and the MCP tool return the same chain as JSON.
 
 ## 6. Code blocks
 
-Four roles: **original**, **port**, **comparison** (the metric or harness) and **planted error**.
+Four roles: original, port, comparison (metric or harness), planted error. A block shows repository, commit,
+path, real line numbers, highlighted lines and the hash of the whole file. When a difference cites both sides,
+original and port stand side by side on a wide screen.
 
-A code node holds the repository, commit, path, line range, the hash of the whole file, and the lines to
-highlight. The excerpt keeps its real line numbers. When a difference cites both sides, original and port
-stand next to each other on a wide screen and one after the other on a narrow one.
+**Each block says how it is known to matter.** The tool lowers any label it cannot prove:
 
-**Each block says how it is known to matter.** This is the most important label on it:
-
-| State | Reader text | Requires |
+| Label | Reader text | Proof |
 |---|---|---|
-| `not_checked` | "Nobody has checked that this code is responsible" | Nothing. The default when the mark is missing |
-| `read` | "Found by reading the code" | An agent or person says so |
-| `loaded` | "This file was loaded in the run" | Its hash is among the run's loaded modules |
-| `tested` | "Changing this code changed the result" | A linked run or attribution arm that shows it |
+| `not_checked` | "Nobody has checked that this code is responsible" | None. The default |
+| `read` | "Found by reading the code" | The notes say who read it. Shown as a statement, not a proof |
+| `loaded` | "This file was loaded in the run" | Computed: the file's hash is among the run's loaded modules |
+| `tested` | "Changing this changed the result" | Computed: a linked attribution arm or run exists and shows it |
 
-`loaded` cannot be shown for every port. In the mock's case the run recorded 341 loaded modules, but the
-port ran in its own process and none of its files is among them. [V] Such a port gets `read` at most, until
-its worker records its modules.
+"Loaded" does not mean that these lines ran, and the page does not say so. `tested` applies to a difference's
+cause; the arm must name the difference, not the line. [V] In the mock's case the port ran in its own process
+and none of its files is among the 341 recorded modules [V], so its code can be `read` at most. A block from a
+run with uncommitted changes carries a warning.
 
-**Links go to a commit, never to a branch.** A web link is built only for an `https` repository on a known
-host. The page says "link not checked" unless the builder reached it.
+**Link or excerpt.**
 
-**Copying code is limited.** The default is a link with file and lines. The excerpt is embedded only when:
+- Links go to a commit, never to a branch. A package without a commit shows name, version and file hash.
+- By default a block is a link with file and lines.
+- An excerpt is embedded for repositories the builder is told to include: `--with-code port,harness`. The tool
+  does not judge licences. It prints the recorded licence with the block, or "licence not recorded".
+- The existing secret check runs on every excerpt; a hit leaves the excerpt out and says so.
+- Older records have no commit and lines for their locations [V], so they show "Not recorded".
 
-- the licence is recorded and allows it, and the licence is shown with the block;
-- the repository is public, or the person building the pack asked for private code;
-- the secret check that judgements already use finds nothing.
+## 7. Clean-room ports and export
 
-Default length: 40 lines a block, to be tuned on real reports. Longer passages are cut, and say so.
+**The pack and the reader view are for the verifier's side only.** For a clean-room record the file and page
+carry that label. There is **no implementer version**. Implementers keep getting what bathos already allows:
+pass and fail counts per component, plus cells released by a judgement. [V] `project_implementer_result`
 
-## 7. Who may see what
+Draft 1 proposed a filtered copy for the implementer. The review showed it would leak: the report itself names
+the original, and the leak check only knows code-shaped text. Three near misses in the campaign were names and
+library calls, not code.
 
-For clean-room ports, showing the original to the implementer would spoil the evidence. Code is not the
-only channel. File names, line ranges, library calls, parameter names and link addresses also tell
-something, and so do early port results.
+The label does not stop an agent from opening the file. The verifier must store it where the implementer has no
+access. Whether the clean-room policy generator can deny that path by default is not checked. [U]
 
-- **The pack is built per reader:** `verifier` or `implementer`. The implementer's pack **does not
-  contain** the original's code nodes, their addresses or their titles. It says how many items were left out.
-- **Hiding in the page is not enough,** because an agent reads the source.
-- For a clean-room record, `--audience` must be given. There is no default.
-- The implementer's pack goes through the existing leak check for differences, extended to all node text.
-  [V] `check_redacted_discrepancy_leaks`
-- **Export leaves the pack out unless asked,** and code excerpts need a second option. The export and
-  import allowlists must name the new file (PR 282), or import refuses the bundle.
-- Local paths go through the existing path display. Transcripts are never embedded.
+**Export** leaves the pack out unless `--with-pack` is given. The pack then needs an entry in the bundle
+manifest, or import refuses the bundle. [V] Paths go through the existing path display. Transcripts are never
+embedded.
 
-No leak has happened. Three near misses in campaign material were found by audit before any hand-over.
+## 8. What the agent does
 
-## 8. What the agent records
-
-**Use the discrepancy register; do not add a new record type.** It already has a reason, code locations,
-evidence, and attribution arms for tested causes. Unknown fields are not refused on reading. [V] Three
-optional fields are new:
-
-| Field | Meaning |
+| The agent writes, if it helps | The tool fills in |
 |---|---|
-| `consequence` | One sentence per use. "Unknown" is a valid value |
-| `silent` | Whether the user gets a warning: `yes`, `no` or `not_recorded` |
-| `locations[].basis` | The state from section 6 |
+| One or two sentences per use | Status, counts, distances, marks |
+| What a difference means for a use, and whether it is silent | Linked cells, runs, reasons, hashes |
+| Code references: role, commit, file, lines | Excerpt, file hash, `loaded` and `tested` |
 
-`locations[]` also gets `role`, `commit` and `lines`. The report JSON does not carry any of these; the pack
-reads them from the register, whose hash the result already holds. [V]
+A record without notes still gets a full view with computed content. Blanks show as "Consequence not stated" or
+"Not recorded whether the port warns".
 
-**Acceptance belongs to the owner.** It is a judgement by a person, with a new step `accept_difference`.
-The existing `resolve_discrepancy` step already means deciding whether something is a defect. [V] Until it
-exists, the report says "Open". Whether bathos can tell a real person from an agent that writes
-`kind = "person"` is not checked. [U]
+**Acceptance.** The page says "Owner's decision: not recorded" for every difference. Recording it is left for
+later. An actor marked as a person is accepted without proof in judgement records [V], so a record would today
+show only that someone typed the owner's name.
 
-### Messages
-
-Every refusal and every skippable default prints four parts: what is missing, why it matters, the next
-command, and whether it can be skipped. The same parts are fields in the JSON error. **A test runs each
-printed command and checks that it clears the message.** Several messages in PR 291 failed this.
+**Messages.** A refusal prints what is missing, why it matters, and the next command. The JSON error has the same
+parts. Tests run each printed command, and check that it clears the refusal, wherever that needs no person and
+no long run. Elsewhere they check that the command parses. Several messages in PR 291 failed this.
 
 ## 9. Rules for agents
 
-Three kinds, defined so that other tools can adopt them:
+| Kind | What it does |
+|---|---|
+| **Hard rule** | Blocks "Supported" for the use. Names a real fault. Never blocks work or the report |
+| **Mark** | The tool shows the gap in the answer. Nothing to write |
+| **Free** | The agent's choice |
 
-| Kind | Behaviour | Condition |
-|---|---|---|
-| **Hard rule** | Refuses | Names a real fault it caught or would have caught |
-| **Reasoned default** | Skippable with one sentence, which the report shows | Removed if most ports skip it |
-| **Free** | The agent's choice. Shown, never blocks | |
+A new required field must name the field it replaces, or the fault it catches. A hard rule that stops honest work
+twice without a real catch is reviewed.
 
-A new required field must name the field it replaces, or the fault it catches.
+This is the master list for this spec and its companion. **The owner approves the final list.**
 
-This is the master list for both specs. It merges the campaign strategy's seven rules with the four in the
-noisy-outputs draft. **The owner approves the final list.**
-
-| # | Rule | Proposed kind | Real case |
+| # | Rule | Kind | Real case |
 |---|---|---|---|
-| 1 | Every input and every declared metric has a visible outcome, including crashes, refusals and inputs left out | Hard | A refused input could still print PASSES (4330); a refusal could be dropped (4479) |
-| 2 | A planted error was really run, and was detected | Hard | Controls that never ran were accepted (4440) |
-| 3 | A sample's independent unit is the one used in the statistics | Hard | The field is required and never used (4477) |
-| 4 | The implementer's view contains nothing from the original in a clean-room port | Hard | Near misses only. Open to challenge |
-| 5 | Limits and deciding metrics are fixed before the port's results; later ones are marked and cannot rescue a verdict | Hard | None named. Open to challenge |
-| 6 | The original and the port are pinned: code, weights, versions, settings | Hard | None named. Open to challenge |
-| 7 | Reported numbers come from a recorded run whose raw outputs are kept | Hard | None named. Open to challenge |
-| 8 | The planted error is close to the limit | Default | In the mock's case one error was far larger than its limit |
-| 9 | The tested inputs cover the stated scope | Default | In the mock's case the scope starts at 6 residues; the shortest clean chain had 266 |
-| 10 | Someone who did not do the work checks it | Default, shown when skipped | Audits found the most faults, but a refusal cannot produce a good audit |
-| 11 | Each difference has a consequence for each use | Default | "Unknown" is allowed |
-| 12 | A sample too small for its margin is called descriptive | Default | None named |
+| 1 | Every planned input and declared metric has a visible outcome. "Not run" and "refused" count | Hard | A refused input could print PASSES (4330); a refusal was dropped (4479) |
+| 2 | The check caught a planted error just larger than the limit, in a stated subset of variants, in a real run | Hard | Controls that never ran were accepted (4440). A planted error smaller than the limit would have wasted about 20 GPU-hours |
+| 3 | A statistical claim counts the independent unit it declares, not pooled repeats | Hard, statistical claims only | The field is required, and no statistic uses it (4477) |
+| 4 | A limit or metric set after the port's results cannot make a use "Supported" | Hard | A limit was widened after a failure (epic, F8) |
+| 5 | The code and weights of both sides are identified | Hard | None recorded for identity alone |
+| 6 | Numbers behind a status come from a recorded run with its raw outputs, or their hash and the command | Hard | Stub scripts that never called either side (epic, F3) |
+| 7 | The implementer of a clean-room port sees nothing of the original | Hard: refuses the clean-room label | Clean room claimed where the original was visible (epic, F10); three near misses |
+| 8 | Tested range against stated range | Mark | Scope from 6 residues, shortest tested 266 |
+| 9 | Independent check | Mark: "Not independently checked" | Audits found the most faults, but a refusal cannot produce a good audit |
+| 10 | Consequence of each difference | Mark: "Consequence not stated" | |
+| 11 | Sample too small for its margin | Mark: "Descriptive only" | |
+| 12 | Environment and settings recorded | Mark | One flag changed speed 1,170-fold (epic, F6) |
 | 13 | Plots, breakdowns, extra measurements, wording | Free | |
 
-**Fields to repair or remove:** `independent_unit` is required but never graded, `parity.strictness` is
-validated and shown but never graded, and nothing in the parity code was found to read `secondary`. [V]
+- **Rule 2 follows the owner's words:** a check "must catch the mildest planted error larger than the limit in
+  some subset of variants". How to size the error is the companion spec's subject.
+- **Rules 9 and 10 are softer than in the campaign strategy,** which lists both as holding for every port. That is
+  for the owner to decide.
+- **Rules 3, 8 and 11 need data the tool may not have.** Until it does, the page says "not checked by the tool".
+  For rule 3, "Supported" is not given for a statistical claim in that case.
+- The status uses these rules only in the reader view. It cannot change a grade.
+
+**Unused fields.** `parity.strictness` is validated and shown but never graded, and nothing was found to read
+`secondary`. [V] Remove both. `independent_unit` stays and gets used (rule 3).
 
 ## 10. Delivery
 
 | Step | Contents | Needs |
 |---|---|---|
-| 1 | Pack builder and checker; judgement, run, cell and difference nodes | 0.24.1, PR 282 |
-| 2 | Reader view and trace panel in the HTML render | Step 1 |
-| 3 | Code and data nodes, licence and audience rules | Step 1 |
-| 4 | `--trace` for agents; explorer reads the pack | Steps 1 and 3 |
-| 5 | Rule sorting applied to skills and messages; unused fields removed | Owner's approval of section 9 |
+| 1 | Notes, pack builder, `pack check`; answer, difference, judgement, cell and run nodes | 0.24.1 with PR 282 |
+| 2 | Reader view and trace panel | Step 1 |
+| 3 | Code and data nodes | Step 1 |
+| 4 | `--trace`; the explorer reads the pack; export | Steps 1 and 3 |
+| 5 | Rules in skills and refusal messages; unused fields removed | Owner's approval of section 9; the campaign's final regrade |
 
-Steps 1 to 4 only read existing records and cannot change a verdict. Step 5 can change what is refused, so
-it waits until the campaign's final regrade. The maraxiom report page can read the pack later (7336); until
-then the bathos HTML is the reference.
+Steps 1 to 4 read existing records and cannot change a verdict. Printing and PDF stay in backlog 7376. The
+maraxiom page can read the pack later (7336).
 
 ### Done when
 
-1. For the mock's case, a test goes from each first-screen sentence to data and to code in at most three steps.
-2. Rendering without a pack gives the same bytes as before, for stored reports from 0.24.1.
-3. Each row of the "missing, old or wrong" table has a test.
-4. An implementer's pack for a planted clean-room case contains no string from the original's code, paths
-   or addresses. A planted leak makes the build refuse.
-5. With scripts off, every node is still readable. With keyboard only, every step can be reached.
-6. Changing a byte of a cited file, judgement or data file changes that node's state.
-7. A fresh agent uses the messages and skills on a real port, and reports what it skipped and where it got stuck.
-8. A person who has not seen the port answers "can I use it for X, and why?" from the page alone.
+1. A fixture shaped like the mock's case, with made-up names, goes from every answer and difference to its data
+   and code. Each step is one click from the open panel.
+2. Without a pack, HTML and Markdown of stored 0.24.1 reports are byte-identical to before.
+3. Status is tested over all combinations of cell verdicts. No combination reads better than the grader's word.
+4. An edited body, link or sentence makes `pack check` fail. So does a changed source.
+5. A `tested` or `loaded` label without proof is lowered, and the page says so.
+6. For a clean-room record, no command writes a pack or page without the verifier label, and the implementer's
+   view is unchanged.
+7. With scripts off, every node is readable. With keyboard only, every step can be reached.
+
+**Trial before release.** A fresh agent does a real port with the new messages and skills; we record what it
+skipped and where it got stuck. A person who has not seen the port answers "can I use it for X, and why?" from
+the page alone. The owner judges both.
 
 ### Risks
 
-- **Polish can look like proof.** The states "not checked" and "Not recorded" must be as visible as the rest.
-- **Agents can pick flattering excerpts.** The whole-file hash and the commit link let a reader see the rest.
-- **The pack grows.** Data nodes hold only relevant rows. One cell's record was 60 kB, 55 kB of it the
-  module list [V], so that list is summarised.
-- **Three renderers drift apart.** All read the pack; none adds its own links.
+- **Polish can look like proof.** "Not checked" and "Not recorded" must be as visible as the rest.
+- **Reader's words can drift from the grade.** The grader's word is always beside them.
+- **The notes can grow into a new form to fill in.** Nothing in them is required. If most ports leave a field
+  empty, remove it.
 
-## 11. Questions for the owner
+## 11. What the reviews changed
 
-1. Is the rule list in section 9 right, especially the four hard rules with no real case?
-2. May a use without a limit say "No limit set", with counts, where the mock said "Not supported"?
-3. Should code be linked by default and embedded only when the licence allows it?
+| Draft 1 | Draft 2 | Why |
+|---|---|---|
+| New fields in the discrepancy register | Separate notes file | They would change hashes that date a prediction |
+| Own status table | The grader's function, per use | All-waived cells could read "Supported" |
+| Filtered copy for implementers | None | It would leak |
+| "Pack not included" line | Today's bytes | Contradicted its own criterion |
+| Agent types `loaded` and `tested` | Computed | A label could be claimed without proof |
+| Tool picks "rows that matter" | Uses a table the run wrote | The report cannot map rows to items |
+| Owner's acceptance by judgement | Left for later | A person is not proven |
+| Skippable defaults with a sentence | Marks | The sentence would become boilerplate |
+| Hard rules refuse | Hard rules block "Supported" | Exploration must stay free |
+| Planted error near the limit: default | Hard (rule 2) | The owner had already said "must" |
+
+Not taken: the challenger advised never embedding code. The owner asked for related code blocks, so excerpts stay,
+by explicit option.
+
+## 12. Questions for the owner
+
+1. Is the rule list in section 9 right? In particular, may "independently checked" and "consequence stated" be
+   marks and not hard rules?
+2. Should excerpts of code be opt-in per repository, with links as the default?
+3. May the owner's acceptance of a difference wait for a later version?
