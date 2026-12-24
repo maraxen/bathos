@@ -1975,6 +1975,8 @@ def _doctor(catalog_dir: Path, monkeypatch) -> tuple[dict, str]:
     from tests._cyclopts_runner import CyclopticRunner
 
     monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
+    # Doctor also checks the git repository it runs in; keep this checkout's settings out.
+    monkeypatch.chdir(catalog_dir)
     res = CyclopticRunner().invoke(app, ["doctor"])
     assert res.exit_code == 0, res.output
     return json.loads(res.stdout), res.stderr
