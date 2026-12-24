@@ -36,6 +36,7 @@ from typing import Any, NotRequired, TypedDict
 
 from bathos.errors import ParityStoreError
 from bathos.parity.history import (
+    _name_version,
     _parse_json_obj,
     _upgrade_if_needed,
     brought_by_import,
@@ -767,16 +768,16 @@ def _build_index_uncached(
             obj = _parse_json_obj(path.read_bytes(), source=path.name)
         except _READ_ERRORS:
             continue  # a stray file in results/ names no record
-        if not is_imported_file(path, imp):
+        if not (is_imported_file(path, imp) or brought(path)):
             stored_results.append(
                 (str(obj.get("record_id") or ""), str(obj.get("record_sha256") or "").lower())
             )
     own_results.update(stored_results)
     result_files: dict[str, list[tuple[int, Path]]] = {}
     stored_files = [
-        (_version_from_name(p.name), p)
+        (_name_version(p.name), p)
         for p in sorted((store.root / "results").glob("*.json"))
-        if not is_imported_file(p, imp)
+        if not (is_imported_file(p, imp) or brought(p))
     ]
     for rid in sorted(set(decl_paths) | set(result_paths) | {k[0] for _p, _r, k in entries}):
         _reports, found_results = local_record_files(

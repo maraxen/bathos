@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import shutil
 import tarfile
 import tempfile
@@ -140,6 +141,92 @@ def _validate_store_rel_path(rel_path: str) -> str:
         if seg in ("", ".", ".."):
             raise PortableSecurityError(f"Unsafe store relative path: {rel_path!r}")
     return norm
+
+
+# The store paths export writes, besides results/ (see _chained_base_ids). ``{rid}`` is the
+# bundle's own record.
+_EXPORTED_STORE_PATHS = (
+    r"(?P<head>[0-9a-f]{2})/(?P=head)[0-9a-f]{62}",
+    r"declarations/.+",  # base and prior records too; all of them go in the import list
+    r"(?:evidence|ablations|negative_controls)/{rid}/.+",
+    r"discrepancies/{rid}/snapshots\.jsonl",
+    r"(?:judgements/)?ledger/entry_[0-9]+\.parquet",
+    r"(?:pins|loaded|drifts|proving|basis_evidence)/[^/]+\.json",
+    r"registries/[^/]+/manifest\.json",
+    r"bundles/{rid}\.parity\.bundle\.json",
+)
+
+
+def _chained_base_ids(
+    declaration: bytes, members: Mapping[str, Path], record_id: str
+) -> set[str]:
+    """The records *declaration* chains to, directly or through bundled base declarations."""
+
+    def parse(data: bytes) -> Mapping[str, Any]:
+        try:
+            return tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return {}
+
+    by_record: dict[str, list[Mapping[str, Any]]] = {}
+    for rel, path in members.items():
+        if re.fullmatch(_EXPORTED_STORE_PATHS[0], rel):
+            doc = parse(path.read_bytes())
+            parity = doc.get("parity")
+            if isinstance(parity, Mapping):
+                by_record.setdefault(str(parity.get("record_id") or ""), []).append(doc)
+    found: set[str] = set()
+    queue = [parse(declaration)]
+    while queue:
+        for ref in queue.pop().get("reference", ()) or ():
+            if not isinstance(ref, Mapping) or ref.get("kind") != "chained_record":
+                continue
+            ident = ref.get("identity")
+            base = str(ident.get("base_record") or "") if isinstance(ident, Mapping) else ""
+            base = base.split("@", 1)[0].strip()
+            if base and base != record_id and base not in found:
+                found.add(base)
+                queue.extend(by_record.get(base, []))
+    return found
+
+
+def _refuse_unexported_members(
+    manifest: Mapping[str, Any],
+    staged: Mapping[str, tuple[Path, str, int]],
+    expected_members: Mapping[str, Mapping[str, Any]],
+    record_id: str,
+) -> None:
+    """Refuse a store member that export does not write.
+
+    Verification reads only the three record files, so anything else a bundle could put in
+    reports/, results/, imported/ or import_provenance/ would reach the store unchecked.
+    """
+    members = {
+        _validate_store_rel_path(str(meta["store_rel_path"])): staged[tp][0]
+        for tp, meta in expected_members.items()
+        if meta.get("store_rel_path") is not None
+    }
+    rid = re.escape(record_id)
+    shapes = [s.replace("{rid}", rid) for s in _EXPORTED_STORE_PATHS]
+    bases: set[str] | None = None
+    for rel, path in sorted(members.items()):
+        if any(re.fullmatch(s, rel) for s in shapes):
+            continue
+        result = re.fullmatch(r"results/([^/]+)\.json", rel)
+        if result is None:
+            raise PortableSecurityError(f"Store member {rel!r} is not a path export writes")
+        if bases is None:
+            decl_path = staged[str(manifest["record_files"]["declaration"]["tar_path"])][0]
+            bases = _chained_base_ids(decl_path.read_bytes(), members, record_id)
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            body = None
+        base = result.group(1)
+        if base not in bases or not isinstance(body, Mapping) or body.get("record_id") != base:
+            raise PortableSecurityError(
+                f"Store member {rel!r} is not the result of a chained base of {record_id!r}"
+            )
 
 
 def _serialize_run(run: Run) -> dict[str, Any]:
@@ -1587,6 +1674,7 @@ def _import_portable_record(
             raise PortableSecurityError(f"Verified archive lost {PORTABLE_MANIFEST_FILENAME}")
         manifest_bytes_v = manifest_staged[0].read_bytes()
 
+        _refuse_unexported_members(manifest, staged, expected_members, record_id)
         verify_info, ctx = _verify_in_scratch_store(manifest, staged, expected_members)
 
         # Only a verified bundle reaches the store.
@@ -1662,10 +1750,11 @@ def _import_portable_record(
                     return 2 if top == LEDGER_DIRNAME else 1 if top in ("declarations", "registrations") else 0
 
                 store_writes.sort(key=lambda w: (rank(w[1]), str(w[1])))
+                # results/ is listed too: a chained base's result is not this store's grading.
                 brought = {
                     str(dst.relative_to(store_root)): sha
                     for _staged, dst, sha in store_writes
-                    if rank(dst)
+                    if rank(dst) or dst.relative_to(store_root).parts[0] == "results"
                 }
                 if brought:
                     data = (json.dumps({"members": brought}, sort_keys=True) + "\n").encode("utf-8")

@@ -5204,7 +5204,12 @@ def parity_import_cmd(
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58)."""
+    """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58).
+
+    Bundles from separately graded projects need one import store each, or one shared grading
+    store. A store that imported with bathos 0.24.0 is not repaired by importing again: import
+    into a new store.
+    """
     from bathos.errors import ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError

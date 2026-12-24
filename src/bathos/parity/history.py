@@ -19,6 +19,7 @@ import tomllib
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +175,21 @@ def brought_by_import(store_root: Path) -> Callable[[Path], bool]:
     return is_brought
 
 
-ResultSummary = tuple[str, str, str, str]  # record id, declaration sha, file sha, verdict counts
+# record id, declaration sha, file sha, verdict counts, grading time
+ResultSummary = tuple[str, str, str, str, datetime | None]
+
+# Grading times closer than this do not order two results: a machine clock can step (42 s was
+# seen on a WSL2 host), so a later grade can record an earlier time.
+CLOCK_MARGIN = timedelta(seconds=60)
+
+
+def _graded_at(obj: Mapping[str, Any]) -> datetime | None:
+    """``grade_inputs.as_of`` with its time zone, or ``None`` if it cannot be compared."""
+    try:
+        when = datetime.fromisoformat(str(obj["grade_inputs"]["as_of"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else None
 
 
 def _summarise_result(path: Path) -> ResultSummary | None:
@@ -188,7 +203,7 @@ def _summarise_result(path: Path) -> ResultSummary | None:
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         return None
     counts = ", ".join(f"{v} {cells.count(v)}" for v in sorted(set(cells)))
-    return rid, sha, hashlib.sha256(raw).hexdigest(), counts
+    return rid, sha, hashlib.sha256(raw).hexdigest(), counts, _graded_at(obj)
 
 
 def stale_result_note(
@@ -198,37 +213,44 @@ def stale_result_note(
     declaration_sha: str,
     cache: dict[Path, ResultSummary | None],
 ) -> str:
-    """Why a report is not the report of the newest local result, or ``""``.
+    """Why a report may not be the report of the newest local result, or ``""``.
 
-    *results* are this store's own result files as ``(version, path)``. The report is out of
-    date when any result of this record at the highest version is not the one it grades, or
-    when a result that cannot be read is at least as new.
+    *results* are this store's own result files as ``(version, path)``. The graded result
+    must beat every other result of this declaration twice: a higher file version, and a
+    grading time later by more than ``CLOCK_MARGIN``. Neither alone orders them, because a
+    plain ``grade`` rewrites version 1 after a regrade and the clock can step. A result
+    that cannot be read, or a report whose graded result is not among them, is out of date.
     """
-    found: list[tuple[int, str, str]] = []  # (version, sha, verdict counts)
-    unreadable: list[int] = []
+    found: list[tuple[int, str, str, datetime | None]] = []  # version, sha, counts, time
     for version, path in {p: (v, p) for v, p in results}.values():
         if path not in cache:
             cache[path] = _summarise_result(path)
         summary = cache[path]
         if summary is None:
-            unreadable.append(version)
-            continue
-        rid, sha, file_sha, counts = summary
+            return (
+                f"OUT OF DATE or unknown: a local result (version {version}) cannot be read, "
+                "so this report may not grade the newest result"
+            )
+        rid, sha, file_sha, counts, when = summary
         if rid != record_id or (declaration_sha and sha != declaration_sha):
             continue
-        found.append((version, file_sha, counts))
-    top = max((v for v, _s, _c in found), default=0)
-    if unreadable and max(unreadable) >= top:
-        return (
-            f"OUT OF DATE or unknown: a local result (version {max(unreadable)}) cannot be read, "
-            "so this report may not grade the newest result"
-        )
-    newer = sorted({c for v, s, c in found if v == top and s != report_sha.lower()})
-    if not newer:
+        found.append((version, file_sha, counts, when))
+    graded = [f for f in found if f[1] == report_sha.lower()]
+    top, _sha, _counts, when = max(graded, key=lambda f: f[0], default=(0, "", "", None))
+    rivals = sorted(
+        {
+            f"version {v}: {counts or 'no cells'}"
+            for v, sha, counts, other in found
+            if sha != report_sha.lower()
+            and not (v < top and when and other and when - other > CLOCK_MARGIN)
+        }
+    )
+    if not rivals:
         return ""
     return (
-        f"OUT OF DATE: the local result version {top} ({'; '.join(newer) or 'no cells'}) is not "
-        "the one this report grades, and has no report; build the report again"
+        f"OUT OF DATE or unclear: this store has a local result ({'; '.join(rivals)}) that "
+        "this report does not grade, and the file versions and grading times do not show "
+        "that the graded result is newer; run `bth parity regrade` for this record"
     )
 
 
@@ -618,10 +640,15 @@ def _scan_json_artifacts(
             candidates.extend((p, "report") for p in found if p.is_file())
         except OSError as exc:
             skips.append(_unreadable_from_error(rec_dir, "report", rec_dir.name, exc))
+    brought = brought_by_import(store.root)
     for sub, kind in (("reports", "report"), ("results", "result")):
         d = store.root / sub
         if d.is_dir():
-            candidates.extend((p, kind) for p in sorted(d.glob("*.json")) if p.name != "portable_manifest.json")
+            candidates.extend(
+                (p, kind)
+                for p in sorted(d.glob("*.json"))
+                if p.name != "portable_manifest.json" and not (kind == "result" and brought(p))
+            )
     # One report is kept per record and declaration (imported and own apart): the last one read.
     # Order by the version in the file name, so v10 wins over v2.
     candidates.sort(key=lambda c: (_name_version(c[0].name), str(c[0])))
@@ -911,7 +938,7 @@ def _collect_versions(
     stored_files = [
         (_name_version(p.name), p)
         for p in sorted((store.root / "results").glob("*.json"))
-        if not is_imported_file(p, imp_root)
+        if not (is_imported_file(p, imp_root) or brought(p))
     ]
     records: list[dict[str, Any]] = []
     for key, slot in entries_by_key.items():
@@ -1071,7 +1098,7 @@ def _collect_versions(
                 check, why = report_check(rep_meta.get("raw") or rep_obj)
                 if check:
                     notes.insert(0, f"this report failed its integrity check, do not rely on the badge ({why})")
-            if rep_obj is not None and report_source == "local":
+            if rep_obj is not None and report_source != "imported":
                 stale = stale_result_note(
                     str(rep_obj.get("result_sha256") or ""),
                     found_results + stored_files,
@@ -1081,7 +1108,9 @@ def _collect_versions(
                 )
                 if stale:
                     notes.insert(0, stale)
-                elsewhere = other_store_note(rep_obj, store.root)
+                elsewhere = (
+                    other_store_note(rep_obj, store.root) if report_source == "local" else ""
+                )
                 if elsewhere:
                     notes.append(elsewhere)
 
