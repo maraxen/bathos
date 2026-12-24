@@ -88,7 +88,7 @@ A change to the declared paths after the seal needs a new segment, or a person's
 
 ## After the run: check by hand
 
-1. Every implementer session, and every subagent it started, has a transcript in the audit. The audit counts `Agent` calls that did not fail against subagent transcripts, but cannot tell that a transcript is complete.
+1. Every implementer session, and every subagent it started, has a transcript in the audit. The audit asks for the transcript of each subagent that an `Agent` result names, but cannot tell that a transcript is complete.
 2. The read log in the audit JSON matches those transcripts.
 3. Every denial in `deny_log` is explained.
 4. Read `git log` for the declared paths from before the first open. The audit does not check code that was already there.
@@ -106,7 +106,7 @@ Rerun `bth cleanroom audit` for any record audited with an older bathos. `bth pa
 | `L2-hook` | A denied probe read, and a hook decision in enforce mode, between session open and seal by position in the log, for every tool call in the collected transcripts that ran | That the deny policy covers the reference; that the hook ran for a call that no transcript holds; reads by scripts or unlisted routes |
 | `L2-os` | Not awarded. `canary verify` tests a sandbox that it starts itself, not the session's | |
 
-The transcript search is separate from the L levels: it is not a level and does not raise one. It is written after the level, for example `L1; transcript search clean (6 of 6 calls covered)`.
+The transcript search is separate from the L levels: it is not a level and does not raise one. It is written after the level, for example `L1; transcript search clean (arguments of 6 of 6 tool calls searched)`.
 
 | Search result | What it means |
 |---|---|
@@ -119,6 +119,16 @@ A call that was rejected before it ran (a validation error, `File has not been r
 **The deny log is not tamper-evident.** It is a plain file in the store. Removing or adding a line changes what the audit finds, and `bth cleanroom policy hook-eval` writes the same entry as the hook. The audit shows that violations were looked for, not that the author was independent.
 
 Read the level from `bth cleanroom audit`. `bth cleanroom policy evidence` does not see transcripts or the seal, so it can say `L2-hook` where the audit says `L1`. Report a level together with these limits.
+
+## What must be in the evidence
+
+**Everything must be accounted for.** Each session in `provenance.implementer_sessions` needs an implementer `session open` with that id or key; each segment a seal and a transcript; each hook decision up to the session's last seal, and each denial anywhere, a call in a transcript; each tool result its call; each subagent its own transcript. A session with hook decisions under the record that was never opened counts too. Anything missing gives no L2, and the search is not clean.
+
+**A shell command that the user runs with `!`** in any transcript passed to the audit is seen by no hook, so it takes L2. Its text is searched like a call; its output is not. Run `bth` commands for the record from a separate terminal.
+
+**Known limits.** No live Claude Code session has run the hook yet: it has only been fed JSON by hand, so try one live run before quoting L2. A merge commit after the first implementer open gives `UNMAPPED_COMMIT` even if the other branch touched no declared path; audit the sealed commit in its own worktree (`git worktree add`, then `--worktree`). Text that a person pasted into the conversation is not searched.
+
+**The implementer must not let subagents edit the declared paths**: that gives `UNDECLARED_TRANSCRIPT_EDITOR`. A session closed while a call still waits for an answer leaves that call without a decision, which takes L2.
 
 ## A broken transcript line
 

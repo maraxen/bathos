@@ -391,7 +391,10 @@ def test_wp25_clean_session_achieves_l3_and_persists_record(tmp_path: Path) -> N
 
     assert res["level_achieved"] == "L2-hook"
     assert res["l3"] is True
-    assert res["display_level"] == "L2-hook; transcript search clean (1 of 1 calls covered)"
+    assert (
+        res["display_level"]
+        == "L2-hook; transcript search clean (arguments of 1 of 1 tool calls searched)"
+    )
     assert res["primary_finding_count"] == 0
     assert any(
         s["session_id"] == fx["session_id"]
@@ -785,7 +788,10 @@ def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     audit_data = json.loads(audit_cli.stdout)
     assert audit_data["ok"] is True
     assert audit_data["l3"] is True
-    assert audit_data["display_level"] == "L2-hook; transcript search clean (1 of 1 calls covered)"
+    assert (
+        audit_data["display_level"]
+        == "L2-hook; transcript search clean (arguments of 1 of 1 tool calls searched)"
+    )
 
     mcp_scan = asyncio.run(
         mcp_cleanroom_spec_scan_tool(

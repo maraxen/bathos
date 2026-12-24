@@ -6,9 +6,11 @@ All transcripts here are invented. The record shapes (``assistant``, ``user`` wi
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import subprocess
+import tomllib
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -17,12 +19,22 @@ import pytest
 
 from bathos.parity.cleanroom_audit import audit_cleanroom_record, cleanroom_audit_path
 from bathos.parity.cleanroom_cli import cleanroom_app
+from bathos.parity.cleanroom_mcp import policy_latch_payload
 from bathos.parity.cleanroom_policy import (
     build_l2_evidence_bundle,
     deny_log_path,
     evaluate_cleanroom_hook,
+    load_session_latch,
 )
-from bathos.parity.judgement import append_judgement
+from bathos.parity.cleanroom_session import SessionPair, open_session, seal_session
+from bathos.parity.judgement import JudgementActor, append_judgement
+from bathos.parity.ledger import (
+    KIND_DECLARATION,
+    append_entry,
+    pair_identity_key,
+    pair_key_string,
+    read_entries,
+)
 from bathos.parity.record_audit import _check_cleanroom_links
 from tests._cyclopts_runner import CyclopticRunner
 from tests._parity_clock import LEDGER_CLOCK, freeze_ledger_clock
@@ -649,7 +661,10 @@ def test_clean_search_is_written_in_words(tmp_path: Path) -> None:
     fx = _fx(tmp_path, seal=True)
     res = _audit(fx)
     assert res["l3"] is True
-    assert res["display_level"] == "L2-hook; transcript search clean (1 of 1 calls covered)"
+    assert (
+        res["display_level"]
+        == "L2-hook; transcript search clean (arguments of 1 of 1 tool calls searched)"
+    )
     out = _text(fx)
     assert res["display_level"] in out
     assert "separate from the L levels" in out
@@ -796,7 +811,10 @@ def test_seal_counts_the_broken_lines(tmp_path: Path) -> None:
 
 def test_calls_covered_counts_what_the_search_examined_not_hook_decisions(tmp_path: Path) -> None:
     res = _audit(_fx(tmp_path, seal=True, hook_call=False))
-    assert res["display_level"] == "L1; transcript search clean (1 of 1 calls covered)"
+    assert (
+        res["display_level"]
+        == "L1; transcript search clean (arguments of 1 of 1 tool calls searched)"
+    )
     assert res["hook_coverage"]["matched"] == 0
 
 
@@ -828,3 +846,383 @@ def test_l1_means_one_thing_everywhere() -> None:
         row = next(ln for ln in text.splitlines() if ln.startswith(("| `L1`", "| **L1**")))
         assert L1_PROVES[0] in row, path
         assert "existed before" in row.split("|")[-2], path
+
+
+# --- everything declared, opened or logged must be accounted for
+
+
+def _redeclare(fx: dict[str, Any], change: Any) -> None:
+    """Append the record's declaration again with *change* applied to its text."""
+    store = fx["store"]
+    last = [
+        e
+        for e in read_entries(store.root)
+        if e.kind == KIND_DECLARATION and e.record_id == fx["record_id"]
+    ][-1]
+    text = change(store.get_bytes(last.declaration_sha256).decode("utf-8"))
+    append_entry(
+        store,
+        kind=KIND_DECLARATION,
+        record_id=fx["record_id"],
+        declaration_sha256=store.put_bytes(text.encode("utf-8")),
+        pair_key=pair_key_string(pair_identity_key(tomllib.loads(text))),
+        payload={"record_id": fx["record_id"]},
+    )
+
+
+def _sessions_declared(fx: dict[str, Any], *names: str) -> None:
+    listed = ", ".join(f'"{n}"' for n in names)
+    _redeclare(
+        fx,
+        lambda text: text.replace(
+            f'implementer_sessions = ["{fx["session_id"]}"]', f"implementer_sessions = [{listed}]"
+        ),
+    )
+
+
+def _reopen(fx: dict[str, Any]) -> None:
+    """Open segment 1; segment 0 must be sealed."""
+    person = JudgementActor(kind="person", name="A Person")
+    latch = load_session_latch(fx["store"], fx["session_id"])
+    assert latch is not None
+    spec_sha = hashlib.sha256(fx["spec_file"].read_bytes()).hexdigest()
+    open_session(
+        fx["store"],
+        record_id=fx["record_id"],
+        role="implementer",
+        segment=1,
+        surface="claude_code",
+        pair=SessionPair(fx["session_id"], "dsp_aabbccddeeff0011"),
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256=spec_sha,
+        deny_policy_sha256=latch.deny_policy_sha256,
+        worktree=fx["repo"],
+        spec_sha256=spec_sha,
+    )
+
+
+def _seal_segment(fx: dict[str, Any], segment: int) -> None:
+    seal_session(
+        fx["store"],
+        record_id=fx["record_id"],
+        role="implementer",
+        key=fx["session_key"],
+        segment=segment,
+        transcript=fx["transcript_file"],
+        dispatch_records=fx["dispatch_file"],
+    )
+
+
+def _assert_incomplete(res: dict[str, Any], code: str) -> None:
+    assert code in _codes(res), res["display_level"]
+    assert res["l3"] is False
+    _assert_no_l2(res)
+    assert "transcript search incomplete" in res["display_level"]
+
+
+def test_declared_session_that_was_never_opened_is_missing(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _sessions_declared(fx, fx["session_id"], "sess-impl-02")
+    res = _sealed_audit(fx)
+    _assert_incomplete(res, "SESSION_NOT_OPENED")
+    assert "sess-impl-02" in str(res["findings"])
+
+
+def test_declared_session_key_is_accounted_for_by_its_open(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _sessions_declared(fx, fx["session_key"])
+    _assert_clean(_sealed_audit(fx))
+
+
+def test_hooked_call_between_two_segments_must_be_in_a_transcript(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _seal_segment(fx, 0)
+    _hook(fx, "toolu_gap", "Bash", {"command": "python run.py"})
+    _reopen(fx)
+    _call(fx, "toolu_next", "Bash", {"command": "ls"})
+    _seal_segment(fx, 1)
+    _assert_incomplete(_audit(fx), "DECISION_NOT_IN_TRANSCRIPT")
+
+
+def test_hooked_call_after_the_last_seal_is_exempt(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _seal_segment(fx, 0)
+    _hook(fx, "toolu_later", "Bash", {"command": "ls"})
+    _assert_clean(_audit(fx))
+
+
+def test_session_logged_under_the_record_but_never_opened_is_missing(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    policy_latch_payload(
+        session_id="sess-side",
+        worktree=str(fx["repo"]),
+        parity_store=str(fx["store"].root),
+        surface="claude_code",
+    )
+    evaluate_cleanroom_hook(
+        {
+            "session_id": "sess-side",
+            "tool_use_id": "toolu_side",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "cwd": str(fx["repo"]),
+        },
+        store=fx["store"],
+    )
+    _assert_incomplete(_sealed_audit(fx), "DECISION_NOT_IN_TRANSCRIPT")
+
+
+def test_tool_result_without_its_call_is_missing_evidence(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _result(fx, "toolu_cut", "done", error=False)
+    _assert_incomplete(_sealed_audit(fx), "RESULT_WITHOUT_CALL")
+
+
+def test_subagent_transcript_must_be_the_one_the_result_names(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _call(fx, "toolu_agent", "Agent", {"prompt": "look"})
+    _write(
+        fx,
+        {
+            "type": "user",
+            "uuid": "r-agent",
+            "toolUseResult": {"agentId": "aREAL"},
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_agent", "content": "ok"}],
+            },
+        },
+    )
+    other = fx["transcript_file"].with_name("agent-aOTHER.jsonl")
+    _write(
+        fx,
+        {
+            "type": "assistant",
+            "uuid": "o-1",
+            "agentId": "aOTHER",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_o",
+                        "name": "Bash",
+                        "input": {"command": "ls"},
+                    }
+                ],
+            },
+        },
+        other,
+    )
+    _hook(fx, "toolu_o", "Bash", {"command": "ls"}, agent_id="aOTHER")
+    res = _sealed_audit(fx, transcript_paths=[fx["transcript_file"], other])
+    _assert_incomplete(res, "SUBAGENT_TRANSCRIPT_NOT_COLLECTED")
+
+
+# --- the user's own `!` commands
+
+
+def _bang(fx: dict[str, Any], command: str) -> None:
+    _write(
+        fx,
+        {
+            "type": "user",
+            "uuid": f"b-{len(command)}",
+            "message": {"role": "user", "content": f"<bash-input>{command}</bash-input>"},
+        },
+    )
+
+
+def test_user_shell_command_that_reads_upstream_is_found(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _bang(fx, f"cat {fx['up_file']}")
+    res = _sealed_audit(fx)
+    assert "UPSTREAM_ACCESS_IN_TRANSCRIPT" in _codes(res), res["display_level"]
+    assert "transcript search not clean" in res["display_level"]
+    _assert_no_l2(res)
+
+
+def test_user_shell_command_takes_l2_and_says_so(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _bang(fx, "ls")
+    res = _sealed_audit(fx)
+    assert res["l3"] is True, res["findings"]
+    _assert_no_l2(res)
+    assert _said(res, "`!`", "hook")
+    assert any("`!`" in n for n in res["level_notices"])
+    assert res["display_level"].endswith("(arguments of 1 of 1 tool calls searched)")
+
+
+def test_user_shell_command_cannot_stand_for_a_hidden_call(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _hook(fx, "", "Bash", {"command": "ls"})
+    _bang(fx, "ls")
+    assert "DECISION_NOT_IN_TRANSCRIPT" in _codes(_sealed_audit(fx))
+
+
+def test_quoted_shell_command_is_not_a_command(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _write(
+        fx,
+        {
+            "type": "user",
+            "uuid": "q-1",
+            "message": {"role": "user", "content": "what does <bash-input>ls</bash-input> mean?"},
+        },
+    )
+    _assert_clean(_sealed_audit(fx))
+
+
+# --- request copies that compaction numbers again
+
+
+def test_renumbered_request_copy_is_not_a_second_call(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _call(fx, "toolu_a", "Bash", {"command": "ls"})
+    _blob(fx, "earliercard_1", "Bash", {"command": "ls"})
+    _assert_clean(_sealed_audit(fx))
+
+
+@pytest.mark.parametrize(("copy_id", "command"), [("toolu_lost", "ls"), ("earliercard_1", "pwd")])
+def test_other_copy_only_blocks_still_count(tmp_path: Path, copy_id: str, command: str) -> None:
+    fx = _fx(tmp_path)
+    _call(fx, "toolu_a", "Bash", {"command": "ls"})
+    _blob(fx, copy_id, "Bash", {"command": command})
+    _assert_no_l2(_sealed_audit(fx))
+
+
+# --- a stored audit after the evidence changed
+
+
+def _new_segment(fx: dict[str, Any]) -> None:
+    _reopen(fx)
+
+
+def _new_denial(fx: dict[str, Any]) -> None:
+    _hook(fx, "toolu_x", "Read", {"file_path": str(fx["up_file"])})
+
+
+def _dirty_file(fx: dict[str, Any]) -> None:
+    (fx["repo"] / "src" / "clean_impl.py").write_text("changed = 1\n", encoding="utf-8")
+
+
+def _new_path(fx: dict[str, Any]) -> None:
+    _redeclare(
+        fx,
+        lambda t: t.replace(
+            'paths = ["src/clean_impl.py"]', 'paths = ["src/clean_impl.py", "src/more.py"]'
+        ),
+    )
+
+
+@pytest.mark.parametrize("change", [_new_segment, _new_denial, _dirty_file, _new_path])
+def test_stored_audit_is_not_current_after_the_evidence_changed(
+    tmp_path: Path, change: Any
+) -> None:
+    fx = _fx(tmp_path, seal=True)
+    _audit(fx)
+    assert _links(fx)["level_achieved"] == "L2-hook"
+    change(fx)
+    links = _links(fx)
+    assert links["level_achieved"] is None
+    assert links["stale_reasons"]
+
+
+def test_session_that_goes_on_after_its_seal_keeps_the_stored_audit(tmp_path: Path) -> None:
+    fx = _fx(tmp_path, seal=True)
+    _audit(fx)
+    _hook(fx, "toolu_later", "Bash", {"command": "ls"})
+    assert _links(fx)["level_achieved"] == "L2-hook"
+
+
+def test_a_cap_never_gives_a_level_to_a_record_without_a_specification(tmp_path: Path) -> None:
+    fx = _fx(tmp_path, declared_spec=False)
+    _bang(fx, "ls")
+    res = _sealed_audit(fx)
+    assert res["level_achieved"] is None
+    assert [b["level_achieved"] for b in res["l2_evidence_by_session"].values()] == [None]
+
+
+def test_hooked_call_before_the_first_open_must_be_in_a_transcript(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _seal_segment(fx, 0)
+
+    def _decide(tool_id: str) -> None:
+        evaluate_cleanroom_hook(
+            {
+                "session_id": "sess-late",
+                "tool_use_id": tool_id,
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "cwd": str(fx["repo"]),
+            },
+            store=fx["store"],
+        )
+
+    policy_latch_payload(
+        session_id="sess-late",
+        worktree=str(fx["repo"]),
+        parity_store=str(fx["store"].root),
+        surface="claude_code",
+    )
+    _decide("toolu_before_open")
+    person = JudgementActor(kind="person", name="A Person")
+    spec_sha = hashlib.sha256(fx["spec_file"].read_bytes()).hexdigest()
+    latch = load_session_latch(fx["store"], "sess-late")
+    assert latch is not None
+    open_session(
+        fx["store"],
+        record_id=fx["record_id"],
+        role="implementer",
+        segment=0,
+        surface="claude_code",
+        pair=SessionPair("sess-late", "dsp_5555666677778888"),
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256=spec_sha,
+        deny_policy_sha256=latch.deny_policy_sha256,
+        worktree=fx["repo"],
+        spec_sha256=spec_sha,
+    )
+    res = _audit(fx)
+    assert any(
+        f["code"] == "DECISION_NOT_IN_TRANSCRIPT" and "toolu_before_open" in f["message"]
+        for f in res["findings"]
+    ), res["findings"]
+
+
+def test_implementer_open_known_only_by_dispatch_id_needs_its_transcript(tmp_path: Path) -> None:
+    fx = _fx(tmp_path)
+    _seal_segment(fx, 0)
+    person = JudgementActor(kind="person", name="A Person")
+    spec_sha = hashlib.sha256(fx["spec_file"].read_bytes()).hexdigest()
+    latch = load_session_latch(fx["store"], fx["session_id"])
+    assert latch is not None
+    open_session(
+        fx["store"],
+        record_id=fx["record_id"],
+        role="implementer",
+        surface="claude_code",
+        pair=SessionPair("", "dsp_1111222233334444"),
+        opened_by=person,
+        prompt_author=person,
+        prompt_sha256=spec_sha,
+        deny_policy_sha256=latch.deny_policy_sha256,
+        worktree=fx["repo"],
+        spec_sha256=spec_sha,
+    )
+    res = _audit(fx)
+    assert res["l3"] is False, res["display_level"]
+    _assert_no_l2(res)
+
+
+def test_sealed_segment_whose_stored_transcript_is_gone(tmp_path: Path) -> None:
+    fx = _fx(tmp_path, seal=True)
+    sha = hashlib.sha256(fx["transcript_file"].read_bytes()).hexdigest()
+    blob = fx["store"].blob_path(sha)
+    blob.chmod(0o600)
+    blob.unlink()
+    res = _audit(fx)
+    assert res["l3"] is False
+    _assert_no_l2(res)

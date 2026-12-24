@@ -278,7 +278,10 @@ def test_require_l3_passes_on_full_evidence_without_overrides(tmp_path: Path) ->
     fx = _setup_wp25_workspace(tmp_path)
     out = _cli_audit(fx, "--spec", str(fx["spec_file"]))
     assert out.exit_code == 0, out.output
-    assert "level: L2-hook; transcript search clean (1 of 1 calls covered)" in out.stdout
+    assert (
+        "level: L2-hook; transcript search clean (arguments of 1 of 1 tool calls searched)"
+        in out.stdout
+    )
     assert "1 hook decisions for 1 tool calls" in out.stdout
     assert f"base_commit={fx['base_sha']}" in out.stdout
     assert "impl_paths=src/clean_impl.py" in out.stdout

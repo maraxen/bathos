@@ -1848,6 +1848,10 @@ L2_REASON_TEXT = {
     ),
     "deny_log_changed": "the deny log changed before a recorded open or seal",
     "transcript_broken": "a collected transcript holds a broken line, which may hide a tool call",
+    "evidence_unaccounted": (
+        "something declared, opened or logged is not in the evidence (see the findings)"
+    ),
+    "user_shell_command": "the user ran a shell command with `!`, which no hook sees",
     "no_declared_spec": (
         "no declaration names a specification for this session (provenance.spec_sha256)"
     ),

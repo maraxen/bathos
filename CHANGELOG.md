@@ -20,15 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A hook decision that no transcript holds leaves the transcript search not clean or incomplete**, not only a denial.
 - **`L2-os` is no longer awarded:** `canary verify` tests its own sandbox, not the session's. The command stays.
 - **A denied file attached to the conversation leaves the transcript search not clean or incomplete.**
-- **Stored audits show their age:** `bth parity audit` gives no current level for an older audit format, or after HEAD or the declared spec has changed.
+- **Stored audits show their age:** `bth parity audit` gives no current level for an older audit format, or after HEAD, the declared spec, the record's declaration, sessions, judgements or denials, or the uncommitted files under the declared paths have changed.
 - **Judgements come only from the store:** the `commit_judgements` and `spec_adjudications` arguments are removed, and a commit attribution must be a person's `issue_clean_room` judgement.
-- **The search is written in words:** the audit prints for example `L1; transcript search clean (6 of 6 calls covered)`, or `not clean` or `incomplete` with the reasons, and says that the search is separate from the L levels. The stored field `l3` and `--require-l3` keep their names.
+- **The search is written in words:** the audit prints for example `L1; transcript search clean (arguments of 6 of 6 tool calls searched)`, or `not clean` or `incomplete` with the reasons, and says that the search is separate from the L levels. The stored field `l3` and `--require-l3` keep their names.
 - **No specification, no level:** a record whose declaration names no `spec_sha256`, or that has no readable declaration, gets `none`, not `L1`. `bth cleanroom policy evidence` does the same, also for a session that was never latched.
 - **L1 means one thing:** the record declares a specification. It does not show that the specification existed before the code.
 - **Broken transcript lines** are named with their line numbers by the audit and by `session seal`. Complete records on a line are read; a cut record gives no L2 and no clean search.
 - The audit lists roles that were never registered, and now asks for a `session open` for a session named only in a commit trailer.
 - Older records can still be audited, and get a lower level with the reason where evidence is missing.
 - **`bth parity amend`** refuses a `spec_sha256` list that does not keep the declared entries in order.
+- **Everything must be accounted for:** a declared implementer session that was never opened, a session with hook decisions under the record that was never opened, a hook decision before a session's last seal (also between segments) that no transcript holds, a tool result without its call, and a subagent transcript that its result names and that was not passed, each give no L2 and no clean search.
+- **A shell command that the user ran with `!`** in any collected transcript is searched like a call and takes L2, because no hook sees it.
+- **A request copy that compaction numbered again** (`earliercard_`) no longer counts as a second call.
+- **Known limits:** nobody has run the hook in a live session yet. A merge commit after the first implementer open gives `UNMAPPED_COMMIT` even if it touched no declared path.
 - **Parity report:** for a clean-room record, the rendered provenance section names `bth cleanroom audit` as the source of the level instead of "not computed".
 - **Limits:** the deny log is not tamper-evident. The audit shows that violations were looked for in the records it was given, not that the author was independent.
 
