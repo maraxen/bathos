@@ -127,7 +127,9 @@ def _stepback_after_run(campaign_id: str | None, catalog_dir: Path, cwd: Path | 
             source="runner_completion",
         )
     except Exception as exc:  # pragma: no cover - the helper already swallows; belt and braces
-        logger.warning("post-run step-back evaluation skipped for campaign %s: %s", campaign_id, exc)
+        logger.warning(
+            "post-run step-back evaluation skipped for campaign %s: %s", campaign_id, exc
+        )
 
 
 def _lookup_campaign(catalog_dir: Path, campaign_id: str):
@@ -2094,9 +2096,7 @@ def run_script(
 
 # ── Pushed-branch gate (#4272, FR-5). The decision logic is in bathos.pushed_gate. ───────────
 
-_PUSHED_NO_ENTRY_NOTICE = (
-    "note: pushed-gate: this run has no entry file, so no script was checked against a pushed commit"
-)
+_PUSHED_NO_ENTRY_NOTICE = "note: pushed-gate: this run has no entry file, so no script was checked against a pushed commit"
 
 
 def _pushed_collect(advisory: dict) -> None:
@@ -2110,9 +2110,11 @@ def _pushed_node_sha(script: Path | None, cwd: Path) -> tuple[str, str]:
     """The sha this node runs and its source, `"git"` or `"claimed"` (FR-7, `head_match`)."""
     if script is None:
         return "", ""
-    sha = capture_run_git_state(script, cwd).sha or ""
-    if sha:
-        return sha, "git"
+    state = capture_run_git_state(script, cwd)
+    if state.sha:
+        # A myxcel copy without .git reports the commit of its push manifest. Its files were compared
+        # with that manifest, but the commit itself is what the push claimed.
+        return state.sha, "git" if state.provenance_source == "git" else "claimed"
     for d in (script.resolve().parent, *script.resolve().parents):
         prov = d / ".myxcel_provenance.json"
         if prov.is_file():
@@ -2260,7 +2262,9 @@ def _pushed_gate_decide(
     surface = surface_var.get() or ("mcp" if collecting else "cli")
     if status == "refused":
         payload = refusal_payload(record, surface=surface)
-        event("run.preflight_unpushed_refused", error_code=payload["error_code"], pushed_gate=record)
+        event(
+            "run.preflight_unpushed_refused", error_code=payload["error_code"], pushed_gate=record
+        )
         print(payload["summary"], file=sys.stderr)
         print(payload["resolution_hint"], file=sys.stderr)
         # A collector (run_tool) prints the one result object itself.

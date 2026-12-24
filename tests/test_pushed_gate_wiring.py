@@ -19,7 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from bathos import pushed_gate as pg
-from bathos import remote_run
+from bathos import remote_run, runner
 from bathos.catalog import init_catalog, read_runs
 from bathos.cluster import build_submit_command
 from bathos.errors import BathosErrorCode, UnpushedRunCodeError
@@ -505,6 +505,21 @@ def test_node_sha_differs_skips(pushed: Path, cat: Path, tmp_path: Path, monkeyp
     rec = _meta(cat)["pushed_gate"]
     assert rec["checked_by"] == "attestation"
     assert rec["head_match"] == "differs"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [("git", "git"), ("myxcel-sidecar", "claimed"), ("myxcel-env", "claimed")],
+)
+def test_only_a_commit_read_from_git_counts_as_git(
+    tmp_path: Path, monkeypatch, source: str, expected: str
+) -> None:
+    """On a real node a verified push manifest supplies the commit; the record must not say git did."""
+    from bathos.git import GitState
+
+    state = GitState(hash="a" * 40, branch="main", dirty=False, provenance_source=source)
+    monkeypatch.setattr(runner, "capture_run_git_state", lambda *_: state)
+    assert runner._pushed_node_sha(tmp_path / "x.py", tmp_path) == ("a" * 40, expected)
 
 
 def test_slurm_without_attestation_no_git_refused(tmp_path: Path, cat: Path, monkeypatch) -> None:
