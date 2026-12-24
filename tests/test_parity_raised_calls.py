@@ -143,7 +143,9 @@ def _refusal_record(tmp_path: Path, *, register: str) -> dict[str, Any]:
             "[discrepancy.effect]\nmeasured = false\n",
             encoding="utf-8",
         )
-        register_discrepancies(disc, record_id="refusal-v1", parity_store=store, decl_path=decl_path)
+        register_discrepancies(
+            disc, record_id="refusal-v1", parity_store=store, decl_path=decl_path
+        )
 
     if register == "before":
         policy()
@@ -221,8 +223,9 @@ def test_a_refused_input_with_a_pre_registered_policy_difference_is_a_declared_d
     assert cells[ws["cids"][1]]["verdict"] == "declared_deviation", cells[ws["cids"][1]]
     assert _clause_value(result).startswith("PASSES EXCEPT DECLARED DEVIATIONS (1)")
     [item] = result["raised_calls"]
-    assert "the port raised PortRefusal on input 222222222222; the reference returned" in (
-        item["detail"]
+    assert (
+        "the port raised PortRefusal on input 222222222222; the reference returned"
+        in (item["detail"])
     )
     _, report = build_parity_report(
         ws["graded"].result_path,
@@ -401,14 +404,18 @@ def test_98_of_100_labels_and_a_raise_on_a_second_input_fails(tmp_path: Path) ->
     repo.mkdir()
     ws = _wp44._setup_two_cell_workspace(repo, record_id="labels-v1")
     decl_path, store, cat = ws["decl_path"], ws["store"], ws["cat"]
-    text = decl_path.read_text(encoding="utf-8").replace(
-        'parity_kind = "within_tolerance"\n'
-        'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }',
-        'parity_kind = "approximate"\n'
-        'metric = { id = "exact_match_rate", impl = "bathos.parity.metrics:compare_bitwise" }\n'
-        'quality_metric = "exact_match_rate"\nquality_budget = 0.9\n'
-        'gained_quantity = "latency"\ngained_measurement = "ms"',
-    ).replace('tolerance_id = "f32-owner"\n', "")
+    text = (
+        decl_path.read_text(encoding="utf-8")
+        .replace(
+            'parity_kind = "within_tolerance"\n'
+            'metric = { id = "max_abs_diff", impl = "bathos.parity.metrics:within_tolerance@builtin" }',
+            'parity_kind = "approximate"\n'
+            'metric = { id = "exact_match_rate", impl = "bathos.parity.metrics:compare_bitwise" }\n'
+            'quality_metric = "exact_match_rate"\nquality_budget = 0.9\n'
+            'gained_quantity = "latency"\ngained_measurement = "ms"',
+        )
+        .replace('tolerance_id = "f32-owner"\n', "")
+    )
     text = text[: text.rindex("\n[[cell_plan]]")]
     decl_path.write_text(text, encoding="utf-8")
     cid = _wp44._cell_id(tomllib.loads(text), 0)
@@ -416,9 +423,7 @@ def test_98_of_100_labels_and_a_raise_on_a_second_input_fails(tmp_path: Path) ->
     labels = np.arange(100, dtype=np.int32) % 3
     near = labels.copy()
     near[:2] += 1
-    write_run(
-        _wp44._make_run(decl_path, "r", timestamp=LEDGER_CLOCK + timedelta(minutes=5)), cat
-    )
+    write_run(_wp44._make_run(decl_path, "r", timestamp=LEDGER_CLOCK + timedelta(minutes=5)), cat)
     write_cell_evidence(
         store=store,
         record_id="labels-v1",
@@ -453,3 +458,29 @@ def test_only_a_failure_holm_could_pass_takes_the_crashed_flag(
     flags: list[str], counts: dict[str, int] | None, flagged: bool
 ) -> None:
     assert _holm_could_pass({"flags": flags, "input_counts": counts}) is flagged
+
+
+@pytest.mark.parametrize(
+    ("sha", "sealed", "reason"),
+    [
+        ("b" * 64, True, "a sealed reference cannot show a refusal"),
+        ("failed:TypeError", False, "its input has no digest"),
+        ("failed:TypeError", True, "its input has no digest"),
+    ],
+)
+def test_a_listed_raise_on_both_sides_that_cannot_be_agreed_says_why(
+    sha: str, sealed: bool, reason: str
+) -> None:
+    from bathos.parity.raised_calls import raise_details, unagreed_raises
+
+    calls = [
+        {"side": side, "input_sha256": sha, "outcome": "raised", "exception_type": "ValueError"}
+        for side in ("ours", "reference")
+    ]
+    items = unagreed_raises(
+        {"compared_calls": calls}, {"rejects_with": ["ValueError"]}, sealed=sealed
+    )
+    text = " ".join(raise_details(items))
+    assert text.count(reason) == 2
+    assert "holds a result" not in text
+    assert "not a listed rejection" not in text

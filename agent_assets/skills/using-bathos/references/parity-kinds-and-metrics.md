@@ -84,6 +84,8 @@ A port may refuse, on purpose, an input the original answers. Disclose it; do no
 
 **Raise your own exception class for a deliberate refusal** (for example `class UnsupportedInput(ValueError)`). Two `ValueError`s cannot be told apart, so a bug would read as your policy. The grader accepts whichever exception was recorded: a reviewer reads the reason against the named exception.
 
+**When a recorded raise fails an honest cell.** After a passing error such as a full disk, record a new run and supersede the old one: `bth supersede add run OLD run NEW "reason"`. A refusal counts as agreed only when both sides got the same input (same digest) and the reference is not sealed: call both through wrappers that take the same arrays, and leave out inputs that a sealed reference does not hold.
+
 In a `per_input` cell, an input stated as rejected with a listed exception instead counts as a failing input against `threshold`, and the result says "the port refused N of T inputs that the reference answered".
 
 ## Negative Controls for Uses (G23)
