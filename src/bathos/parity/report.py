@@ -2081,7 +2081,10 @@ def _summarize_t3_members(
         for item in manifest.get(section) or ():
             if not isinstance(item, Mapping):
                 continue
-            status = str(item.get("status") or "absent")
+            # A compared-call entry has no status: the bundle manifest holds it.
+            status = str(
+                item.get("status") or ("present" if section == "compared_calls" else "absent")
+            )
             if status not in counts:
                 status = "absent" if status in ("", "unknown") else status
             if section == "arrays":

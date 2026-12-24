@@ -24,11 +24,13 @@ file become ``?`` at one point, :func:`_utf8_safe`, so no page can fail to encod
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import hashlib
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
@@ -36,18 +38,26 @@ from bathos.errors import ParityStoreError
 from bathos.parity.history import (
     _parse_json_obj,
     _upgrade_if_needed,
+    brought_by_import,
     configured_declaration,
     is_imported_file,
     local_record_files,
+    other_store_note,
     query_parity_history,
+    report_check,
+    stale_result_note,
 )
-from bathos.parity.ledger import LEDGER_DIRNAME, latest_per_record, read_entries
+from bathos.parity.ledger import (
+    LEDGER_DIRNAME,
+    ParityLedgerError,
+    latest_per_record,
+    read_entries,
+)
 from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
     _default_report_path,
     _summarize_t3_members,
-    verify_report_tier_chain_in_memory,
 )
 from bathos.parity.report_diff import diff_parity_report_files
 from bathos.parity.schema import STANDARD_VERSION
@@ -111,6 +121,9 @@ class ParityRecordRow(TypedDict):
     older_note: str  # why this report is for an older declaration; "" otherwise
     conflict: str  # why two different reports claim this version; "" otherwise
     source: str  # "imported" (only reached under imported/) | "local" | ""
+    overall: str  # the report's own result, e.g. "INCONCLUSIVE"
+    stale: str  # why the report is not of the newest local result
+    other_store: str  # the report records a different parity store
 
 
 class ParityRecordListing(TypedDict):
@@ -341,6 +354,9 @@ def _row(
     older_note: str = "",
     conflict: str = "",
     source: str = "",
+    overall: str = "",
+    stale: str = "",
+    other_store: str = "",
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -358,6 +374,9 @@ def _row(
         older_note=older_note,
         conflict=conflict,
         source=source,
+        overall=overall,
+        stale=stale,
+        other_store=other_store,
     )
 
 
@@ -374,6 +393,8 @@ def row_state(row: ParityRecordRow) -> str:
         return "CONFLICT"
     if not row["verified"]:
         return "NOT VERIFIED"
+    if row["stale"]:
+        return "OUT OF DATE"
     if row["declaration"] == "older":
         return "OLDER DECLARATION"
     if status == "superseded":
@@ -384,7 +405,10 @@ def row_state(row: ParityRecordRow) -> str:
 def row_note(row: ParityRecordRow) -> str:
     """Everything a reader should know about a row besides its state word."""
     parts = [row["reason"]]
-    if not row["verified"]:
+    parts.extend([row["stale"], row["other_store"]])
+    if not row["verified"] and row["verify_reason"].startswith("older badge format"):
+        parts.append(f"Not verified, {row['verify_reason']}. Regrade it to get a current badge.")
+    elif not row["verified"]:
         parts.append(
             "Integrity check failed"
             + (f" ({row['verify_reason']})" if row["verify_reason"] else "")
@@ -394,12 +418,24 @@ def row_note(row: ParityRecordRow) -> str:
     parts.extend([row["conflict"], row["older_note"]])
     if row["status"] == "imported":
         parts.append(
-            "An imported copy. This store has its own report or result for this "
+            "An imported copy. There is a local report or result for this "
             "declaration, so this one is not used."
         )
     elif row["source"] == "imported":
         parts.append("This report was imported from a bundle.")
     return " ".join(p for p in parts if p)
+
+
+def _overall_text(view: dict[str, Any]) -> str:
+    """The result the report states for its clauses, e.g. ``"INCONCLUSIVE"``."""
+    found: list[str] = []
+    for clause in view.get("clauses") or ():
+        axes = clause.get("axes") if isinstance(clause, dict) else None
+        result = axes.get("result") if isinstance(axes, dict) else None
+        value = str(result.get("value") or "") if isinstance(result, dict) else ""
+        if value and value not in found:
+            found.append(value)
+    return "; ".join(found)
 
 
 def _verdict_text(view: dict[str, Any]) -> str:
@@ -467,11 +503,8 @@ def _read_report(
         ), None
     tool_obj = view.get("tool")
     tool_name = str(tool_obj.get("name") or "") if isinstance(tool_obj, dict) else ""
-    verified, verify_reason = True, ""
-    try:
-        verify_report_tier_chain_in_memory(obj)
-    except (*_READ_ERRORS, RecursionError) as exc:
-        verified, verify_reason = False, str(exc)
+    tag, verify_reason = report_check(obj)
+    verified = not tag
     row = _row(
         "ok",
         file=path.name,
@@ -481,6 +514,7 @@ def _read_report(
         schema_status=str(meta.get("status") or ""),
         tool=tool_name,
         verdicts=_verdict_text(view),
+        overall=_overall_text(view),
         verified=verified,
         verify_reason=verify_reason,
     )
@@ -528,7 +562,7 @@ def _newest_declarations(store: ParityStore) -> tuple[dict[str, str], set[tuple[
     ledger_dir = store.root / LEDGER_DIRNAME
     try:
         if ledger_dir.is_dir() and not os.access(ledger_dir, os.R_OK | os.X_OK):
-            raise PermissionError("ledger directory is not readable")
+            raise ParityLedgerError("ledger directory is not readable")
         entries = read_entries(store.root)
         latest = latest_per_record(entries)
     except Exception as exc:
@@ -537,7 +571,35 @@ def _newest_declarations(store: ParityStore) -> tuple[dict[str, str], set[tuple[
     return {rid: str(e.declaration_sha256).lower() for rid, e in latest.items()}, listed, ""
 
 
+_INDEX_CACHE: contextvars.ContextVar[dict[tuple[str, str], Any] | None] = contextvars.ContextVar(
+    "parity_index_cache", default=None
+)
+
+
+@contextlib.contextmanager
+def shared_index() -> Iterator[None]:
+    """Build the store index once for all the reads of one page."""
+    token = _INDEX_CACHE.set({})
+    try:
+        yield
+    finally:
+        _INDEX_CACHE.reset(token)
+
+
 def _build_index(
+    store: ParityStore,
+    project_root: Path | str | None = None,
+) -> tuple[list[ParityRecordRow], dict[tuple[str, str], list[tuple[int, Path]]]]:
+    cache = _INDEX_CACHE.get()
+    if cache is None:
+        return _build_index_uncached(store, project_root)
+    key = (str(store.root), str(project_root))
+    if key not in cache:
+        cache[key] = _build_index_uncached(store, project_root)
+    return cache[key]
+
+
+def _build_index_uncached(
     store: ParityStore,
     project_root: Path | str | None = None,
 ) -> tuple[list[ParityRecordRow], dict[tuple[str, str], list[tuple[int, Path]]]]:
@@ -556,6 +618,8 @@ def _build_index(
     decl_paths: dict[str, list[str]] = {}
     result_paths: dict[str, list[str]] = {}
     recorded_results: dict[tuple[str, str], str] = {}
+
+    brought = brought_by_import(store.root)
 
     def add(path: Path, version: int, expected_rid: str, *, imported: bool = False) -> None:
         if not imported and not is_imported_file(path, store.root / _IMPORTED_DIR):
@@ -583,7 +647,7 @@ def _build_index(
                 try:
                     meta = _parse_json_obj(meta_file.read_bytes(), source=meta_file.name)
                     dsha = str(meta.get("declaration_sha256") or meta_file.stem).lower()
-                    src = meta.get("source_path")
+                    src = None if brought(meta_file) else meta.get("source_path")
                     declared.add((rid, dsha))
                     if src:
                         decl_paths.setdefault(rid, []).append(str(src))
@@ -608,6 +672,12 @@ def _build_index(
                     str(meta.get("record_id") or reg_file.stem), "record_id"
                 )
                 known[rid] = str(meta.get("declaration_sha256") or known.get(rid, "")).lower()
+                if brought(reg_file):
+                    meta = {
+                        k: v
+                        for k, v in meta.items()
+                        if k not in ("decl_path", "result_path", "result_sha256")
+                    }
                 decl = meta.get("decl_path")
                 rsha_reg = str(meta.get("declaration_sha256") or "").lower()
                 if rsha_reg:
@@ -702,11 +772,18 @@ def _build_index(
                 (str(obj.get("record_id") or ""), str(obj.get("record_sha256") or "").lower())
             )
     own_results.update(stored_results)
+    result_files: dict[str, list[tuple[int, Path]]] = {}
+    stored_files = [
+        (_version_from_name(p.name), p)
+        for p in sorted((store.root / "results").glob("*.json"))
+        if not is_imported_file(p, imp)
+    ]
     for rid in sorted(set(decl_paths) | set(result_paths) | {k[0] for _p, _r, k in entries}):
         _reports, found_results = local_record_files(
             rid, decl_paths.get(rid, []), result_paths.get(rid, [])
         )
-        for path in [p for _v, p in found_results if not is_imported_file(p, imp)]:
+        result_files[rid] = [e for e in found_results if not is_imported_file(e[1], imp)]
+        for path in [p for _v, p in result_files[rid]]:
             try:
                 obj = _parse_json_obj(path.read_bytes(), source=path.name)
             except _READ_ERRORS:
@@ -730,6 +807,7 @@ def _build_index(
             return False
         return str(obj.get("result_sha256") or "").lower() != recorded
 
+    result_cache: dict[Path, Any] = {}
     newest_decl, listed, ledger_problem = _newest_declarations(store)
     unledgered = {rid for rid, _sha in declared - listed}
     first_path: dict[tuple[str, str, int], Path] = {}
@@ -779,6 +857,19 @@ def _build_index(
                     else "the parity ledger has no entry for this record"
                 )
                 row["reason"] = f"{why}, so a newer declaration may exist"
+            if idx == len(members) - 1 and row["source"] == "local":
+                try:
+                    report_obj = _parse_json_obj(members[-1][1].read_bytes(), source=row["file"])
+                except _READ_ERRORS:
+                    report_obj = {}
+                row["stale"] = stale_result_note(
+                    str(report_obj.get("result_sha256") or ""),
+                    result_files.get(key[0], []) + stored_files,
+                    key[0],
+                    key[1],
+                    result_cache,
+                )
+                row["other_store"] = other_store_note(report_obj, store.root)
             if newest and (key == (key[0], newest) or key in listed):
                 row["declaration"] = "newest" if newest == key[1] else "older"
             elif newest:
@@ -982,11 +1073,8 @@ def load_parity_record_report(
         view["status"] = "error"
         view["reason"] = "malformed report: cells must be a list of objects"
         return view
-    try:
-        verify_report_tier_chain_in_memory(report)
-        tier = TierChainState(verified=True, reason="")
-    except _READ_ERRORS as exc:
-        tier = TierChainState(verified=False, reason=str(exc))
+    tag, why = report_check(report)
+    tier = TierChainState(verified=not tag, reason=why)
     view["status"] = "ok"
     view["record_sha256"] = str(report.get("record_sha256") or "")
     view["version"] = chosen_version

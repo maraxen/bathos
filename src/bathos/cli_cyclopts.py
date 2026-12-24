@@ -6067,6 +6067,16 @@ def _one_line(value: object) -> str:
     return "".join(c if c.isprintable() else " " for c in str(value))
 
 
+def _history_tags(rec: dict) -> str:
+    """Where a row's report came from, and what is wrong with it."""
+    tags = _HISTORY_SOURCE_TAGS.get(str(rec.get("report_source") or ""), "")
+    if rec.get("report_stale"):
+        tags += " [OUT OF DATE]"
+    if rec.get("report_check"):
+        tags += f" [{rec['report_check']}]"
+    return tags
+
+
 def _report_unreadable_history(res: dict, *, json_out: bool, record: str = "") -> None:
     """Show each unreadable file that may belong to this request, once, on one stream.
 
@@ -6161,10 +6171,10 @@ def parity_history_cmd(
         badge_t0 = (rec.get("badge") or {}).get("t0") or "(no badge)"
         label_suffix = f" [{rec['schema_label']}]" if rec.get("schema_label") else ""
         ref_rel = f" ref={rec['reference_release']}" if rec.get("reference_release") else ""
-        source = _HISTORY_SOURCE_TAGS.get(str(rec.get("report_source") or ""), "")
+        source = _history_tags(rec)
         print(
             f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel})"
-            f"{label_suffix}{source}: {badge_t0}"
+            f"{label_suffix}{source}: {_one_line(badge_t0)}"
         )
         if rec.get("report_note"):
             print(f"    note: {_one_line(rec['report_note'])}")
@@ -6240,7 +6250,7 @@ def parity_history_diff_cmd(
     print(f"diff: {diff['rev_a']['revision']} -> {diff['rev_b']['revision']}")
     for side in ("rev_a", "rev_b"):
         rec = diff[side]
-        source = _HISTORY_SOURCE_TAGS.get(str(rec.get("report_source") or ""), "")
+        source = _history_tags(rec)
         if source or rec.get("report_note"):
             print(f"  {side}{source}: {_one_line(rec.get('report_note') or '')}")
     if diff["has_regressions"]:

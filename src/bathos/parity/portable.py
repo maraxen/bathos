@@ -13,16 +13,19 @@ no external ledger, and no live run catalog.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
 import logging
 import os
 import posixpath
+import shutil
 import tarfile
 import tempfile
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict
 from dataclasses import fields as dc_fields
 from datetime import UTC, datetime
@@ -40,10 +43,16 @@ from bathos.parity.grader import (
     _resolve_record_project_slug,
     _resolve_weights_artifact_path,
 )
-from bathos.parity.history import IMPORT_MARKER_SUFFIX
+from bathos.parity.history import (
+    IMPORT_MARKER_SUFFIX,
+    IMPORTED_DIR,
+    PROVENANCE_DIR,
+    is_imported_file,
+)
 from bathos.parity.judgement import judgement_root
 from bathos.parity.ledger import (
     KIND_DECLARATION,
+    LEDGER_DIRNAME,
     _entry_path,
     pair_identity_key,
     pair_key_string,
@@ -71,6 +80,7 @@ logger = logging.getLogger(__name__)
 
 PORTABLE_MANIFEST_FILENAME = "portable_manifest.json"
 PORTABLE_SCHEMA_VERSION = "portable_record.v1"
+IMPORT_LOCK_FILENAME = ".import.lock"
 _MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 _STREAM_CHUNK_BYTES = 1024 * 1024
 _VALID_RUN_FIELDS = frozenset(f.name for f in dc_fields(Run))
@@ -1387,13 +1397,10 @@ def read_imported_manifest(record_dir: Path | str) -> dict[str, Any] | None:
 
 
 class _InstallUndo:
-    """Remember what an import writes, so that a refused import can be taken back."""
+    """Remember what an import writes, so that a failed install can be taken back."""
 
-    def __init__(self, store_root: Path) -> None:
+    def __init__(self) -> None:
         self._prior: dict[Path, bytes | None] = {}
-        # Verification indexes a sealed dump it has not seen, beside the files written here.
-        self._indexes = store_root / "sealed_dumps"
-        self._indexed = set(self._indexes.glob("*.json"))
 
     def write(self, path: Path, data: bytes) -> None:
         if path not in self._prior:
@@ -1402,8 +1409,6 @@ class _InstallUndo:
 
     def undo(self, store_root: Path) -> None:
         """Restore replaced files and delete new ones; new content-addressed blobs stay."""
-        for path in set(self._indexes.glob("*.json")) - self._indexed:
-            self._prior.setdefault(path, None)
         for path, old in reversed(list(self._prior.items())):
             is_blob = path.parent.parent == store_root and path.name[:2] == path.parent.name
             try:
@@ -1412,7 +1417,78 @@ class _InstallUndo:
                 elif not is_blob:
                     path.unlink(missing_ok=True)
             except OSError as exc:
-                logger.error("could not undo a refused import at %s: %s", path, exc)
+                logger.error("could not undo a failed import at %s: %s", path, exc)
+
+
+def _verify_in_scratch_store(
+    manifest: Mapping[str, Any],
+    staged: Mapping[str, tuple[Path, str, int]],
+    expected_members: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], PortableReplayContext]:
+    """Run the full report verification on a throwaway copy of the bundle.
+
+    Nothing is installed unless this returns, so a refused bundle, or a process killed while
+    checking one, leaves the parity store and ``--out-dir`` untouched.
+    """
+    with tempfile.TemporaryDirectory(prefix="bth_portable_check_") as tmp_str:
+        scratch = Path(tmp_str).resolve()
+        store, out = scratch / "store", scratch / "record"
+        store.mkdir()
+        out.mkdir()
+
+        def place(tar_member: str, dst: Path) -> Path:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(staged[tar_member][0], dst)
+            return dst
+
+        for tp, meta in sorted(expected_members.items()):
+            if meta.get("store_rel_path") is not None:
+                place(tp, store / _validate_store_rel_path(str(meta["store_rel_path"])))
+        record: dict[str, Path] = {}
+        for key in ("declaration", "result", "report"):
+            entry = manifest["record_files"][key]
+            record[key] = place(
+                str(entry["tar_path"]), out / _safe_filename(str(entry["filename"]), key)
+            )
+        included = bool(manifest["weights"].get("included"))
+        weights: Path | None = None
+        if included:
+            wtp = str(manifest["weights"]["tar_path"])
+            weights = place(
+                wtp, out / "weights" / _safe_filename(posixpath.basename(wtp), "weights")
+            )
+        ctx = portable_replay_context_from_manifest(
+            manifest, weights_included=included, weights_local_path=weights
+        )
+        info = verify_parity_report(
+            record["report"],
+            result_path=record["result"],
+            decl_path=record["declaration"],
+            parity_store=store,
+            portable_context=ctx,
+        )
+    return info, ctx
+
+
+@contextlib.contextmanager
+def _import_lock(store_root: Path) -> Iterator[None]:
+    """One import into a store at a time, so that one cannot undo what another wrote."""
+    store_root.mkdir(parents=True, exist_ok=True)
+    with (store_root / IMPORT_LOCK_FILENAME).open("a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _refuse_overwrite(dst: Path, data: bytes, imported_root: Path) -> None:
+    """Refuse to replace a file that an import did not write."""
+    if not dst.exists() or (dst.is_file() and dst.read_bytes() == data):
+        return
+    if is_imported_file(dst, imported_root):
+        return
+    raise PortableRecordError(
+        f"Refusing to overwrite {dst}: it differs from the bundle's file and was not written "
+        "by an import. Move it, or choose another --out-dir."
+    )
 
 
 def import_portable_record(
@@ -1426,17 +1502,13 @@ def import_portable_record(
     Never creates evidence runs or mutates any bathos catalog. Refuses invalid/tampered/unsafe
     archives in a single-pass pre-scan before touching *parity_store* or *out_dir*.
 
-    A refusal or failure at any point after the first write takes back every file written,
-    so history and the explorer never read a refused record. A process killed mid-import
-    can still leave files behind.
+    The report is verified on a scratch copy before anything is installed. A failure while
+    installing takes back every file written; a process killed while installing can leave
+    part of a verified bundle behind.
     """
     store_root = Path(parity_store).resolve()
-    tx = _InstallUndo(store_root)
-    try:
-        return _import_portable_record(tar_path, store_root=store_root, out_dir=out_dir, tx=tx)
-    except BaseException:
-        tx.undo(store_root)
-        raise
+    require_parity_store(explicit=store_root)
+    return _import_portable_record(tar_path, store_root=store_root, out_dir=out_dir)
 
 
 def _import_portable_record(
@@ -1444,7 +1516,6 @@ def _import_portable_record(
     *,
     store_root: Path,
     out_dir: Path | str | None,
-    tx: _InstallUndo,
 ) -> dict[str, Any]:
     tar_p = Path(tar_path).resolve()
 
@@ -1516,79 +1587,105 @@ def _import_portable_record(
             raise PortableSecurityError(f"Verified archive lost {PORTABLE_MANIFEST_FILENAME}")
         manifest_bytes_v = manifest_staged[0].read_bytes()
 
-        # Pre-check existing immutable / CAS destinations in store_root before writing anything
-        store_writes: list[tuple[Path, Path, str]] = []
-        for tp, meta in sorted(expected_members.items()):
-            s_rel = meta.get("store_rel_path")
-            if s_rel is None:
-                continue
-            norm_rel = _validate_store_rel_path(str(s_rel))
-            dst = (store_root / norm_rel).resolve()
-            if store_root not in dst.parents:
-                raise PortableSecurityError(f"Store member path escapes store root: {norm_rel!r}")
-            staged_path, exp_sha, _sz = staged[tp]
-            if dst.exists():
-                if not dst.is_file():
-                    raise PortableSecurityError(f"Existing non-file at store destination: {dst}")
-                existing_sha = _sha256_bytes(dst.read_bytes())
-                if existing_sha != exp_sha:
-                    raise PortableSecurityError(
-                        f"Existing store member {norm_rel!r} conflicts with imported sha256 "
-                        f"({existing_sha} != {exp_sha})"
+        verify_info, ctx = _verify_in_scratch_store(manifest, staged, expected_members)
+
+        # Only a verified bundle reaches the store.
+        with _import_lock(store_root):
+            tx = _InstallUndo()
+            try:
+                # Pre-check existing immutable / CAS destinations in store_root before writing anything
+                store_writes: list[tuple[Path, Path, str]] = []
+                for tp, meta in sorted(expected_members.items()):
+                    s_rel = meta.get("store_rel_path")
+                    if s_rel is None:
+                        continue
+                    norm_rel = _validate_store_rel_path(str(s_rel))
+                    dst = (store_root / norm_rel).resolve()
+                    if store_root not in dst.parents:
+                        raise PortableSecurityError(f"Store member path escapes store root: {norm_rel!r}")
+                    staged_path, exp_sha, _sz = staged[tp]
+                    if dst.exists():
+                        if not dst.is_file():
+                            raise PortableSecurityError(f"Existing non-file at store destination: {dst}")
+                        existing_sha = _sha256_bytes(dst.read_bytes())
+                        if existing_sha != exp_sha:
+                            raise PortableSecurityError(
+                                f"Existing store member {norm_rel!r} conflicts with imported sha256 "
+                                f"({existing_sha} != {exp_sha})"
+                            )
+                    else:
+                        store_writes.append((staged_path, dst, exp_sha))
+
+                rf = manifest["record_files"]
+                record_targets: list[tuple[str, Path, bytes]] = []
+                for rf_key in ("declaration", "result", "report"):
+                    rf_entry = rf[rf_key]
+                    fname = _safe_filename(str(rf_entry["filename"]), rf_key)
+                    dst_rf = (target_out_dir / fname).resolve()
+                    if dst_rf.parent != target_out_dir:
+                        raise PortableSecurityError(f"Record file path escapes out_dir: {fname!r}")
+                    staged_path, _sha, _sz = staged[str(rf_entry["tar_path"])]
+                    record_targets.append((rf_key, dst_rf, staged_path.read_bytes()))
+
+                weights_obj = manifest["weights"]
+                weights_included = bool(weights_obj.get("included"))
+                if weights_included:
+                    wtp = str(weights_obj["tar_path"])
+                    wname = _safe_filename(posixpath.basename(wtp), "weights")
+                    record_targets.append(
+                        (
+                            "weights",
+                            (target_out_dir / "weights" / wname).resolve(),
+                            staged[wtp][0].read_bytes(),
+                        )
                     )
-            else:
-                store_writes.append((staged_path, dst, exp_sha))
 
-        # Install atomically into parity_store and out_dir
-        for staged_path, dst, _sha in store_writes:
-            tx.write(dst, staged_path.read_bytes())
+                # Outside imported/, a marker says which files an import wrote. A file already there
+                # with the same bytes that no import wrote stays the user's own.
+                imported_root = store_root / IMPORTED_DIR
+                markers: list[tuple[Path, bytes]] = []
+                if out_dir is not None:
+                    for _key, dst_rf, data in record_targets:
+                        _refuse_overwrite(dst_rf, data, imported_root)
+                        if not dst_rf.exists() or is_imported_file(dst_rf, imported_root):
+                            markers.append(
+                                (
+                                    dst_rf.with_name(dst_rf.name + IMPORT_MARKER_SUFFIX),
+                                    (_sha256_bytes(data) + "\n").encode("utf-8"),
+                                )
+                            )
 
-        rf = manifest["record_files"]
-        installed_record_paths: dict[str, Path] = {}
-        for rf_key in ("declaration", "result", "report"):
-            rf_entry = rf[rf_key]
-            fname = _safe_filename(str(rf_entry["filename"]), rf_key)
-            dst_rf = (target_out_dir / fname).resolve()
-            if dst_rf.parent != target_out_dir:
-                raise PortableSecurityError(f"Record file path escapes out_dir: {fname!r}")
-            staged_path, _sha, _sz = staged[str(rf_entry["tar_path"])]
-            tx.write(dst_rf, staged_path.read_bytes())
-            installed_record_paths[rf_key] = dst_rf
-        tx.write(manifest_dst, manifest_bytes_v)
-        if out_dir is not None:
-            # Outside imported/, mark the report and result as imported so that history and the
-            # explorer never read them as this store's own.
-            for rf_key in ("result", "report"):
-                written = installed_record_paths[rf_key]
-                tx.write(
-                    written.with_name(written.name + IMPORT_MARKER_SUFFIX),
-                    (_sha256_bytes(written.read_bytes()) + "\n").encode("utf-8"),
-                )
+                # Install. What marks files as imported goes first and the ledger goes last, so that
+                # an install cut short never shows an imported file as this store's own.
+                def rank(dst: Path) -> int:
+                    top = dst.relative_to(store_root).parts[0]
+                    return 2 if top == LEDGER_DIRNAME else 1 if top in ("declarations", "registrations") else 0
 
-        weights_obj = manifest["weights"]
-        weights_included = bool(weights_obj.get("included"))
-        weights_local_path: Path | None = None
-        if weights_included:
-            wtp = str(weights_obj["tar_path"])
-            wname = _safe_filename(posixpath.basename(wtp), "weights")
-            weights_local_path = (target_out_dir / "weights" / wname).resolve()
-            staged_path, _sha, _sz = staged[wtp]
-            tx.write(weights_local_path, staged_path.read_bytes())
-
-    # Build clean-shell PortableReplayContext and run verify_parity_report
-    ctx = portable_replay_context_from_manifest(
-        manifest,
-        weights_included=weights_included,
-        weights_local_path=weights_local_path,
-    )
-
-    verify_info = verify_parity_report(
-        installed_record_paths["report"],
-        result_path=installed_record_paths["result"],
-        decl_path=installed_record_paths["declaration"],
-        parity_store=store_root,
-        portable_context=ctx,
-    )
+                store_writes.sort(key=lambda w: (rank(w[1]), str(w[1])))
+                brought = {
+                    str(dst.relative_to(store_root)): sha
+                    for _staged, dst, sha in store_writes
+                    if rank(dst)
+                }
+                if brought:
+                    data = (json.dumps({"members": brought}, sort_keys=True) + "\n").encode("utf-8")
+                    tx.write(store_root / PROVENANCE_DIR / f"{_sha256_bytes(data)}.json", data)
+                for marker, data in markers:
+                    tx.write(marker, data)
+                for staged_path, dst, _sha in store_writes:
+                    if not rank(dst):
+                        tx.write(dst, staged_path.read_bytes())
+                installed_record_paths: dict[str, Path] = {}
+                for rf_key, dst_rf, data in record_targets:
+                    tx.write(dst_rf, data)
+                    installed_record_paths[rf_key] = dst_rf
+                for staged_path, dst, _sha in store_writes:
+                    if rank(dst):
+                        tx.write(dst, staged_path.read_bytes())
+                tx.write(manifest_dst, manifest_bytes_v)
+            except BaseException:
+                tx.undo(store_root)
+                raise
 
     report_obj = json.loads(installed_record_paths["report"].read_text(encoding="utf-8"))
     result_obj = json.loads(installed_record_paths["result"].read_text(encoding="utf-8"))

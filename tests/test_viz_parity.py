@@ -57,7 +57,7 @@ def _no_ambient_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _trust_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Treat every report as hash-clean. Tests that copy a report with a changed marker or
     verdict (a stand-in for a regrade) are about version order, not about integrity."""
-    monkeypatch.setattr(pd, "verify_report_tier_chain_in_memory", lambda _report: None)
+    monkeypatch.setattr(pd, "report_check", lambda _report: ("", ""))
 
 
 def _run(run_id: str = "run-12345") -> Run:

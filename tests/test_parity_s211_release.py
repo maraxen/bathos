@@ -372,13 +372,13 @@ def test_two_different_imported_reports_at_one_version_are_stated(tmp_path: Path
 
 
 def _listing(root: Path) -> dict[str, str]:
-    """Every file under *root* with its hash."""
+    """Every file under *root* with its hash, the import lock aside."""
     if not root.exists():
         return {}
     return {
         p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
         for p in sorted(root.rglob("*"))
-        if p.is_file()
+        if p.is_file() and p.name != portable.IMPORT_LOCK_FILENAME
     }
 
 

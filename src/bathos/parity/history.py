@@ -16,11 +16,13 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bathos import __version__
 from bathos.errors import ParityRecordConfigError
 from bathos.parity.badge import (
     format_reference_qualifier,
@@ -31,8 +33,10 @@ from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
     LEDGER_DIRNAME,
+    ParityLedgerError,
     read_entries,
 )
+from bathos.parity.pathdisplay import display_path
 from bathos.parity.record_config import (
     discover_record_reports,
     discover_record_results,
@@ -40,7 +44,9 @@ from bathos.parity.record_config import (
 )
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
+    ParityReportVerifyError,
     canonical_report_bytes,
+    verify_report_tier_chain_in_memory,
 )
 from bathos.parity.report_diff import diff_parity_reports
 from bathos.parity.schema import (
@@ -108,6 +114,8 @@ def _read_toml_bytes(raw: bytes, *, source: str) -> dict[str, Any]:
 
 IMPORTED_DIR = "imported"
 IMPORT_MARKER_SUFFIX = ".imported"
+# One file per import, listing the store members that import added (path and sha256).
+PROVENANCE_DIR = "import_provenance"
 _REPORT_SUFFIX = ".parity.report.json"
 _RESULT_SUFFIX = ".parity.result.json"
 
@@ -133,6 +141,145 @@ def is_imported_file(path: Path, imported_root: Path) -> bool:
         return marker.read_text(encoding="utf-8").strip() == hashlib.sha256(path.read_bytes()).hexdigest()
     except (OSError, UnicodeDecodeError):
         return True  # it was imported and cannot be shown to have changed since
+
+
+def brought_by_import(store_root: Path) -> Callable[[Path], bool]:
+    """A test for "this store file was added by an import, and has not changed since".
+
+    Paths named inside such a file are the exporter's, so nothing is read through them. If
+    the list of imported files cannot be read, every ledger, declaration and registration
+    file is treated as imported.
+    """
+    brought: dict[Path, str] = {}
+    unknown = False
+    try:
+        records = sorted((store_root / PROVENANCE_DIR).glob("*.json"))
+        for record in records:
+            for rel, sha in json.loads(record.read_text(encoding="utf-8"))["members"].items():
+                brought[store_root / rel] = str(sha)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        unknown = True
+
+    def is_brought(path: Path) -> bool:
+        if unknown:
+            return True
+        sha = brought.get(path)
+        if sha is None:
+            return False
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest() == sha
+        except OSError:
+            return True
+
+    return is_brought
+
+
+ResultSummary = tuple[str, str, str, str]  # record id, declaration sha, file sha, verdict counts
+
+
+def _summarise_result(path: Path) -> ResultSummary | None:
+    """What the stale check needs from one result file, or ``None`` if it cannot be read."""
+    try:
+        raw = path.read_bytes()
+        obj = json.loads(raw.decode("utf-8"))
+        rid = str(obj.get("record_id") or "")
+        sha = str(obj.get("record_sha256") or "").lower()
+        cells = [str(c.get("verdict") or "unknown") for c in obj.get("cells") or ()]
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return None
+    counts = ", ".join(f"{v} {cells.count(v)}" for v in sorted(set(cells)))
+    return rid, sha, hashlib.sha256(raw).hexdigest(), counts
+
+
+def stale_result_note(
+    report_sha: str,
+    results: Iterable[tuple[int, Path]],
+    record_id: str,
+    declaration_sha: str,
+    cache: dict[Path, ResultSummary | None],
+) -> str:
+    """Why a report is not the report of the newest local result, or ``""``.
+
+    *results* are this store's own result files as ``(version, path)``. The report is out of
+    date when any result of this record at the highest version is not the one it grades, or
+    when a result that cannot be read is at least as new.
+    """
+    found: list[tuple[int, str, str]] = []  # (version, sha, verdict counts)
+    unreadable: list[int] = []
+    for version, path in {p: (v, p) for v, p in results}.values():
+        if path not in cache:
+            cache[path] = _summarise_result(path)
+        summary = cache[path]
+        if summary is None:
+            unreadable.append(version)
+            continue
+        rid, sha, file_sha, counts = summary
+        if rid != record_id or (declaration_sha and sha != declaration_sha):
+            continue
+        found.append((version, file_sha, counts))
+    top = max((v for v, _s, _c in found), default=0)
+    if unreadable and max(unreadable) >= top:
+        return (
+            f"OUT OF DATE or unknown: a local result (version {max(unreadable)}) cannot be read, "
+            "so this report may not grade the newest result"
+        )
+    newer = sorted({c for v, s, c in found if v == top and s != report_sha.lower()})
+    if not newer:
+        return ""
+    return (
+        f"OUT OF DATE: the local result version {top} ({'; '.join(newer) or 'no cells'}) is not "
+        "the one this report grades, and has no report; build the report again"
+    )
+
+
+def _older_badge_version(raw: Mapping[str, Any]) -> str:
+    """The older bathos version whose T1 wording explains a failed badge check, or ``""``.
+
+    Only when the body hash matches, the stored T1 matches its own hash, and the stored T0
+    says what this version would say apart from the T1 reference.
+    """
+    try:
+        badge = raw["badge"]
+        body = {k: v for k, v in raw.items() if k != "badge"}
+        h2 = hashlib.sha256(canonical_report_bytes(body)).hexdigest()
+        t1, h1 = str(badge["t1"]), str(badge["t1_sha256"])
+        if badge["t2_sha256"] != h2 or hashlib.sha256(t1.encode("utf-8")).hexdigest() != h1:
+            return ""
+        if render_t1(body, h2) == t1:
+            return ""
+        version = str(body["generator"]["version"])
+        if parse_semver(version) >= parse_semver(__version__):
+            return ""
+        same = str(badge["t0"]) == render_t0(body, h1)
+    except (KeyError, TypeError, ValueError, AttributeError, SchemaVersionError, RecursionError):
+        return ""
+    return version if same else ""
+
+
+def report_check(raw: Mapping[str, Any]) -> tuple[str, str]:
+    """``("", "")`` for a report whose badge checks out, else ``(tag, reason)``."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            verify_report_tier_chain_in_memory(raw)
+    except (ParityReportVerifyError, KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
+        older = _older_badge_version(raw)
+        if older:
+            return "OLDER BADGE FORMAT", (
+                f"older badge format: written by bathos {older}, whose badge wording differs; "
+                "the report body hash matches"
+            )
+        return "NOT VERIFIED", str(exc)
+    return "", ""
+
+
+def other_store_note(report: Mapping[str, Any], store_root: Path) -> str:
+    """Say when a report records a different parity store from the one being read."""
+    meta = report.get("parity_store")
+    path = str(meta.get("path") or "") if isinstance(meta, Mapping) else ""
+    if not path or path in (str(store_root), display_path(str(store_root))):
+        return ""
+    return f"this report was graded in another store: {path}"
 
 
 def configured_declaration(record_id: str, start_dir: Path | str | None) -> str:
@@ -505,6 +652,8 @@ def _scan_json_artifacts(
         except (ParityHistoryError, SchemaVersionError, TypeError, ValueError, KeyError) as exc:
             skips.append(_unreadable_from_error(p, kind, rid_raw, exc))
             continue
+        if obj_up.get("schema_version") == REPORT_SCHEMA_VERSION:
+            meta = {**meta, "raw": obj}
         rid = rid_raw
         rsha = str(obj_up.get("record_sha256") or "").strip().lower()
         if not rid:
@@ -583,11 +732,11 @@ def _read_local(
     for ver, path in found:
         try:
             raw = _read_file_bytes(path, source=str(path))
-            obj, meta = _upgrade_if_needed(
-                _parse_json_obj(raw, source=str(path)), own_version=own_version
-            )
+            parsed = _parse_json_obj(raw, source=str(path))
+            obj, meta = _upgrade_if_needed(parsed, own_version=own_version)
             if kind == "report":
                 _validate_report_shape(obj, source=str(path))
+                meta = {**meta, "raw": parsed}
         except (ParityHistoryError, SchemaVersionError, OSError, ValueError, TypeError, KeyError) as exc:
             skips.append(_unreadable_from_error(path, kind, record_id, exc))
             unreadable = True
@@ -641,11 +790,12 @@ def _collect_versions(
     ledger_dir = store.root / LEDGER_DIRNAME
     try:
         if ledger_dir.is_dir() and not os.access(ledger_dir, os.R_OK | os.X_OK):
-            raise PermissionError(f"ledger directory is not readable: {ledger_dir}")
+            raise ParityLedgerError(f"ledger directory is not readable: {ledger_dir}")
         ledger_entries = read_entries(store.root)
     except Exception as exc:  # a damaged entry can raise more than ParityLedgerError
         raise ParityHistoryError(f"Failed reading parity ledger in {store.root}: {exc}") from exc
 
+    brought = brought_by_import(store.root)
     ledgered: set[tuple[str, str]] = set()
     declared: set[tuple[str, str]] = set()
     for le in ledger_entries:
@@ -670,15 +820,16 @@ def _collect_versions(
             slot["pair_key"] = le.pair_key
         if payload.get("head_commit"):
             slot["head_commit"] = str(payload["head_commit"])
-        slot["decl_paths"] += [str(payload[k]) for k in ("source_path", "decl_path") if payload.get(k)]
-        if payload.get("source_path"):
-            slot["decl_path"] = str(payload["source_path"])
-        if payload.get("decl_path"):
-            slot["decl_path"] = str(payload["decl_path"])
-        if payload.get("result_path"):
-            slot["result_path"] = str(payload["result_path"])
-        if payload.get("result_sha256"):
-            slot["result_sha256"] = str(payload["result_sha256"]).lower()
+        if not brought(ledger_dir / f"entry_{le.entry_id}.parquet"):
+            slot["decl_paths"] += [str(payload[k]) for k in ("source_path", "decl_path") if payload.get(k)]
+            if payload.get("source_path"):
+                slot["decl_path"] = str(payload["source_path"])
+            if payload.get("decl_path"):
+                slot["decl_path"] = str(payload["decl_path"])
+            if payload.get("result_path"):
+                slot["result_path"] = str(payload["result_path"])
+            if payload.get("result_sha256"):
+                slot["result_sha256"] = str(payload["result_sha256"]).lower()
         if payload.get("grade_run_id"):
             slot["grade_run_id"] = str(payload["grade_run_id"])
         if le.kind == KIND_REGISTRATION:
@@ -703,6 +854,8 @@ def _collect_versions(
                 dsha = str(meta.get("declaration_sha256") or meta_file.stem).strip().lower()
                 declared.add((rec_id, dsha))
                 slot = _ensure_slot(rec_id, dsha)
+                if brought(meta_file):
+                    meta = {k: v for k, v in meta.items() if k != "source_path"}
                 if meta.get("source_path"):
                     slot["decl_paths"].append(str(meta["source_path"]))
                 if not slot["timestamp"] and meta.get("declared_at"):
@@ -737,6 +890,8 @@ def _collect_versions(
             declared.add((rec_id, dsha))
             slot = _ensure_slot(rec_id, dsha)
             slot["registered"] = True
+            if brought(reg_file):
+                continue
             if rmeta.get("decl_path"):
                 slot["decl_paths"].append(str(rmeta["decl_path"]))
             if not slot["result_sha256"] and rmeta.get("result_sha256"):
@@ -751,6 +906,13 @@ def _collect_versions(
     for (rec_id, dsha) in sorted(set(reports_by_key) | set(imported_by_key) | set(results_by_key)):
         _ensure_slot(rec_id, dsha)
 
+    imp_root = store.root / IMPORTED_DIR
+    result_cache: dict[Path, ResultSummary | None] = {}
+    stored_files = [
+        (_name_version(p.name), p)
+        for p in sorted((store.root / "results").glob("*.json"))
+        if not is_imported_file(p, imp_root)
+    ]
     records: list[dict[str, Any]] = []
     for key, slot in entries_by_key.items():
         rec_id, decl_sha = key
@@ -832,7 +994,6 @@ def _collect_versions(
             found_reports, found_results = local_record_files(
                 rec_id, decl_paths, [slot["result_path"] or ""]
             )
-            imp_root = store.root / IMPORTED_DIR
             beside_imports = [e for e in found_reports if is_imported_file(e[1], imp_root)]
             found_reports = [e for e in found_reports if e not in beside_imports]
             found_results = [e for e in found_results if not is_imported_file(e[1], imp_root)]
@@ -886,7 +1047,7 @@ def _collect_versions(
                 report_source = "local_result"
             if rep_obj is None and imported_entry is not None:
                 notes.append(
-                    "an imported report exists but is not used: this store has its own result "
+                    "an imported report exists but is not used: there is a local result "
                     "or report for this version, and it could not be shown"
                 )
             elif (
@@ -904,6 +1065,25 @@ def _collect_versions(
                         "this row does not show the newest local report beside the declaration "
                         f"(version {newest_version}): {t0}"
                     )
+
+            check, stale = "", ""
+            if rep_obj is not None and report_source != "local_result":
+                check, why = report_check(rep_meta.get("raw") or rep_obj)
+                if check:
+                    notes.insert(0, f"this report failed its integrity check, do not rely on the badge ({why})")
+            if rep_obj is not None and report_source == "local":
+                stale = stale_result_note(
+                    str(rep_obj.get("result_sha256") or ""),
+                    found_results + stored_files,
+                    rec_id,
+                    decl_sha,
+                    result_cache,
+                )
+                if stale:
+                    notes.insert(0, stale)
+                elsewhere = other_store_note(rep_obj, store.root)
+                if elsewhere:
+                    notes.append(elsewhere)
 
             # Merge upgrade/version metadata across declaration, result, and report views
             eff_meta = next(
@@ -1003,6 +1183,8 @@ def _collect_versions(
                     "withheld": withheld,
                     "report_source": report_source,
                     "report_note": "; ".join(notes),
+                    "report_check": check,
+                    "report_stale": bool(stale),
                     "_report_obj": rep_obj,
                 }
             )

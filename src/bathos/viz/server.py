@@ -257,6 +257,10 @@ def _register_parity_routes(
 
     @app.get("/parity/records/{record_id}")
     def parity_record(record_id: str, request: Request) -> Response:
+        with pd.shared_index():
+            return _parity_record(record_id, request)
+
+    def _parity_record(record_id: str, request: Request) -> Response:
         qp = request.query_params
         sha = qp.get("record_sha256") or None
         version, version_ok = _version_arg(qp.get("report_version"))

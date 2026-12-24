@@ -28,14 +28,18 @@
 </ul>
 {% endif %}
 {% if view.status == "ok" %}
-  <p class="mono">Report version {{ view.version }} · file {{ view.file }} · record sha256 {{ view.record_sha256 }}</p>
+  <p class="mono">Report version {{ view.version }} · file {{ view.file }} · declaration sha256 {{ view.record_sha256 }}</p>
   {% if chosen and chosen.source == "imported" %}
   <p class="banner" role="status">IMPORTED REPORT: this report came from a bundle; it was not graded in this store.</p>
   {% endif %}
   {% if chosen and chosen.conflict %}
   <p class="banner banner-bad" role="alert">CONFLICT: {{ chosen.conflict }}. This page shows {{ view.file }}; do not rely on it.</p>
+  {% elif not tier.verified and tier.reason.startswith("older badge format") %}
+  <p class="banner banner-bad" role="alert">NOT VERIFIED, {{ tier.reason }}. Do not rely on the verdicts below until it is regraded.</p>
   {% elif not tier.verified %}
   <p class="banner banner-bad" role="alert">NOT VERIFIED: this report failed its integrity check. It was changed after it was written, or was written by a bathos version that formats badges differently (regrade it to tell which). Do not rely on the verdicts below.{% if tier.reason %} ({{ tier.reason }}){% endif %}</p>
+  {% elif chosen and chosen.stale %}
+  <p class="banner banner-bad" role="alert">{{ chosen.stale }}.</p>
   {% elif chosen and chosen.declaration == "older" %}
   <p class="banner" role="status">OLDER DECLARATION: {{ chosen.older_note }}</p>
   {% elif superseded %}
@@ -46,9 +50,14 @@
   <p class="banner" role="status">LATEST: report version {{ view.version }} is the newest version of this declaration.</p>
   {% endif %}
 
+  {% if chosen and chosen.other_store %}<p class="banner" role="status">Note: {{ chosen.other_store }}.</p>{% endif %}
+  {% if chosen and tier.verified and not chosen.stale and not chosen.conflict %}
+  <p>Verdict: <strong>{{ chosen.overall or "—" }}</strong>{% if chosen.verdicts %} · cells: {{ chosen.verdicts }}{% endif %}</p>
+  {% endif %}
+
   <h2>Verification</h2>
   <ul>
-    <li>T0–T2 chain: {% if tier.verified %}<strong>VERIFIED IN-MEMORY</strong>{% else %}<strong>NOT VERIFIED</strong>{% if tier.reason %} ({{ tier.reason }}){% endif %}{% endif %}</li>
+    <li>T0–T2 chain: {% if tier.verified and chosen and chosen.stale %}<strong>INTACT, BUT OUT OF DATE</strong>{% elif tier.verified %}<strong>VERIFIED IN-MEMORY</strong>{% else %}<strong>NOT VERIFIED</strong>{% if tier.reason %} ({{ tier.reason }}){% endif %}{% endif %}</li>
     <li>T3 store and bundle members: <strong>NOT CHECKED</strong> on this page. Member status and reason come from the bundle manifest; no member bytes are served.</li>
   </ul>
 
@@ -104,7 +113,7 @@
   {% if rows %}
   <h2>Store rows for this record</h2>
   <table>
-    <thead><tr><th>State</th><th>Version</th><th>Report sha256</th><th>File</th><th>Reason</th></tr></thead>
+    <thead><tr><th>State</th><th>Version</th><th>Declaration sha256</th><th>File</th><th>Reason</th></tr></thead>
     <tbody>
     {% for r in rows %}
       <tr>
