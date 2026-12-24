@@ -189,6 +189,12 @@ from bathos.parity.npy_stdlib import (
 )
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
+from bathos.parity.raised_calls import (
+    agreed_only_details,
+    raise_details,
+    refusal_details,
+    unagreed_raises,
+)
 from bathos.parity.record_config import load_same_agent_rule
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -3546,6 +3552,7 @@ def _evaluate_cell(
     target_repo_roots: Sequence[str | Path] = (),
     reference_repo_roots: Sequence[str | Path] = (),
     parity_mode: str = "confirmatory",
+    raised_calls_out: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -4300,6 +4307,37 @@ def _evaluate_cell(
         base_row["achieved_kinds"] = achieved_kinds
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+
+    # A recorded call that raised never disappears, whatever the other calls and runs returned.
+    if base_row["verdict"] not in ("waived", "not_covered"):
+        raised_by_manifest = [
+            unagreed_raises(m, effective_use, sealed=ref_kind == "sealed_dump")
+            for m in usable_manifests
+        ]
+        raised_items = [item for items in raised_by_manifest for item in items]
+        if raised_items and (base_row["verdict"] != "fail" or _holm_could_pass(base_row)):
+            base_row["verdict"] = "fail"
+            base_row["achieved_kinds"] = []
+            base_row["flags"] = [*base_row["flags"], "crashed"]
+            bad = {
+                m.get("manifest_sha256")
+                for m, items in zip(usable_manifests, raised_by_manifest, strict=True)
+                if items
+            }
+            for run_verdict in base_row["run_verdicts"]:
+                if run_verdict["manifest_sha256"] in bad and run_verdict["verdict"] != "fail":
+                    run_verdict["verdict"] = "fail"
+                    run_verdict["flags"] = [*run_verdict["flags"], "crashed"]
+        if raised_calls_out is not None:
+            details = raise_details(raised_items)
+            for m, items in zip(usable_manifests, raised_by_manifest, strict=True):
+                if not items:
+                    details += agreed_only_details(m)
+            if pooling_rule == "per_input":
+                details += refusal_details(
+                    usable_manifests, base_row.get("per_input_results") or {}
+                )
+            raised_calls_out.extend({"cell_id": cell_id, "detail": d} for d in details)
 
     # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
     # survived G03/G05. Confirmatory records only. Only a pass becomes inconclusive; any other verdict
@@ -5474,6 +5512,7 @@ def _build_result_payload(
     evidence_script_refs_by_cell: dict[str, tuple[list[Path], list[str]]] = {}
     cell_ev_levels: dict[str, tuple[str, ...]] = {}
     skipped_cids_local: set[str] = set()
+    raised_calls: list[dict[str, str]] = []
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
@@ -5548,6 +5587,7 @@ def _build_result_payload(
                 target_repo_roots=target_repo_roots,
                 reference_repo_roots=reference_repo_roots,
                 parity_mode=parity_mode_str,
+                raised_calls_out=raised_calls,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -6606,6 +6646,8 @@ def _build_result_payload(
         "prior_records_on_pair": prior_records_count,
         "bundle_sha256": None,
     }
+    if raised_calls:
+        payload["raised_calls"] = raised_calls
     if nc_problems:
         payload["negative_control_problems"] = nc_problems
     if nc_untied:
@@ -6978,6 +7020,33 @@ def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) ->
     return value
 
 
+def _holm_could_pass(row: Mapping[str, Any]) -> bool:
+    """A fail for a shortfall alone, with no crash counted: Holm re-decides such a cell."""
+    counts = row.get("input_counts") or {}
+    return set(row["flags"]) <= {"kind_shortfall"} and not counts.get("crashed")
+
+
+def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
+    """Name the grading rules added since 0.24.0 that changed an old result's cells."""
+    old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
+    reasons: dict[str, None] = {}
+    for cell in replayed.get("cells") or ():
+        before = old.get(cell.get("cell_id"))
+        if before is None:
+            continue
+        was, now = set(before.get("flags") or ()), set(cell.get("flags") or ())
+        if "crashed" in now - was:
+            reasons["a call that raised now fails its cell"] = None
+        if "use_not_discriminated" in was ^ now:
+            reasons[
+                "the rules for a negative control changed (it needs a finished run, recorded "
+                "calls, the sealed reference and port arrays unlike any that passed)"
+            ] = None
+    if stored.get("dual_display_result") != replayed.get("dual_display_result"):
+        reasons["a newer rule changed the result under the first declaration"] = None
+    return "; ".join(reasons)
+
+
 def _under_same_agent_rule(fn: Callable[..., GradeResult]) -> Callable[..., GradeResult]:
     """Run a grade under the ``[parity] same_agent_rule`` of the declaration's project."""
 
@@ -7299,6 +7368,7 @@ def grade_parity_record(
             # Compare with what such a result holds: none of the keys added since.
             added_problems = replayed.pop("negative_control_problems", [])
             replayed.pop("negative_controls_untied", None)
+            replayed.pop("raised_calls", None)
             replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
         if added_problems and replayed_bytes != existing_bytes:
@@ -7308,6 +7378,12 @@ def grade_parity_record(
                 "recorded calls and the sealed reference; under today's rule its control does not "
                 f"count ({why}). Record the control again from a new finished run and regrade"
             )
+        if predates_rule and replayed_bytes != existing_bytes:
+            why = _rule_changes_since(existing_obj, replayed)
+            if why:
+                raise ParityVerifyError(
+                    f"result at {out_p} was graded under an older rule: {why}. Regrade the record"
+                )
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []
         if replayed_bytes != existing_bytes:

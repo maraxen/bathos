@@ -4147,6 +4147,8 @@ def parity_grade_cmd(
         for p in res.result.get("negative_control_problems") or ():
             label = f"{p['use_id']} / {p['nc_id']}" if p.get("nc_id") else p["use_id"]
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
+        for p in res.result.get("raised_calls") or ():
+            print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "

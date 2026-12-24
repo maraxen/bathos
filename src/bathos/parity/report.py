@@ -2542,7 +2542,17 @@ def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
         out["negative_control_problems"] = [dict(p) for p in result["negative_control_problems"]]
     if result.get("negative_controls_untied"):
         out["negative_controls_untied"] = [dict(p) for p in result["negative_controls_untied"]]
+    if result.get("raised_calls"):
+        out["raised_calls"] = [dict(p) for p in result["raised_calls"]]
     return out
+
+
+def _raised_lines(report: Mapping[str, Any]) -> list[str]:
+    """One line per cell and kind of call that raised or was refused."""
+    return [
+        f"`{str(item.get('cell_id'))[:12]}`: {item.get('detail')}"
+        for item in report.get("raised_calls") or ()
+    ]
 
 
 def same_agent_rule_text(rule: str) -> str:
@@ -2592,6 +2602,10 @@ def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
     items += [
         f"<li><strong>Negative control not tied to a run:</strong> {esc(ln.replace('`', ''))}</li>"
         for ln in _untied_lines(report)
+    ]
+    items += [
+        f"<li><strong>Calls that raised:</strong> {esc(ln.replace('`', ''))}</li>"
+        for ln in _raised_lines(report)
     ]
     return "".join(items)
 
@@ -2896,6 +2910,7 @@ def render_report_markdown(
                 f"- **L0 same-agent rule:** {same_agent_rule_text(str(report['same_agent_rule']))}",
                 f"- **L0 negative controls:** {CALL_RECORDS_CAVEAT}",
                 *(f"- **L0 control not tied to a run:** {ln}" for ln in _untied_lines(report)),
+                *(f"- **L0 calls that raised:** {ln}" for ln in _raised_lines(report)),
             ]
             if report.get("same_agent_rule")
             else []
@@ -2942,6 +2957,10 @@ def render_report_markdown(
     if report.get("negative_control_problems"):
         l1_lines.extend(["", "## Negative controls that did not count", ""])
         l1_lines.extend(f"- {ln}" for ln in _control_lines(report))
+
+    if report.get("raised_calls"):
+        l1_lines.extend(["", "## Calls that raised", ""])
+        l1_lines.extend(f"- {ln}" for ln in _raised_lines(report))
 
     blocking, exceptions = _problem_cells(cells)
     l1_lines.extend(["", "## Cell Spotlight", ""])
@@ -4304,6 +4323,8 @@ def show_parity_report(
             slice_out["l0"]["negative_controls_not_tied_to_a_run"] = _untied_lines(report)
         if report.get("negative_control_problems"):
             slice_out["l0"]["negative_controls_not_counted"] = _control_lines(report)
+        if report.get("raised_calls"):
+            slice_out["l0"]["calls_that_raised"] = _raised_lines(report)
     if layer_key in {"L1", "L2", "L3", "all"}:
         slice_out["what_this_run_can_and_cannot_establish"] = report.get(
             "what_this_run_can_and_cannot_establish"

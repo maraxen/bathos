@@ -23,10 +23,12 @@ import pytest
 
 from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app
+from bathos.parity.compared_call import compared_call
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import compute_cell_id
 from bathos.parity.judgement import SAME_AGENT_RULES, JudgementActor, independence_problem
+from bathos.parity.nc_checks import unbroken_problem
 from bathos.parity.npy_stdlib import encode_npz
 from bathos.parity.schema import render_declaration_scaffold
 from bathos.parity.sealed_dump import ingest_sealed_dump
@@ -78,10 +80,22 @@ def _run_row(cat: Path, run_id: str, decl_path: Path, status: str = "completed")
     )
 
 
+def _with_use_line(text: str, line: str) -> str:
+    """*text* with *line* added to its first ``[[use]]`` table."""
+    return text.replace("[[use]]\n", f"[[use]]\n{line}\n", 1) if line else text
+
+
 class Rec:
     """One declared record with passing cell evidence and no control yet."""
 
-    def __init__(self, tmp_path: Path, *, sealed: bool) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        sealed: bool,
+        extra_calls: list[dict[str, Any]] | None = None,
+        use_extra: str = "",
+    ) -> None:
         self.tmp = tmp_path
         self.sealed = sealed
         if sealed:
@@ -101,7 +115,7 @@ class Rec:
                 render_declaration_scaffold(self.record_id).replace("0" * 64, sha, 1)
             )
             self.decl_path = repo / "d.parity.bth.toml"
-            self.decl_path.write_text(text, encoding="utf-8")
+            self.decl_path.write_text(_with_use_line(text, use_extra), encoding="utf-8")
             decl = tomllib.loads(text)
             declare_parity_record(self.decl_path, parity_store=self.store)
         else:
@@ -110,6 +124,10 @@ class Rec:
             )
             self.truth = np.array([1.0, 2.0, 3.0], dtype=np.float32)
             self.record_id = "demo-record-v1"
+            if use_extra:
+                text = _with_use_line(self.decl_path.read_text(encoding="utf-8"), use_extra)
+                self.decl_path.write_text(text, encoding="utf-8")
+                decl = tomllib.loads(text)
             declare_parity_record(self.decl_path, parity_store=self.store)
         self.zeros = np.zeros_like(self.truth)
         _run_row(self.cat, "run-good", self.decl_path)
@@ -125,7 +143,8 @@ class Rec:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             compared_calls=matching_both_sides(
                 {"scores": self.truth}, None if sealed else {"scores": self.truth}
-            ),
+            )
+            + (extra_calls or []),
             **extra,
         )
 
@@ -720,15 +739,22 @@ def test_per_cell_string_control_is_matched_cell_by_cell(tmp_path: Path, form: s
         ("behavioural", "raised", "control_crashed"),
     ],
 )
-def test_per_input_statuses(tmp_path: Path, kind: str, outcome: str, reason: str | None) -> None:
+@pytest.mark.parametrize("rejects_with", [None, ["ValueError"]], ids=["no-list", "other-listed"])
+def test_per_input_statuses(
+    tmp_path: Path, kind: str, outcome: str, reason: str | None, rejects_with: list[str] | None
+) -> None:
     from bathos.parity.grader_kinds import control_call_problem
 
     payload, npz = _direct_control(
         tmp_path,
         per_input={"a": {"agreed": False}},
-        compared_calls=[{"side": s, "outcome": outcome} for s in ("ours", "reference")],
+        compared_calls=[
+            {"side": s, "outcome": outcome, "exception": "RuntimeError"}
+            for s in ("ours", "reference")
+        ],
     )
-    found = control_call_problem(payload, npz, use={"id": "u", "parity_kind": kind}, sealed=None)
+    use = {"id": "u", "parity_kind": kind, "rejects_with": rejects_with}
+    found = control_call_problem(payload, npz, use=use, sealed=None)
     assert (found or {}).get("reason") == reason
 
 
@@ -996,3 +1022,62 @@ def test_expect_cells_string_control_counts_at_grade(tmp_path: Path) -> None:
         result["cells"][0]["flags"],
         result.get("negative_control_problems"),
     )
+
+
+def _raised_call(side: str, exc: type[Exception] = ValueError, arg: Any = 7) -> dict[str, Any]:
+    def boom(_x: Any) -> Any:
+        raise exc("no")
+
+    with compared_call(side=side, frameworks=["none"]) as cc, pytest.raises(exc):
+        cc.call(boom, arg)
+    return cc.records[0]
+
+
+REJECTS = 'rejects_with = ["ValueError"]'
+
+
+@pytest.mark.parametrize(
+    ("use_extra", "exc", "counts"),
+    [(REJECTS, ValueError, True), (REJECTS, RuntimeError, False), ("", ValueError, False)],
+    ids=["listed", "unlisted", "no-list"],
+)
+def test_control_with_a_raised_call_beside_a_returned_one(
+    tmp_path: Path, use_extra: str, exc: type[Exception], counts: bool
+) -> None:
+    rec = Rec(tmp_path, sealed=False, use_extra=use_extra)
+    records = matching_both_sides({"scores": rec.zeros}, {"scores": rec.truth})
+    ours_p, ref_p = tmp_path / "o.npz", tmp_path / "r.npz"
+    ours_p.write_bytes(encode_npz({"scores": rec.zeros}))
+    ref_p.write_bytes(encode_npz({"scores": rec.truth}))
+    res = rec.cli(
+        "parity", "nc", "record", rec.record_id, "--use-id", "score-main",
+        "--run-id", "run-good", "--actor", json.dumps(OTHER),
+        "--ours-npz", str(ours_p), "--reference-npz", str(ref_p),
+        "--parity-store", str(rec.store),
+        "--compared-calls", json.dumps([*records, _raised_call("ours", exc)]),
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+    if counts:
+        _assert_counts(rec)
+    else:
+        _assert_refused(rec, "control_crashed")
+
+
+@pytest.mark.parametrize(
+    ("control", "broken"),
+    [
+        ({"a": [2.0], "b": [1.0]}, True),
+        ({"a": [1.0], "b": [2.0]}, False),
+        ({"c": [2.0], "d": [1.0]}, False),
+    ],
+    ids=["swapped", "same", "only-renamed"],
+)
+def test_a_control_that_swaps_two_outputs_is_a_broken_port(
+    control: dict[str, list[float]], broken: bool
+) -> None:
+    def arrays(spec: dict[str, list[float]]) -> dict[str, Any]:
+        return {k: np.array(v, dtype=np.float32) for k, v in spec.items()}
+
+    passing = arrays({"a": [1.0], "b": [2.0]})
+    found = unbroken_problem(arrays(control), passing, [(passing, passing)])
+    assert (found is None) == broken, found

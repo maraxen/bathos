@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from bathos.parity.npy_stdlib import BF16_DTYPE, RawArray
+from bathos.parity.raised_calls import is_listed_rejection, listed_rejections
 
 NO_CONTROL = "no_control_recorded"
 UNREADABLE = "control_unreadable"
@@ -120,6 +121,12 @@ _NEXT_STEPS = {
 }
 
 
+EXPECT_CELLS_HINT = (
+    "A control is compared with every passing cell of the use; if the defect changes only some "
+    "cells, name them in expect_cells and record the control cell by cell"
+)
+
+
 def problem(reason: str, detail: str = "") -> dict[str, str]:
     """One reason a control does not count, as stored in the result."""
     phrase = _PHRASES.get(reason, reason)
@@ -142,11 +149,14 @@ def record_hint(sealed: bool) -> str:
 def _raised_problem(
     records: Sequence[Mapping[str, Any]], sides: Sequence[str], use: Mapping[str, Any]
 ) -> dict[str, str] | None:
-    """A call that raised is a crash, not a discrimination, unless the use declares a rejection."""
-    if use.get("rejects_with"):
-        return None
+    """A call that raised is a crash, not a discrimination, unless it is a listed rejection."""
+    listed = listed_rejections(use)
     for c in records:
-        if str(c.get("side", "")) in sides and str(c.get("outcome", "")) == "raised":
+        if (
+            str(c.get("side", "")) in sides
+            and str(c.get("outcome", "")) == "raised"
+            and not is_listed_rejection(c, listed)
+        ):
             return problem(
                 CRASHED,
                 f"a call on side={c.get('side')!r} raised; record a control whose code returns",
@@ -185,13 +195,20 @@ def unbroken_problem(
     """
     from bathos.parity.grader_kinds import _array_digest
 
-    def digests(arrays: Mapping[str, Any]) -> list[str]:
-        return sorted(_array_digest(v) for v in _typed(arrays).values())
+    def digests(arrays: Mapping[str, Any]) -> dict[str, str]:
+        return {k: _array_digest(v) for k, v in _typed(arrays).items()}
 
     if not ours_arrays or not passing:
         return None
     ours = digests(ours_arrays)
-    if digests(ref_arrays) == ours or any(digests(p[0]) == ours for p in passing):
+
+    def same(other: Mapping[str, str]) -> bool:
+        # By output name, so that swapped outputs differ; renaming them alone breaks nothing.
+        if len(ours) > 1 and set(ours) == set(other):
+            return ours == other
+        return sorted(ours.values()) == sorted(other.values())
+
+    if same(digests(ref_arrays)) or any(same(digests(p[0])) for p in passing):
         return problem(
             NOT_BROKEN,
             "they are identical to port arrays that passed for this use; "

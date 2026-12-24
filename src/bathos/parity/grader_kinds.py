@@ -51,6 +51,7 @@ from bathos.parity.nc_checks import (
     CRASHED,
     DEFECT_OUTSIDE,
     DID_NOT_FAIL,
+    EXPECT_CELLS_HINT,
     NO_CALLS,
     NO_CONTROL,
     PER_INPUT_REFUSED,
@@ -72,6 +73,7 @@ from bathos.parity.npy_stdlib import (
     decode_npz,
     encode_npz,
 )
+from bathos.parity.raised_calls import is_listed_rejection, listed_rejections
 from bathos.parity.schema import (
     CORRELATION_RANK_METRICS,
     DATA_TIER_RANK,
@@ -1675,21 +1677,9 @@ def check_g25_manifest(
             raised_recs = [c for c in matches if str(c.get("outcome", "")) == "raised"]
             if not raised_recs:
                 return {"verdict": "inconclusive", "flags": ["side_not_invoked"]}
-            allowed_exc = {str(e) for e in (use.get("rejects_with") or [])}
+            listed = listed_rejections(use)
             for c in raised_recs:
-                exc_name = str(c.get("exception") or c.get("exception_type") or "")
-                short_exc = exc_name.split(".")[-1]
-                exit_raw = c.get("exit_status")
-                exit_str = str(exit_raw) if exit_raw is not None else ""
-                exit_matched = bool(exit_str) and (
-                    exit_str in allowed_exc or f"exit_status={exit_str}" in allowed_exc
-                )
-                if (
-                    allowed_exc
-                    and exc_name not in allowed_exc
-                    and short_exc not in allowed_exc
-                    and not exit_matched
-                ):
+                if listed and not is_listed_rejection(c, listed):
                     return {"verdict": "fail", "flags": ["crashed"], "crashed": True}
             continue
 
@@ -5638,6 +5628,8 @@ def check_g23_use_discrimination(
                                     if str(x["cell_id"]) in passing
                                 ],
                             )
+                            if why:
+                                why = {**why, "detail": f"{why['detail']}. {EXPECT_CELLS_HINT}"}
                             one_ok = why is None
 
                     if not one_ok:
