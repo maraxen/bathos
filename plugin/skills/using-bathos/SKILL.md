@@ -576,6 +576,8 @@ negative_outcome = ["fail", "marginal"]
 
 The control block is declarative; it feeds Sprint Audit Signal 9 (see below).
 
+**Which labels count as a pass for e-values, the Union Gate and the citation check.** A declared, non-residual outcome counts as a pass unless its name says otherwise (`fail`, `failed`, `marginal`, `invalid`, `error`, `unknown`, `rejected`, `falsified`, `no_go`, or a `_fail`, `_failed`, `_invalid`, `_rejected` suffix), is a reserved label, or is listed in `[controls] negative_outcome`. So names such as `not_supported`, `no_effect`, `null_result` or `unstable` **count in favour of the hypothesis** unless you list them in `negative_outcome`. A run that failed to complete never does. A finished run with a non-pass label contradicts a Union Gate clause it discriminates.
+
 ### bth submit Gate
 
 Two separate gate mechanisms protect experimental discipline (see **bathos-cluster** for `bth submit` itself):

@@ -106,7 +106,7 @@ Five triggers, four opt-in and `near_bound` default ON, each writing one JSON fi
 | `outcome_failed` | a run's computed outcome lands outside the pass direction | `BTH_OBLIGATION_OUTCOME_FAILED` |
 | `adversarial_check_fired` | the selected branch's `adversarial_check` evaluates FALSE | `BTH_OBLIGATION_ADVERSARIAL_CHECK_FIRED` |
 | `campaign_confounded` | a campaign concluded `confounded` | `BTH_OBLIGATION_CAMPAIGN_CONFOUNDED` |
-| `citation_contradicted` | a `[[review.literature]]` entry with `disposition = "supports"` cites a hypothesis the observed outcome disfavors | `BTH_OBLIGATION_CITATION_CONTRADICTED` |
+| `citation_contradicted` | a `[[review.literature]]` entry with `disposition = "supports"` cites a hypothesis the observed outcome disfavors; failed, crashed and `verdict_override` runs never open it | `BTH_OBLIGATION_CITATION_CONTRADICTED` |
 | `near_bound` | a clean run's `[breakdown]` aggregate sits at its `bound` (one of >=2 units over, or within `margin`); **default ON**, set `=0` / `near_bound = false` to opt out; discharged by a format-2 postmortem `[fork]`, see **using-bathos** (Distributional Breakdown) | `BTH_OBLIGATION_NEAR_BOUND` |
 
 Resolution order: env var → `.bth.toml [obligations] <trigger>` → off (on for `near_bound`). Opening is idempotent per
