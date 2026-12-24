@@ -106,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           files=$(python3 scripts/ci/shard_tests.py --shard ${{ matrix.shard }} --total 8)
-          uv run pytest -o addopts= -q --durations=0 $files
+          uv run pytest -o addopts= -q $files
 
   test:
     name: test (3.13)
