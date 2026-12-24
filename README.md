@@ -71,6 +71,7 @@ bth sql "SELECT project_slug, count(*) FROM runs GROUP BY 1"
 **`bth sync`** — Sync cool-tier catalog to/from cluster (v0.4+: per-project filtered)
 - `bth sync [<remote>]` — push only this project's runs to the remote (filtered by `project_slug`)
 - `bth sync [<remote>] --pull` — pull only this project's runs from the remote
+- `bth sync --machine <name>` — pull every project's run log from one machine; `bth sync --status` shows what arrived
 - Output: `Pushed 47 runs (filtered 275 from other projects) to 'engaging' in 1.2s`
 - Config: `sync_filter = "none"` in `.bth.toml` disables filtering (pushes all projects)
 

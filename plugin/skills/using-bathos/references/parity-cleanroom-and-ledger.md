@@ -1,21 +1,28 @@
 # Clean-Room Levels and the Metric-Choice Ledger (WP15)
 
-Reference for clean-room independence claims (`L1`, `L2-hook`, `L2-os`, `L3`, `[port_provenance]`) and the metric-choice ledger (`bth parity metrics`, `WP15`) (Spec 261123 §3.12, §5).
+Reference for clean-room independence claims (the L levels `L1`, `L2-hook`, `L2-os`, the transcript search, `[port_provenance]`) and the metric-choice ledger (`bth parity metrics`, `WP15`) (Spec 261123 §3.12, §5).
 
 ## Clean-Room Levels & What Each Proves
 
 **Parity proves behaviour, never independence.** Clean-room declarations keep verifier-only fields (`verifier_sessions`, `live_reference`, `[[component]].reference_seam`) in a separate TOML referenced by `verifier_only_toml_sha256` (`bth parity declare --verifier-toml ... --require-verifier-toml`), keep `spec_sha256` append-only, and forbid `read_upstream_source = true` or upstream file/line citations in clean-room source. Non-clean-room port scripts declare `[port_provenance]` (not `[provenance]`).
 
-Register sessions around implementation with `bth cleanroom session open --record <R> --role <ROLE> ...` (before changes) and `bth cleanroom session seal <key> --record <R> --role <ROLE> --segment <N> --transcript <path>`. `CLEAN_ROOM_LEVELS` accepts `{"L1", "L2-hook", "L2-os"}` as pre-implementation claimed levels; `L3` trace-audit (`bth cleanroom audit <record>` / MCP `cleanroom_audit`, plus `bth cleanroom spec-scan` / MCP `cleanroom_spec_scan`) is **now implemented by WP25 (`#254`)** and appends `+ L3` to `display_level` (`"<level_achieved> + L3"`) when its audit verifies (checked by `bth parity audit`, WP29b).
+Register sessions around implementation with `bth cleanroom session open --record <R> --role <ROLE> ...` (before changes) and `bth cleanroom session seal <key> --record <R> --role <ROLE> --segment <N> --transcript <path>`. `CLEAN_ROOM_LEVELS` accepts `{"L1", "L2-hook", "L2-os"}` as pre-implementation claimed levels. The **transcript search** (`bth cleanroom audit <record>` / MCP `cleanroom_audit`, plus `bth cleanroom spec-scan` / MCP `cleanroom_spec_scan`; read by `bth parity audit`) is separate from the L levels: it is not a level and does not raise one. It is reported in words after the level, for example `L1; transcript search clean (6 of 6 calls covered)`, or `not clean` or `incomplete` with the reasons. The stored field is `l3`, and the option that requires a clean search is `--require-l3`.
 
 | Level | Mechanism | What it proves | What it does NOT prove |
 |---|---|---|---|
-| **L1** (declared) | Pre-registered spec (`spec_sha256`), `spec_author != implementer`, declared sessions, self-reported read log | A commitment and spec existed before implementation, and what context the implementer was given | That the implementer did not read upstream |
-| **L2-hook** (hook-enforced) | PreToolUse policy hook latched in `enforce` mode, a denied probe read, and a logged hook decision between `session open` and `session seal` for every tool call in the collected transcripts | The hook ran on each of those calls under the declared policy. Denied calls are listed | Reads by executed scripts or child processes; unlisted mirrors/copies; calls or sessions that no transcript holds; human copy-paste; memorisation |
-| **L2-os** (top pre-exec enforced level) | `L2-hook` + OS-level read denial (e.g. sandbox bubblewrap) across the session and all child processes, verified by an **invisible canary** (`ENOENT` / empty dir); optional network egress denial probe | Everything in `L2-hook`, plus the session and its child processes could not read denied roots or package caches (and could not fetch upstream if egress was restricted and probed) | That no read was attempted (OS denial looks like absence and leaves no error, S19); unprobed child-process network fetches; unlisted mirrors; undeclared sessions; human copy-paste; memorisation |
-| **L3** *(WP25 `#254`, implemented)* | `bth cleanroom audit <record> --spec <spec> --upstream-checkout <dir>` (and `bth cleanroom spec-scan`) across commit trailers, dispatch records, archived transcripts and the deny log (`--require-l3`). Base commit, paths and policy come from the ledger and declaration | No violation was found in the records the audit was given. Missing evidence withholds it | That the author was independent; that transcripts are complete; who authored a commit; that the deny log was not edited (it is not tamper-evident); memorisation |
+| **none** | No readable declaration, or one that names no specification | Nothing | Anything |
+| **L1** (declared) | A declaration with `spec_sha256`; nothing else is checked | The record declares a specification (provenance.spec_sha256) | That the specification existed before the code, or what the implementer was given; that the implementer did not read upstream |
+| **L2-hook** (hook-enforced) | PreToolUse policy hook latched in `enforce` mode, a denied probe read, and a logged hook decision between `session open` and `session seal` (by position in the log) for every tool call in the collected transcripts that ran, matched by `tool_use_id` | The hook ran on each of those calls under the declared policy. Denied calls are listed | That the policy covers the reference; reads by executed scripts or child processes; unlisted mirrors/copies; calls or sessions that no transcript holds; human copy-paste; memorisation |
+| **L2-os** (claimable, **not awarded**) | OS-level read denial (`bth cleanroom policy exec`) with a canary check. `canary verify` tests a sandbox that it starts itself, not the session's, so the audit and `policy evidence` give at most `L2-hook` and say why | Nothing beyond `L2-hook` | That the session ran inside the sandbox |
 
-- The report always states the **achieved** level (highest level whose evidence verifies), never merely the claimed level.
+A record without a declared specification (`provenance.spec_sha256`) has **no level**: `none`.
+
+| Transcript search (not a level) | What it reads | What `clean` shows | What it does NOT show |
+|---|---|---|---|
+| `clean`, `not clean` or `incomplete` | `bth cleanroom audit <record> --spec <spec> --upstream-checkout <dir>` (and `bth cleanroom spec-scan`): commit trailers, dispatch records, archived transcripts and their attachments, and the deny log. Base commit, paths and policy come from the ledger and declaration | No violation was found in the records the search was given, and every hook decision between open and seal has its call there. `not clean` names what was found; `incomplete` names the missing evidence | That the author was independent; that transcripts are complete; who authored a commit; that the deny log was not edited (it is not tamper-evident); memorisation |
+
+- The level given is the **achieved** one (highest level whose evidence verifies), never merely the claimed one. `bth cleanroom audit` gives it; `bth parity report` does not compute it and says so.
+- A stored audit is not shown as current when it has an older format, or when HEAD of the audited worktree or the declared spec has changed since (`stale_reasons`).
 
 ## Metric-Choice Ledger (`WP15`)
 
@@ -39,7 +46,7 @@ Before citing, publishing, or accepting a parity record as clean evidence (confi
 
 ### 1. When Independent Subagent Review Is Required
 
-- **Required:** Confirmatory records intended for claims or publication; amended records (`amended` / `amend` judgement); records introducing `[[use]].metric` custom metric callables, `[[discrepancy]]` entries, `[[attribution]]` arms, or clean-room `L1`–`L3` claims.
+- **Required:** Confirmatory records intended for claims or publication; amended records (`amended` / `amend` judgement); records introducing `[[use]].metric` custom metric callables, `[[discrepancy]]` entries, `[[attribution]]` arms, or clean-room claims.
 - **Recommended:** Non-trivial exploratory records before locking declarations or sharing interim summaries.
 - **Not a substitute for deterministic gates:** Subagent review complements `bth parity validate`, `bth parity grade --verify`, and `bth parity audit`; it never overrides a failing automated G-code or P-code check.
 
