@@ -324,6 +324,9 @@ def _unconfirmed_checkout(block: Any) -> bool:
     return isinstance(block, Mapping) and block.get("commit_source") == "run_script_checkout"
 
 
+_STATIC_IMPORT_TOKEN = "implementation commit confirmed without a loaded-files record"
+
+
 def _implementation_revision_tokens(
     report_body: Mapping[str, Any],
 ) -> tuple[str | None, str | None]:
@@ -571,6 +574,9 @@ def _qualifiers(report_body: Mapping[str, Any]) -> list[str]:
     quals.extend(t for t in _implementation_revision_tokens(report_body) if t is not None)
     if _unconfirmed_checkout(report_body.get("implementation_revision")):
         quals.append(_UNCONFIRMED_TOKEN)
+    revision = report_body.get("implementation_revision")
+    if isinstance(revision, Mapping) and revision.get("import_check") == "static":
+        quals.append(_STATIC_IMPORT_TOKEN)
     if any(c.get("incompatibility_class") == "rng_scheme" for c in cells):
         quals.append("no RNG injection")
 

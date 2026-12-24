@@ -438,7 +438,8 @@ def fold_campaign(
         is_neutral = outcome in NEUTRAL_OUTCOMES
         if not is_neutral and threshold_candidate is not None:
             if pending_threshold is None:
-                pending_threshold = threshold_candidate
+                # A failed run is no evidence, so it does not set the campaign's threshold.
+                pending_threshold = None if failed else threshold_candidate
             elif threshold_candidate != pending_threshold:
                 mismatch = True
                 break

@@ -1296,7 +1296,12 @@ def _add_run_to_campaign_impl(
             run_outcome is None or run_outcome == "error" or run_outcome in NEUTRAL_OUTCOME_LABELS
         )
         if not is_neutral_outcome:
-            if campaign_threshold is None and sidecar_stopping_threshold is not None:
+            if (
+                campaign_threshold is None
+                and sidecar_stopping_threshold is not None
+                # A failed run is no evidence, so it does not set the campaign's threshold.
+                and lookup_run_failed_reason(db, run_id) is None
+            ):
                 # Lock threshold from this sidecar (AC-25: campaign.threshold_set)
                 def _threshold_legacy_write() -> None:
                     db.execute(
@@ -1564,6 +1569,7 @@ def link_cool_runs_to_campaigns(
                 not is_neutral_outcome
                 and pending_threshold is None
                 and sidecar_stopping_threshold is not None
+                and lookup_run_failed_reason(db, run.id) is None
             ):
                 lock_threshold = sidecar_stopping_threshold
                 pending_threshold = sidecar_stopping_threshold

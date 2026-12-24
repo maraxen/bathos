@@ -24,6 +24,8 @@ Nothing here imports a framework (jax, torch, numpy): versions come from package
 """
 
 import contextlib
+import hashlib
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import json
@@ -356,32 +358,117 @@ def _resolve_git_dirty(cwd: Path) -> bool | None:
     return bool(res[1].strip())
 
 
-def _imports_from_checkout(dist: Any, name: str, root: str) -> bool | None:
-    """Whether ``import`` of this distribution's modules resolves inside its checkout.
+_MAX_PACKAGE_FILES = 4000
+_MAX_UNTRACKED_NAMED = 20
 
-    An installed editable package is not proof that the script imports it: ``PYTHONPATH`` or a
-    second install can shadow it. None means no module could be found by name. Only the top-level
-    module spec is looked up, so path changes the script makes itself are not seen.
-    """
-    candidates = [*_top_level_modules(dist), _normalise(name).replace("-", "_")]
-    found: list[bool] = []
-    for module in dict.fromkeys(candidates):
-        if not module.isidentifier() or module.startswith("_"):
+
+def _git_files(root: str, rel: str, others: bool) -> list[str]:
+    """Tracked, or untracked including ignored, paths under *rel*. Raises when git cannot say."""
+    mode = "--others" if others else "--cached"
+    res = _run_git(Path(root), ["ls-files", "-z", mode, "--", rel], timeout_s=10.0)
+    if res is None or res[0] != 0:
+        raise RuntimeError("git could not list the package files")
+    return [name for name in res[1].split("\0") if name]
+
+
+def _importable(rel: str) -> bool:
+    """Whether Python could import the file at *rel*; caches under ``__pycache__`` do not count."""
+    if "__pycache__" in rel.split("/"):
+        return False
+    return rel.endswith((".py", ".pyc", *importlib.machinery.EXTENSION_SUFFIXES))
+
+
+def _module_name(top: str, parts: tuple[str, ...]) -> str:
+    names = [top, *parts[:-1]]
+    stem = parts[-1].split(".")[0]
+    if stem != "__init__":
+        names.append(stem)
+    return ".".join(names)
+
+
+def _scan_location(top: str, path: Path, root: str, out: dict[str, Any]) -> None:
+    """Add the tracked modules under *path* and name the importable files git does not track."""
+    rel = path.relative_to(root).as_posix()
+    base = path if path.is_dir() else path.parent
+    tracked = _git_files(root, rel, others=False)
+    untracked = _git_files(root, rel, others=True)
+    if len(tracked) + len(untracked) > _MAX_PACKAGE_FILES:
+        raise RuntimeError("the package holds too many files to check")
+    for name in untracked:
+        # A directory entry is a nested repository, whose files this repository does not track.
+        if name.endswith("/") or _importable(name):
+            out["untracked"].append(name)
+    for name in tracked:
+        file = Path(root) / name
+        if file.is_dir():
+            # A submodule or a linked directory: its content is not part of this commit.
+            out["untracked"].append(name)
             continue
-        try:
+        if not _importable(name) or not file.is_file():
+            continue
+        if not file.resolve().is_relative_to(root):
+            out["untracked"].append(name)
+            continue
+        parts = (file.name,) if base == file.parent else file.relative_to(base).parts
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        out["modules"][_module_name(top, parts) if path.is_dir() else top] = digest
+
+
+def _checkout_import(dist: Any, name: str, root: str | None) -> dict[str, Any]:
+    """What ``import`` of this distribution would load, checked against its checkout.
+
+    An installed editable package is not proof that the script imports it, and a path inside the
+    checkout is not proof that the file is part of the commit: it can sit in a nested worktree, in
+    an ignored build folder or be an ignored compiled extension. ``ok`` is true only when every
+    top-level module resolves to the checkout's own tracked files. ``modules`` holds their sha256,
+    so a later comparison with what the run loaded also sees path changes the script made itself.
+    """
+    out: dict[str, Any] = {"ok": False, "reason": None, "tops": [], "modules": {}, "untracked": []}
+    if root is None:
+        out["reason"] = "the package is not in a git checkout"
+        return out
+    top_root = str(Path(root).resolve())
+    candidates = [*_top_level_modules(dist), _normalise(name).replace("-", "_")]
+    try:
+        for module in dict.fromkeys(candidates):
+            if not module.isidentifier() or module.startswith("_"):
+                continue
             spec = importlib.util.find_spec(module)
             if spec is None:
                 continue
+            out["tops"].append(module)
             locations = list(spec.submodule_search_locations or []) or [spec.origin]
+            origin = spec.origin
             for location in locations:
                 path = Path(location).resolve()
-                found.append(
-                    path.is_relative_to(Path(root).resolve())
-                    and "site-packages" not in path.parts[len(Path(root).resolve().parts) :]
-                )
-        except Exception:  # noqa: BLE001 - one odd module must not fail the probe
-            found.append(False)
-    return all(found) if found else None
+                folder = path if path.is_dir() else path.parent
+                if (
+                    not path.is_relative_to(top_root)
+                    or "site-packages" in path.parts[len(Path(top_root).parts) :]
+                    or _resolve_git_toplevel(folder) != top_root
+                ):
+                    out["reason"] = (
+                        f"module {module} is not imported from this checkout's own files"
+                    )
+                    return out
+                _scan_location(module, path, top_root, out)
+            if origin and origin != "namespace" and os.path.isfile(origin):
+                shown = Path(origin).resolve()
+                rel = shown.relative_to(top_root).as_posix()
+                if not _git_files(top_root, rel, others=False):
+                    out["reason"] = (
+                        f"module {module} is imported from {rel}, which git does not track"
+                    )
+                    return out
+    except Exception as exc:  # noqa: BLE001 - what cannot be checked is not confirmed
+        out["reason"] = f"the check failed: {type(exc).__name__}: {exc}"[:200]
+        return out
+    if not out["tops"]:
+        out["reason"] = "no module of the package was found by name"
+        return out
+    out["untracked"] = sorted(out["untracked"])[:_MAX_UNTRACKED_NAMED]
+    out["ok"] = True
+    return out
 
 
 def _editable_packages() -> list[dict[str, Any]]:
@@ -430,9 +517,7 @@ def _editable_packages() -> list[dict[str, Any]]:
                 "git_root": git_root,
                 "commit": commit,
                 "dirty": dirty,
-                "imports_from_checkout": _imports_from_checkout(
-                    dist, name, git_root or str(editable_path)
-                ),
+                "checkout_import": _checkout_import(dist, name, git_root),
             }
         )
     found.sort(key=lambda item: (str(item["package"]), str(item["path"])))

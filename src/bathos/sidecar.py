@@ -4391,8 +4391,8 @@ def is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
 def pass_direction_labels(sidecar: Sidecar) -> set[str]:
     """The set of pass-direction outcome labels, by :func:`is_pass_direction_outcome`.
 
-    Used for evidence: e-values (`compute_evalue`), the contradicted-citation check and the
-    tentative label of an observation run. Debt #4342 moved these off `derive_pass_labels`,
+    Used for evidence: e-values (`compute_evalue`), the Union Gate's failure verdict, the
+    contradicted-citation check and the tentative label of an observation run. Debt #4342 moved these off `derive_pass_labels`,
     which counts a non-residual `fail` as a pass. `is_failure_outcome` still uses
     `derive_pass_labels` (its post-mortem trigger is left unchanged until after the campaign).
     """

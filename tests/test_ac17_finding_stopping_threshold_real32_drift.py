@@ -84,7 +84,9 @@ def test_finding_stopping_threshold_real32_drift_nulls_evalue_on_second_rebuild(
         git_dirty=False,
         status="completed",
         exit_code=0,
-        outcome="fail",
+        # a pass-direction label, so the e-value is alt/null = 9.0. This used "fail", which only
+        # scored 9.0 while a non-residual `fail` counted as a pass (debt 4342).
+        outcome="pass",
         campaign_id=campaign.id,
         sidecar_path=str(sidecar_path),
     )

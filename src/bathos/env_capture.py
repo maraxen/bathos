@@ -944,7 +944,7 @@ def _editable_siblings_group(
                 "git_root": root_key,
                 "commit": commit,
                 "dirty": dirty,
-                "imports_from_checkout": item.get("imports_from_checkout"),
+                "checkout_import": item.get("checkout_import"),
                 "patch_status": patch_status,
                 "patch_sha256": patch_sha,
             }
@@ -954,6 +954,35 @@ def _editable_siblings_group(
         "status": "failed:git_unverified" if has_unverified else ("captured" if siblings else "not_applicable"),
         "siblings": siblings,
     }
+
+
+def _editable_in_checkout_group(state: dict[str, Any] | None, cwd: Path) -> dict[str, Any]:
+    """Editable packages installed from the working folder's own repository.
+
+    ``editable_siblings`` leaves these out, being about other repositories. A port run from its own
+    checkout, the usual layout, is one of them, so their import check is recorded here.
+    """
+    raw = (state or {}).get("editable_packages")
+    main_git_root = _resolve_main_git_root(cwd)
+    packages: list[dict[str, Any]] = []
+    for item in raw or ():
+        if main_git_root is None or not isinstance(item, Mapping):
+            continue
+        git_root = item.get("git_root")
+        if not isinstance(git_root, str) or not git_root.strip():
+            continue
+        if Path(git_root).resolve() != main_git_root:
+            continue
+        packages.append(
+            {
+                "package": str(item.get("package") or ""),
+                "git_root": str(main_git_root),
+                "commit": item.get("commit"),
+                "dirty": item.get("dirty"),
+                "checkout_import": item.get("checkout_import"),
+            }
+        )
+    return {"status": "captured" if packages else "not_applicable", "packages": packages}
 
 
 def _build(parts: dict[str, Any], storage_status: str) -> tuple[dict[str, Any], bytes, str]:
@@ -1165,6 +1194,7 @@ def capture_env(
             "python": py,
             "packages": packages_group,
             "editable_siblings": editable_siblings,
+            "editable_in_checkout": _editable_in_checkout_group(state, cwd),
             "accelerators": _accelerator_group(
                 packages_group["packages"] if scanned else None,
                 str(packages_group["status"]),

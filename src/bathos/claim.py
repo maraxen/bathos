@@ -3306,15 +3306,27 @@ def _fetch_member_run_records(
     return records
 
 
+def _rec_ran_cleanly(rec: Mapping[str, Any]) -> bool:
+    """True for a member run that completed and did not record a non-zero exit code."""
+    return (
+        rec.get("status") == "completed"
+        and run_failed_reason(rec.get("status"), rec.get("exit_code")) is None
+    )
+
+
 def _is_run_failure_verdict(outcome: str, sidecar: Any | None) -> bool:
-    """Return True if *outcome* represents a failure verdict (§7.1)."""
-    from bathos.sidecar import NEUTRAL_OUTCOME_LABELS, is_failure_outcome
+    """Return True if *outcome* represents a failure verdict (§7.1).
+
+    The pass-direction rule decides, so a ``fail`` branch counts whether or not it declares
+    ``is_residual``.
+    """
+    from bathos.sidecar import NEUTRAL_OUTCOME_LABELS, pass_direction_labels
 
     out = str(outcome or "").strip()
     if not out or out in NEUTRAL_OUTCOME_LABELS:
         return False
     if sidecar is not None and getattr(sidecar, "outcomes", None):
-        return is_failure_outcome(sidecar, out)
+        return out not in pass_direction_labels(sidecar)
     return out.lower() in _EXPLICIT_FAILURE_OUTCOMES
 
 
@@ -3549,7 +3561,7 @@ def run_union_gate_detailed(
         for rid, rec in member_records.items()
         if rec["claim_discriminates"] is not None
         and rec["outcome"] not in non_verdict_explicit
-        and rec.get("status") == "completed"
+        and _rec_ran_cleanly(rec)
     }
 
     legacy_uncovered: list[str] = []
@@ -3603,7 +3615,7 @@ def run_union_gate_detailed(
                 dlist = rec["claim_discriminates"] or []
                 if not all(h_id in dlist for h_id in hypothesis_ids):
                     continue
-                if rec.get("status") != "completed":
+                if not _rec_ran_cleanly(rec):
                     extra_excl.add(rid)
                     continue
                 if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
@@ -3651,7 +3663,7 @@ def run_union_gate_detailed(
             dlist = rec["claim_discriminates"] or []
             if not all(h_id in dlist for h_id in hypothesis_ids):
                 continue
-            if rec.get("status") != "completed":
+            if not _rec_ran_cleanly(rec):
                 continue
             if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
                 if rec["epistemic_class"] == "exploratory" and rid not in exploratory_excluded_seen:
@@ -4885,10 +4897,25 @@ def citation_contradicted(
     return "consistent" if covers else "indeterminate"
 
 
+def _finished_without_override(db, run_id: str) -> bool:
+    """True when the run finished and no post-mortem ``verdict_override`` rewrote its outcome."""
+    if lookup_run_failed_reason(db, run_id):
+        return False
+    try:
+        row = db.execute(
+            "SELECT postmortem_verdict_override FROM runs WHERE id = ?", [run_id]
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - older tables lack the column
+        return True
+    return not row or str(row[0] or "none") == "none"
+
+
 def contradicted_citations(
     db, campaign_id: str, claim, workspace_root=None, catalog_dir=None
 ) -> dict:
     """Apply :func:`citation_contradicted` across a campaign's member runs.
+
+    A failed, crashed or overridden run is skipped: it contradicts nothing.
 
     Returns ``{"contradicted": [...], "indeterminate": [...], "evaluable": int,
     "supports_seen": int}``.
@@ -4952,7 +4979,7 @@ def contradicted_citations(
             )
         except Exception:
             continue
-        if sc is None or sc.review is None:
+        if sc is None or sc.review is None or not _finished_without_override(db, run_id):
             continue
         run_labels = _extract_run_labels(
             outcome=outcome or "",

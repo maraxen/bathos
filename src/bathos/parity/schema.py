@@ -5031,8 +5031,8 @@ def implementation_revision_record(
     """Return which commit the counted evidence on our side ran on (debt 4325).
 
     ``declared_commit`` is the commit checked out at ``declare``; it says nothing about what was
-    measured. The runs that decide are those cited by a counted cell and not hidden, the population of
-    :func:`evidence_run_counts_as_dirty`. ``status`` is one of:
+    measured. The runs that decide are those cited by a counted cell, not hidden, and holding cell
+    evidence; a run a cell only names measured nothing on our side. ``status`` is one of:
 
     - ``observed``: all ran on one clean commit, read from the checkout (``commit`` is set);
     - ``stated``: the same, but at least one commit came from a standalone bundle, where the adapter
@@ -5058,12 +5058,16 @@ def implementation_revision_record(
     counted = [
         e
         for e in evidence_runs
-        if isinstance(e, Mapping) and e.get("cited_by_counted_cell") and not e.get("is_hidden")
+        if isinstance(e, Mapping)
+        and e.get("cited_by_counted_cell")
+        and not e.get("is_hidden")
+        and not e.get("no_cell_evidence")
     ]
     commits: set[str] = set()
     missing = not counted
     dirty = False
     n_own = 0
+    static = False
     for entry in counted:
         own = entry.get("implementation_checkout")
         if (
@@ -5074,6 +5078,7 @@ def implementation_revision_record(
             # The implementation is an editable install from another repository and import resolves
             # into it: that checkout is the code under test, and the run script's commit is not.
             n_own += 1
+            static = static or own.get("import_check") != "loaded_files"
             commit = _commit(own.get("commit"))
             if commit is None or not isinstance(own.get("dirty"), bool):
                 missing = True
@@ -5118,13 +5123,16 @@ def implementation_revision_record(
         commit_source = "run_script_checkout"
     else:
         commit_source = None
-    return {
+    record = {
         "status": status,
         "commit": next(iter(commits)) if status in ("observed", "stated", "dirty") else None,
         "commit_source": commit_source,
         "declared_commit": _commit(declared_commit) if str(declared_commit).strip("0") else None,
         "evidence_commits": sorted(commits),
     }
+    if commit_source == "implementation_checkout":
+        record["import_check"] = "static" if static else "loaded_files"
+    return record
 
 
 def implementation_revision_block(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
