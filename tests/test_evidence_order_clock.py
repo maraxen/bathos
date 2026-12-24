@@ -248,7 +248,7 @@ def test_a_step_that_returns_during_the_run_is_recorded(tmp_path, monkeypatch) -
         step = 0.0
         if started.exists():
             reads[0] += 1
-            step = _STEP.total_seconds() if 10 <= reads[0] <= 12 else 0.0
+            step = _STEP.total_seconds() if 4 <= reads[0] <= 8 else 0.0
         return _Sim.now().timestamp() + step
 
     monkeypatch.setattr(run_clock, "_wall", _wall)
@@ -356,7 +356,7 @@ def test_doctor_clock_reports_a_step_that_returns(monkeypatch) -> None:
     def _wall() -> float:
         # Out and back within three readings. Counted, not timed, so load cannot move it.
         reads[0] += 1
-        step = _STEP.total_seconds() if 10 <= reads[0] <= 12 else 0.0
+        step = _STEP.total_seconds() if 4 <= reads[0] <= 8 else 0.0
         return 1_700_000_000.0 + run_clock.boot_s() + step
 
     monkeypatch.setattr(run_clock, "_wall", _wall)

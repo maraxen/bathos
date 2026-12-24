@@ -49,7 +49,13 @@ from bathos.prereg import (
     resolve_sidecar,
 )
 from bathos.progress import progress_path_for
-from bathos.run_clock import SAMPLE_INTERVAL_S, ClockWatch, merge_run_order, run_order_facts
+from bathos.run_clock import (
+    SAMPLE_INTERVAL_S,
+    ClockWatch,
+    boot_s,
+    merge_run_order,
+    run_order_facts,
+)
 from bathos.runlog.emit import (
     RunNotLaunchedError as RunLogNotLaunchedError,
 )
@@ -3587,6 +3593,7 @@ def _run_script_body(
         declaration_blob_sha256=prereg.declaration_blob_sha256,
         coverage_run_type=initial_coverage_run_type,
     )
+    stamp_offset = run.timestamp.timestamp() - boot_s()
     clock_watch.sample()
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
@@ -4694,9 +4701,16 @@ def _run_script_body(
         # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
         metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
     bound = sidecar is not None and bool(sidecar.parity_record or sidecar.parity_binding_error)
-    metadata = merge_run_order(
-        metadata, run_order_facts(clock_watch, prereg.order_witness() if bound else None)
+    order_facts = run_order_facts(
+        clock_watch, prereg.order_witness() if bound else None, stamp_offset
     )
+    if order_facts.get("stamp_jump_s"):
+        print(
+            f"warning: the wall clock stepped by {order_facts['stamp_jump_s']} s as run {run.id} "
+            "started, so its order against other records may be unknown. Run `bth doctor --clock`.",
+            file=sys.stderr,
+        )
+    metadata = merge_run_order(metadata, order_facts)
     if sidecar is not None and sidecar.parity_regime:
         metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
     if parity_scope_meta := _sidecar_parity_scope_dict(sidecar):

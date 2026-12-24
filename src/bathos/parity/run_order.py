@@ -3,9 +3,11 @@
 Two sources, in this order:
 
 1. The ledger position the run read at launch (``run_order`` metadata, written by ``bth run``
-   itself). An entry at or below that position existed when the run started; one above it did not.
-   The position counts only when the entry hash at it matches this ledger, so a mark taken in
-   another store proves nothing.
+   itself). An entry at or below that position existed when the run started; one above it did not
+   when the run read this store. The position counts only when the entry hash at it matches this
+   ledger. A run that read something else (another copy, a removed ledger, a store since moved or
+   a renamed host) cannot show that an entry was absent: if the timestamps say "after", the order
+   is unknown.
 2. The two timestamps. They are trusted unless the run or the entry saw its clock step, in which
    case the order is unknown.
 
@@ -14,11 +16,12 @@ A run or entry with neither (every record made before this) is compared by times
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
 import socket
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -88,27 +91,71 @@ def timestamp_order(run: Run, entry: ParityLedgerEntry) -> str:
     return BEFORE if _aware(run.timestamp) < _aware(entry.appended_at) else AFTER
 
 
+def _grading_key(store_root: Path | str) -> str:
+    """The key of the store being graded; a replay uses the one its result recorded."""
+    return _KEY.get() or store_key(store_root)
+
+
+@contextlib.contextmanager
+def recorded_store_key(key: object) -> Iterator[None]:
+    """Order runs as the grade did that wrote *key* into its result (replay, audit of an import)."""
+    token = _KEY.set(key if isinstance(key, str) and key else _KEY.get())
+    try:
+        yield
+    finally:
+        _KEY.reset(token)
+
+
+def _retire(run_id: str) -> str:
+    return (
+        f"run it again, then retire run {run_id} with `bth supersede add run {run_id} run "
+        '<new run id> "<reason>"` (for a negative control, record the new run with '
+        "`bth parity nc record`)"
+    )
+
+
 def _ledger_order(
     run: Run,
     entry: ParityLedgerEntry,
     ledger: Mapping[str, ParityLedgerEntry],
     store_root: Path | str | None,
-) -> str | None:
+) -> Order | None:
+    """What the run's recorded ledger position says, or None when the timestamps must answer."""
     facts = run_facts(run)
     # The declaration column is set only by the runner's parity branch, which also owns the facts.
     if not facts or not getattr(run, "declaration_blob_sha256", None) or "mark" not in facts:
         return None
     if facts.get("entry_id") == entry.entry_id and facts.get("entry_hash") == entry.entry_hash:
-        return AFTER
+        return Order(AFTER, by_ledger=True)
     mark = facts.get("mark")
+    same_store = store_root is not None and facts.get("store") == _grading_key(store_root)
     if mark:
         at_mark = ledger.get(str(mark))
-        if at_mark is None or at_mark.entry_hash != facts.get("mark_hash"):
-            return None
-        return AFTER if entry.entry_id <= str(mark) else BEFORE
-    if store_root is not None and facts.get("store") == store_key(store_root):
-        return BEFORE
+        if at_mark is not None and at_mark.entry_hash == facts.get("mark_hash"):
+            if entry.entry_id <= str(mark):
+                return Order(AFTER, by_ledger=True)
+            if same_store or not facts.get("store"):
+                return Order(BEFORE, by_ledger=True)
+    elif same_store:
+        return Order(BEFORE, by_ledger=True)
+    # What the run read is not this ledger as it stands. Its stamps may still say it came first,
+    # which the rule below keeps; they may not turn an entry it did not see into one it did.
+    if timestamp_order(run, entry) == AFTER:
+        return Order(
+            UNKNOWN,
+            reason=(
+                "the run read another copy or an earlier form of this parity ledger (a synced, "
+                "moved or re-created store, or a renamed host) that does not show this entry. "
+                "Sync the store the run read (`bth parity sync`) and grade again, or "
+                + _retire(run.id)
+            ),
+        )
     return None
+
+
+def _stamp_jump(facts: Mapping[str, Any]) -> float:
+    """How far the run's start stamp was displaced. ``jump_s`` covers the whole run."""
+    return _jump(facts.get("stamp_jump_s", facts.get("jump_s")))
 
 
 def run_vs_entry(
@@ -119,15 +166,21 @@ def run_vs_entry(
 ) -> Order:
     by_ledger = _ledger_order(run, entry, ledger or {}, store_root)
     if by_ledger is not None:
-        return Order(by_ledger, by_ledger=True)
-    run_jump = _jump(run_facts(run).get("jump_s"))
+        return by_ledger
+    run_jump = _stamp_jump(run_facts(run))
     entry_jump = _jump(_json_object(entry.payload).get("clock_jump_s"))
     gap = abs((_aware(run.timestamp) - _aware(entry.appended_at)).total_seconds())
     if (run_jump or entry_jump) and gap <= run_jump + entry_jump + JUMP_MARGIN_S:
         seen = f"the run saw a {run_jump} s step" if run_jump else ""
         if entry_jump:
             seen += (" and " if seen else "") + f"the entry's writer saw a {entry_jump} s step"
-        return Order(UNKNOWN, reason=f"only timestamps order them, and {seen} in the wall clock")
+        return Order(
+            UNKNOWN,
+            reason=(
+                f"only timestamps order them, and {seen} in the wall clock. Run "
+                f"`bth doctor --clock`, fix the clock, then {_retire(run.id)}"
+            ),
+        )
     return Order(timestamp_order(run, entry))
 
 
@@ -142,7 +195,8 @@ def entry_registered_before(
     By timestamps an entry at exactly the first run's start does not precede it (§3.17.3).
     """
     for run in runs:
-        order = _ordered(run, entry, ledger, store_root)
+        # Supersession may lift this note: the answer here is already the cautious one.
+        order = _ordered(run, entry, ledger, store_root, clearable=True)
         if order.value != AFTER:
             return False
         if not order.by_ledger and not _aware(entry.appended_at) < _aware(run.timestamp):
@@ -156,41 +210,111 @@ def _run_vs_run(earlier: Run, later: Run) -> tuple[str, str]:
     by_time = AFTER if _aware(later.timestamp) >= _aware(earlier.timestamp) else BEFORE
     if a.get("boot_id") and a.get("boot_id") == b.get("boot_id"):
         by_boot = AFTER if _jump(b.get("start_boot_s")) >= _jump(a.get("start_boot_s")) else BEFORE
-        if by_boot != by_time:
-            return UNKNOWN, "the boot clock and the timestamps give opposite orders"
+        # One boot of one machine: the boot clock knows the order, whatever the stamps say.
         return by_boot, ""
-    jumps = _jump(a.get("jump_s")) + _jump(b.get("jump_s"))
+    jumps = _stamp_jump(a) + _stamp_jump(b)
     gap = abs((_aware(later.timestamp) - _aware(earlier.timestamp)).total_seconds())
     if jumps and gap <= jumps + JUMP_MARGIN_S:
-        return UNKNOWN, "a run saw its wall clock step and they share no boot clock"
+        return UNKNOWN, (
+            "a run saw its wall clock step and they share no boot clock. Run "
+            "`bth doctor --clock`, fix the clock, then run the later one again"
+        )
     return by_time, ""
 
 
 # Reasons met while a check had to answer yes or no. The grade collects them, so an order that
 # nothing can establish is shown, and keeps a cell from passing, instead of reading as a plain no.
-_NOTES: ContextVar[list[str] | None] = ContextVar("bathos_order_notes", default=None)
+# Each is kept with the runs it names and whether superseding those runs may lift it.
+_NOTES: ContextVar[dict[str, tuple[frozenset[str], bool]] | None] = ContextVar(
+    "bathos_order_notes", default=None
+)
+# A replay orders as its grade did: the same store key, and no run the grade did not check.
+_KEY: ContextVar[str | None] = ContextVar("bathos_order_store_key", default=None)
+_ALLOWED: ContextVar[frozenset[str] | None] = ContextVar("bathos_order_run_ids", default=None)
 
 
 def collecting_order_notes(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        token = _NOTES.set([])
+        notes, key, allowed = _NOTES.set({}), _KEY.set(None), _ALLOWED.set(None)
+        cells = _CELL_RUNS.set(())
         try:
             return fn(*args, **kwargs)
         finally:
-            _NOTES.reset(token)
+            _NOTES.reset(notes)
+            _KEY.reset(key)
+            _ALLOWED.reset(allowed)
+            _CELL_RUNS.reset(cells)
 
     return wrapper
 
 
-def note(reason: str) -> None:
+def recorded_run_ids(result: Mapping[str, Any]) -> frozenset[str]:
+    """Every run id a stored result shows its grade to have used."""
+    inputs = result.get("grade_inputs") or {}
+    check = inputs.get("order_check")
+    if isinstance(check, Mapping):
+        return frozenset(str(r) for r in check.get("run_ids") or ())
+    found: list[object] = list(result.get("superseded_run_ids") or ())
+    for row in result.get("evidence_runs") or ():
+        if isinstance(row, Mapping):
+            found.append(row.get("run_id"))
+    for key in ("cell_runs", "nc_run_ids_by_use", "first_nc_run_ids_by_use"):
+        for ids in (inputs.get(key) or {}).values():
+            found.extend(ids)
+    return frozenset(str(r) for r in found if r)
+
+
+def pin_replay(result: Mapping[str, Any]) -> None:
+    """Inside a collecting grade: order as the grade that wrote *result* did."""
+    check = (result.get("grade_inputs") or {}).get("order_check")
+    if isinstance(check, Mapping) and check.get("store_key"):
+        _KEY.set(str(check["store_key"]))
+    _ALLOWED.set(recorded_run_ids(result))
+
+
+def order_pinned(runs: Mapping[str, Run]) -> dict[str, Run]:
+    allowed = _ALLOWED.get()
+    return {k: v for k, v in runs.items() if allowed is None or k in allowed}
+
+
+def note(reason: str, run_ids: Iterable[str], *, clearable: bool = False) -> None:
     notes = _NOTES.get()
-    if notes is not None and reason not in notes:
-        notes.append(reason)
+    ids = frozenset(run_ids)
+    allowed = _ALLOWED.get()
+    if notes is None or (allowed is not None and not ids <= allowed):
+        return
+    old = notes.get(reason)
+    notes[reason] = (ids, clearable and (old is None or old[1]))
 
 
-def order_notes() -> list[str]:
-    return sorted(_NOTES.get() or ())
+def order_notes(cleared: frozenset[str] = frozenset()) -> list[str]:
+    """The collected reasons, less those that superseding the *cleared* runs may lift."""
+    return sorted(
+        reason
+        for reason, (ids, clearable) in (_NOTES.get() or {}).items()
+        if not (clearable and ids <= cleared)
+    )
+
+
+def order_check(
+    store_root: Path | str,
+    runs: Iterable[Run],
+    ledger_entries: Iterable[ParityLedgerEntry],
+) -> dict[str, Any] | None:
+    """What a replay needs, or None when no clock fact or note was met (old records keep bytes)."""
+    runs = list(runs)
+    noted = {i for ids, _ in (_NOTES.get() or {}).values() for i in ids}
+    if not (
+        noted
+        or any(run_facts(r) for r in runs)
+        or any(_json_object(e.payload).get("clock_jump_s") for e in ledger_entries)
+    ):
+        return None
+    return {
+        "store_key": _grading_key(store_root),
+        "run_ids": sorted({r.id for r in runs} | noted),
+    }
 
 
 def _ordered(
@@ -198,13 +322,17 @@ def _ordered(
     entry: ParityLedgerEntry,
     ledger: Mapping[str, ParityLedgerEntry],
     store_root: Path | str | None,
+    *,
+    clearable: bool = False,
 ) -> Order:
     """:func:`run_vs_entry`, noting an order it cannot establish."""
     order = run_vs_entry(run, entry, ledger, store_root)
     if order.value == UNKNOWN:
         note(
             f"order unknown: run {run.id} and ledger entry {entry.entry_id} ({entry.kind}): "
-            f"{order.reason}"
+            f"{order.reason}",
+            (run.id,),
+            clearable=clearable,
         )
     return order
 
@@ -217,9 +345,36 @@ def strictly_later(later: Run, earlier: Run) -> bool:
         return _jump(b.get("start_boot_s")) > _jump(a.get("start_boot_s"))
     value, reason = _run_vs_run(earlier, later)
     if value == UNKNOWN:
-        note(f"order unknown: supersession of run {earlier.id} by run {later.id}: {reason}")
+        note(
+            f"order unknown: supersession of run {earlier.id} by run {later.id}: {reason}",
+            (earlier.id, later.id),
+        )
         return False
     return value == AFTER and _aware(later.timestamp) > _aware(earlier.timestamp)
+
+
+# The runs of the cell under evaluation, for the tolerance basis check.
+_CELL_RUNS: ContextVar[tuple[Run, ...]] = ContextVar("bathos_order_cell_runs", default=())
+
+
+def set_cell_runs(runs: Iterable[Run]) -> None:
+    _CELL_RUNS.set(tuple(runs))
+
+
+def basis_started_first(basis: Run) -> bool | None:
+    """False when *basis* is known to have started after a run of the cell; None outside a cell.
+
+    An order nothing can establish is not a failed basis: :func:`order_problems` holds the cell.
+    """
+    runs = _CELL_RUNS.get()
+    if not runs:
+        return None
+    return all(_run_vs_run(basis, run)[0] != BEFORE for run in runs if run.id != basis.id)
+
+
+def run_order(earlier: Run, later: Run) -> tuple[str, str]:
+    """(``after``, ``before`` or ``unknown`` for *later* against *earlier*, and why)."""
+    return _run_vs_run(earlier, later)
 
 
 # The g21 and g26 checks hold a ledger stamp, not an order. Their entry points are wrapped in
@@ -318,11 +473,15 @@ def order_problems(
     cell_run_ids: Iterable[str],
     ledger_entries: Sequence[ParityLedgerEntry],
     store_root: Path | str | None,
+    cleared: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Why no pass of this record can rest on its order: what nothing can order.
 
+    A *cleared* run is one that a later run of the same cells validly superseded.
     Empty for every record without clock facts.
     """
+    runs = {k: v for k, v in order_pinned(runs).items() if k not in cleared}
+    other_runs = {k: v for k, v in order_pinned(other_runs).items() if k not in cleared}
     ledger = {e.entry_id: e for e in ledger_entries}
     entries = [e for e in ledger_entries if e.record_id == record_id and e.kind in _ORDERED_KINDS]
     versions = {e.declaration_sha256 for e in entries if e.kind == KIND_DECLARATION}

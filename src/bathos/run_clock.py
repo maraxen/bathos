@@ -64,6 +64,8 @@ class ClockWatch:
         self.start_boot_s = boot_s()
         self._last_boot = self.start_boot_s
         self._last_offset = _wall() - self.start_boot_s
+        # Each clock level seen: [offset when first seen, latest, boot time, samples].
+        self._levels = [[self._last_offset, self._last_offset, self.start_boot_s, 1]]
         self._step = 0.0
         self.samples = 1
 
@@ -83,6 +85,25 @@ class ClockWatch:
                 self._step = max(self._step, change)
             self._last_boot, self._last_offset = now, offset
             self.samples += 1
+            for level in self._levels:
+                if abs(offset - level[1]) <= STEP_TOLERANCE_S + SLEW_ALLOWANCE * (now - level[2]):
+                    level[1:] = [offset, now, level[3] + 1]
+                    break
+            else:
+                self._levels.append([offset, offset, now, 1])
+
+    def stamp_jump_s(self, stamp_offset: float) -> float:
+        """How far a stamp was displaced, from ``stamp - boot``.
+
+        It is measured from the level most samples saw: a step that came and went after the
+        stamp does not count, and one that held the stamp and the first samples does. Levels
+        seen equally often all count.
+        """
+        self.sample()
+        with self._lock:
+            most = max(level[3] for level in self._levels)
+            moved = max(abs(stamp_offset - level[0]) for level in self._levels if level[3] == most)
+        return round(moved, 3) if moved > STEP_TOLERANCE_S else 0.0
 
     def jump_s(self) -> float:
         """Sample once more; the size of the largest step seen, or 0.0 when none was."""
@@ -109,16 +130,20 @@ def current_watch() -> ClockWatch | None:
     return _WATCH.get()
 
 
-def run_order_facts(watch: ClockWatch, witness: dict[str, Any] | None) -> dict[str, Any]:
+def run_order_facts(
+    watch: ClockWatch, witness: dict[str, Any] | None, stamp_offset: float | None = None
+) -> dict[str, Any]:
     """What a run records about its order.
 
     A parity-bound run (*witness* given) records the ledger position it read at launch and its
-    boot clock interval. Any run records a clock step it saw. Otherwise: nothing.
+    boot clock interval. Any run records a clock step it saw, how far the step displaced its
+    start stamp, and with a displaced stamp its boot clock interval too. Otherwise: nothing.
     """
     facts: dict[str, Any] = {}
     jump = watch.jump_s()
-    if witness is not None:
-        facts.update(witness)
+    moved = watch.stamp_jump_s(stamp_offset) if stamp_offset is not None else None
+    if witness is not None or moved:
+        facts.update(witness or {})
         facts.update(
             {
                 "boot_id": boot_id(),
@@ -126,8 +151,10 @@ def run_order_facts(watch: ClockWatch, witness: dict[str, Any] | None) -> dict[s
                 "end_boot_s": round(boot_s(), 3),
             }
         )
-    if jump:
-        facts["jump_s"] = jump
+    if jump or moved:
+        facts["jump_s"] = max(jump, moved or 0.0)
+        if moved is not None:
+            facts["stamp_jump_s"] = moved
     return facts
 
 
@@ -150,7 +177,7 @@ def merge_run_order(metadata: str, facts: dict[str, Any]) -> str:
 
 
 #: Where the workaround is written down.
-CLOCK_DOC = "docs/clock-steps.md"
+CLOCK_DOC = "https://github.com/maraxen/bathos/blob/main/docs/clock-steps.md"
 
 
 def check_clock(seconds: float = 10.0) -> dict[str, Any]:
@@ -163,9 +190,11 @@ def check_clock(seconds: float = 10.0) -> dict[str, Any]:
     jump = watch.jump_s()
     if jump:
         message = (
-            f"the wall clock stepped by {jump} s while sampled. Likely cause on WSL2: the Windows "
-            "clock is wrong and fights systemd-timesyncd. New runs cannot be ordered by time "
-            f"until it is fixed. See {CLOCK_DOC}."
+            f"the wall clock stepped by {jump} s while sampled. New runs cannot be ordered by "
+            "time until it is fixed. On WSL2 the likely cause is a wrong Windows clock that "
+            "fights systemd-timesyncd: correct it in Windows (Settings, Time and language, Date "
+            "and time, Sync now), then run `bth doctor --clock` again. Elsewhere, check the "
+            f"machine's time service. See {CLOCK_DOC}."
         )
     else:
         message = (

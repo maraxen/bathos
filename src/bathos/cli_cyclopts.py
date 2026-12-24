@@ -4093,6 +4093,10 @@ def parity_grade_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
+    # On stderr, so that --json stays clean.
+    for reason in res.result.get("order_unknown") or ():
+        print(f"WARNING: {reason}", file=sys.stderr)
+
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
         # Under --reexecute, emit the re-executed result payload with updated evidence levels/verdicts.

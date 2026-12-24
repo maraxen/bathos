@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Declaration blobs are pushed:** `bth parity sync` sends the declarations that ledger entries name, before the entries. A declaration blob missing from the local store makes the sync report `ok: false`.
 - **Shared parity stores keep their permissions:** `bth parity sync` no longer copies the sender's folder modes and group into the remote store, which could close a group's store to its other members.
 - **Order of a run and its declaration when the wall clock steps (debt 4439):** a parity-bound `bth run` now records the ledger position it read at launch. G03, the registered-declaration choice and `bth parity audit` use it before timestamps. The amendment, discrepancy, negative-control, confirmation-run and supersession checks of the grader use the same order. A run or ledger entry whose writer saw the clock step, with no ledger position to decide and stamps within the step plus 60 s, is `order unknown`: confirmatory cells cannot pass, and the result and report give the reason. Records without these facts are compared by timestamps as before. Bundle ingest, standalone bundle anchors, approval expiry, campaign and observation ordering still read timestamps only. A step that starts and returns between two clock samples is not seen.
+  - A run that read another copy or an earlier form of the ledger (synced copy, moved or re-created store, renamed host) is `order unknown` when the timestamps alone would put it after an entry it did not see. Sync and regrade, or run again.
+  - A later run that validly supersedes an unsteady one lifts the hold on its cells. The registration axis is not lifted.
+  - Only a displaced start stamp counts against a run; a step that came and went while it ran does not. `bth run` warns when the stamp was displaced.
+  - Results record the store key and run ids they ordered by (`grade_inputs.order_check`), so `--verify` and a portable import replay them.
+  - Tolerance basis runs are ordered by the boot clock when they share a boot, in the grader and in `bth parity audit`.
+  - The g21 discrepancy check orders a confirmation run against a ledger entry by the entry id.
+  - `bth parity grade` prints each reason on stderr, the HTML report lists them, and readiness C3 is not met while one stands.
 
 ## [0.24.0] - 2026-12-21
 

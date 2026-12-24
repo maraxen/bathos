@@ -736,6 +736,9 @@ def _evaluate_c3(
             if brk.get("code") in ("ORDER_VIOLATION", "ORDER_UNKNOWN", "DECLARATION_UNANCHORED"):
                 issues.append(f"G03 {brk.get('code')}: {brk.get('message', '')}")
 
+    # The grade's own list: a cell cleared by a later run keeps no entry here.
+    issues.extend(f"G03 {reason}" for reason in result_obj.get("order_unknown") or ())
+
     for cell in result_obj.get("cells", ()) or ():
         if isinstance(cell, Mapping):
             flags = {str(f) for f in (cell.get("flags") or ())}

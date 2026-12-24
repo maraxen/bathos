@@ -53,6 +53,7 @@ from bathos.parity.npy_stdlib import (
     decode_npz,
     encode_npz,
 )
+from bathos.parity.run_order import basis_started_first
 from bathos.parity.schema import (
     CORRELATION_RANK_METRICS,
     DATA_TIER_RANK,
@@ -1995,8 +1996,13 @@ def _basis_run_order_ok(
     status = getattr(run_obj, "status", None)
     if status != "completed":
         return False
+    if not cell_earliest_ts:
+        return True
+    first = basis_started_first(run_obj)
+    if first is not None:
+        return first
     basis_ts = getattr(run_obj, "timestamp", None)
-    return not (cell_earliest_ts and basis_ts and str(basis_ts) > str(cell_earliest_ts))
+    return not (basis_ts and str(basis_ts) > str(cell_earliest_ts))
 
 
 def _is_non_bool_finite_number(val: Any) -> bool:

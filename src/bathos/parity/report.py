@@ -2953,7 +2953,10 @@ def render_report_markdown(
             "",
             "## Per-Component Detail",
             "",
-            *(f"- **Order unknown:** {r}" for r in report.get("order_unknown") or ()),
+            *(
+                f"- **Order unknown:** {str(r).removeprefix('order unknown: ')}"
+                for r in report.get("order_unknown") or ()
+            ),
             f"- **First divergence:** {_format_first_divergence_summary(report.get('first_divergence', 'not computed'))}",
             f"- **Consistency flags:** {len(report.get('consistency_flags') or ())}",
             "",
@@ -3222,6 +3225,13 @@ def render_report_html(
         ic_rep_section_html = f"<h2>Input Classes</h2><ul>{ic_items_html}</ul>"
     else:
         ic_rep_section_html = ""
+    if report.get("order_unknown"):
+        items = "".join(
+            f"<li>{_e(str(r).removeprefix('order unknown: '))}</li>" for r in report["order_unknown"]
+        )
+        order_section_html = f"<h2>Order unknown</h2><ul>{items}</ul>"
+    else:
+        order_section_html = ""
 
     waivers = report.get("waivers") or ()
     instrumentation = _report_instrumentation(report)
@@ -3683,7 +3693,7 @@ details {{ margin: 0.75rem 0; }}
 {spotlight_html}
 </section>
 <section id="bth-sec-matrix" data-bth-layer="L2">
-{ic_rep_section_html}
+{ic_rep_section_html}{order_section_html}
 <h2>Cell Verdict Matrix</h2>
 <div class="bth-filters"><label>Verdict filter <select id="bth-verdict-filter"><option value="">all</option>{verdict_options}</select></label></div>
 <div data-bth-matrix="1"><table>

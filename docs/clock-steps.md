@@ -20,6 +20,8 @@ Linux: the two set the Linux clock in turn, so it jumps and returns every few se
 1. Correct the Windows clock (Settings, Time and language, Date and time, "Sync now").
 2. Run `bth doctor --clock` again from Linux.
 
+On other machines, check the time service (for example `timedatectl status`).
+
 ## What bathos does meanwhile
 
 - A parity-bound `bth run` records the position of the parity ledger it read when it started.
@@ -32,3 +34,22 @@ Linux: the two set the Linux clock in turn, so it jumps and returns every few se
 - Only steps that bathos sampled are seen: at the start and end of `declare`, `amend` and
   discrepancy registration (at the moment the ledger entry is stamped), around the run's
   start stamp, and 50 times a second while `bth run` waits for its script.
+- A step that came and went while a run was working does not count against that run: what
+  matters is whether its start stamp was displaced. `bth run` prints a warning when it was.
+- A run that read another copy of the parity ledger, or an earlier form of it (a synced copy, a
+  moved or re-created store, a renamed host), cannot show that an entry did not exist yet. If the
+  timestamps say the run came after an entry it did not see, the result is `order unknown`. A run
+  that saw the entry at launch keeps its pass after a move or a rename.
+
+## Getting out of `order unknown`
+
+The reason printed by `bth parity grade` and shown in the report names the run.
+
+1. If it read another copy of the store, bring the two together with `bth parity sync` and grade
+   again.
+2. Otherwise fix the clock (`bth doctor --clock`), run it again, record its evidence, and retire
+   the old run: `bth supersede add run <old run> run <new run> "<reason>"`.
+3. A negative control is replaced by recording the new run with `bth parity nc record`.
+
+Superseding lifts the hold on the cells. It does not rewrite history: the registration axis of a
+record can still read `retrospective`, because the old run still counts as a result that existed.

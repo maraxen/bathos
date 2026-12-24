@@ -746,6 +746,10 @@ def export_portable_record(
         all_run_ids.add(str(rid))
     for rid in collect_discrepancy_run_ids(disc_doc_for_runs):
         all_run_ids.add(str(rid))
+    for rid in ((result_obj.get("grade_inputs") or {}).get("order_check") or {}).get(
+        "run_ids", ()
+    ):
+        all_run_ids.add(str(rid))
     from bathos.parity.grader_kinds import collect_nc_run_ids
 
     for rid in collect_nc_run_ids(store, record_id):

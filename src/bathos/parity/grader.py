@@ -190,10 +190,15 @@ from bathos.parity.run_order import (
     collecting_order_notes,
     entry_registered_before,
     note,
+    order_check,
     order_notes,
+    order_pinned,
     order_problems,
+    pin_replay,
+    recorded_run_ids,
     result_known_before,
     run_vs_entry,
+    set_cell_runs,
     strictly_later,
 )
 from bathos.parity.schema import (
@@ -1582,7 +1587,8 @@ def _resolve_first_nc_run_ids_by_use(
                     if order.value == UNKNOWN:
                         note(
                             f"order unknown: negative control run {nc_rid} and ledger entry "
-                            f"{am_entry.entry_id}: {order.reason}"
+                            f"{am_entry.entry_id}: {order.reason}",
+                            (nc_rid,),
                         )
                     if order.value == BEFORE:
                         snaps_by_use.setdefault(uid, []).append((r_dt, nc_rid))
@@ -3861,6 +3867,14 @@ def _evaluate_cell(
             and getattr(runs_by_id[str(m["run_id"])], "timestamp", None)
         ]
         cell_earliest_ts = min(run_ts_vals) if run_ts_vals else None
+        # Only a confirmatory grade reports an unknown order, so only it may leave one to that
+        # report; other modes keep the timestamp comparison.
+        set_cell_runs(
+            runs_by_id[str(m["run_id"])]
+            for m in usable_manifests
+            if str(m["run_id"]) in runs_by_id
+            and declaration.get("parity", {}).get("mode") == "confirmatory"
+        )
         g11_lookup_runs = all_runs_by_id if all_runs_by_id is not None else runs_by_id
         per_run_evals = [
             _evaluate_single_manifest(
@@ -5039,6 +5053,8 @@ def _build_result_payload(
             if not store.has(disc_sha):
                 store.put_bytes(raw_disc_bytes)
             discrepancy_doc = parse_discrepancies_toml(raw_disc_bytes)
+    if replay and isinstance(stored_result, Mapping):
+        pin_replay(stored_result)
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
     tols_by_id = {
         str(t["id"]): t
@@ -5632,32 +5648,43 @@ def _build_result_payload(
                 if "input_mismatch" not in cell_row["flags"]:
                     cell_row["flags"].append("input_mismatch")
 
+    # A run set aside by a later run of its own cells holds nothing (debt 4439). A negative
+    # control or a tolerance basis is not set aside this way.
+    cleared_run_ids = frozenset(
+        str(r) for c in evaluated_cells for r in c.get("superseded_run_ids", [])
+    ) - {
+        str(r)
+        for c in evaluated_cells
+        for r in c.get("evidence_run_ids", [])
+        if str(r) not in {str(s) for s in c.get("superseded_run_ids", [])}
+    } - set(nc_run_ids) - set(basis_run_ids(declaration))
+    # The catalog alone may know a basis run, and a replay loads what its grade checked.
+    wanted_run_ids = basis_run_ids(declaration)
+    if replay and isinstance(stored_result, Mapping):
+        wanted_run_ids = sorted({*wanted_run_ids, *recorded_run_ids(stored_result)})
+    wanted_runs = (
+        _load_runs_by_id(catalog_dir, wanted_run_ids, portable_context=portable_context)
+        if wanted_run_ids
+        else {}
+    )
     order_unknown = (
         order_problems(
             record_id=record_id,
             declaration=declaration,
             runs={**runs_by_id, **clock_runs_by_id},
-            other_runs={
-                **all_runs_by_id,
-                # A basis run may be known to the catalog alone.
-                **(
-                    _load_runs_by_id(
-                        catalog_dir,
-                        basis_run_ids(declaration),
-                        portable_context=portable_context,
-                    )
-                    if basis_run_ids(declaration)
-                    else {}
-                ),
-            },
+            other_runs={**all_runs_by_id, **wanted_runs},
             cell_run_ids=runs_by_id,
             ledger_entries=grade_context.ledger_entries,
             store_root=grade_context.store_root,
+            cleared=cleared_run_ids,
         )
         if mode_str == "confirmatory"
         else []
     )
     apply_order_problems(evaluated_cells, order_unknown)
+    order_considered = list(
+        order_pinned({**all_runs_by_id, **wanted_runs, **runs_by_id, **clock_runs_by_id}).values()
+    )
 
     all_ev_paths = [p for paths, _ in evidence_script_refs_by_cell.values() for p in paths]
     all_ev_shas = [s for _, shas in evidence_script_refs_by_cell.values() for s in shas]
@@ -5966,7 +5993,7 @@ def _build_result_payload(
         replay=replay,
     )
     # Orders the checks above could not establish (debt 4439).
-    late_notes = [n for n in order_notes() if n not in order_unknown]
+    late_notes = [n for n in order_notes(cleared_run_ids) if n not in order_unknown]
     if late_notes and mode_str == "confirmatory":
         order_unknown = [*order_unknown, *late_notes]
         apply_order_problems(evaluated_cells, late_notes)
@@ -6574,6 +6601,14 @@ def _build_result_payload(
         grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
     if chained_base_axes is not None:
         grade_inputs["chained_base"] = chained_base_axes
+    if replay and isinstance(stored_result, Mapping):
+        ordered_as = (stored_result.get("grade_inputs") or {}).get("order_check")
+    else:
+        ordered_as = order_check(
+            grade_context.store_root, order_considered, grade_context.ledger_entries
+        )
+    if ordered_as is not None:
+        grade_inputs["order_check"] = ordered_as
     if first_reg_check is not None and first_reg_check.drift_run_id is not None:
         grade_inputs["first_drift_run_id"] = first_reg_check.drift_run_id
         grade_inputs["first_drift_result_sha256"] = first_reg_check.drift_result_sha256
