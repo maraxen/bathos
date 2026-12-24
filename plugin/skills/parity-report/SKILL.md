@@ -91,7 +91,16 @@ bth parity audit --parity-store <store_dir> --json
 
 **Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs> --compared-calls <records.json>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
 
-A control counts only when `--run-id` (and `--nc-run-id`, if given) is a completed catalog run and `--compared-calls` holds the `compared_call` records that produced the stored arrays: side `ours` always, and side `reference` too unless the reference is a sealed dump; with no reference call, the control's reference arrays must equal that dump's members. The result lists each control that did not count under `negative_control_problems`, with the reason.
+A control counts only when all of these hold. The result lists each one that does not under `negative_control_problems`, with the reason.
+
+- `--run-id` (and `--nc-run-id`, if given) is a completed, unarchived catalog run of this project.
+- `--compared-calls` is a JSON array (or a file of it) of the records that produced the stored arrays. Make them with `from bathos.parity.compared_call import compared_call`: `with compared_call(side="ours") as cc: out = cc.call(port_fn, x)`, then dump `cc.records`. Side `ours` always; side `reference` too unless the reference is a sealed dump.
+- Under a sealed reference the control's reference arrays must **always** equal the dump's members, also when a reference call is recorded. They are paired by name, one cell at a time. Read them with `from bathos.parity.sealed_dump import load_sealed_dump_arrays` (it takes a `ParityStore`). A derived reference needs the whole member plus a slice spec, or its own sealed dump.
+- The port's arrays differ from the reference and from the port arrays that passed. A control recorded cell by cell (`cell_specs`) is compared with that cell; one that names no cell is compared with every passing cell of the use. So a defect that yields another cell's output (such as an ignored knob) has to be recorded cell by cell.
+- No call raised (unless the use declares that rejection), and `--per-input` is used only where the use is behavioural or declares per-input results.
+- A call made under `bth run` is stamped with that run's id; a stamp naming another run is refused. A call without a stamp counts, and the report marks the control "not tied to a run".
+
+Call records are written by the caller; they do not prove that the code ran. `session_id` and a `person` actor are likewise self-declared. A recorded control is never rewritten: to repair one, record it again from a new finished run. A result graded before this rule still verifies if its control counts under it.
 
 **Which actors differ:** `.bth.toml` `[parity] same_agent_rule` = `session` (default: if only one agent has a `dispatch_id`, both need a `session_id` and the two must differ), `require_dispatch_id` (stricter) or `dispatch_only` (looser: that mixed pair counts as different). The grade records the rule, the report shows it, and `--verify` fails if the project's rule has changed since.
 
