@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -24,6 +25,7 @@ from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
+from bathos.parity.grader import compute_cell_id
 from bathos.parity.judgement import SAME_AGENT_RULES, JudgementActor, independence_problem
 from bathos.parity.npy_stdlib import encode_npz
 from bathos.parity.schema import render_declaration_scaffold
@@ -139,11 +141,14 @@ class Rec:
         run_id: str = "run-good",
         nc_run_id: str = "",
         ref: np.ndarray | None = None,
-    ) -> None:
+        ours: np.ndarray | None = None,
+        stamp: str = "",
+    ) -> Any:
         """Record a control whose port output is zeros; ``calls`` is "none", "ours" or "both"."""
         ref = self.truth if ref is None else ref
         ours_p, ref_p = self.tmp / "nc_ours.npz", self.tmp / "nc_ref.npz"
-        ours_p.write_bytes(encode_npz({"scores": self.zeros}))
+        ours = self.zeros if ours is None else ours
+        ours_p.write_bytes(encode_npz({"scores": ours}))
         ref_p.write_bytes(encode_npz({"scores": ref}))
         args = [
             "parity", "nc", "record", self.record_id,
@@ -158,11 +163,14 @@ class Rec:
             args += ["--nc-run-id", nc_run_id]
         if calls != "none":
             records = matching_both_sides(
-                {"scores": self.zeros}, {"scores": ref} if calls == "both" else None
+                {"scores": ours}, {"scores": ref} if calls == "both" else None
             )
+            if stamp:
+                records = [{**r, "bth_run_id": stamp} for r in records]
             args += ["--compared-calls", json.dumps(records)]
         res = self.cli(*args)
         assert res.exit_code == 0, res.output
+        return res
 
     def grade(self, *extra: str) -> tuple[dict[str, Any], Any]:
         res = self.cli(
@@ -203,6 +211,7 @@ def _assert_refused(rec: Rec, reason: str) -> dict[str, Any]:
     return result
 
 
+BITWISE_METRIC = 'metric = { id = "exact", impl = "bathos.parity.metrics:compare_bitwise" }'
 SEALED = pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
 
 
@@ -241,13 +250,13 @@ def test_control_against_another_reference_than_the_sealed_one_does_not_count(
     _assert_refused(rec, "reference_not_sealed")
 
 
-def test_recorded_reference_call_is_still_accepted_for_a_derived_reference(tmp_path: Path) -> None:
-    """A control that records its reference call is checked against that call, not against the dump."""
+@pytest.mark.parametrize("ref", ["derived", "offset"])
+def test_a_recorded_reference_call_does_not_lift_the_sealed_check(tmp_path: Path, ref: str) -> None:
+    """A correct port against a wrong reference must not count as a failed control."""
     rec = Rec(tmp_path, sealed=True)
-    rec.control(calls="both", ref=rec.truth[:1])
-    result, res = rec.grade()
-    assert res.exit_code == 0, res.output
-    assert "reference_not_sealed" not in _problems(result)
+    wrong = rec.truth[:1] if ref == "derived" else rec.truth + 50
+    rec.control(calls="both", ref=wrong, ours=rec.truth)
+    _assert_refused(rec, "reference_not_sealed")
 
 
 def test_real_regrade_command_applies_the_current_rule(
@@ -504,3 +513,486 @@ def test_zero_filled_arrays_with_calls_that_returned_something_else_do_not_count
     )  # fmt: skip
     assert res.exit_code == 0, res.output
     _assert_refused(rec, "calls_do_not_match")
+
+
+# -- the port must be broken, the calls must be this control's, the run must be this project's ------
+
+
+def test_unbroken_port_against_an_altered_reference_does_not_count(tmp_path: Path) -> None:
+    rec = Rec(tmp_path, sealed=False)
+    rec.control(ours=rec.truth, ref=rec.truth + 50)
+    _assert_refused(rec, "port_not_broken")
+
+
+def test_call_stamped_with_another_run_is_refused(tmp_path: Path) -> None:
+    rec = Rec(tmp_path, sealed=True)
+    rec.control(stamp="run-elsewhere")
+    _assert_refused(rec, "calls_from_another_run")
+
+
+@pytest.mark.parametrize("stamp", ["run-good", ""], ids=["stamped", "unstamped"])
+def test_only_an_unstamped_control_is_marked_not_tied_to_a_run(tmp_path: Path, stamp: str) -> None:
+    rec = Rec(tmp_path, sealed=True)
+    rec.control(stamp=stamp)
+    result = _assert_counts(rec)
+    assert result.get("negative_controls_untied", []) == ([] if stamp else [{"use_id": "score-main"}])
+    md = _report_markdown(rec)
+    assert "do not prove that the code ran" in md
+    assert ("not tied to a run" in md) is (stamp == "")
+    _assert_html_and_show_say(rec, "do not prove that the code ran")
+
+
+def test_compared_call_stores_the_run_it_was_made_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bathos.parity.compared_call import compared_call
+
+    for value, expected in (("run-x", "run-x"), ("", None)):
+        monkeypatch.setenv("BTH_CHILD_RUN_ID", value)
+        with compared_call(side="ours", frameworks=["none"]) as cc:
+            cc.call(lambda x: x, 1)
+        assert cc.records[0].get("bth_run_id") == expected
+
+
+def test_control_citing_another_projects_run_does_not_count(tmp_path: Path) -> None:
+    rec = Rec(tmp_path, sealed=True)
+    write_run(
+        Run(
+            id="run-other-project",
+            project_slug="elsewhere",
+            command="bth run nc.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            exit_code=0,
+            status="completed",
+        ),
+        rec.cat,
+    )
+    rec.control(run_id="run-other-project")
+    _assert_refused(rec, "run_not_finished")
+
+
+def test_distinct_finished_control_run_is_accepted(tmp_path: Path) -> None:
+    rec = Rec(tmp_path, sealed=True)
+    _run_row(rec.cat, "run-control", rec.decl_path)
+    rec.control(nc_run_id="run-control", stamp="run-control")
+    _assert_counts(rec)
+
+
+def test_grade_output_names_the_control_that_did_not_count(tmp_path: Path) -> None:
+    rec = Rec(tmp_path, sealed=True)
+    res = rec.control(calls="none")
+    assert "will not count" in res.output
+    _, graded = rec.grade()
+    assert "NEGATIVE CONTROL NOT COUNTED [score-main]" in graded.output
+
+
+def test_misspelt_rule_setting_is_warned_about(tmp_path: Path) -> None:
+    from bathos.parity.record_config import same_agent_rule_warnings
+
+    cfg = tmp_path / ".bth.toml"
+    cfg.write_text(
+        'same_agent_rule = "session"\n[parity]\nsame_agent_rules = "x"\n'
+        '[parity.records.r1]\nsame_agent_rule = "session"\n',
+        encoding="utf-8",
+    )
+    assert len(same_agent_rule_warnings(tmp_path)) == 3
+    cfg.write_text('[parity]\nsame_agent_rule = "session"\n', encoding="utf-8")
+    assert same_agent_rule_warnings(tmp_path) == []
+
+
+def test_amend_applies_the_rule_of_the_declarations_project(tmp_path: Path) -> None:
+    from bathos.parity import amend
+    from bathos.parity.judgement import active_same_agent_rule
+
+    (tmp_path / ".bth.toml").write_text(
+        '[parity]\nsame_agent_rule = "require_dispatch_id"\n', encoding="utf-8"
+    )
+    probe = amend._under_project_rule(lambda decl_path: active_same_agent_rule())  # noqa: ARG005  # type: ignore[arg-type,return-value]
+    assert probe(tmp_path / "d.parity.bth.toml") == "require_dispatch_id"
+    assert hasattr(amend.amend_parity_record, "__wrapped__")
+
+
+def test_pinned_control_runs_are_matched_by_control_not_by_order(tmp_path: Path) -> None:
+    from bathos.parity.grader_kinds import _pinned_rid_for, write_negative_control_evidence
+    from bathos.parity.store import ParityStore
+
+    for nc_id, rid in (("a-ctl", "run-a"), ("b-ctl", "run-b")):
+        write_negative_control_evidence(
+            store=tmp_path,
+            record_id="rec",
+            use_id="u",
+            run_id=rid,
+            actor=OTHER,
+            per_input={"a": {"agreed": False}},
+            nc_id=nc_id,
+        )
+    store = ParityStore(tmp_path)
+    for nc_id, rid in (("a-ctl", "run-a"), ("b-ctl", "run-b")):
+        assert _pinned_rid_for(store, "rec", "u", nc_id, ["run-b", "run-a"]) == rid
+
+
+# -- the sealed pairing, the cell specs and the per-input form ---------------------------------
+
+
+def test_sealed_reference_is_paired_by_name_with_one_cell() -> None:
+    from bathos.parity.nc_checks import SealedReference, sealed_reference_problem
+
+    x, y, inp = (np.array([v], dtype=np.float32) for v in (1.0, 2.0, 3.0))
+    mapped = SealedReference(
+        {"out_1": x, "out_2": y, "inputs": inp},
+        {"c1": {"a": "out_1", "b": "out_1"}, "c2": {"a": "out_2", "b": "out_2"}},
+    )
+    assert sealed_reference_problem({"a": x, "b": x}, mapped) is None
+    assert sealed_reference_problem({"a": y, "b": y}, mapped, cell_id="c2") is None
+    for refused, cell in (({"a": y, "b": y}, "c1"), ({"a": x, "b": y}, None), ({"a": x}, "c1")):
+        assert sealed_reference_problem(refused, mapped, cell_id=cell) is not None
+    unmapped = SealedReference({"scores": x, "inputs": inp}, {"c1": None})
+    assert sealed_reference_problem({"inputs": inp}, unmapped) is not None
+
+
+def test_cell_spec_cannot_take_the_reference_from_the_port_side() -> None:
+    from bathos.parity.grader_kinds import _extract_cell_nc_arrays
+
+    raw = {"ours__bogus": np.array([1.0]), "ref__c1": np.array([2.0])}
+    for spec in (
+        {"array_keys": {"ref": "ours__bogus"}},
+        {"array_keys": {"ref": ["ours__bogus"]}},
+        {"array_keys": {"ref": {"s": "ours__bogus"}}},
+    ):
+        assert _extract_cell_nc_arrays("c1", spec, raw)[1] == {}
+    sliced = {"cell_slice_spec": {"ref_key": "ours__bogus"}}
+    assert "ours__bogus" not in _extract_cell_nc_arrays("c2", sliced, raw)[1]
+
+
+def _direct_control(tmp_path: Path, **evidence: Any) -> tuple[dict[str, Any], Path]:
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+
+    path = write_negative_control_evidence(
+        store=tmp_path / "s",
+        record_id="rec",
+        use_id="u",
+        run_id="run-a",
+        actor=OTHER,
+        **evidence,
+    )
+    return json.loads(path.read_text(encoding="utf-8")), path.with_suffix(".arrays.npz")
+
+
+@pytest.mark.parametrize("form", ["cell_specs", "top"])
+def test_per_cell_string_control_is_matched_cell_by_cell(tmp_path: Path, form: str) -> None:
+    from bathos.parity.compared_call import compared_call
+    from bathos.parity.grader_kinds import stored_control_problem
+    from bathos.parity.npy_stdlib import StringArray
+
+    truth = StringArray(shape=(2,), values=("A", "G"))
+    broken = StringArray(shape=(2,), values=("G", "G"))
+    with compared_call(side="ours", frameworks=["none"]) as ours_cc:
+        ours_cc.call(lambda v: v, broken)
+    with compared_call(side="reference", frameworks=["none"]) as ref_cc:
+        ref_cc.call(lambda v: v, truth)
+    records = ours_cc.records + ref_cc.records
+    calls: dict[str, Any] = (
+        {"cell_specs": [{"cell_id": "c1", "compared_calls": records}]}
+        if form == "cell_specs"
+        else {
+            "compared_calls": [{**r, "cell_id": "c1"} for r in records],
+            "tested_cell_ids": ["c1"],
+        }
+    )
+    payload, npz = _direct_control(
+        tmp_path, cell_arrays={"c1": {"ours": {"r": broken}, "ref": {"r": truth}}}, **calls
+    )
+    use = {"id": "u", "parity_kind": "bitwise", "negative_control": {"expect_cells": ["c1"]}}
+    assert (
+        stored_control_problem(
+            payload, npz, use=use, use_cells=[{"cell_id": "c1"}], sealed=None
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "outcome", "reason"),
+    [
+        ("within_tolerance", "returned", "per_input_not_accepted"),
+        ("behavioural", "returned", None),
+        ("behavioural", "raised", "control_crashed"),
+    ],
+)
+def test_per_input_statuses(tmp_path: Path, kind: str, outcome: str, reason: str | None) -> None:
+    from bathos.parity.grader_kinds import control_call_problem
+
+    payload, npz = _direct_control(
+        tmp_path,
+        per_input={"a": {"agreed": False}},
+        compared_calls=[{"side": s, "outcome": outcome} for s in ("ours", "reference")],
+    )
+    found = control_call_problem(payload, npz, use={"id": "u", "parity_kind": kind}, sealed=None)
+    assert (found or {}).get("reason") == reason
+
+
+@pytest.mark.parametrize(("version", "legacy"), [("0.24.0", True), ("0.24.1", False)])
+def test_a_result_without_the_rule_verifies_only_if_its_grader_predates_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, legacy: bool
+) -> None:
+    monkeypatch.setattr("bathos.parity.grader._package_version", lambda: version)
+    rec = Rec(tmp_path, sealed=True)
+    rec.control(stamp="run-good")
+    rec.grade()
+    out = rec.decl_path.with_name("d.parity.result.json")
+    from bathos.parity.grader import serialize_result
+
+    old = json.loads(out.read_text(encoding="utf-8"))
+    del old["grade_inputs"]["same_agent_rule"]
+    out.write_bytes(serialize_result(old))
+    _set_rule(rec, "require_dispatch_id")
+    _, res = rec.grade("--verify")
+    if legacy:
+        assert res.exit_code == 0, res.output
+    else:
+        assert "missing grade_inputs.same_agent_rule" in res.output
+
+
+def test_readiness_accepts_a_control_recorded_cell_by_cell(tmp_path: Path) -> None:
+    from bathos.parity.compared_call import compared_call
+    from bathos.parity.readiness import _evaluate_c4
+    from bathos.parity.store import ParityStore
+
+    truth, broken = np.array([1.0, 2.0]), np.array([0.0, 0.0])
+    with compared_call(side="ours", frameworks=["none"]) as ours_cc:
+        ours_cc.call(lambda v: v, broken)
+    with compared_call(side="reference", frameworks=["none"]) as ref_cc:
+        ref_cc.call(lambda v: v, truth)
+    _direct_control(
+        tmp_path,
+        cell_arrays={"c1": {"ours": {"r": broken}, "ref": {"r": truth}}},
+        cell_specs=[{"cell_id": "c1", "compared_calls": ours_cc.records + ref_cc.records}],
+    )
+    use = {"id": "u", "parity_kind": "bitwise", "negative_control": {"expect_cells": ["c1"]}}
+    found = _evaluate_c4(
+        bar="submission",  # type: ignore[arg-type]
+        store=ParityStore(tmp_path / "s"),
+        record_id="rec",
+        declaration={"use": [use]},
+        result_obj={"cells": [{"cell_id": "c1", "use_id": "u", "verdict": "pass"}]},
+    )
+    assert found["details"]["issues"] == []
+
+
+def test_a_stored_bfloat16_control_is_checked_and_scored(tmp_path: Path) -> None:
+    from bathos.parity.compared_call import compared_call
+    from bathos.parity.grader_kinds import _arrays_fail_use_rule, _decode_nc_npz
+    from bathos.parity.nc_checks import SealedReference, calls_problem
+    from bathos.parity.npy_stdlib import RawArray
+
+    truth = RawArray.from_sequence([1.0, 2.0], dtype="bfloat16")
+    broken = RawArray.from_sequence([7.0, 8.0], dtype="bfloat16")
+    path = tmp_path / "nc.npz"
+    path.write_bytes(encode_npz({"ours": broken, "ref": truth}))
+    stored = _decode_nc_npz(path)
+    assert stored is not None
+    with compared_call(side="ours", frameworks=["none"]) as cc:
+        cc.call(lambda v: v, broken)
+    ours, ref = {"y": stored["ours"]}, {"y": stored["ref"]}
+    use = {"id": "u", "parity_kind": "within_tolerance"}
+    # The sealed loader reads bfloat16 members as float32.
+    sealed = SealedReference({"y": np.array([1.0, 2.0], dtype=np.float32)}, {"c": None})
+    assert (
+        calls_problem(
+            cc.records,
+            ours_arrays=ours,
+            ref_arrays=ref,
+            use=use,
+            sealed=sealed,
+            loaded_files=None,
+        )
+        is None
+    )
+    assert _arrays_fail_use_rule(ours, ref, use=use, tol=None)
+    assert not _arrays_fail_use_rule(ref, ref, use=use, tol=None)
+
+
+# -- the same faults, reached through the grader ----------------------------------------------
+
+
+def _sealed_record(
+    tmp_path: Path,
+    dump: dict[str, Any],
+    members: list[str],
+    edit: Any = lambda text: text,
+) -> tuple[Path, Path, Path, list[str]]:
+    """A sealed record with one use over one cell per entry of *members*, each with passing evidence."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _grader._init_git_repo(repo)
+    (repo / ".bth.toml").write_text('[project]\nslug = "demo"\n', encoding="utf-8")
+    store, cat = tmp_path / "store", tmp_path / "catalog"
+    init_catalog(cat)
+    blob = encode_npz(dump)
+    sha = hashlib.sha256(blob).hexdigest()
+    (tmp_path / "dump.npz").write_bytes(blob)
+    ingest_sealed_dump(tmp_path / "dump.npz", expected_sha256=sha, store=store, stem="d")
+    text = edit(
+        materialize_test_declaration(
+            render_declaration_scaffold("nc-grade-v1").replace("0" * 64, sha, 1)
+        )
+    )
+    head, rest = text.split("[[cell_plan]]")
+    cell, tail = rest.split("[environment]")
+    cells = "".join(
+        "[[cell_plan]]"
+        + cell.replace('input = "example"', f'input = "i{n}"').rstrip()
+        + f'\nreference_members = {{ scores = "{member}" }}\n\n'
+        for n, member in enumerate(members)
+    )
+    decl_path = repo / "d.parity.bth.toml"
+    decl_path.write_text(head + cells + "[environment]" + tail, encoding="utf-8")
+    declare_parity_record(decl_path, parity_store=store)
+    _run_row(cat, "run-good", decl_path)
+    cids: list[str] = []
+    for n, plan in enumerate(tomllib.loads(decl_path.read_text(encoding="utf-8"))["cell_plan"]):
+        cids.append(
+            compute_cell_id(
+                plan["component_id"],
+                plan["use_id"],
+                plan["knob_setting"],
+                plan["axis_value"],
+                plan["data_tier"],
+                plan["pairing"],
+            )
+        )
+        ours = dump[members[n]]
+        write_cell_evidence(
+            store=store,
+            record_id="nc-grade-v1",
+            cell_id=cids[-1],
+            run_id="run-good",
+            ours_arrays={"scores": ours},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            reference_dump_sha256=sha,
+            reference_dump_keys={"scores": members[n]},
+            compared_calls=matching_both_sides({"scores": ours}),
+        )
+    return store, cat, decl_path, cids
+
+
+def _write_control(store: Path, ours: Any, ref: Any, **extra: Any) -> None:
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+
+    write_negative_control_evidence(
+        store=store,
+        record_id="nc-grade-v1",
+        use_id="score-main",
+        actor=OTHER,
+        ours_arrays={"scores": ours},
+        reference_arrays={"scores": ref},
+        compared_calls=matching_both_sides({"scores": ours}, {"scores": ref}),
+        **{"run_id": "run-good", **extra},
+    )
+
+
+def _graded(store: Path, cat: Path, decl_path: Path, stem: str = "d") -> dict[str, Any]:
+    res = CyclopticRunner().invoke(
+        app,
+        ["parity", "grade", str(decl_path), "--parity-store", str(store), "--catalog-dir", str(cat)],
+    )
+    assert res.exit_code == 0, res.output
+    return json.loads(decl_path.with_name(f"{stem}.parity.result.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("wrong", ["out_2", "inputs"])
+def test_correct_port_against_another_dump_member_is_refused(tmp_path: Path, wrong: str) -> None:
+    dump = {
+        "out_1": np.array([100.0, 200.0], dtype=np.float32),
+        "out_2": np.array([300.0, 400.0], dtype=np.float32),
+        "inputs": np.array([5.0, 6.0], dtype=np.float32),
+    }
+    store, cat, decl_path, _ = _sealed_record(tmp_path, dump, ["out_1", "out_2"])
+    _write_control(store, dump["out_1"], dump[wrong])
+    result = _graded(store, cat, decl_path)
+    assert all("use_not_discriminated" in c["flags"] for c in result["cells"]), [
+        (c["flags"], c["verdict"]) for c in result["cells"]
+    ] + result.get("negative_control_problems", [])
+    assert _problems(result) == ["port_not_broken" if wrong == "out_2" else "reference_not_sealed"]
+
+
+def test_two_controls_in_reverse_run_order_pass_grade_and_verify(tmp_path: Path) -> None:
+    def two_controls(text: str) -> str:
+        one = next(ln for ln in text.splitlines() if ln.startswith("negative_control = "))
+        table = one.split("= ", 1)[1].strip()[1:-1].strip()
+        both = ", ".join(f'{{ id = "{i}", {table} }}' for i in ("b-ctl", "a-ctl"))
+        return text.replace(one, f"negative_controls = [{both}]")
+
+    dump = {"out_1": np.array([100.0, 200.0], dtype=np.float32)}
+    store, cat, decl_path, _ = _sealed_record(tmp_path, dump, ["out_1"], edit=two_controls)
+    for nc_id, rid in (("a-ctl", "run-z"), ("b-ctl", "run-a")):
+        _run_row(cat, rid, decl_path)
+        _write_control(store, np.zeros(2, dtype=np.float32), dump["out_1"], run_id=rid, nc_id=nc_id)
+    result = _graded(store, cat, decl_path)
+    assert result["cells"][0]["verdict"] == "pass", result.get("negative_control_problems")
+    res = CyclopticRunner().invoke(
+        app,
+        [
+            "parity", "grade", str(decl_path), "--verify",
+            "--parity-store", str(store), "--catalog-dir", str(cat),
+        ],
+    )  # fmt: skip
+    assert res.exit_code == 0, res.output
+
+
+def test_expect_cells_string_control_counts_at_grade(tmp_path: Path) -> None:
+    from bathos.parity.grader_kinds import write_negative_control_evidence
+    from bathos.parity.npy_stdlib import StringArray
+
+    truth = StringArray(shape=(2,), values=("A", "G"))
+    broken = StringArray(shape=(2,), values=("G", "G"))
+    _repo, store, cat, decl_path, _ = _grader.TestMinimalGraderAndNCs()._setup_workspace(tmp_path)
+    text = decl_path.read_text(encoding="utf-8")
+    one = next(ln for ln in text.splitlines() if ln.startswith("negative_control = "))
+    lines = [
+        one.rstrip()[:-1].rstrip() + ', expect_cells = [{ component_id = "model" }] }'
+        if ln == one
+        else ln
+        for ln in text.splitlines()
+        if not ln.startswith("tolerance_id = ")
+    ]
+    text = "\n".join(lines) + "\n"
+    text = re.sub(r'(?m)^metric = .*$', BITWISE_METRIC, text, count=1)
+    decl_path.write_text(
+        text.replace('parity_kind = "within_tolerance"', 'parity_kind = "bitwise"'),
+        encoding="utf-8",
+    )
+    declare_parity_record(decl_path, parity_store=store)
+    decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    cid = _grader._cell_id_from_decl(decl)
+    _run_row(cat, "run-good", decl_path)
+    write_cell_evidence(
+        store=store,
+        record_id="demo-record-v1",
+        cell_id=cid,
+        run_id="run-good",
+        ours_arrays={"scores": truth},
+        reference_arrays={"scores": truth},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides({"scores": truth}, {"scores": truth}),
+    )
+    write_negative_control_evidence(
+        store=store,
+        record_id="demo-record-v1",
+        use_id="score-main",
+        run_id="run-good",
+        actor=OTHER,
+        cell_arrays={cid: {"ours": {"scores": broken}, "ref": {"scores": truth}}},
+        cell_specs=[
+            {
+                "cell_id": cid,
+                "compared_calls": matching_both_sides({"scores": broken}, {"scores": truth}),
+            }
+        ],
+    )
+    result = _graded(store, cat, decl_path, "demo")
+    assert result["cells"][0]["verdict"] == "pass", (
+        result["cells"][0]["flags"],
+        result.get("negative_control_problems"),
+    )

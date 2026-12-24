@@ -767,7 +767,15 @@ class TestFloorAndEndToEndGrader:
             cat_dir,
         )
         _seed_key(run_id)
-        seed_passing_nc(grade_store.root, cat_dir, "prodit-floor-test-v1", "u1")
+        seed_passing_nc(
+            grade_store.root,
+            cat_dir,
+            "prodit-floor-test-v1",
+            "u1",
+            project_slug="bathos",
+            array_key="block_00_out",
+            ref_arr=out_64,
+        )
         write_cell_evidence(
             store=grade_store,
             record_id="prodit-floor-test-v1",
@@ -818,7 +826,15 @@ class TestFloorAndEndToEndGrader:
             cat_dir,
         )
         _seed_key("run-grade-bad-9c12")
-        seed_passing_nc(grade_store.root, cat_dir, "prodit-floor-bad-v1", "u1")
+        seed_passing_nc(
+            grade_store.root,
+            cat_dir,
+            "prodit-floor-bad-v1",
+            "u1",
+            project_slug="bathos",
+            array_key="block_00_out",
+            ref_arr=out_64,
+        )
         write_cell_evidence(
             store=grade_store,
             record_id="prodit-floor-bad-v1",

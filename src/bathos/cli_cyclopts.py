@@ -4043,6 +4043,7 @@ def parity_grade_cmd(
     )
     from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.record_config import same_agent_rule_warnings
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
     from bathos.parity.store import (
@@ -4141,6 +4142,8 @@ def parity_grade_cmd(
         rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
         if rule in LOOSER_SAME_AGENT_RULES:
             print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
+        for note in same_agent_rule_warnings(Path(resolved.declaration).parent):
+            print(f"WARNING: {note}", file=sys.stderr)
         for p in res.result.get("negative_control_problems") or ():
             label = f"{p['use_id']} / {p['nc_id']}" if p.get("nc_id") else p["use_id"]
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
@@ -5910,7 +5913,13 @@ def parity_nc_record_cmd(
     ours_npz: Annotated[str, cyclopts.Parameter(name="--ours-npz")] = "",
     reference_npz: Annotated[str, cyclopts.Parameter(name="--reference-npz")] = "",
     per_input: Annotated[str, cyclopts.Parameter(name="--per-input")] = "",
-    compared_calls: Annotated[str, cyclopts.Parameter(name="--compared-calls")] = "",
+    compared_calls: Annotated[
+        str,
+        cyclopts.Parameter(
+            name="--compared-calls",
+            help="JSON array, or a file of it: cc.records from bathos.parity.compared_call.",
+        ),
+    ] = "",
     n_crashed: Annotated[int, cyclopts.Parameter(name="--n-crashed")] = 0,
     defect_location: Annotated[
         str, cyclopts.Parameter(name="--defect-location")
@@ -6020,6 +6029,14 @@ def parity_nc_record_cmd(
                 nc_run_id=nc_run_id.strip() or None,
                 tested_cell_ids=list(tested_cell_id) if tested_cell_id else None,
                 cell_specs=cell_specs_obj,
+            )
+        if not compared_calls_obj and not any(
+            cs.get("compared_calls") for cs in cell_specs_obj or ()
+        ):
+            print(
+                "WARNING: no --compared-calls: this control will not count. A recorded control is "
+                "never rewritten, so record it with its calls under a new run.",
+                file=sys.stderr,
             )
     except (
         ParityRecordConfigError,

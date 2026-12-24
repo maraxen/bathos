@@ -47,6 +47,35 @@ def load_same_agent_rule(start_dir: Path | str) -> tuple[str, Path | None]:
     return value, cfg_path
 
 
+def same_agent_rule_warnings(start_dir: Path | str) -> list[str]:
+    """Settings that look like ``[parity] same_agent_rule`` but are not read."""
+    cfg_path = find_project_config(Path(start_dir).resolve())
+    if cfg_path is None:
+        return []
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []  # load_same_agent_rule refuses this file
+    parity = data.get("parity")
+    parity = parity if isinstance(parity, Mapping) else {}
+    records = parity.get("records")
+    tables: list[tuple[str, Mapping[str, Any]]] = [("", data), ("parity", parity)]
+    if isinstance(records, Mapping):
+        tables += [
+            (f"parity.records.{k}", v) for k, v in records.items() if isinstance(v, Mapping)
+        ]
+    found: list[str] = []
+    for table, keys in tables:
+        for key in keys:
+            alike = key.lower().replace("-", "_").startswith("same_agent")
+            if alike and not (table == "parity" and key == "same_agent_rule"):
+                where = f"[{table}] {key}" if table else key
+                found.append(
+                    f"{cfg_path}: {where} is ignored; the setting is [parity] same_agent_rule"
+                )
+    return found
+
+
 ALLOWED_RECORD_CONFIG_KEYS: frozenset[str] = frozenset(
     {"store", "catalog", "declaration", "project_root"}
 )

@@ -153,7 +153,7 @@ from bathos.parity.grader_registry import (
     waiver_matches_cell,
 )
 from bathos.parity.judgement import (
-    SAME_AGENT_RULE_SESSION,
+    SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
     active_same_agent_rule,
     judgement_root,
@@ -419,6 +419,16 @@ def _package_version() -> str:
     if not ver:
         raise RuntimeError("bathos.__version__ is empty")
     return ver
+
+
+def _run_can_carry_control(run: Any, expected_project_slug: str, validity: Any) -> bool:
+    """A negative control may cite a completed run of this project that is not archived."""
+    return (
+        run is not None
+        and run.status == "completed"
+        and run.project_slug.strip().lower() == expected_project_slug.strip().lower()
+        and (validity is None or validity.state != "archived")
+    )
 
 
 def _resolve_record_project_slug(
@@ -5611,7 +5621,7 @@ def _build_result_payload(
         {
             rid
             for rid, r in {**runs_by_id, **nc_runs_by_id}.items()
-            if r is not None and r.status == "completed"
+            if _run_can_carry_control(r, expected_project_slug, validity_by_id.get(rid))
         }
         if (catalog_dir is not None or portable_context is not None)
         else None
@@ -5805,6 +5815,7 @@ def _build_result_payload(
         grade_context=grade_context,
     )
     nc_problems: list[dict[str, str]] = []
+    nc_untied: list[dict[str, str]] = []
     check_g23_use_discrimination(
         store,
         record_id=record_id,
@@ -5826,6 +5837,8 @@ def _build_result_payload(
         pinned_nc_run_ids_by_use=pinned_nc_for_main,
         sealed_references=load_sealed_reference(store, declaration),
         problems_out=nc_problems,
+        port_arrays_by_cell=raw_pairs_by_cell_id,
+        untied_out=nc_untied,
     )
     knob_cov = evaluate_knob_coverage(
         store,
@@ -6267,7 +6280,9 @@ def _build_result_payload(
                     r_obj = loaded_extra_nc.get(rid) or standalone_runs.get(rid)
                     if r_obj is not None:
                         nc_runs_by_id[rid] = r_obj
-                        if terminal_run_ids is not None and r_obj.status == "completed":
+                        if terminal_run_ids is not None and _run_can_carry_control(
+                            r_obj, expected_project_slug, validity_by_id.get(rid)
+                        ):
                             terminal_run_ids.add(rid)
                     nc_lf = _load_loaded_files_for_run(store, rid, loaded_files_cache)
                     if nc_lf is not None:
@@ -6314,6 +6329,7 @@ def _build_result_payload(
                 parity_mode=dual_mode_eff,
                 pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
                 sealed_references=load_sealed_reference(store, dual_decl),
+                port_arrays_by_cell=first_raw_pairs,
             )
             _apply_precision_qualification_and_reconcile_holm(
                 evaluated_cells=first_cells,
@@ -6592,6 +6608,8 @@ def _build_result_payload(
     }
     if nc_problems:
         payload["negative_control_problems"] = nc_problems
+    if nc_untied:
+        payload["negative_controls_untied"] = nc_untied
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:
@@ -7195,13 +7213,27 @@ def grade_parity_record(
 
         # The same-agent rule is content. A project that now says otherwise must regrade. An imported
         # bundle, or a declaration with no .bth.toml above it, replays the recorded rule.
-        recorded_rule = recorded_inputs.get("same_agent_rule", SAME_AGENT_RULE_SESSION)
+        # A result with no recorded rule predates it, and was graded with what is now dispatch_only.
+        # Only grader 0.24.0 and earlier wrote such results; on a later one the key was removed.
+        predates_rule = "same_agent_rule" not in recorded_inputs
+        from packaging.version import Version
+
+        if predates_rule and Version(str(existing_obj.get("grader_version"))) > Version("0.24.0"):
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} is missing grade_inputs.same_agent_rule"
+            )
+        recorded_rule = recorded_inputs.get("same_agent_rule", SAME_AGENT_RULE_DISPATCH_ONLY)
         if recorded_rule not in SAME_AGENT_RULES:
             raise ParityVerifyError(
                 f"Result JSON at {out_p} has invalid grade_inputs.same_agent_rule"
             )
         current_rule, rule_cfg = load_same_agent_rule(dpath.parent)
-        if portable_context is None and rule_cfg is not None and current_rule != recorded_rule:
+        if (
+            not predates_rule
+            and portable_context is None
+            and rule_cfg is not None
+            and current_rule != recorded_rule
+        ):
             raise ParityVerifyError(
                 f"result was graded with same_agent_rule={recorded_rule!r} and {rule_cfg} now gives "
                 f"{current_rule!r}: regrade the record; regenerated bytes differ from {out_p}"
@@ -7262,7 +7294,20 @@ def grade_parity_record(
                 recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
                 reexec_meta_out=reexec_meta if reexecute else None,
             )
+        added_problems: list[dict[str, str]] = []
+        if predates_rule:
+            # Compare with what such a result holds: none of the keys added since.
+            added_problems = replayed.pop("negative_control_problems", [])
+            replayed.pop("negative_controls_untied", None)
+            replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
+        if added_problems and replayed_bytes != existing_bytes:
+            why = "; ".join(f"{p['use_id']}: {p['detail']}" for p in added_problems)
+            raise ParityVerifyError(
+                f"result at {out_p} was graded before a negative control needed a finished run, "
+                "recorded calls and the sealed reference; under today's rule its control does not "
+                f"count ({why}). Record the control again from a new finished run and regrade"
+            )
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []
         if replayed_bytes != existing_bytes:

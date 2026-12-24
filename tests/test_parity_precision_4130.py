@@ -1845,6 +1845,11 @@ class TestPrecisionQualificationAndG26:
                 "sd-dual-4130-v1",
                 u["id"],
                 nc_run_id=f"nc_{u['id']}",
+                array_key="y",
+                ours_arr=_bf16_raw([7.0, 8.0])
+                if u["id"] == "u_bf16"
+                else np.array([7.0, 8.0], dtype=np.float32),
+                ref_arr=bf_ref if u["id"] == "u_bf16" else f32_ref,
                 decl_sha=v1_res.declaration_sha256,
             )
 
@@ -2001,6 +2006,11 @@ class TestPrecisionQualificationAndG26:
                 "sd-dual-pass-4130-v1",
                 u["id"],
                 nc_run_id=f"nc_{u['id']}",
+                array_key="y",
+                ours_arr=_bf16_raw([7.0, 8.0])
+                if u["id"] == "u_bf16"
+                else np.array([7.0, 8.0], dtype=np.float32),
+                ref_arr=bf_ref if u["id"] == "u_bf16" else f32_ref,
                 decl_sha=b1_res.declaration_sha256,
             )
         bf_ours_slightly_off = _bf16_raw(

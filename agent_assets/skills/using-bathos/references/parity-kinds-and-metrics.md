@@ -78,6 +78,8 @@ Every `[[use]]` — including any `fallback_use` — must declare a `negative_co
 
 - **Planted defect in code path:** The defect sits inside the implementation's executed code path and runs through the **same** evidence script/pipeline, not a toy mock.
 - **Actor separation (G23):** The negative-control run must be executed by an actor **different from** the `choose_metric` judgement's actor.
+- **Recorded run (G23):** The control must cite a completed run of this project and carry the `compared_call` records that produced its arrays; under a sealed reference its reference arrays must equal the dump's members. Call records are written by the caller; they do not prove that the code ran. Full list: the **parity-report** skill, section 5.
+- **Which actors differ (G23):** set by `[parity] same_agent_rule` (default `session`).
 - **Clean detection (`n_crashed == 0`):** The mutant run must fail the cell's gating metric without crashing (no NaN, Inf, shape mismatch, or unhandled exception counted as detection).
 - **Ledger feedback:** A passing G23 negative control populates the metric-choice ledger's `discriminated` field (`WP15`).
 - **Behavioural uses:** Name a concrete decision function (e.g. top-k selection by score) and verify that the planted defect flips the decisions below threshold.

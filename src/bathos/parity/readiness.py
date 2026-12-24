@@ -45,7 +45,7 @@ from bathos.parity.grader_env import (
 from bathos.parity.grader_kinds import (
     _nc_failed_gating_metric,
     _nc_path,
-    control_call_problem,
+    stored_control_problem,
 )
 from bathos.parity.grader_registry import VERIFIED_DRIFT_STATUSES, evaluate_registry_drift
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
@@ -873,8 +873,16 @@ def _evaluate_c4(
                 continue
             has_raw_evidence = nc_npz.is_file() or isinstance(nc_data.get("per_input"), Mapping)
             if uid in uses_by_id and has_raw_evidence:
-                call_problem = control_call_problem(
-                    nc_data, nc_npz, use=uses_by_id[uid], sealed=sealed_refs.get(uid)
+                call_problem = stored_control_problem(
+                    nc_data,
+                    nc_npz,
+                    use=uses_by_id[uid],
+                    use_cells=[
+                        c
+                        for c in (result_obj.get("cells", ()) or ())
+                        if isinstance(c, Mapping) and str(c.get("use_id", "")).strip() == uid
+                    ],
+                    sealed=sealed_refs.get(uid),
                 )
                 if call_problem:
                     issues.append(f"negative-control for use {nc_label!r}: {call_problem['detail']}")
@@ -883,6 +891,7 @@ def _evaluate_c4(
                     nc_npz,
                     use=uses_by_id[uid],
                     sealed_reference=sealed_refs.get(uid),
+                    calls_checked=True,
                     tol=tol_by_use.get(uid),
                     store=store,
                     record_id=record_id,

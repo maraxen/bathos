@@ -1260,7 +1260,13 @@ class TestMinimalGraderAndNCs:
             input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
             compared_calls=matching_both_sides({"scores": _o_ok}),
         )
-        seed_passing_nc(store_dir, cat, "sealed-demo-v1", "score-main")
+        seed_passing_nc(
+            store_dir,
+            cat,
+            "sealed-demo-v1",
+            "score-main",
+            ref_arr=np.array([100.0], dtype=np.float32),
+        )
         g_ok = grade_parity_record(
             decl_path,
             parity_store=store_dir,
@@ -3642,7 +3648,12 @@ class TestRing1Finding6AminxMultiRunSingleStore:
                     compared_calls=matching_both_sides({"scores": _o_f6}),
                 )
         seed_passing_nc(
-            store_dir, cat_dir, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
+            store_dir,
+            cat_dir,
+            "aminx-frustrampnn-score-v1",
+            "score-main",
+            project_slug="aminx",
+            ref_arr=np.array([1.0, 2.0, 3.0], dtype=np.float32),
         )
         return repo, store_dir, cat_dir, decl_path, cids
 

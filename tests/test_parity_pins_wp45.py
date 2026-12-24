@@ -700,7 +700,7 @@ def test_nc11_fixture_producer_script_changed_is_stale(tmp_path: Path) -> None:
         ours_arr=arr,
         ref_arr=arr,
     )
-    seed_passing_nc(store, cat, "nc11-fixture-v1", "score-main")
+    seed_passing_nc(store, cat, "nc11-fixture-v1", "score-main", ref_arr=arr)
     graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
     assert graded.result["cells"][0]["pin_set"]["reference"]["producer_key"] == sd_res.manifest["producer"]["producer_digest"]
 

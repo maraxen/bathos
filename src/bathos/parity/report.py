@@ -2217,6 +2217,8 @@ _GENERATED_CHROME_STRINGS: tuple[str, ...] = (
     "L0 verdict",
     "L0 evidence level",
     "L0 same-agent rule",
+    "L0 negative controls",
+    "L0 control not tied to a run",
     "Negative controls that did not count",
     "L0 integrity",
     "L0 versions",
@@ -2526,6 +2528,10 @@ def _problem_cells(cells: Sequence[Any]) -> tuple[list[Mapping[str, Any]], list[
     return blocking, exceptions
 
 
+# Rendered only for a result that records its same-agent rule, so older reports rebuild unchanged.
+CALL_RECORDS_CAVEAT = "call records are written by the caller; they do not prove that the code ran"
+
+
 def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
     """The same-agent rule of the grade and the negative controls that did not count, when recorded."""
     out: dict[str, Any] = {}
@@ -2534,6 +2540,8 @@ def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
         out["same_agent_rule"] = str(gi["same_agent_rule"])
     if result.get("negative_control_problems"):
         out["negative_control_problems"] = [dict(p) for p in result["negative_control_problems"]]
+    if result.get("negative_controls_untied"):
+        out["negative_controls_untied"] = [dict(p) for p in result["negative_controls_untied"]]
     return out
 
 
@@ -2560,14 +2568,30 @@ def _control_lines(report: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _untied_lines(report: Mapping[str, Any]) -> list[str]:
+    """One line per counted control with a call that carries no run stamp."""
+    lines: list[str] = []
+    for item in report.get("negative_controls_untied") or ():
+        label = str(item.get("use_id"))
+        if item.get("nc_id"):
+            label += f" / {item['nc_id']}"
+        lines.append(f"`{label}`: counted, but its calls are not tied to a run")
+    return lines
+
+
 def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
     items: list[str] = []
     if report.get("same_agent_rule"):
         rule = same_agent_rule_text(str(report["same_agent_rule"]))
-        items.append(f"<li><strong>Same-agent rule:</strong> {esc(rule)}</li>")
+        items.append(f"<li><strong>Same-agent rule:</strong> {esc(rule.replace('`', ''))}</li>")
+        items.append(f"<li><strong>Negative controls:</strong> {esc(CALL_RECORDS_CAVEAT)}</li>")
     items += [
-        f"<li><strong>Negative control not counted:</strong> {esc(ln)}</li>"
+        f"<li><strong>Negative control not counted:</strong> {esc(ln.replace('`', ''))}</li>"
         for ln in _control_lines(report)
+    ]
+    items += [
+        f"<li><strong>Negative control not tied to a run:</strong> {esc(ln.replace('`', ''))}</li>"
+        for ln in _untied_lines(report)
     ]
     return "".join(items)
 
@@ -2868,7 +2892,11 @@ def render_report_markdown(
         f"- **L0 verdict:** {_overall_verdict_label(report)}",
         f"- **L0 evidence level:** {report.get('evidence_level', 'self_reported')}",
         *(
-            [f"- **L0 same-agent rule:** {same_agent_rule_text(str(report['same_agent_rule']))}"]
+            [
+                f"- **L0 same-agent rule:** {same_agent_rule_text(str(report['same_agent_rule']))}",
+                f"- **L0 negative controls:** {CALL_RECORDS_CAVEAT}",
+                *(f"- **L0 control not tied to a run:** {ln}" for ln in _untied_lines(report)),
+            ]
             if report.get("same_agent_rule")
             else []
         ),
@@ -4271,6 +4299,9 @@ def show_parity_report(
         }
         if report.get("same_agent_rule"):
             slice_out["l0"]["same_agent_rule"] = same_agent_rule_text(str(report["same_agent_rule"]))
+            slice_out["l0"]["negative_control_records"] = CALL_RECORDS_CAVEAT
+        if report.get("negative_controls_untied"):
+            slice_out["l0"]["negative_controls_not_tied_to_a_run"] = _untied_lines(report)
         if report.get("negative_control_problems"):
             slice_out["l0"]["negative_controls_not_counted"] = _control_lines(report)
     if layer_key in {"L1", "L2", "L3", "all"}:

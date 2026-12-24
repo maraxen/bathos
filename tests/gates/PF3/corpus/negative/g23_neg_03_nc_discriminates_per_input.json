@@ -1,4 +1,5 @@
 {
+  "note": "compared_calls in this case were added by the implementer of the negative-control fix (debt 4440), not by the author named here; they await an independent sign-off",
   "case_id": "g23_neg_03_nc_discriminates_per_input",
   "family": "PF3",
   "expected_positive": false,
