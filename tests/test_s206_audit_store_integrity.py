@@ -8,7 +8,7 @@ import json
 import subprocess
 import sys
 import tomllib
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -212,7 +212,13 @@ def _seed_clean_record(tmp_path: Path, record_id: str = "s206-clean-v1") -> dict
             "created_at": "2026-11-23T10:01:00+00:00",
         },
     )
-    seed_verified_registry(store, drift_status="pass", drift_run_id="drift-clean-1")
+    # The audit runs now, so the drift check must be recent: the default seed date is over 30 days old.
+    seed_verified_registry(
+        store,
+        drift_status="pass",
+        drift_run_id="drift-clean-1",
+        drift_timestamp=datetime.now(UTC).isoformat(),
+    )
 
     decl_path = repo / f"{record_id}.parity.bth.toml"
     decl_path.write_text(_declaration_toml(record_id), encoding="utf-8")
