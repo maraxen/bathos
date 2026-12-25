@@ -321,10 +321,11 @@ def test_verify_of_a_result_that_counted_the_mask_asks_for_a_regrade(
 
     with monkeypatch.context() as later:
         later.setattr(grader, "_package_version", lambda: "0.0.0-later")
-        with pytest.raises(grader.ParityVerifyError, match="recorded under grader.*Regrade"):
+        with pytest.raises(grader.ParityVerifyError, match="recorded under grader.*Grade it again") as e:
             grade_parity_record(
                 decl_path, parity_store=store, catalog_dir=cat, verify=True, track_run=False
             )
+        assert Path(graded.result_path).name in str(e.value)
 
 
 def test_result_from_before_the_scope_lines_still_verifies(

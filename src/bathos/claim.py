@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 
@@ -21,6 +21,9 @@ from bathos.errors import LaunderingTripwireError
 from bathos.schema import lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
+
+if TYPE_CHECKING:
+    from bathos.parity.store import ParityStore
 
 logger = logging.getLogger(__name__)
 
@@ -562,7 +565,11 @@ def _collect_counted_scope(
 
 
 def _newest_local_result(
-    files: list[tuple[int, Path]], record_id: str, decl_sha: str
+    files: list[tuple[int, Path]],
+    record_id: str,
+    decl_sha: str,
+    store: ParityStore,
+    seen: Mapping[Path, Any],
 ) -> tuple[dict[str, Any] | None, str, Path | None, str]:
     """``(result, its file sha256, its path, problem)`` for the newest of this store's results.
 
@@ -576,9 +583,10 @@ def _newest_local_result(
         unordered_results,
     )
 
-    cache: dict[Path, ResultSummary | None] = {}
+    cache: dict[Path, ResultSummary | None] = dict(seen)  # holds the registered blobs
     for _version, path in files:
-        cache[path] = _summarise_result(path)
+        if path not in cache:
+            cache[path] = _summarise_result(path)
     own = [
         (version, path, summary[2])
         for version, path in files
@@ -588,8 +596,11 @@ def _newest_local_result(
     file_sha = ""
     top: Path | None = None
     if own:
-        _version, top, file_sha = max(own, key=lambda entry: (entry[0], str(entry[1])))
-        result = json.loads(top.read_bytes())
+        # At one version a file is preferred to the store's blob of the registered result.
+        _version, top, file_sha = max(
+            own, key=lambda entry: (entry[0], entry[1] not in seen, str(entry[1]))
+        )
+        result = json.loads(_result_bytes(top, store, seen))
     unreadable, rivals, untimed = unordered_results(file_sha, files, record_id, decl_sha, cache)
     if unreadable:
         why = "a local result cannot be read"
@@ -602,8 +613,18 @@ def _newest_local_result(
     return result, file_sha, top, f"{why}. {remedy[0].upper()}{remedy[1:]}"
 
 
+def _result_bytes(path: Path, store: ParityStore, blobs: Mapping[Path, Any]) -> bytes:
+    """A result's bytes; a registered blob may be packed, so the store reads it."""
+    return store.get_bytes(path.name) if path in blobs else path.read_bytes()
+
+
 def _fail_here_behind_another_store(
-    files: list[tuple[int, Path]], newest: Path, record_id: str, decl_sha: str, store_root: Path
+    files: list[tuple[int, Path]],
+    newest: Path,
+    record_id: str,
+    decl_sha: str,
+    store: ParityStore,
+    seen: Mapping[Path, Any],
 ) -> str:
     """Why a newest result graded in another store cannot stand, or ``""``.
 
@@ -611,11 +632,12 @@ def _fail_here_behind_another_store(
     """
     from bathos.parity.history import other_store
 
+    store_root = store.root
     stored = (store_root / "results").resolve()
 
     def graded_in(path: Path) -> str:
-        if path.resolve().parent == stored:
-            return ""
+        if path in seen or path.resolve().parent == stored:
+            return ""  # a registered blob is listed only if it was graded here
         try:
             return other_store(json.loads(path.read_bytes()), store_root)
         except (OSError, ValueError, AttributeError, RecursionError):
@@ -625,7 +647,7 @@ def _fail_here_behind_another_store(
     if not elsewhere:
         return ""
     here, _sha, path, problem = _newest_local_result(
-        [entry for entry in files if not graded_in(entry[1])], record_id, decl_sha
+        [entry for entry in files if not graded_in(entry[1])], record_id, decl_sha, store, seen
     )
     if not problem and (here is None or _result_passes(here)):
         return ""
@@ -656,12 +678,10 @@ def _resolve_parity_record_bundle(
 ) -> dict[str, Any]:
     """Resolve and validate ``<record_id>@<sha12>`` against the parity store (WP51)."""
     from bathos.parity.history import (
-        IMPORTED_DIR,
         brought_by_import,
         configured_declaration,
-        is_imported_file,
         local_record_files,
-        stored_result_files,
+        this_store_results,
         unreadable_import_list,
     )
     from bathos.parity.ledger import (
@@ -843,20 +863,28 @@ def _resolve_parity_record_bundle(
             mismatched_result_shas.append(rsha)
         return None
 
-    imported_root = store.root / IMPORTED_DIR
     configured = configured_declaration(record_id, start_dir)
     if configured:
         own_decl_paths.append(configured)
     local_reports, local_results = local_record_files(record_id, own_decl_paths, own_result_paths)
-    local_files = [
-        entry for entry in local_results if not is_imported_file(entry[1], imported_root)
-    ] + stored_result_files(store.root, record_id, brought)
+    def _own_results(sha: str) -> tuple[list[tuple[int, Path]], dict[Path, Any]]:
+        blobs: dict[Path, Any] = {}
+        listed = this_store_results(
+            store, ledger_entries, record_id, sha, local_results, brought, blobs
+        )
+        return listed, blobs
+
+    local_files, blobs = _own_results(decl_sha)
     result_obj, local_sha, newest_path, result_problem = _newest_local_result(
-        local_files, record_id, decl_sha
+        local_files, record_id, decl_sha, store, blobs
     )
-    if not result_problem and newest_path is not None:
-        result_problem = _fail_here_behind_another_store(
-            local_files, newest_path, record_id, decl_sha, store.root
+    if newest_path is not None:
+        # Said first: it names both results and both stores.
+        result_problem = (
+            _fail_here_behind_another_store(
+                local_files, newest_path, record_id, decl_sha, store, blobs
+            )
+            or result_problem
         )
 
     search_paths: list[Path] = []
@@ -937,7 +965,10 @@ def _resolve_parity_record_bundle(
     latest = latest_per_record(ledger_entries).get(record_id)
     newer_sha = str(latest.declaration_sha256).lower() if latest is not None else decl_sha
     if newer_sha != decl_sha:
-        newer, _sha, _path, newer_problem = _newest_local_result(local_files, record_id, newer_sha)
+        newer_files, newer_blobs = _own_results(newer_sha)
+        newer, _sha, _path, newer_problem = _newest_local_result(
+            newer_files, record_id, newer_sha, store, newer_blobs
+        )
         clause_values = _clause_results(newer)
         if newer_problem or (newer and not _result_passes(newer)):
             newer_note = (

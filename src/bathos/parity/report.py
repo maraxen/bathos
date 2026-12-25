@@ -4255,8 +4255,9 @@ def _show_stale_note(
         is_imported_file,
         local_record_files,
         stale_result_note,
-        stored_result_files,
+        this_store_results,
     )
+    from bathos.parity.ledger import read_entries
     from bathos.parity.store import ParityStoreUnavailableError
 
     rid = str(report.get("record_id") or "")
@@ -4284,16 +4285,21 @@ def _show_stale_note(
             owner = rid if named.fullmatch(path.name) else None
         if owner == rid:
             results.append((_name_version(path.name), path.resolve()))
-    results = [e for e in results if not is_imported_file(e[1], imported_root)]
-    if store is not None:
+    declaration_sha = str(report.get("record_sha256") or "").lower()
+    cache: dict[Path, Any] = {}
+    if store is None:
+        results = [e for e in results if not is_imported_file(e[1], imported_root)]
+    else:
+        try:
+            entries = read_entries(store.root)
+        except Exception:  # history reports a damaged ledger; the files still say something
+            entries = []
         brought = brought_by_import(store.root)
-        results += stored_result_files(store.root, rid, brought)
+        results = this_store_results(
+            store, entries, rid, declaration_sha, results, brought, cache
+        )
     return stale_result_note(
-        str(report.get("result_sha256") or ""),
-        results,
-        rid,
-        str(report.get("record_sha256") or "").lower(),
-        {},
+        str(report.get("result_sha256") or ""), results, rid, declaration_sha, cache
     )
 
 

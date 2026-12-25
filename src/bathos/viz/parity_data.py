@@ -46,7 +46,7 @@ from bathos.parity.history import (
     query_parity_history,
     report_check,
     stale_result_note,
-    stored_result_files,
+    this_store_results,
 )
 from bathos.parity.ledger import (
     LEDGER_DIRNAME,
@@ -804,6 +804,10 @@ def _build_index_uncached(
         return str(obj.get("result_sha256") or "").lower() != recorded
 
     result_cache: dict[Path, Any] = {}
+    try:
+        entries_for_results = read_entries(store.root)
+    except Exception:  # history reports a damaged ledger; the files still say something
+        entries_for_results = []
     newest_decl, listed, ledger_problem = _newest_declarations(store)
     unledgered = {rid for rid, _sha in declared - listed}
     first_path: dict[tuple[str, str, int], Path] = {}
@@ -860,8 +864,15 @@ def _build_index_uncached(
                     report_obj = {}
                 row["stale"] = stale_result_note(
                     str(report_obj.get("result_sha256") or ""),
-                    result_files.get(key[0], [])
-                    + stored_result_files(store.root, key[0], brought),
+                    this_store_results(
+                        store,
+                        entries_for_results,
+                        key[0],
+                        key[1],
+                        result_files.get(key[0], []),
+                        brought,
+                        result_cache,
+                    ),
                     key[0],
                     key[1],
                     result_cache,

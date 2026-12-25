@@ -34,6 +34,7 @@ from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
     LEDGER_DIRNAME,
+    ParityLedgerEntry,
     ParityLedgerError,
     read_entries,
 )
@@ -217,12 +218,18 @@ def _graded_at(obj: Mapping[str, Any]) -> datetime | None:
 def _summarise_result(path: Path) -> ResultSummary | None:
     """What the stale check needs from one result file, or ``None`` if it cannot be read."""
     try:
-        raw = path.read_bytes()
+        return _summarise_bytes(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _summarise_bytes(raw: bytes) -> ResultSummary | None:
+    try:
         obj = json.loads(raw.decode("utf-8"))
         rid = str(obj.get("record_id") or "")
         sha = str(obj.get("record_sha256") or "").lower()
         cells = [str(c.get("verdict") or "unknown") for c in obj.get("cells") or ()]
-    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+    except (ValueError, AttributeError, TypeError, RecursionError):
         return None
     counts = ", ".join(f"{v} {cells.count(v)}" for v in sorted(set(cells)))
     return rid, sha, hashlib.sha256(raw).hexdigest(), counts, _graded_at(obj)
@@ -248,6 +255,117 @@ def stored_result_files(
         if not (is_imported_file(path, imported_root) or brought(path))
         and (named.fullmatch(path.name) or _summarise_result(path) is not None)
     ]
+
+
+def registered_result(
+    store: ParityStore,
+    entries: Iterable[ParityLedgerEntry],
+    record_id: str,
+    declaration_sha: str,
+    brought: Callable[[Path], bool],
+    cache: dict[Path, ResultSummary | None],
+) -> list[tuple[int, Path]]:
+    """The result last registered in this store from its own grading, as ``[(version, path)]``.
+
+    The store keeps the registered bytes, so this result still counts after its file was
+    overwritten, for example by a grade into another store. The entry is then the store's
+    blob, and *cache* receives its summary (the blob may be packed). While the file still
+    holds the result, or once this store graded that file again no earlier, the entry is the
+    file. A later registration replaces an earlier one, even when its bytes are missing: it
+    then counts as a result that cannot be read. One whose result was graded in another
+    store, or that an import added, is not this store's own.
+    """
+    latest: Mapping[str, Any] | None = None
+    for entry in entries:
+        if (
+            entry.kind != KIND_REGISTRATION
+            or entry.record_id != record_id
+            or entry.declaration_sha256.lower() != declaration_sha
+            or brought(store.root / LEDGER_DIRNAME / f"entry_{entry.entry_id}.parquet")
+        ):
+            continue
+        try:
+            payload = json.loads(entry.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, Mapping) and payload.get("result_sha256"):
+            latest = payload
+    if latest is None:  # a store whose registration has no ledger entry
+        meta = store.root / "registrations" / f"{record_id}.json"
+        try:
+            obj = json.loads(meta.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return []
+        if (
+            not isinstance(obj, Mapping)
+            or str(obj.get("declaration_sha256") or "").lower() != declaration_sha
+            or not obj.get("result_sha256")
+            or brought(meta)
+        ):
+            return []
+        latest = obj
+
+    sha = str(latest["result_sha256"]).lower()
+    path = Path(str(latest.get("result_path") or ""))
+    version = _name_version(path.name)
+    try:
+        blob = store.blob_path(sha)
+    except ValueError:
+        return []
+    summary: ResultSummary | None = None
+    try:
+        if store.has(sha):
+            raw = store.get_bytes(sha)
+            if other_store(json.loads(raw), store.root):
+                return []
+            summary = _summarise_bytes(raw)
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass  # a damaged blob counts as a result that cannot be read
+    if _holds_or_replaces(store, path, sha, summary):
+        return [(version, path)]
+    cache[blob] = summary
+    return [(version, blob)]
+
+
+def _holds_or_replaces(
+    store: ParityStore, path: Path, sha: str, registered: ResultSummary | None
+) -> bool:
+    """True when *path* still holds the registered bytes, or this store wrote it again since."""
+    try:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == sha:
+            return True
+        if registered is None or other_store(json.loads(raw), store.root):
+            return False
+        summary = _summarise_bytes(raw)
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False
+    if summary is None or summary[:2] != registered[:2]:
+        return False
+    when, before = summary[4], registered[4]
+    return when is not None and before is not None and when >= before
+
+
+def this_store_results(
+    store: ParityStore,
+    entries: Iterable[ParityLedgerEntry],
+    record_id: str,
+    declaration_sha: str,
+    beside: Iterable[tuple[int, Path]],
+    brought: Callable[[Path], bool],
+    cache: dict[Path, ResultSummary | None],
+) -> list[tuple[int, Path]]:
+    """Every result this store knows as its own for one declaration of a record.
+
+    The files *beside* the declaration, those in ``results/``, and the registered one.
+    Claims, history, the explorer and ``report show`` all decide from this list.
+    """
+    imported_root = store.root / IMPORTED_DIR
+    return (
+        [entry for entry in beside if not is_imported_file(entry[1], imported_root)]
+        + stored_result_files(store.root, record_id, brought)
+        + registered_result(store, entries, record_id, declaration_sha, brought, cache)
+    )
 
 
 def unordered_results(
@@ -1190,7 +1308,9 @@ def _collect_versions(
             if rep_obj is not None and report_source != "imported":
                 stale = stale_result_note(
                     str(rep_obj.get("result_sha256") or ""),
-                    found_results + stored_result_files(store.root, rec_id, brought),
+                    this_store_results(
+                        store, ledger_entries, rec_id, decl_sha, found_results, brought, result_cache
+                    ),
                     rec_id,
                     decl_sha,
                     result_cache,
