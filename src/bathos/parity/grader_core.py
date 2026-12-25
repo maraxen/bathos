@@ -25,6 +25,13 @@ from bathos.parity.ledger import (
     pair_key_string,
     read_entries,
 )
+from bathos.parity.run_order import (
+    BEFORE,
+    FLAG_ORDER_UNKNOWN,
+    UNKNOWN,
+    entry_registered_before,
+    run_vs_entry,
+)
 from bathos.schema import Run
 
 #: Check codes owned by this module (activated in grader.py through ``RING1_PART_A_ACTIVE_G_CODES``).
@@ -47,6 +54,8 @@ class GradeContext:
     ledger_high_water_mark: str | None
     ledger_entries: tuple[ParityLedgerEntry, ...]
     runs_by_id: Mapping[str, Run] = field(default_factory=lambda: MappingProxyType({}))
+    #: The runs whose earliest start is the record's "results exist" instant (debt 4439).
+    results_runs: tuple[Run, ...] = ()
     catalog_dir: Path | None = None
     portable_context: Any = None
     validity_by_id: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
@@ -109,12 +118,19 @@ def declaration_entries_by_sha(context: GradeContext) -> dict[str, ParityLedgerE
     return out
 
 
-def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> RunOrdering:
+def classify_run(
+    run: Run,
+    entries_by_sha: Mapping[str, ParityLedgerEntry],
+    ledger: Mapping[str, ParityLedgerEntry] | None = None,
+    store_root: Path | str | None = None,
+) -> RunOrdering:
     """G03 (ordering on the ledger) and G05 (confirmatory class) for one run, confirmatory mode only.
 
     G03: the run cites a declaration version whose ledger entry is visible at the grade's mark, and
-    the run started (its row timestamp) at or after that entry was appended. Otherwise it is not
-    evidence. No committer time is compared. G05: the run's epistemic class is confirmatory and its stored
+    the run started at or after that entry was appended. The ledger position the run read at launch
+    (*ledger*, by entry id) decides that; without one the two timestamps do, unless either side saw
+    its clock step (:mod:`bathos.parity.run_order`). Otherwise it is not evidence. No committer
+    time is compared. G05: the run's epistemic class is confirmatory and its stored
     stage is validation, ablation or production (two distinct flags).
 
     Tie rule: ``<`` flags only a run strictly earlier than the entry, so a run at the entry's exact
@@ -125,8 +141,12 @@ def classify_run(run: Run, entries_by_sha: Mapping[str, ParityLedgerEntry]) -> R
     entry = entries_by_sha.get(cited) if cited else None
     if entry is None:
         flags.append(FLAG_UNANCHORED)
-    elif _aware(run.timestamp) < _aware(entry.appended_at):
-        flags.append(FLAG_BEFORE_ANCHOR)
+    else:
+        order = run_vs_entry(run, entry, ledger, store_root)
+        if order.value == BEFORE:
+            flags.append(FLAG_BEFORE_ANCHOR)
+        elif order.value == UNKNOWN:
+            flags.append(FLAG_ORDER_UNKNOWN)
     if run.epistemic_class not in CONFIRMATORY_CLASSES:
         flags.append(FLAG_NON_CONFIRMATORY)
     if run.stage_name not in CONFIRMATORY_STAGES:
@@ -152,6 +172,7 @@ def registered_declaration_sha(
     *,
     results_start: datetime | None,
     first_has_prior_runs: bool,
+    runs: Sequence[Run] | None = None,
 ) -> str | None:
     """The registered declaration's sha (§3.17.3): the latest version anchored before results exist.
 
@@ -169,7 +190,11 @@ def registered_declaration_sha(
     for entry in context.ledger_entries:
         if entry.kind != KIND_DECLARATION or entry.record_id != context.record_id:
             continue
-        if results_start is not None and _aware(entry.appended_at) >= results_start:
+        if runs is not None:
+            ledger = {e.entry_id: e for e in context.ledger_entries}
+            if not entry_registered_before(entry, runs, ledger, context.store_root):
+                continue
+        elif results_start is not None and _aware(entry.appended_at) >= results_start:
             continue
         chosen = entry.declaration_sha256
     return chosen

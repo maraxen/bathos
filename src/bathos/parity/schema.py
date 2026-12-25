@@ -5023,6 +5023,130 @@ def evidence_run_counts_as_dirty(entry: Mapping[str, Any]) -> bool:
     return entry.get("git_provenance_source") == "none"
 
 
+def implementation_revision_record(
+    evidence_runs: Sequence[Mapping[str, Any]],
+    declared_commit: str,
+    instrumentation: str = "instrumented",
+) -> dict[str, Any]:
+    """Return which commit the counted evidence on our side ran on (debt 4325).
+
+    ``declared_commit`` is the commit checked out at ``declare``; it says nothing about what was
+    measured. The runs that decide are those cited by a counted cell, not hidden, and holding cell
+    evidence; a run a cell only names measured nothing on our side. ``status`` is one of:
+
+    - ``observed``: all ran on one clean commit, read from the checkout (``commit`` is set);
+    - ``stated``: the same, but at least one commit came from a standalone bundle, where the adapter
+      manifest states it and no tree is read (``commit`` is set);
+    - ``dirty``: one commit, but a tree had uncommitted changes (``commit`` is the one it sat on);
+    - ``mixed``: the commits differ;
+    - ``undetermined``: a run has no usable git state, or no run is counted, or the record is
+      ``black_box`` and a commit was read from the run script's checkout, which need not be the code
+      behind the box.
+
+    ``commit`` is ``None`` for ``mixed`` and ``undetermined``. ``commit_source`` says where ``commit``
+    came from: ``implementation_checkout`` (every counted run imported the implementation from an
+    editable checkout, whose commit this is), ``run_script_checkout`` (the repository holding the run
+    script, not confirmed to be the implementation's), ``adapter_manifest`` (stated), or ``None``. An all-zero ``declared_commit`` is the
+    placeholder ``parity ingest`` writes when nothing was declared, so it reads as not recorded.
+    """
+
+    def _commit(value: Any) -> str | None:
+        if isinstance(value, str) and _FULL_GIT_SHA_RE.fullmatch(value):
+            return value
+        return None
+
+    counted = [
+        e
+        for e in evidence_runs
+        if isinstance(e, Mapping)
+        and e.get("cited_by_counted_cell")
+        and not e.get("is_hidden")
+        and not e.get("no_cell_evidence")
+    ]
+    commits: set[str] = set()
+    missing = not counted
+    dirty = False
+    n_own = 0
+    static = False
+    for entry in counted:
+        own = entry.get("implementation_checkout")
+        if (
+            isinstance(own, Mapping)
+            and own.get("imported") is True
+            and instrumentation != "black_box"
+        ):
+            # The implementation is an editable install from another repository and import resolves
+            # into it: that checkout is the code under test, and the run script's commit is not.
+            n_own += 1
+            static = static or own.get("import_check") != "loaded_files"
+            commit = _commit(own.get("commit"))
+            if commit is None or not isinstance(own.get("dirty"), bool):
+                missing = True
+            else:
+                commits.add(commit)
+                dirty = dirty or own["dirty"]
+            continue
+        # A dirty installed implementation checkout is reported even when it was not confirmed.
+        dirty = dirty or bool(entry.get("git_dirty"))
+        dirty = dirty or (isinstance(own, Mapping) and own.get("dirty") is True)
+        commit = _commit(entry.get("git_hash"))
+        group_status = entry.get("git_group_status")
+        if (
+            commit is None
+            or (
+                instrumentation == "black_box"
+                and entry.get("git_provenance_source") != "standalone"
+            )
+            or entry.get("git_provenance_source") == "none"
+            or (isinstance(group_status, str) and group_status.startswith("failed:"))
+        ):
+            missing = True
+        else:
+            commits.add(commit)
+    if missing:
+        status = "undetermined"
+    elif len(commits) > 1:
+        status = "mixed"
+    elif dirty:
+        status = "dirty"
+    elif any(e.get("git_provenance_source") == "standalone" for e in counted):
+        status = "stated"
+    else:
+        status = "observed"
+    if status == "stated":
+        commit_source: str | None = "adapter_manifest"
+    elif status in ("observed", "dirty") and n_own == len(counted):
+        commit_source = "implementation_checkout"
+    elif status in ("observed", "dirty"):
+        # ``bth run`` records the checkout that holds the run script, which is not checked to be the
+        # implementation's own repository, so this commit may not be the code under test.
+        commit_source = "run_script_checkout"
+    else:
+        commit_source = None
+    record = {
+        "status": status,
+        "commit": next(iter(commits)) if status in ("observed", "stated", "dirty") else None,
+        "commit_source": commit_source,
+        "declared_commit": _commit(declared_commit) if str(declared_commit).strip("0") else None,
+        "evidence_commits": sorted(commits),
+    }
+    if commit_source == "implementation_checkout":
+        record["import_check"] = "static" if static else "loaded_files"
+    return record
+
+
+def implementation_revision_block(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The result's ``grade_inputs.implementation_revision``; ``None`` on a result without the field."""
+    gi = result.get("grade_inputs")
+    block = gi.get("implementation_revision") if isinstance(gi, Mapping) else None
+    return block if isinstance(block, Mapping) else None
+
+
+def measured_revision_token(block: Mapping[str, Any]) -> str:
+    """The measured commit, or the status word (at most 12 characters) when there is none."""
+    return str(block.get("commit") or block.get("status") or "undetermined")
+
+
 def validate_result_structure(result: Mapping[str, Any]) -> list[ValidationIssue]:
     """Validate structural conformance of a parity result object against WP03a/§3.2 result schema."""
     issues: list[ValidationIssue] = []

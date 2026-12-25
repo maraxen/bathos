@@ -1280,6 +1280,11 @@ def submit(
     from bathos.sidecar import is_in_enforced_dir
 
     tokenized_cmd = _tokenize_submit_command(command)
+    # #4299: a `--campaign` passed through to the script is not the campaign the node's run records.
+    from bathos.passthrough_hints import submit_passthrough_warnings
+
+    for mistake in submit_passthrough_warnings(tokenized_cmd):
+        print(f"WARNING: submitted command: {mistake.message()}", file=sys.stderr)
     existing_py = [Path(t) for t in tokenized_cmd if t.endswith(".py") and Path(t).is_file()]
     if sidecar:
         # Explicit sidecar: evaluate it against the enforced script, or against no script when the
@@ -3937,6 +3942,8 @@ def parity_declare_cmd(
                     f"sha256={str(res_payload.get('declaration_sha256', ''))[:12]} "
                     f"head={str(res_payload.get('head_commit', ''))[:12]}"
                 )
+                if res_payload.get("head_commit_note"):
+                    print(res_payload["head_commit_note"])
             return
         with allow_in_repo_parity_store(allow_in_repo_store):
             res = declare_parity_record(
@@ -3963,6 +3970,8 @@ def parity_declare_cmd(
         "record_id": res.record_id,
         "declaration_sha256": res.declaration_sha256,
         "head_commit": res.head_commit,
+        "current_head_commit": res.current_head_commit,
+        "head_commit_recorded": res.head_commit_recorded,
         "blob_path": str(res.blob_path),
         "is_first_declaration": res.is_first_declaration,
         "first_declaration_sha256": res.first_declaration_sha256,
@@ -3977,6 +3986,8 @@ def parity_declare_cmd(
             f"declared {res.record_id}: sha256={res.declaration_sha256[:12]} "
             f"head={res.head_commit[:12]} blob={res.blob_path}"
         )
+        if res.head_commit_note:
+            print(res.head_commit_note)
         print(
             f"implementer sessions: registered={str(res.sessions_registered).lower()} "
             f"bound={str(res.sessions_bound).lower()}"
@@ -4156,6 +4167,14 @@ def parity_grade_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
+    # On stderr, so that --json stays clean.
+    for reason in res.result.get("order_unknown") or ():
+        print(f"WARNING: {reason}", file=sys.stderr)
+    from bathos.parity.grader import implementation_commit_notes
+
+    for note in implementation_commit_notes(res.result or {}):
+        print(note, file=sys.stderr)
+
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
         # Under --reexecute, emit the re-executed result payload with updated evidence levels/verdicts.
@@ -4199,6 +4218,11 @@ def parity_grade_cmd(
         )
         prov_prefix = "PROVISIONAL · " if is_prov else ""
         summary = "; ".join(clause_parts) if clause_parts else "NO RESULT 0/0"
+        from bathos.parity.not_run import coverage_not_run_total
+
+        not_run_total = coverage_not_run_total(res.result)
+        if not_run_total > 0:
+            summary += f" · partial ({not_run_total} not run)"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
         rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
         if rule in LOOSER_SAME_AGENT_RULES:

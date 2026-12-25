@@ -3879,6 +3879,21 @@ def graduate_product_tool(
         }
 
 
+def _stored_evalues(cat_dir: Path) -> dict[tuple[str, str], float | None]:
+    """The stored sequential e-values, or nothing when there is no database to read yet."""
+    from bathos.index import connect_read
+
+    try:
+        db = connect_read(cat_dir, read_only=True)
+        try:
+            rows = db.execute("SELECT campaign_id, run_id, evalue FROM campaign_runs").fetchall()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - a report line must never stop compaction
+        return {}
+    return {(str(c), str(r)): v for c, r, v in rows}
+
+
 @cisternal.tool(registry="bathos-cli", name="compact", cli_name="compact")
 def compact_tool(
     catalog_dir: str = "",
@@ -3902,6 +3917,7 @@ def compact_tool(
         Dict with result summary
     """
     cat_dir = _get_catalog_dir(catalog_dir or None)
+    before = _stored_evalues(cat_dir)
     result = compact_catalog(
         cat_dir,
         force_rebuild=force_rebuild,
@@ -3928,6 +3944,15 @@ def compact_tool(
                 "log mode: folded new log events into index.db "
                 "(ingested = new events, skipped = already-known events)"
             )
+    after = _stored_evalues(cat_dir)
+    rewritten = sum(1 for key, old in before.items() if old is not None and key in after and after[key] != old)
+    if rewritten:
+        line = (
+            f"compact: rewrote {rewritten} stored e-value(s) under the current rules; "
+            "see `bth campaign review`"
+        )
+        print(line, file=sys.stderr)
+        result_dict["evalues_rewritten"] = line
     if result.corrupt_fragments and strict:
         # Singular "error" key -- see cli_render.render_or_exit -- matches the shipped
         # Typer `compact --strict` command's `if strict: raise typer.Exit(1)` behavior.
@@ -5797,6 +5822,21 @@ def run_tool(
     return response
 
 
+def _run_tool_with_separator_flag(fn, raw_argv, /, **kwargs):
+    """Call `fn(**kwargs)` with the `bth run` separator flag set (#4299).
+
+    cyclopts strips the first bare `--` before `run_cli_tool` sees its arguments, so the
+    CLI wrapper reads it from the process argv and hands it to the passthrough check.
+    """
+    from bathos.passthrough_hints import explicit_separator_var
+
+    token = explicit_separator_var.set("--" in raw_argv)
+    try:
+        return fn(**kwargs)
+    finally:
+        explicit_separator_var.reset(token)
+
+
 @cisternal.tool(registry="bathos-cli", name="run", cli_name="run")
 def run_cli_tool(
     script_path: str = "",
@@ -5854,7 +5894,9 @@ def run_cli_tool(
 
     surface_token = surface_var.set("cli")
     try:
-        result = run_tool(
+        result = _run_tool_with_separator_flag(
+            run_tool,
+            sys.argv[1:],
             script_path=script_path,
             args=list(args),
             project_slug=project_slug,
@@ -10688,8 +10730,12 @@ def doctor_tool(
     dry_run: bool = False,
     ignore_outputs: bool = False,
     project_root: str = "",
+    clock: bool = False,
 ) -> dict:
-    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`."""
+    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`.
+
+    ``--clock`` also samples the wall clock for 10 s and reports a step. Opt-in, because of the wait.
+    """
     import duckdb
 
     from bathos.doctor import run_doctor
@@ -10702,6 +10748,12 @@ def doctor_tool(
         ignore_outputs=ignore_outputs,
         project_root=root,
     )
+    if clock:
+        from bathos.run_clock import check_clock
+
+        result["clock"] = check_clock()
+        if not result["clock"]["steady"]:
+            result["ok"] = result["validation_ok"] = False
     try:
         missing = missing_supersessions(_get_catalog_dir(None))
     except (duckdb.Error, OSError) as exc:

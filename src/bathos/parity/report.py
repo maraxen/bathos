@@ -64,6 +64,8 @@ from bathos.parity.schema import (
     compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
+    implementation_revision_block,
+    measured_revision_token,
     parse_base_record_ref,
     resolve_authoritative_reference,
     revision11_missing_fields,
@@ -624,7 +626,8 @@ def build_parity_report(
     raw_impl_rev = str(
         result.get("grade_inputs", {}).get("target_revisions", {}).get("implementation", "0" * 40)
     )
-    impl_rev = raw_impl_rev
+    impl_rev_block = implementation_revision_block(result)
+    impl_rev = raw_impl_rev if impl_rev_block is None else measured_revision_token(impl_rev_block)
 
     opt = dict(optional_sections or {})
     cells_sorted = sorted(result.get("cells", []), key=lambda c: str(c["cell_id"]))
@@ -752,6 +755,7 @@ def build_parity_report(
             if implementation_weights is not None
             else {}
         ),
+        **({"implementation_revision": dict(impl_rev_block)} if impl_rev_block is not None else {}),
         "tool": {
             "name": impl_sec.get("name"),
             "repo": impl_sec.get("repo"),
@@ -819,6 +823,8 @@ def build_parity_report(
             "schema": REPORT_SCHEMA_VERSION,
         },
     }
+    if result.get("order_unknown"):
+        report_body["order_unknown"] = list(result["order_unknown"])
 
     h2 = hashlib.sha256(canonical_report_bytes(report_body)).hexdigest()
     t1 = render_t1(report_body, h2)
@@ -1308,6 +1314,12 @@ def _md_cell(val: Any) -> str:
 def _impl_rev_from_result(res_obj: Mapping[str, Any] | None) -> str | None:
     if not isinstance(res_obj, Mapping):
         return None
+    block = implementation_revision_block(res_obj)
+    if block is not None:
+        # A dirty tree's base commit does not identify its code, so it takes part in no comparison.
+        if block.get("status") not in ("observed", "stated"):
+            return None
+        return str(block["commit"])
     gi = res_obj.get("grade_inputs")
     if not isinstance(gi, Mapping):
         return None
@@ -1316,6 +1328,13 @@ def _impl_rev_from_result(res_obj: Mapping[str, Any] | None) -> str | None:
         return None
     rev = trevs.get("implementation")
     return str(rev).strip() if isinstance(rev, str) and rev.strip() else None
+
+
+def _lineage_revision(impl_sec: Mapping[str, Any], res_obj: Mapping[str, Any] | None) -> str | None:
+    """A measured revision, when the result records one, outranks the declared one."""
+    if res_obj is not None and implementation_revision_block(res_obj) is not None:
+        return _impl_rev_from_result(res_obj)
+    return str(impl_sec.get("revision") or "").strip() or _impl_rev_from_result(res_obj)
 
 
 def _build_chained_lineage(
@@ -1381,12 +1400,10 @@ def _build_chained_lineage(
         raw_base_impl = base_decl.get("implementation") if isinstance(base_decl, Mapping) else None
         base_impl: Mapping[str, Any] = raw_base_impl if isinstance(raw_base_impl, Mapping) else {}
         cur_repo = str(cur_impl.get("repo") or "").strip() or None
-        cur_rev = str(cur_impl.get("revision") or "").strip() or _impl_rev_from_result(cur_res)
+        cur_rev = _lineage_revision(cur_impl, cur_res)
         base_repo = str(base_impl.get("repo") or "").strip() or None
         base_res_map = base_res_obj if isinstance(base_res_obj, Mapping) else None
-        base_rev = str(base_impl.get("revision") or "").strip() or _impl_rev_from_result(
-            base_res_map
-        )
+        base_rev = _lineage_revision(base_impl, base_res_map)
         if cur_repo and base_repo and cur_rev and base_rev:
             if cur_repo == base_repo and cur_rev == base_rev:
                 agr = "agree"
@@ -2891,6 +2908,21 @@ def _slice_markdown_section(lines: Sequence[str], section: str) -> list[str]:
     return kept or list(lines)
 
 
+def _retrospective_after_retiring_note(report: Mapping[str, Any]) -> str:
+    """One sentence for a `retrospective` record that had a run superseded, else ""."""
+    retired = any(c.get("superseded_run_ids") for c in report.get("cells") or ())
+    reads = any(
+        ((cl.get("axes") or {}).get("registration") or {}).get("value") == "retrospective"
+        for cl in report.get("clauses") or ()
+    )
+    if not (retired and reads):
+        return ""
+    return (
+        "Superseding a run does not change registration: a superseded run still counts as a "
+        "result that existed, so a rerun cannot turn `retrospective` into `prospective`."
+    )
+
+
 def render_report_markdown(
     report: Mapping[str, Any],
     *,
@@ -3104,6 +3136,15 @@ def render_report_markdown(
             "",
             "## Per-Component Detail",
             "",
+            *(
+                f"- **Order unknown:** {str(r).removeprefix('order unknown: ')}"
+                for r in report.get("order_unknown") or ()
+            ),
+            *(
+                [f"- **Registration:** {said}"]
+                if (said := _retrospective_after_retiring_note(report))
+                else []
+            ),
             f"- **First divergence:** {_format_first_divergence_summary(report.get('first_divergence', 'not computed'))}",
             f"- **Consistency flags:** {len(report.get('consistency_flags') or ())}",
             "",
@@ -3372,6 +3413,15 @@ def render_report_html(
         ic_rep_section_html = f"<h2>Input Classes</h2><ul>{ic_items_html}</ul>"
     else:
         ic_rep_section_html = ""
+    if report.get("order_unknown"):
+        items = "".join(
+            f"<li>{_e(str(r).removeprefix('order unknown: '))}</li>" for r in report["order_unknown"]
+        )
+        order_section_html = f"<h2>Order unknown</h2><ul>{items}</ul>"
+    else:
+        order_section_html = ""
+    if said := _retrospective_after_retiring_note(report):
+        order_section_html += f"<p><strong>Registration:</strong> {_e(said.replace('`', ''))}</p>"
 
     waivers = report.get("waivers") or ()
     instrumentation = _report_instrumentation(report)
@@ -3834,7 +3884,7 @@ details {{ margin: 0.75rem 0; }}
 {spotlight_html}
 </section>
 <section id="bth-sec-matrix" data-bth-layer="L2">
-{ic_rep_section_html}
+{ic_rep_section_html}{order_section_html}
 <h2>Cell Verdict Matrix</h2>
 <div class="bth-filters"><label>Verdict filter <select id="bth-verdict-filter"><option value="">all</option>{verdict_options}</select></label></div>
 <div data-bth-matrix="1"><table>

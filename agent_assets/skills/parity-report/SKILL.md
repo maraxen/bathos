@@ -61,6 +61,14 @@ bth parity declare decl.parity.bth.toml --parity-store <store_dir> --json
 
 Place `<store_dir>` **outside** the git checkout (or opt in explicitly with `BTH_ALLOW_IN_REPO_PARITY_STORE=1`). Anchoring records the canonical declaration SHA-256 and `HEAD` commit in the ledger before any evidence run starts (`G03`, `G05`). For `clean_room` records, also pass `--verifier-toml <verifier.toml> --require-verifier-toml`.
 
+Declaring an unchanged file again keeps the commit stored the first time and says so. Nothing needs to change for the report, which takes the measured commit from the evidence runs. To record a new declaration version at the current commit anyway:
+
+```bash
+bth parity amend decl.parity.bth.toml --parity-store <store_dir> --reason "<why>"
+```
+
+In confirmatory mode after results, also pass `--judgement-id <id>` of a recorded `amend` judgement. Evidence run under the old version must then be run again.
+
 ### 4. Write adapter manifests and run `parity-run`
 
 Create an adapter TOML for `ours` and (for live comparison) `reference` (`kind = "cli" | "python_callable" | "http"`), then run:
@@ -100,6 +108,8 @@ A control counts only when all of these hold. The result lists each one that doe
 - No call raised, unless its exception or exit status is listed in the use's `rejects_with`, and `--per-input` is used only where the use is behavioural or declares per-input results.
 - A call made under `bth run` is stamped with that run's id; a stamp naming another run is refused. A call without a stamp counts, and the report marks the control "not tied to a run".
 
+To replace a control, record the new run the same way. That clears an `order unknown` on the current control; for every other `order unknown`, follow the printed reason (run it again, or declare a new record version).
+
 Call records are written by the caller; they do not prove that the code ran. `session_id` and a `person` actor are likewise self-declared. A recorded control is never rewritten: to repair one, record it again from a new finished run. A result graded before this rule still verifies if its control counts under it.
 
 **Which actors differ:** `.bth.toml` `[parity] same_agent_rule` = `session` (default: if only one agent has a `dispatch_id`, both need a `session_id` and the two must differ), `require_dispatch_id` (stricter) or `dispatch_only` (looser: that mixed pair counts as different). The grade records the rule, the report shows it, and `--verify` fails if the project's rule has changed since.
@@ -131,6 +141,8 @@ bth parity register decl.parity.bth.toml \
   --json
 ```
 
+A graded result that says `partial (N not run)` has N required cells that never ran. Stored grades keep that verdict, but a claim or campaign will not accept such a record: `bth campaign attest-parity` refuses it, and `bth claim validate` and `bth campaign conclude` flag it (see **bathos-campaigns**). To clear it, run the missing cells, grade again, and register the new result. `bth parity grade` prints the same count on its `graded …` line.
+
 ### 7. Build, verify, render, and audit the T0–T3 report
 
 ```bash
@@ -158,6 +170,7 @@ bth parity audit result.parity.result.json \
   --json
 ```
 
+- **Which commit the badge names:** `<IMPL>@<rev>` is the commit the counted evidence ran on (result field `grade_inputs.implementation_revision`), not the commit checked out at `declare`. A declared commit that differs appears as `declared at <rev>`, which is not a fault. If commits differ or are missing, `<rev>` reads `mixed` or `undetermined`; a dirty tree keeps the commit it sat on. Each has a risk flag saying why. A `parity-run` commit is the adapter's `[target].commit`, not read from a tree, and is flagged `implementation commit stated by adapter, tree not checked`. A `bth run` commit is the implementation's own (`commit_source = "implementation_checkout"`) when every counted run imported the implementation from the tracked files of one editable checkout, the port's own included; `import_check = "static"` and the flag `implementation commit confirmed without a loaded-files record` mean no parity store recorded what the runs loaded. Otherwise it is that of the checkout holding the run script (`commit_source = "run_script_checkout"`), not confirmed to be the implementation's, and when the declared commit differs the badge says `run-script checkout, declared at <rev>`: read that as "this commit may not be the code under test". For a `black_box` record it is not used and `<rev>` reads `undetermined`. Results graded before this field existed keep the declared commit in their badge; `bth parity regrade` adds the field.
 - Pass the **result JSON** (or `record_id`) as the positional target of `bth parity audit`, with `--report-path` for T0–T3 chain verification; passing a report file directly as target exits 2.
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
   - Bundles from separately graded projects need one import store each, or one shared grading store.

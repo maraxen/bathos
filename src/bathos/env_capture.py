@@ -820,6 +820,24 @@ def _git_dirty_diff_bytes(repo_root: Path, timeout_s: float) -> tuple[bytes | No
         return diff_res[1], "ok"
 
 
+def _checkout_facts(directory: Path | None) -> dict[str, Any]:
+    """Root, commit and dirty flag of the git checkout holding *directory*."""
+    root = None if directory is None else _resolve_main_git_root(directory)
+    if root is None:
+        return {"status": "not_applicable"}
+    scrubbed = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    head = _run_git_bytes(root, ["rev-parse", "HEAD"], env=scrubbed, timeout_s=2.0)
+    tree = _run_git_bytes(root, ["status", "--porcelain"], env=scrubbed, timeout_s=2.0)
+    commit = head[1].decode("ascii", "replace").strip() if head and head[0] == 0 else None
+    dirty = bool(tree[1].strip()) if tree and tree[0] == 0 else None
+    return {
+        "status": "captured" if commit and dirty is not None else "failed:git_unverified",
+        "git_root": str(root),
+        "commit": commit,
+        "dirty": dirty,
+    }
+
+
 def _editable_siblings_group(
     state: dict[str, Any] | None,
     probe_status: str,
@@ -926,6 +944,7 @@ def _editable_siblings_group(
                 "git_root": root_key,
                 "commit": commit,
                 "dirty": dirty,
+                "checkout_import": item.get("checkout_import"),
                 "patch_status": patch_status,
                 "patch_sha256": patch_sha,
             }
@@ -935,6 +954,35 @@ def _editable_siblings_group(
         "status": "failed:git_unverified" if has_unverified else ("captured" if siblings else "not_applicable"),
         "siblings": siblings,
     }
+
+
+def _editable_in_checkout_group(state: dict[str, Any] | None, cwd: Path) -> dict[str, Any]:
+    """Editable packages installed from the working folder's own repository.
+
+    ``editable_siblings`` leaves these out, being about other repositories. A port run from its own
+    checkout, the usual layout, is one of them, so their import check is recorded here.
+    """
+    raw = (state or {}).get("editable_packages")
+    main_git_root = _resolve_main_git_root(cwd)
+    packages: list[dict[str, Any]] = []
+    for item in raw or ():
+        if main_git_root is None or not isinstance(item, Mapping):
+            continue
+        git_root = item.get("git_root")
+        if not isinstance(git_root, str) or not git_root.strip():
+            continue
+        if Path(git_root).resolve() != main_git_root:
+            continue
+        packages.append(
+            {
+                "package": str(item.get("package") or ""),
+                "git_root": str(main_git_root),
+                "commit": item.get("commit"),
+                "dirty": item.get("dirty"),
+                "checkout_import": item.get("checkout_import"),
+            }
+        )
+    return {"status": "captured" if packages else "not_applicable", "packages": packages}
 
 
 def _build(parts: dict[str, Any], storage_status: str) -> tuple[dict[str, Any], bytes, str]:
@@ -1083,6 +1131,7 @@ def capture_env(
     plugin_timeout_s: float | None = None,
     tracked_packages: list[str] | None = None,
     store: Any = _UNSET,
+    script_path: Path | None = None,
 ) -> EnvCapture | None:
     """Capture, build and store the env blob for one run. Never raises.
 
@@ -1145,6 +1194,7 @@ def capture_env(
             "python": py,
             "packages": packages_group,
             "editable_siblings": editable_siblings,
+            "editable_in_checkout": _editable_in_checkout_group(state, cwd),
             "accelerators": _accelerator_group(
                 packages_group["packages"] if scanned else None,
                 str(packages_group["status"]),
@@ -1166,6 +1216,11 @@ def capture_env(
                 "sha256": lock_sha256,
             },
             "git": _git_group(git),
+            # The run script's repository and the working folder's, which can differ.
+            "checkouts": {
+                "script": _checkout_facts(None if script_path is None else script_path.parent),
+                "working_dir": _checkout_facts(cwd),
+            },
             "scheduler": _scheduler_group(env),
             "env": _env_group(env),
             "plugins": plugins_group,

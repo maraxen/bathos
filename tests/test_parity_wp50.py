@@ -154,7 +154,8 @@ def _seed_prod_registry(
             judgement_id=SCAFFOLD_USE_JUDGEMENT,
         ),
     )
-    ts = drift_timestamp or datetime.now(UTC).isoformat()
+    # A little in the past: a stamp taken during a wall clock step must not lie after the grade (G08).
+    ts = drift_timestamp or (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
     snap, _drift = seed_verified_registry(
         store,
         axes=axes,
@@ -528,7 +529,8 @@ def test_nc1_one_gate_at_shadow_preprint_met_submission_unmet(
         ci_status="green",
     )
     assert pre["criteria"]["C1"]["met"] is True
-    assert pre["ready"] is True
+    unmet = {c: pre["criteria"][c]["summary"] for c in pre["unmet_criteria"]}
+    assert pre["ready"] is True, unmet
 
     sub = evaluate_readiness(
         fx["record_id"],
@@ -570,7 +572,8 @@ def test_nc1b_core_integrity_gate_advisory_preprint_met_submission_unmet(
         ci_status="green",
     )
     assert pre["criteria"]["C1"]["met"] is True
-    assert pre["ready"] is True
+    unmet = {c: pre["criteria"][c]["summary"] for c in pre["unmet_criteria"]}
+    assert pre["ready"] is True, unmet
 
     sub = evaluate_readiness(
         fx["record_id"],
@@ -812,6 +815,33 @@ def test_nc6_stale_declared_deviation_cell_c10_unmet(
         )
         assert ev["criteria"]["C10"]["met"] is False
         assert "C10" in ev["unmet_criteria"]
+
+
+def test_record_with_a_required_cell_never_run_c10_unmet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_code_key_seed(monkeypatch)
+    fx = _build_ready_fixture(tmp_path / "notrun", record_id="wp50-notrun-v1")
+
+    res_obj = json.loads(fx["res_path"].read_text(encoding="utf-8"))
+    res_obj["clauses"][0]["axes"]["coverage"]["not_run"] = 1
+    fx["res_path"].write_text(
+        json.dumps(res_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    for bar in ("preprint", "submission"):
+        ev = evaluate_readiness(
+            fx["record_id"],
+            bar=bar,
+            parity_store=fx["store"],
+            catalog_dir=fx["cat"],
+            decl_path=fx["decl_path"],
+            result_path=fx["res_path"],
+            report_path=fx["rep_path"],
+            mode_state_dir=fx["msd"],
+        )
+        assert ev["criteria"]["C10"]["met"] is False
+        assert "1 required cell(s) never ran" in ev["criteria"]["C10"]["summary"]
 
 
 # ---------------------------------------------------------------------------
