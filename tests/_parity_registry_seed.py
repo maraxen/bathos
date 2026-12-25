@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from bathos.parity.store import ParityStore
@@ -96,7 +96,8 @@ def seed_default_test_registry(store: ParityStore | Path | str) -> tuple[Registr
                 status_detail="pass",
                 pinned_commits=dict(DEFAULT_TEST_COMMITS),
                 checked_commits=dict(DEFAULT_TEST_COMMITS),
-                timestamp=datetime.now(UTC).isoformat(),
+                # A little in the past: a check stamped during a wall clock step must not lie "after" a grade.
+                timestamp=(datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
             ),
         )
     return snap, drift

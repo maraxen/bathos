@@ -1356,6 +1356,7 @@ def test_parity_run_type_extracted_from_doubly_nested_metadata(tmp_catalog: Path
     )
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_with_campaign_populates_campaign_runs(tmp_catalog: Path):
     """bth run --campaign must insert into campaign_runs, not just set runs.campaign_id (regression: debt #491)."""
     from bathos.campaigns import create_campaign
@@ -1395,6 +1396,7 @@ def test_run_with_campaign_populates_campaign_runs(tmp_catalog: Path):
     assert [r[0] for r in rows] == [runs[0].id]
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_with_campaign_short_prefix_resolves_to_full_id(tmp_catalog: Path):
     """bth run --campaign <prefix> must resolve+store the full UUID, not the raw prefix (regression: debt #491)."""
     from bathos.campaigns import create_campaign

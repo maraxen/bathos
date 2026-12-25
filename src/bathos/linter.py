@@ -15,7 +15,12 @@ from typing import Any
 import duckdb
 
 from bathos.index import catalog_readable, connect_read
-from bathos.sidecar import columns_referenced, find_sidecar, is_parity_or_discrepancy_toml
+from bathos.sidecar import (
+    columns_referenced,
+    find_sidecar,
+    is_parity_or_discrepancy_toml,
+    is_pass_direction_outcome,
+)
 from bathos.walk import iter_project_files
 
 logger = logging.getLogger(__name__)
@@ -1141,21 +1146,6 @@ _SQL_NORM_KEYWORDS = frozenset(
     }
 )
 _SQL_TAUTOLOGY_RE = re.compile(r"^(?:true|1\s*==?\s*1|0\s*==?\s*0)$", re.IGNORECASE)
-_NON_PASS_OUTCOME_LABELS = frozenset(
-    {
-        "invalid",
-        "fail",
-        "failed",
-        "marginal",
-        "error",
-        "unknown",
-        "rejected",
-        "falsified",
-        "no_go",
-        "no-go",
-    }
-)
-_NON_PASS_OUTCOME_SUFFIXES = ("_invalid", "_fail", "_failed", "_rejected")
 _MAX_NULL_ABLATION_WITNESS_PROBES = 128
 
 
@@ -1554,21 +1544,6 @@ def check_outcome_derived_negation(project_root: Path) -> list[LintIssue]:
     return issues
 
 
-def _is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
-    """Return True if `label` is a pass-direction outcome for NULL fail-closed analysis."""
-    from bathos.sidecar import RESERVED_OUTCOME_LABELS
-
-    if spec.is_residual:
-        return False
-    low = label.lower()
-    if low in _NON_PASS_OUTCOME_LABELS or low.endswith(_NON_PASS_OUTCOME_SUFFIXES):
-        return False
-    if label in RESERVED_OUTCOME_LABELS:
-        return False
-    controls = getattr(sidecar, "controls", None)
-    return not (controls is not None and label in (controls.negative_outcome or ()))
-
-
 def _non_null_default_for_type(field_type: str) -> Any:
     return {
         "int": 1,
@@ -1840,7 +1815,7 @@ def check_outcome_fail_closed_nulls(project_root: Path) -> list[LintIssue]:
         pass_labels = {
             label
             for label, _, spec in conditions
-            if _is_pass_direction_outcome(sidecar, label, spec)
+            if is_pass_direction_outcome(sidecar, label, spec)
         }
         has_invalid_branch = any(
             label == "invalid" or label.endswith("_invalid") for label, _, _ in conditions

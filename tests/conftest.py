@@ -69,6 +69,18 @@ def sample_run() -> Run:
 
 
 @pytest.fixture(autouse=True)
+def steady_clock_watch(monkeypatch):
+    """debt 4439: the clock watch reads a steady wall clock in tests, whatever this machine does.
+
+    A test that plants a step overrides ``bathos.run_clock._wall``. Subprocesses are not covered.
+    """
+    from bathos import run_clock
+
+    base = run_clock._wall() - run_clock.boot_s()
+    monkeypatch.setattr(run_clock, "_wall", lambda: base + run_clock.boot_s())
+
+
+@pytest.fixture(autouse=True)
 def clear_myxcel_env(monkeypatch):
     """Autouse fixture to clear all MYXCEL_* env vars for each test.
 
@@ -179,3 +191,27 @@ def bathos_test_home(tmp_path, monkeypatch):
     _bathos_mcp_auth.get_or_create_token()
 
     return fake_home
+
+
+@pytest.fixture(autouse=True)
+def _pushed_gate_env(monkeypatch):
+    """Pushed-branch gate (#4272): ambient SLURM, remote-launch and gate variables must not leak.
+
+    Tests that set one of these still win, because monkeypatch composes in test order. The
+    one-time `no_remote` stderr notice is also reset per test.
+    """
+    for var in ("SLURM_JOB_ID", "BTH_REMOTE_LAUNCH", "BTH_PUSHED_ATTESTATION", "BTH_PUSHED_POLICY"):
+        monkeypatch.delenv(var, raising=False)
+    import bathos.pushed_gate as _pushed_gate
+
+    monkeypatch.setattr(_pushed_gate, "_notice_printed", False)
+
+
+@pytest.fixture
+def no_remote_repo(tmp_path: Path, monkeypatch) -> Path:
+    """A git repository with no commit and no remote, and the cwd moved into it (#4272)."""
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path

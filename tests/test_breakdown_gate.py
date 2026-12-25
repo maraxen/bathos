@@ -561,6 +561,7 @@ def test_run_campaign_refuses_before_compute_when_claim_bound(cat, tmp_path, cap
     assert len(read_runs(cat)) == before  # refused before any run was recorded
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_campaign_proceeds_for_covered_waived_and_unbound(cat, tmp_path):
     campaign = _bound_campaign(cat, tmp_path)
     assert _run_campaign(cat, tmp_path, _WAIVED, campaign.id) == 0

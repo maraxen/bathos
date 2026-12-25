@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -486,7 +487,8 @@ def test_runner_remote_strict_output_binding_and_sidecar_cache(tmp_path: Path, m
     assert cached_sc.read_text(encoding="utf-8") == sc_text
 
     # Delete original sidecar to verify bundle export recovers from ~/.bth/sidecar-cache/<sha[:2]>/
-    run_id = json.loads(cli_ok.output)["run_id"]
+    # stdout only: the pushed-branch gate's stderr line (no_remote, this repo has no remote) is not JSON.
+    run_id = json.loads(cli_ok.stdout)["run_id"]
     sc.unlink()
     bundle_out = tmp_path / "cached.bthbundle"
     exp = export_run_bundle(run_id, bundle_out, catalog_dir=cat)
@@ -502,6 +504,152 @@ def test_runner_remote_strict_output_binding_and_sidecar_cache(tmp_path: Path, m
 
     rc_refused = run_script(["python", str(script)], "proj_run", cat, [], [], cwd=repo)
     assert rc_refused != 0
+
+
+
+_EXPLORATORY_HEAD = (
+    '[experiment]\nhypothesis = "h"\nstage_name = "exploration"\n'
+    '[observe]\nlooking_for = "sign of x"\n'
+)
+_PLAIN_HEAD = '[experiment]\nhypothesis = "h"\n'
+
+@pytest.mark.parametrize("head", [_PLAIN_HEAD, _EXPLORATORY_HEAD], ids=["legacy", "exploratory"])
+def test_remote_refused_outputs_record_error_outcome_not_pass(
+    tmp_path: Path, monkeypatch, head
+):
+    """A refused remote output expansion fails the run; the stored outcome must not stay `pass`."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BTH_PROJECTS_FILE", str(tmp_path / "home" / ".bth" / "projects.toml"))
+
+    cat = tmp_path / "cat"
+    _init_log_catalog(cat)
+    repo, _pid = _setup_repo(tmp_path / "repo", slug="proj_refused")
+
+    script = repo / "scripts" / "explore" / "probe.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path(os.environ['BTH_RESULTS_PATH']).write_text(json.dumps({'x': 1.0}))\n",
+        encoding="utf-8",
+    )
+    sc_text = (
+        head + '[outcomes.pass]\ncondition = "x > 0"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n[outputs]\nroots = ["outputs/bad_dir"]\n'
+    )
+    (script.parent / "probe.bth.toml").write_text(sc_text, encoding="utf-8")
+    bad_dir = repo / "outputs" / "bad_dir"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (repo / "outputs" / "real.txt").write_text("hi", encoding="utf-8")
+    (bad_dir / "link.txt").symlink_to(repo / "outputs" / "real.txt")
+
+    monkeypatch.setenv("BTH_REMOTE_LAUNCH", "1")
+    monkeypatch.delenv("BTH_OUTPUT_DIR", raising=False)
+    rc = run_script([sys.executable, str(script)], "proj_refused", cat, [], [], cwd=repo)
+    assert rc != 0
+
+    from bathos.query import list_runs
+
+    runs = list_runs(cat, project="proj_refused", include_superseded=True)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.status == "failed"
+    assert run.exit_code == 1
+    assert run.outcome == "error"
+    assert "remote_outputs_undeclared" in run.outcome_error_reason
+    assert "would otherwise have recorded" in run.outcome_error_reason
+    assert ("observed" if head is _EXPLORATORY_HEAD else "pass") in run.outcome_error_reason
+    assert run.tentative_outcome is None
+
+
+@pytest.mark.parametrize("head", [_PLAIN_HEAD, _EXPLORATORY_HEAD], ids=["legacy", "exploratory"])
+def test_run_log_not_launched_at_outputs_hashed_records_error_outcome(
+    tmp_path: Path, monkeypatch, head
+):
+    """If the run-end outputs event cannot be appended (RunLogNotLaunchedError), the run fails
+    and must not keep a pass outcome. Reached by making only the run.outputs_hashed append fail."""
+    import bathos.runner as runner_mod
+    from bathos.query import list_runs
+    from bathos.runlog.emit import RunNotLaunchedError
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BTH_PROJECTS_FILE", str(tmp_path / "home" / ".bth" / "projects.toml"))
+    monkeypatch.delenv("BTH_REMOTE_LAUNCH", raising=False)
+    monkeypatch.delenv("BTH_OUTPUT_DIR", raising=False)
+
+    cat = tmp_path / "cat"
+    _init_log_catalog(cat)
+    repo, _pid = _setup_repo(tmp_path / "repo", slug="proj_nolaunch")
+
+    script = repo / "scripts" / "explore" / "probe.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "Path('outputs/good').mkdir(parents=True, exist_ok=True)\n"
+        "Path('outputs/good/out.txt').write_text('ok')\n"
+        "Path(os.environ['BTH_RESULTS_PATH']).write_text(json.dumps({'x': 1.0}))\n",
+        encoding="utf-8",
+    )
+    (script.parent / "probe.bth.toml").write_text(
+        head + '[outcomes.pass]\ncondition = "x > 0"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n[outputs]\nroots = ["outputs/good"]\n',
+        encoding="utf-8",
+    )
+
+    real_emit = runner_mod.emit_event
+
+    def failing_emit(*args, **kwargs):
+        if kwargs.get("kind") == "run.outputs_hashed":
+            raise RunNotLaunchedError("run.outputs_hashed: could not be appended (test)")
+        return real_emit(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "emit_event", failing_emit)
+    rc = run_script([sys.executable, str(script)], "proj_nolaunch", cat, [], [], cwd=repo)
+    assert rc != 0
+
+    runs = list_runs(cat, project="proj_nolaunch", include_superseded=True)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.status == "failed"
+    assert run.exit_code == 1
+    assert run.outcome == "error"
+    assert "run log not launched" in run.outcome_error_reason
+    assert "would otherwise have recorded outcome" in run.outcome_error_reason
+    assert run.tentative_outcome is None
+
+
+def test_error_outcome_for_failed_run_keeps_prior_error_reason():
+    from bathos.runner import _error_outcome_for_failed_run
+
+    assert _error_outcome_for_failed_run("error", "exit_code=3", "exit_code=3; cause") == (
+        "error",
+        "exit_code=3; cause; exit_code=3",
+    )
+    assert _error_outcome_for_failed_run("pass", "r", "c") == (
+        "error",
+        "c; run would otherwise have recorded outcome 'pass' (r)",
+    )
+
+
+def test_tentative_for_failed_run_drops_pass_direction_labels_only(tmp_path: Path):
+    from bathos.runner import _tentative_for_failed_run
+    from bathos.sidecar import parse_sidecar
+
+    path = tmp_path / "s.bth.toml"
+    path.write_text(
+        '[experiment]\nhypothesis = "h"\n[outcomes.unstable]\ncondition = "x > 0"\n'
+        '[outcomes.fail]\ncondition = "x <= 0"\nis_residual = true\n'
+        '[result_schema]\nx = "float"\n'
+    )
+    sc = parse_sidecar(path)
+    assert _tentative_for_failed_run(sc, "pass") is None
+    assert _tentative_for_failed_run(sc, "unstable") is None
+    assert _tentative_for_failed_run(sc, "fail") == "fail"
+    assert _tentative_for_failed_run(None, None) is None
 
 
 # ---------------------------------------------------------------------------

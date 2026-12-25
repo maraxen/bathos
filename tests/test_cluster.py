@@ -235,7 +235,12 @@ def test_bth_submit_cli_forwards_sidecar_to_bth_run(tmp_path, monkeypatch):
         '[result_schema]\nx = "float"\n'
     )
 
-    submit_ret = {"slurm_job_id": "555", "script_path": "/tmp/j.sh", "preset_used": {}, "job_name": "j"}
+    submit_ret = {
+        "slurm_job_id": "555",
+        "script_path": "/tmp/j.sh",
+        "preset_used": {},
+        "job_name": "j",
+    }
     with (
         patch("bathos.cluster.push_project"),
         patch("bathos.cluster.submit_job", return_value=submit_ret) as mock_submit,
@@ -298,6 +303,7 @@ def test_bth_submit_cli_missing_sidecar_fails_before_push_or_submit(tmp_path, mo
     mock_submit.assert_not_called()
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_bth_submit_enforces_requires_pass_sha256_pins(tmp_path, monkeypatch):
     """bth submit forwards requires_pass_sidecar_sha256 and requires_pass_script_sha256 pins."""
     from bathos.catalog import init_catalog, write_run
@@ -327,6 +333,9 @@ def test_bth_submit_enforces_requires_pass_sha256_pins(tmp_path, monkeypatch):
             git_branch="main",
             git_dirty=False,
             outcome="pass",
+            # a run that passed has finished; the Run default is status="running"
+            status="completed",
+            exit_code=0,
             sidecar_sha256=good_sc_sha,
             script_sha256=good_sr_sha,
         ),
@@ -349,7 +358,12 @@ def test_bth_submit_enforces_requires_pass_sha256_pins(tmp_path, monkeypatch):
             '[result_schema]\nx = "float"\n'
         )
 
-    submit_ret = {"slurm_job_id": "556", "script_path": "/tmp/j.sh", "preset_used": {}, "job_name": "j"}
+    submit_ret = {
+        "slurm_job_id": "556",
+        "script_path": "/tmp/j.sh",
+        "preset_used": {},
+        "job_name": "j",
+    }
 
     # Wrong sidecar SHA -> blocked (exit 1)
     sc.write_text(_sidecar_text(wrong_sha, good_sr_sha))
@@ -388,3 +402,22 @@ def test_bth_submit_enforces_requires_pass_sha256_pins(tmp_path, monkeypatch):
         )
     assert res_ok.exit_code == 0, res_ok.output
     mock_submit.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["python", "scripts/a.py"], "python"),
+        (["/opt/x/run.sh", "--flag"], "run.sh"),
+        (["bth run -- python scripts/a.py; bash job.sh; bash b.sh"], "bth"),
+        (['scripts/a.sh "$PWD/x"\nbash b.sh'], "a.sh"),
+        (["$(tool)"], "tool"),
+        ([" "], "bth-submit"),
+        (["$"], "bth-submit"),
+        ([], "bth-submit"),
+    ],
+)
+def test_default_job_name_fits_one_sbatch_line(command, expected):
+    from bathos.cluster import default_job_name
+
+    assert default_job_name(command) == expected

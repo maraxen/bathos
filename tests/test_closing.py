@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -880,6 +881,8 @@ def test_manifest_campaign_inherited_by_groups_and_dry_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     cat_dir, proj_dir, _ = _init_project_env(tmp_path, monkeypatch, log_mode=True)
+    # A repository with no remote (#4272): the finding dry run is then a no_remote run, not outside git.
+    subprocess.run(["git", "init", "-q", str(proj_dir)], check=True)
     monkeypatch.chdir(proj_dir)
 
     exp_dir = proj_dir / "scripts" / "experiments"

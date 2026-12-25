@@ -38,6 +38,7 @@ from typing import Any
 
 from bathos.runlog.fold_merge import dedup_import_snapshots, import_precedence_key, is_empty
 from bathos.runlog.fold_runs import fold_run
+from bathos.schema import run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 
 _INTERNAL_METADATA_KEYS = frozenset(
@@ -207,7 +208,7 @@ def _general_merge(campaign_events: list[dict], base: dict[str, Any] | None = No
 def _sidecar_from_declaration(decl: dict | None):
     """Rebuild the `bathos.sidecar.Sidecar` frozen in `run.started.data["sidecar"]` (spec BC-3:
     "A run's e-value uses the sidecar declaration frozen in run.started.data") to call
-    `compute_evalue`/`derive_pass_labels` against it. `None`/`{}` (no sidecar at run time,
+    `compute_evalue` (which uses the pass-direction rule, debt #4342) against it. `None`/`{}` (no sidecar at run time,
     `sidecar_declaration_for_event(None)` in the emitter) means "no declaration" -- returns
     `None`. The rebuild is `Sidecar.from_declaration`, which keeps every field (it used to keep
     seven; spec 261026 D3).
@@ -414,6 +415,7 @@ def fold_campaign(
             if isinstance(ra_decl, dict) and ra_decl:
                 decl = ra_decl
         sidecar_obj = _sidecar_from_declaration(decl)
+        failed = run_failed_reason(folded.get("status"), folded.get("exit_code")) is not None
         if sidecar_obj is not None:
             result_values = (
                 _extract_run_result_values(member_run_events.get(run_id, []))
@@ -424,16 +426,20 @@ def fold_campaign(
                 sidecar_obj,
                 outcome or "unknown",
                 result_values=result_values,
+                run_failed=failed,
             )
             threshold_candidate = sidecar_obj.popper_stopping_threshold
         else:
             evalue = imported_evalue.get(run_id)
+            if failed and evalue is not None:
+                evalue = min(1.0, evalue)
             threshold_candidate = None
 
         is_neutral = outcome in NEUTRAL_OUTCOMES
         if not is_neutral and threshold_candidate is not None:
             if pending_threshold is None:
-                pending_threshold = threshold_candidate
+                # A failed run is no evidence, so it does not set the campaign's threshold.
+                pending_threshold = None if failed else threshold_candidate
             elif threshold_candidate != pending_threshold:
                 mismatch = True
                 break

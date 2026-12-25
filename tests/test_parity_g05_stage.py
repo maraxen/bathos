@@ -22,7 +22,7 @@ from bathos.schema import Run
 from bathos.sidecar import parse_sidecar, resolve_epistemic_class
 
 _SHA = "a" * 64
-_ENTRIES = {_SHA: SimpleNamespace(appended_at="2026-01-01T00:00:00+00:00")}
+_ENTRIES = {_SHA: SimpleNamespace(appended_at="2026-01-01T00:00:00+00:00", payload="{}")}
 
 
 def _run(epistemic_class: str | None, stage_name: str | None) -> Run:

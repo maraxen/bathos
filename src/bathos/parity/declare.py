@@ -53,6 +53,7 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
+from bathos.run_clock import watching
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,25 @@ class DeclareResult:
     sessions_registered: bool = False
     #: ... and every one is also ``bound`` over its stored collector evidence. Legacy strings give False.
     sessions_bound: bool = False
+    #: HEAD at this call. ``head_commit`` is what the store holds for this version, which is older when
+    #: the same file was declared before.
+    current_head_commit: str = ""
+
+    @property
+    def head_commit_recorded(self) -> bool:
+        """False when this version was already declared at another commit, so HEAD was not recorded."""
+        return not self.current_head_commit or self.current_head_commit == self.head_commit
+
+    @property
+    def head_commit_note(self) -> str | None:
+        """The message to show when HEAD was not recorded, else ``None``."""
+        if self.head_commit_recorded:
+            return None
+        return (
+            f"note: this file was already declared, so commit {self.head_commit[:12]} stays stored; "
+            f"the current commit {self.current_head_commit[:12]} was not recorded. Nothing needs to "
+            "change: reports take the measured commit from the evidence runs, not from this one."
+        )
 
 
 def _capture_git_head(repo_dir: Path) -> str:
@@ -532,6 +552,7 @@ def _anchor_declared_file_pinned_metrics(
                 )
 
 
+@watching()
 def declare_parity_record(
     decl_path: Path | str,
     *,
@@ -600,10 +621,12 @@ def declare_parity_record(
 
     sessions_registered, sessions_bound = _session_report(store, record_id, data)
 
+    stored_commit = str(ledger_payload.get("head_commit") or head_commit)
     return DeclareResult(
         record_id=record_id,
         declaration_sha256=decl_sha,
-        head_commit=head_commit,
+        head_commit=stored_commit,
+        current_head_commit=head_commit,
         blob_path=blob_path,
         is_first_declaration=is_first,
         first_declaration_sha256=first_sha,

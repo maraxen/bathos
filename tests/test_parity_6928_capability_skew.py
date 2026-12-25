@@ -596,6 +596,7 @@ def test_build_submit_command_parity_probe_precedence_and_empty_env_pairs(tmp_pa
     assert "export " not in cmd_shell_no_env
 
 
+@pytest.mark.usefixtures("no_remote_repo")  # a validation finding must sit in a git repo (#4272)
 def test_bth_submit_single_string_parity_wraps_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -702,8 +703,11 @@ def test_runner_preserves_bathos_metadata_with_result_override_and_env_capture_o
     assert meta["bathos"]["commit"] == get_bathos_identity().commit
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_check1_refuses_pre_probe_pre_spawn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -754,8 +758,11 @@ def test_runner_check1_refuses_pre_probe_pre_spawn(
     assert not marker.exists()
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_check2_refuses_stale_ring0_wheel_and_skewed_child_before_spawn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

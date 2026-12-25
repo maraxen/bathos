@@ -396,6 +396,17 @@ def _entity_id(events: list[dict]) -> str | None:
     return None
 
 
+# Keys that fold_run copies from a run's result into idx.runs.metadata. The reader of a run's full
+# result (validate.read_run_result_metadata) uses this list to know that such metadata is partial.
+FOLDED_RESULT_KEYS = (
+    "epistemic_outcome",
+    "deciding_check_for",
+    "parity_regime",
+    "ratchet",
+    "pushed_gate",  # #4272: `bth show` and `campaign add` read it from the index
+)
+
+
 def fold_run(events: list[dict]) -> dict[str, Any]:
     """Fold every event of one run entity into a legacy-`runs`-shaped dict.
 
@@ -599,7 +610,9 @@ def fold_run(events: list[dict]) -> dict[str, Any]:
     # falling back to the winning claim's raw outcome.
     raw_outcome = bundle.get("outcome", "")
     ep_events = [ev for ev in events if ev.get("kind") == "run.epistemic_recorded"]
-    latest_ep = max(ep_events, key=lambda ev: (ev.get("ts", ""), ev.get("eid", ""))) if ep_events else None
+    latest_ep = (
+        max(ep_events, key=lambda ev: (ev.get("ts", ""), ev.get("eid", ""))) if ep_events else None
+    )
 
     pm_tie = (
         (latest_pm.get("ts", ""), latest_pm.get("eid", ""))
@@ -635,7 +648,7 @@ def fold_run(events: list[dict]) -> dict[str, Any]:
                 if isinstance(loaded_m, dict):
                     parsed_m = loaded_m
         if parsed_m:
-            for ep_key in ("epistemic_outcome", "deciding_check_for", "parity_regime", "ratchet"):
+            for ep_key in FOLDED_RESULT_KEYS:
                 if ep_key in parsed_m and ep_key not in metadata:
                     metadata[ep_key] = parsed_m[ep_key]
 

@@ -3508,6 +3508,9 @@ class TestStage5ReportBadgeOverhaul:
         clean["parity_metadata"]["registry_unverified"] = False
         for cell in clean["cells"]:
             cell["flags"] = [f for f in (cell.get("flags") or []) if f != "registry_unverified"]
+        # hand-built evidence runs record no editable checkout, which is a risk flag of its own
+        assert clean["implementation_revision"]["commit_source"] == "run_script_checkout"
+        clean["implementation_revision"]["commit_source"] = "implementation_checkout"
         clean = _recompute_badge(clean)
         t1 = clean["badge"]["t1"]
         groups = split_t1_groups(t1)

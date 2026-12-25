@@ -38,17 +38,26 @@ from bathos.git_pin import (
 from bathos.git_pin import repo_root as git_repo_root
 from bathos.lock_config import LockConfigError, resolve_lock_settings, select_lock_repo
 from bathos.lock_ref import write_lock_ref
+from bathos.passthrough_hints import passthrough_warnings
 from bathos.prereg import (
     AgentMode,
     GateErrorCode,
     SidecarBundle,
     _gate_failure_payload,
     _stem_has_prior_runs,
+    drift_only_under_other_project,
     gate_check,
     resolve_agent_mode,
     resolve_sidecar,
 )
 from bathos.progress import progress_path_for
+from bathos.run_clock import (
+    SAMPLE_INTERVAL_S,
+    ClockWatch,
+    boot_s,
+    merge_run_order,
+    run_order_facts,
+)
 from bathos.runlog.emit import (
     RunNotLaunchedError as RunLogNotLaunchedError,
 )
@@ -70,17 +79,18 @@ from bathos.sidecar import (
     SidecarError,
     SidecarKind,
     breakdown_summary_columns,
-    derive_pass_labels,
     effective_label,
     evaluate_invariants,
     evaluate_outcome,
     evaluate_sanity_assertions,
     evaluate_stage_outcomes,
     is_in_enforced_dir,
+    is_pass_direction_outcome,
     label_names_nonresidual_outcome,
     missing_breakdown_columns,
     missing_result_schema_fields,
     parse_sidecar,
+    pass_direction_labels,
     resolve_epistemic_class,
     single_row_projection,
     uncovered_aggregate_message,
@@ -127,7 +137,9 @@ def _stepback_after_run(campaign_id: str | None, catalog_dir: Path, cwd: Path | 
             source="runner_completion",
         )
     except Exception as exc:  # pragma: no cover - the helper already swallows; belt and braces
-        logger.warning("post-run step-back evaluation skipped for campaign %s: %s", campaign_id, exc)
+        logger.warning(
+            "post-run step-back evaluation skipped for campaign %s: %s", campaign_id, exc
+        )
 
 
 def _lookup_campaign(catalog_dir: Path, campaign_id: str):
@@ -810,6 +822,32 @@ def _result_schema_complete(meta: object, sidecar: Sidecar) -> bool:
     return all(k in meta for k in schema_keys)
 
 
+def _error_outcome_for_failed_run(
+    prior_outcome: str, prior_reason: str | None, cause: str
+) -> tuple[str, str]:
+    """Outcome for a run that a post-evaluation step turned into a failure (exit code != 0).
+
+    The stored outcome becomes ``error`` whatever the evaluated label was, so a failed run never
+    keeps an outcome. The reason names the cause and the label that would otherwise have been
+    recorded, so the evaluated fact is kept. Consequence: a run whose label was ``fail`` (or any
+    other non-pass label) and whose outputs are then refused is stored as ``error``, with
+    ``fail`` in the reason.
+    """
+    if prior_outcome == "error":
+        return "error", f"{cause}; {prior_reason}" if prior_reason else cause
+    reason = f"{cause}; run would otherwise have recorded outcome {prior_outcome!r}"
+    if prior_reason:
+        reason += f" ({prior_reason})"
+    return "error", reason
+
+
+def _tentative_for_failed_run(sidecar: Sidecar | None, tentative: str | None) -> str | None:
+    """A failed run keeps no pass-direction label, not even a tentative one."""
+    if tentative == "pass" or (sidecar and tentative in pass_direction_labels(sidecar)):
+        return None
+    return tentative
+
+
 def _evaluate_sidecar_outcome(
     sidecar: Sidecar,
     metadata: str,
@@ -889,6 +927,7 @@ def _resolve_run_epistemic_class(
 
 _INTERNAL_METADATA_KEYS = frozenset(
     {
+        "pushed_gate",
         "requires_waiver",
         "derived_from_observation",
         "holdout",
@@ -1979,6 +2018,7 @@ def run_script(
     pristine_root: str = "",
     pristine_share: Sequence[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
 ) -> int:
     """Public entry point: one call is one `bth run` unit of work (runlog
     Mode section). `unit_of_work()` fixes the log-mode flag for the whole
@@ -1986,6 +2026,14 @@ def run_script(
     (run.started) and held through its last (run.finished) -- so a
     long-running script can never straddle a cut-over mid-process."""
     init_telemetry()
+    # Passthrough args go to the script unchanged; warn (never reject) on a mistyped bth option (#4299).
+    for mistake in passthrough_warnings(argv):
+        _advise(
+            "run.passthrough_mistake",
+            mistake.message(),
+            token=mistake.token,
+            option=mistake.option,
+        )
     effective_cwd = Path.cwd() if cwd is None else cwd
     if on_remote:
         if pristine:
@@ -1998,32 +2046,58 @@ def run_script(
             from bathos.errors import RemoteLaunchError
 
             raise RemoteLaunchError("--heldout-fast-path cannot be combined with --bth-on-remote.")
+        from bathos.errors import PushedGateConfigError, UnpushedRunCodeError
         from bathos.remote_run import launch_remote_run
 
-        res = launch_remote_run(
-            script_path=argv[0] if argv else "",
-            args=argv[1:] if len(argv) > 1 else [],
-            remote_name=on_remote,
-            project_slug=project_slug,
-            catalog_dir=catalog_dir,
-            output_paths=output_paths,
-            tags=tags,
-            cwd=effective_cwd,
-            agent_mode=agent_mode,
-            no_sidecar=no_sidecar,
-            sidecar_path=sidecar_path,
-            allow_stale=allow_stale,
-            derived_from=derived_from,
-            campaign_id=campaign_id,
-            component_id=component_id,
-            component_sidecar_sha256=component_sidecar_sha256,
-            seed=seed,
-            from_observation=from_observation,
-            allow_unbound_outputs=allow_unbound_outputs,
-            remote_worktree=remote_worktree,
-            push_bundle=push_bundle,
-            remote_bth=remote_bth,
-        )
+        # The pushed-branch gate runs inside launch_remote_run, once per launch (#4272, FR-8).
+        try:
+            res = launch_remote_run(
+                script_path=argv[0] if argv else "",
+                args=argv[1:] if len(argv) > 1 else [],
+                remote_name=on_remote,
+                project_slug=project_slug,
+                catalog_dir=catalog_dir,
+                output_paths=output_paths,
+                tags=tags,
+                cwd=effective_cwd,
+                agent_mode=agent_mode,
+                no_sidecar=no_sidecar,
+                sidecar_path=sidecar_path,
+                allow_stale=allow_stale,
+                derived_from=derived_from,
+                campaign_id=campaign_id,
+                component_id=component_id,
+                component_sidecar_sha256=component_sidecar_sha256,
+                seed=seed,
+                from_observation=from_observation,
+                allow_unbound_outputs=allow_unbound_outputs,
+                remote_worktree=remote_worktree,
+                push_bundle=push_bundle,
+                remote_bth=remote_bth,
+                deciding_check_for=(deciding_check_for or "").strip(),
+                allow_unpushed_reason=allow_unpushed_reason,
+            )
+        except UnpushedRunCodeError as exc:
+            from bathos.pushed_gate import short_refusal
+
+            print(json.dumps(short_refusal(exc.payload or {"error": str(exc)})), file=sys.stderr)
+            return 1
+        except PushedGateConfigError as exc:
+            from bathos.errors import BathosErrorCode
+
+            print(
+                json.dumps(
+                    {
+                        "error_code": BathosErrorCode.INVALID_PARAM.value,
+                        "error": str(exc),
+                        "resolution_hint": exc.hint,
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        for adv in res.get("advisories") or []:
+            _pushed_collect(adv)
         run_uuid_var.set(res["run_id"])
         run_outcome_var.set((res.get("outcome") or "", ""))
         return int(res["exit_code"])
@@ -2057,10 +2131,215 @@ def run_script(
             pristine_root=pristine_root,
             pristine_share=pristine_share,
             heldout_fast_path=heldout_fast_path,
+            allow_unpushed_reason=allow_unpushed_reason,
         )
     # After the unit of work exits (the log-mode index is folded by then): non-blocking.
     _stepback_after_run(campaign_id, catalog_dir, effective_cwd)
     return exit_code
+
+
+# ── Pushed-branch gate (#4272, FR-5). The decision logic is in bathos.pushed_gate. ───────────
+
+_PUSHED_NO_ENTRY_NOTICE = "note: pushed-gate: this run has no entry file, so no script was checked against a pushed commit"
+
+
+def _pushed_collect(advisory: dict) -> None:
+    """Append one gate advisory to the caller's list (the MCP `run` tool cannot see stderr)."""
+    collected = run_advisories_var.get(None)
+    if collected is not None:
+        collected.append(advisory)
+
+
+def _pushed_node_sha(script: Path | None, cwd: Path) -> tuple[str, str]:
+    """The sha this node runs and its source, `"git"` or `"claimed"` (FR-7, `head_match`)."""
+    if script is None:
+        return "", ""
+    state = capture_run_git_state(script, cwd)
+    if state.sha:
+        # A myxcel copy without .git reports the commit of its push manifest. Its files were compared
+        # with that manifest, but the commit itself is what the push claimed.
+        return state.sha, "git" if state.provenance_source == "git" else "claimed"
+    for d in (script.resolve().parent, *script.resolve().parents):
+        prov = d / ".myxcel_provenance.json"
+        if prov.is_file():
+            try:
+                claimed = str(json.loads(prov.read_text(encoding="utf-8")).get("git_sha") or "")
+            except (OSError, ValueError, AttributeError):
+                claimed = ""
+            return (claimed, "claimed") if claimed else ("", "")
+    return "", ""
+
+
+def _adjacent_sidecar_of(script: Path) -> tuple[Sidecar | None, Path | None]:
+    """The sidecar next to ``script``, parsed; (None, None) when there is none or it is bad. A
+    bad one is reported, because the run is then classified without it."""
+    from bathos.pushed_gate import adjacent_sidecar
+
+    path = adjacent_sidecar(script)
+    if path is None:
+        return None, None
+    try:
+        return parse_sidecar(path), path
+    except Exception as exc:  # noqa: BLE001 - a bad sidecar here is not this run's sidecar error
+        print(
+            f"pushed-gate: {path} does not parse, so nothing was checked from it: {exc}",
+            file=sys.stderr,
+        )
+        return None, None
+
+
+def _is_quoted_command(argv: list[str]) -> bool:
+    shell = bool(argv) and Path(argv[0]).name in ("bash", "sh", "zsh")
+    return shell and any(re.fullmatch(r"-[a-z]*c", a) for a in argv[1:-1])
+
+
+def _pushed_gate_decide(
+    *,
+    argv: list[str],
+    cwd: Path,
+    sidecar: Sidecar | None,
+    sidecar_file: Path | None,
+    campaign: str,
+    deciding_check_for: str,
+    override_reason: str,
+    use_adjacent: bool = False,
+) -> tuple[dict | None, bool]:
+    """Apply the pushed-branch gate to one `bth run`, before any worktree, subprocess or run record.
+
+    Returns ``(record, failed)``. ``record`` is ``Run.metadata["pushed_gate"]`` (None for a `none`
+    run). ``failed`` means the run must stop with exit 1; the refusal or config error is printed first.
+    """
+    from bathos.errors import BathosErrorCode, PushedGateConfigError
+    from bathos.pushed_gate import (
+        attestation_mismatch,
+        check,
+        classify,
+        emit_no_remote_notice,
+        entry_files,
+        gate_lines,
+        gate_record,
+        load_config,
+        match_attestation,
+        refusal_payload,
+        short_refusal,
+        surface_var,
+    )
+
+    found = entry_files(argv, cwd)
+    if sidecar is None and use_adjacent and found:
+        # A launcher the sidecar binding does not know (`bin/launch fin.py`) must not skip the
+        # gate: take the sidecar next to the script, as `bth submit` does.
+        sidecar, sidecar_file = _adjacent_sidecar_of(found[0].path)
+    entries = [dataclasses.replace(e, sidecar=sidecar_file) for e in found]
+    try:
+        config = load_config(entries[0].path if entries else cwd)
+    except PushedGateConfigError as exc:
+        payload = {
+            "error_code": BathosErrorCode.INVALID_PARAM.value,
+            "error": str(exc),
+            "resolution_hint": exc.hint,
+        }
+        print(json.dumps(payload), file=sys.stderr)
+        _pushed_collect({"code": "pushed_gate_config_invalid", **payload})
+        return None, True
+    cls = classify(
+        sidecars=[sidecar] if sidecar is not None else [],
+        entries=[e.path for e in entries],
+        config=config,
+        campaign=campaign,
+        deciding_check_for=deciding_check_for,
+        override_reason=override_reason,
+    )
+    if cls.level == "none":
+        # Locally the arguments are already resolved, so no notice here (Condition B covers
+        # submitted command lines only). A quoted command is the exception: nothing was read.
+        if not found and _is_quoted_command(argv):
+            _advise(
+                "pushed_gate_unchecked",
+                "pushed-gate: nothing was checked: the script is inside a quoted command; run it "
+                "as `bth run -- python <script.py>`",
+            )
+        return None, False
+
+    on_host = bool(os.environ.get("SLURM_JOB_ID", "").strip()) or (
+        os.environ.get("BTH_REMOTE_LAUNCH", "") == "1"
+    )
+    if cls.exempt_reason or config.policy == "off":
+        record = gate_record(cls, config)
+    else:
+        value = os.environ.get("BTH_PUSHED_ATTESTATION", "")
+        attested = (
+            match_attestation(value, entries, cwd=cwd, level=cls.level, config=config)
+            if value and entries
+            else None
+        )
+        if attested is not None:
+            node_sha, node_src = _pushed_node_sha(entries[0].path, cwd)
+            record = gate_record(
+                cls, config, attested=attested, node_sha=node_sha, node_sha_source=node_src
+            )
+        else:
+            result = check(
+                entries,
+                cwd=cwd,
+                config=config,
+                level=cls.level,
+                on_host=on_host,
+                sidecar=sidecar_file,
+            )
+            host = ("mismatch" if value else "absent") if on_host else ""
+            if host and not entries:
+                host = "no_entry"
+            record = gate_record(
+                cls,
+                config,
+                result=result,
+                host_attestation=host,
+                mismatch=attestation_mismatch(value, entries, cwd=cwd, config=config)
+                if host == "mismatch"
+                else [],
+            )
+
+    status = str(record["status"])
+    # MCP collects advisories and must not write to stdout (its protocol channel).
+    collecting = run_advisories_var.get(None) is not None
+    surface = surface_var.get() or ("mcp" if collecting else "cli")
+    if status == "refused":
+        payload = refusal_payload(record, surface=surface)
+        event(
+            "run.preflight_unpushed_refused", error_code=payload["error_code"], pushed_gate=record
+        )
+        print(payload["summary"], file=sys.stderr)
+        print(payload["resolution_hint"], file=sys.stderr)
+        # A collector (run_tool) prints the one result object itself.
+        if not collecting:
+            compact = short_refusal(payload)
+            del compact["resolution_hint"]  # already on stderr
+            print(json.dumps(compact))
+        _pushed_collect(
+            {
+                "code": BathosErrorCode.UNPUSHED_RUN_CODE.value,
+                "message": payload["error"],
+                "resolution_hint": payload["resolution_hint"],
+                "refusal": short_refusal(payload),
+            }
+        )
+        return record, True
+
+    event("run.pushed_gate", pushed_gate=record)
+    line_printed = False
+    for code, msg in gate_lines(config, record, cls.level):
+        line_printed = True
+        print(msg, file=sys.stderr)
+        _pushed_collect({"code": code, "message": msg})
+    if status == "no_remote" and config.no_remote == "warn":
+        # One stderr line per process; the advisory is appended on every run (FR-10).
+        line_printed = True
+        emit_no_remote_notice()
+        _pushed_collect({"code": "pushed_gate_no_remote", "message": "pushed-gate: no_remote"})
+    if not entries and not line_printed:
+        print(_PUSHED_NO_ENTRY_NOTICE, file=sys.stderr)
+    return record, False
 
 
 def _run_script_impl(
@@ -2090,6 +2369,7 @@ def _run_script_impl(
     pristine_root: str = "",
     pristine_share: Sequence[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
 ) -> int:
     cwd = Path.cwd() if cwd is None else cwd
     # Resolve the lock/ignore settings FIRST, before any run record or event is written: a malformed config or an
@@ -2456,6 +2736,21 @@ def _run_script_impl(
             )
         return 1
 
+    # #4272 / FR-5: the pushed-branch gate runs after the dirty-tree refusal and before the pristine
+    # worktree, subprocess, run record or refs/bathos/runs ref exist. It records its decision.
+    pushed_record, pushed_failed = _pushed_gate_decide(
+        argv=argv,
+        cwd=cwd,
+        sidecar=sidecar,
+        sidecar_file=bundle.path if bundle is not None and bundle.found else None,
+        use_adjacent=not no_sidecar,
+        campaign=campaign_id or "",
+        deciding_check_for=(deciding_check_for or "").strip(),
+        override_reason=allow_unpushed_reason,
+    )
+    if pushed_failed:
+        return 1
+
     pristine_ctx: PristineContext | None = None
     exec_root = durable_root
     run_id_pre: str | None = None
@@ -2515,6 +2810,7 @@ def _run_script_impl(
             run_id_pre=run_id_pre,
             preflight_ignore_failures=preflight_ignore_failures,
             heldout_fast_path=heldout_fast_path,
+            pushed_gate_record=pushed_record,
         )
     finally:
         if pristine_ctx is not None:
@@ -2555,6 +2851,7 @@ def _run_script_body(
     run_id_pre: str | None,
     preflight_ignore_failures: list[tuple[Path, str]],
     heldout_fast_path: bool = False,
+    pushed_gate_record: dict | None = None,
 ) -> int:
     # Git provenance (hash/branch/dirty and the lock file's git_sha) comes from the checkout
     # the executed script lives in, not necessarily the run's cwd (backlog #5609).
@@ -2631,6 +2928,7 @@ def _run_script_body(
             git_hash=git.hash,
             allow_stale=allow_stale,
             enforce_stat005=is_confirmatory_campaign,
+            project_slug=project_slug,
         )
         if not gate_result.ok:
             # Serialize error payload to dict for JSON output
@@ -2640,6 +2938,16 @@ def _run_script_body(
             print(json.dumps(payload_dict), file=sys.stderr)
             return 1
         requires_waiver_reason = gate_result.waiver_reason
+        if catalog_dir and drift_only_under_other_project(
+            script_path, catalog_dir, bundle.sha256, project_slug
+        ):
+            _advise(
+                "sidecar_drift.not_enforced",
+                f"sidecar drift not enforced: project {project_slug!r} has no earlier run of "
+                f"{script_path}, but the catalog has one with a different sidecar under another "
+                "project name. If the project was renamed or --project-slug changed, check the "
+                "sidecar edit.",
+            )
 
     # Epistemic class (spec §3.1) and agent session are fixed at run start and never rewritten:
     # editing the sidecar afterwards must not change what this run was recorded as.
@@ -3087,6 +3395,7 @@ def _run_script_body(
         cwd=cwd,
         git=git,
         lock_sha256=dependency_lock_sha256,
+        script_path=script_path,
         settings=env_settings,
         deadline=env_deadline,
         allow_off=epistemic_class == "exploratory",
@@ -3243,6 +3552,8 @@ def _run_script_body(
         os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("BTH_AGENT_SESSION") or None
     )
     initial_meta: dict[str, object] = {"bathos": bathos_id}
+    if pushed_gate_record is not None:
+        initial_meta["pushed_gate"] = pushed_gate_record
     if pristine_ctx is not None:
         initial_meta["pristine_worktree"] = True
         initial_meta["pristine_exec_root"] = str(cwd)
@@ -3491,6 +3802,8 @@ def _run_script_body(
     # and never fails the run. Reasons go to the event and, for parity-bound runs, to metadata.
     from bathos.prereg_status import DEFAULT_ANCHOR_TIMEOUT_S, evaluate_prereg
 
+    # debt 4439: watch the wall clock from before the launch stamps until the run is finished.
+    clock_watch = ClockWatch()
     prereg = evaluate_prereg(
         no_sidecar=no_sidecar,
         sidecar_path=bundle.path if sidecar is not None and bundle is not None else None,
@@ -3516,6 +3829,7 @@ def _run_script_body(
     ):
         initial_coverage_run_type = sidecar.calibrate.probe_kind
 
+    clock_watch.sample()
     run = Run(
         id=validated_run_id if validated_run_id is not None else (run_id_pre or str(uuid.uuid4())),
         project_slug=project_slug,
@@ -3583,6 +3897,8 @@ def _run_script_body(
         declaration_blob_sha256=prereg.declaration_blob_sha256,
         coverage_run_type=initial_coverage_run_type,
     )
+    stamp_offset = run.timestamp.timestamp() - boot_s()
+    clock_watch.sample()
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
     # shadow log is configured; never fails the run (bearings/shadow.py).
@@ -4025,13 +4341,14 @@ def _run_script_body(
         heartbeat_stop = threading.Event()
 
         def emit_heartbeat():
-            wall_start = time.time()
+            next_beat_s = 60.0
             while not heartbeat_stop.is_set():
-                elapsed_wall = time.time() - wall_start
-                if elapsed_wall > 60:
-                    elapsed_ms = int((time.monotonic() - start) * 1000)
-                    event("run.heartbeat", pid=proc.pid, elapsed_ms=elapsed_ms)
-                heartbeat_stop.wait(60)
+                clock_watch.sample()
+                elapsed = time.monotonic() - start
+                if elapsed >= next_beat_s:
+                    event("run.heartbeat", pid=proc.pid, elapsed_ms=int(elapsed * 1000))
+                    next_beat_s += 60.0
+                heartbeat_stop.wait(SAMPLE_INTERVAL_S)
 
         heartbeat_thread = threading.Thread(target=emit_heartbeat, daemon=True)
         heartbeat_thread.start()
@@ -4213,6 +4530,7 @@ def _run_script_body(
     # per-run BTH_RESULTS_PATH temp file is inherently fresh (unique per run id); a fallback
     # file is trusted here only if its mtime is >= the wall-clock timestamp captured right
     # before this run's subprocess was spawned).
+    crash_reminder_label: str | None = None
     pre_epistemic_dict = _parse_result_dict(metadata) if exit_code == 0 else {}
     has_epistemic_emission = exit_code == 0 and "epistemic_outcome" in pre_epistemic_dict
 
@@ -4236,7 +4554,7 @@ def _run_script_body(
                 # Like the legacy guard ("never a pass on a failed process"), a crash keeps no
                 # pass-direction label, not even a tentative one.
                 if candidate_outcome not in ("error", "unknown") and (
-                    candidate_outcome not in derive_pass_labels(sidecar)
+                    candidate_outcome not in pass_direction_labels(sidecar)
                 ):
                     tentative_outcome = candidate_outcome
                 elif candidate_outcome == "error" and candidate_reason:
@@ -4256,12 +4574,23 @@ def _run_script_body(
                 candidate_outcome, candidate_reason = _evaluate_sidecar_outcome(
                     sidecar, metadata, resolved_mode
                 )
-                if candidate_outcome == "pass":
-                    # Never a pass on a failed process -- record the honest fact that the
-                    # process crashed *and* that outcome evaluation would otherwise have
-                    # called it a pass, so this can never be mistaken for a genuine pass.
+                candidate_spec = sidecar.outcomes.get(candidate_outcome)
+                if candidate_outcome == "pass" or (
+                    candidate_spec is not None
+                    and is_pass_direction_outcome(sidecar, candidate_outcome, candidate_spec)
+                ):
+                    # Post-mortem reminders stay keyed as before: only a literal "pass"
+                    # became "error" for them.
+                    crash_reminder_label = (
+                        "error" if candidate_outcome == "pass" else candidate_outcome
+                    )
+                    # Never a pass-direction label on a failed process -- any label the
+                    # pass-direction rule (bathos.sidecar.is_pass_direction_outcome) accepts,
+                    # not only the literal "pass". The reason records the exit code and the
+                    # label that evaluation produced, so the crash and the verdict are both kept.
                     outcome_error_reason = (
-                        f"exit_code={exit_code}; outcomes evaluated to pass despite non-zero exit"
+                        f"exit_code={exit_code}; outcomes evaluated to {candidate_outcome} "
+                        "despite non-zero exit"
                     )
                 elif candidate_outcome == "error":
                     # Outcome evaluation itself failed (e.g. a malformed condition) --
@@ -4422,7 +4751,7 @@ def _run_script_body(
     # Unconditionally strip runner-owned keys from script-emitted metadata so a script cannot
     # spoof unvalidated `probe_records`, `probe_ingest_error`, or `anti_dilution` via $BTH_RESULTS_PATH.
     metadata = _without_metadata_keys(
-        metadata, "probe_records", "probe_ingest_error", "anti_dilution"
+        metadata, "probe_records", "probe_ingest_error", "anti_dilution", "pushed_gate"
     )
     from bathos.errors import ProbeIngestError
     from bathos.probe_ingest import ingest_probe_records
@@ -4634,7 +4963,7 @@ def _run_script_body(
             from bathos.sidecar import evaluate_adversarial_check_detailed
 
             adversarial_check_result, adversarial_check_error = evaluate_adversarial_check_detailed(
-                sidecar, outcome, json.loads(metadata) if metadata else {}
+                sidecar, crash_reminder_label or outcome, json.loads(metadata) if metadata else {}
             )
         except (json.JSONDecodeError, TypeError):
             adversarial_check_result = None
@@ -4687,6 +5016,18 @@ def _run_script_body(
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
         metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
+    bound = sidecar is not None and bool(sidecar.parity_record or sidecar.parity_binding_error)
+    order_facts = run_order_facts(
+        clock_watch, prereg.order_witness() if bound else None, stamp_offset
+    )
+    if order_facts.get("stamp_jump_s"):
+        print(
+            f"warning: the wall clock stepped by {order_facts['stamp_jump_s']} s while run {run.id} "
+            "was recorded, so its order against other records may be unknown. Run "
+            "`bth doctor --clock`.",
+            file=sys.stderr,
+        )
+    metadata = merge_run_order(metadata, order_facts)
     if sidecar is not None and sidecar.parity_regime:
         metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
     if parity_scope_meta := _sidecar_parity_scope_dict(sidecar):
@@ -4695,6 +5036,10 @@ def _run_script_body(
         metadata = _with_metadata_key(metadata, "port_provenance", port_prov_meta)
     # #6928: unconditionally preserve launcher bathos identity across script result writes & env_capture="off".
     metadata = _with_metadata_key(metadata, "bathos", bathos_id)
+    if pushed_gate_record is not None:
+        metadata = _with_metadata_key(
+            metadata, "pushed_gate", pushed_gate_record, preserve_non_dict=True
+        )
     if pristine_ctx is not None:
         metadata = _with_metadata_key(metadata, "pristine_worktree", True)
         metadata = _with_metadata_key(metadata, "pristine_exec_root", str(cwd))
@@ -4853,26 +5198,26 @@ def _run_script_body(
             # outcome_failed obligation opens whatever the tentative label or invalid_measurement
             # (spec §3.2, C5).
             if epistemic_class not in ("exploratory", "calibrating") and is_failure_outcome(
-                sidecar, outcome
+                sidecar, crash_reminder_label or outcome
             ):
                 maybe_open(
                     ws_root,
                     "run",
                     run.id,
                     "outcome_failed",
-                    detail=f"outcome={outcome!r}",
+                    detail=f"outcome={(crash_reminder_label or outcome)!r}",
                 )
             # Trigger 3 (§5.3): the stricter bar failed on a run that otherwise landed on
             # this branch — the outcome is not to be believed at face value.
             if adversarial_check_result == "fired":
-                spec = sidecar.outcomes.get(outcome)
+                spec = sidecar.outcomes.get(crash_reminder_label or outcome)
                 maybe_open(
                     ws_root,
                     "run",
                     run.id,
                     "adversarial_check_fired",
                     detail=(
-                        f"outcome={outcome!r} but adversarial_check failed: "
+                        f"outcome={(crash_reminder_label or outcome)!r} but adversarial_check failed: "
                         f"{getattr(spec, 'adversarial_check', '') or ''}"
                     ),
                 )
@@ -5012,6 +5357,14 @@ def _run_script_body(
                     exit_code = 1
                 run.exit_code = exit_code
                 run.status = "failed"
+                run.outcome, run.outcome_error_reason = _error_outcome_for_failed_run(
+                    run.outcome,
+                    run.outcome_error_reason,
+                    f"exit_code={exit_code}; remote_outputs_undeclared: output roots refused "
+                    f"({outputs_payload['refused']}: {outputs_payload.get('refused_detail')})",
+                )
+                outcome, outcome_error_reason = run.outcome, run.outcome_error_reason
+                run.tentative_outcome = _tentative_for_failed_run(sidecar, run.tentative_outcome)
             else:
                 print(
                     f"warning: output roots refused ({outputs_payload['refused']}: "
@@ -5035,6 +5388,17 @@ def _run_script_body(
             print(f"Error: {e}", file=sys.stderr)
             if exit_code == 0:
                 exit_code = 1
+            # The record is written from `run`, not from these locals: set its exit code and
+            # status too, or the stored run stays "completed" with exit 0.
+            run.exit_code = exit_code
+            run.status = "failed"
+            run.outcome, run.outcome_error_reason = _error_outcome_for_failed_run(
+                run.outcome,
+                run.outcome_error_reason,
+                f"exit_code={exit_code}; run log not launched: {e}",
+            )
+            outcome, outcome_error_reason = run.outcome, run.outcome_error_reason
+            run.tentative_outcome = _tentative_for_failed_run(sidecar, run.tentative_outcome)
 
         finish_outcome = emit_event(
             kind="run.finished",

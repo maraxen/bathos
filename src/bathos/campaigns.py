@@ -18,6 +18,7 @@ from uuid import uuid4
 import duckdb
 
 from bathos.index import connect_read
+from bathos.schema import capped_evalue_sql, lookup_run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS, NEUTRAL_OUTCOME_LABELS, compute_evalue
 from bathos.telemetry import event
 
@@ -629,6 +630,67 @@ def create_campaign(
     return campaign
 
 
+def campaign_add_warnings_for_run(run) -> list[str]:
+    """One warning when a run's stored gate record does not say its code was pushed (#4272).
+    Advisory only: the add is never refused for it."""
+    import json as _json
+
+    meta = run.get("metadata") if isinstance(run, dict) else getattr(run, "metadata", None)
+    if isinstance(meta, str):
+        try:
+            meta = _json.loads(meta) if meta else {}
+        except ValueError:
+            meta = {}
+    gate = meta.get("pushed_gate") if isinstance(meta, dict) else None
+    if not isinstance(gate, dict) or gate.get("status") == "passed":
+        return []
+    run_id = run.get("id", "") if isinstance(run, dict) else getattr(run, "id", "")
+    return [
+        f"warning: run {str(run_id)[:8]}: not verified as pushed "
+        f"(gate status {gate.get('status')}); the campaign add was kept"
+    ]
+
+
+def campaign_add_warnings(run_id: str, catalog_dir: Path, db=None) -> list[str]:
+    """`campaign_add_warnings_for_run` for a stored run, looked up as `bth show` does (index in
+    log mode), or on ``db`` when the caller holds the warm catalog open. Never raises."""
+    from bathos.query import get_run
+
+    try:
+        if db is not None:
+            row = db.execute("SELECT metadata FROM runs WHERE id = ?", [run_id]).fetchone()
+            if row:
+                found = {"id": run_id, "metadata": row[0]}
+                if warned := campaign_add_warnings_for_run(found):
+                    return warned
+                return _no_record_warning(row[0], run_id)
+        run = get_run(run_id, Path(catalog_dir), allow_cool_fallback=True)
+    except Exception:  # noqa: BLE001 - advisory only; the add must not fail for it
+        return []
+    if run is None:
+        return []
+    return campaign_add_warnings_for_run(run) or _no_record_warning(run.metadata, run_id)
+
+
+def _no_record_warning(meta, run_id: str) -> list[str]:
+    """A stored run with no gate record was never checked: say so rather than stay silent."""
+    stored = _json_or_empty(meta) if isinstance(meta, str) else (meta or {})
+    if "pushed_gate" in stored:
+        return []
+    return [
+        f"warning: run {run_id[:8]}: no pushed-branch record, so nothing was checked; "
+        "the campaign add was kept"
+    ]
+
+
+def _json_or_empty(text: str) -> dict:
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def add_run_to_campaign(
     db,
     campaign_id: str,
@@ -686,6 +748,11 @@ def add_run_to_campaign(
             _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
             # A connection the caller still holds open is the only one DuckDB lets us read on.
             hook_db = db
+    if catalog_dir is not None:
+        import sys as _sys
+
+        for line in campaign_add_warnings(run_id, catalog_dir, db=hook_db):
+            print(line, file=_sys.stderr)
     run_stepback_triggers_nonblocking(
         campaign_id,
         catalog_dir,
@@ -1279,6 +1346,7 @@ def _add_run_to_campaign_impl(
                     resolved_sidecar,
                     run_outcome or "unknown",
                     result_values=result_values,
+                    run_failed=lookup_run_failed_reason(db, run_id) is not None,
                 )
             )
             sidecar_stopping_threshold = resolved_sidecar.popper_stopping_threshold
@@ -1295,7 +1363,12 @@ def _add_run_to_campaign_impl(
             run_outcome is None or run_outcome == "error" or run_outcome in NEUTRAL_OUTCOME_LABELS
         )
         if not is_neutral_outcome:
-            if campaign_threshold is None and sidecar_stopping_threshold is not None:
+            if (
+                campaign_threshold is None
+                and sidecar_stopping_threshold is not None
+                # A failed run is no evidence, so it does not set the campaign's threshold.
+                and lookup_run_failed_reason(db, run_id) is None
+            ):
                 # Lock threshold from this sidecar (AC-25: campaign.threshold_set)
                 def _threshold_legacy_write() -> None:
                     db.execute(
@@ -1530,6 +1603,7 @@ def link_cool_runs_to_campaigns(
                             sidecar,
                             run.outcome or "unknown",
                             result_values=result_values,
+                            run_failed=lookup_run_failed_reason(db, run.id) is not None,
                         )
                     )
                     sidecar_stopping_threshold = sidecar.popper_stopping_threshold
@@ -1562,6 +1636,7 @@ def link_cool_runs_to_campaigns(
                 not is_neutral_outcome
                 and pending_threshold is None
                 and sidecar_stopping_threshold is not None
+                and lookup_run_failed_reason(db, run.id) is None
             ):
                 lock_threshold = sidecar_stopping_threshold
                 pending_threshold = sidecar_stopping_threshold
@@ -1608,8 +1683,8 @@ def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> 
     )
     rows = db.execute(
         f"""
-        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
-            ELSE LN(cr.evalue) END)
+        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN({capped_evalue_sql()}), 0)
+            ELSE LN({capped_evalue_sql()}) END)
             FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
@@ -2424,7 +2499,8 @@ def _conclude_campaign_impl(
             msg = (
                 f"Cannot conclude campaign {full_id[:8]}: governing claim has untested/non-tested "
                 f"assumption(s): {'; '.join(details)}. Mark status = 'tested', add a waiver reason "
-                "on the assumption, or pass --force-verdict to record an override."
+                "on the assumption. The command line has no bypass; only Python "
+                "conclude_campaign(..., force_verdict=True) records an override."
             )
             if campaign_mode == "exploration":
                 print(f"WARNING: {msg}")
@@ -2448,8 +2524,9 @@ def _conclude_campaign_impl(
                     )
                 msg = (
                     f"Cannot conclude campaign {full_id[:8]}: claim decision_scope is not a subset "
-                    f"of tested scope ({'; '.join(scope_parts)}). Run the missing levels or pass "
-                    "--force-verdict to record an override."
+                    f"of tested scope ({'; '.join(scope_parts)}). Run the missing levels. The "
+                    "command line has no bypass; only Python "
+                    "conclude_campaign(..., force_verdict=True) records an override."
                 )
                 if campaign_mode == "exploration":
                     print(f"WARNING: {msg}")
@@ -2531,6 +2608,9 @@ def _conclude_campaign_impl(
                     detail = ""
                     if regime_status == "scope-differs" and mismatches:
                         detail = f" (regime_status={regime_status}: {'; '.join(mismatches)})"
+                    flag_reasons = confound.get("flag_reasons") or []
+                    if flag_reasons and not detail:
+                        detail = f" ({'; '.join(str(r) for r in flag_reasons)})"
                     print(
                         f"WARNING: Parity confound '{confound['label']}' is uncontrolled{detail} "
                         "(exploration mode, no downgrade)"
@@ -2679,7 +2759,11 @@ def _conclude_campaign_impl(
                 )
 
         # Run Union Gate (which may also downgrade if clauses are uncovered)
-        from bathos.claim import format_clause_list, run_union_gate_detailed
+        from bathos.claim import (
+            describe_contradiction,
+            format_clause_list,
+            run_union_gate_detailed,
+        )
 
         ug_res = run_union_gate_detailed(
             db, full_id, claim, workspace_root=workspace_root, catalog_dir=catalog_dir
@@ -2690,6 +2774,14 @@ def _conclude_campaign_impl(
         if ug_res.contradicted_clauses:
             print(
                 f"Union Gate: contradicted clause(s): {format_clause_list(claim, ug_res.contradicted_clauses)}"
+            )
+        for item in ug_res.contradicting_runs:
+            (clause_ref,) = format_clause_list(claim, [item["clause_id"]])
+            print(f"Union Gate: {describe_contradiction(item, clause_ref)}")
+        for excluded_run in ug_res.not_counted_runs:
+            print(
+                f"Union Gate: run {excluded_run['run_id'][:8]} is not counted: "
+                f"{excluded_run['reason']}"
             )
         if ug_res.laundering_tripwires:
             print(
@@ -2777,6 +2869,8 @@ def _conclude_campaign_impl(
             clause_verdicts=ug_res.clause_verdicts,
             exploratory_excluded_runs=ug_res.exploratory_excluded_runs,
             laundering_tripwires=ug_res.laundering_tripwires,
+            not_counted_runs=ug_res.not_counted_runs,
+            contradicting_runs=ug_res.contradicting_runs,
         )
     else:
         from bathos.premises import check_campaign_premise_sensitivity
@@ -3504,8 +3598,8 @@ def review_campaign(
                     AND NOT list_contains($1, cr.run_id)) AS n_effective,
                 COUNT(*) FILTER (WHERE r.outcome IN ({excluded})
                     OR list_contains($1, cr.run_id)) AS n_excluded,
-                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
-                    ELSE LN(cr.evalue) END)
+                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN({capped_evalue_sql()}), 0)
+                    ELSE LN({capped_evalue_sql()}) END)
                     FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id
@@ -4038,6 +4132,8 @@ def emit_claim_coverage_report(
     clause_verdicts: dict[str, str] | None = None,
     exploratory_excluded_runs: list[str] | None = None,
     laundering_tripwires: list[dict] | None = None,
+    not_counted_runs: list[dict] | None = None,
+    contradicting_runs: list[dict] | None = None,
 ) -> None:
     """Emit a claim-coverage JSON report to the catalog sidecar directory.
 
@@ -4092,6 +4188,10 @@ def emit_claim_coverage_report(
         payload["exploratory_excluded_runs"] = list(exploratory_excluded_runs)
     if laundering_tripwires is not None:
         payload["laundering_tripwires"] = list(laundering_tripwires)
+    if not_counted_runs:
+        payload["not_counted_runs"] = list(not_counted_runs)
+    if contradicting_runs:
+        payload["contradicting_runs"] = list(contradicting_runs)
 
     # Write to sidecar directory with atomic write-then-rename
     catalog_path = Path(catalog_dir)

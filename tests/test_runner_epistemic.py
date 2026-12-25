@@ -11,6 +11,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from bathos.catalog import init_catalog, read_runs
 from bathos.obligations import list_obligations
 from bathos.runner import run_script
@@ -250,6 +252,96 @@ def test_legacy_nonzero_exit_still_stores_fail_outcome(tmp_path, tmp_catalog):
     assert run.tentative_outcome is None
 
 
+def _labelled_sidecar(label: str, condition: str, extra: str = "") -> str:
+    """Legacy sidecar whose single non-residual branch is `label`, plus a residual catch-all."""
+    return (
+        textwrap.dedent(f"""
+        [experiment]
+        hypothesis = "h"
+        [outcomes.{label}]
+        condition = "{condition}"
+        decision = "go"
+        reasoning = "r"
+        [outcomes.stop]
+        condition = "TRUE"
+        decision = "stop"
+        reasoning = "r"
+        is_residual = true
+        [result_schema]
+        x = "float"
+        """)
+        + extra
+    )
+
+
+# (sidecar, script x value, expected outcome, expected outcome_error_reason)
+_CRASH_LABEL_CASES = {
+    "pass": (
+        _LEGACY_SIDECAR,
+        1.0,
+        "error",
+        "exit_code=1; outcomes evaluated to pass despite non-zero exit",
+    ),
+    "confirmed": (
+        _labelled_sidecar("confirmed", "x > 0"),
+        1.0,
+        "error",
+        "exit_code=1; outcomes evaluated to confirmed despite non-zero exit",
+    ),
+    "unstable": (
+        _labelled_sidecar("unstable", "x > 0"),
+        1.0,
+        "error",
+        "exit_code=1; outcomes evaluated to unstable despite non-zero exit",
+    ),
+    # `pass` as the residual branch, or as a negative-control label: base stored `error` here
+    # (the literal-pass guard); the pass-direction rule must not lose that.
+    "pass_is_residual": (
+        _labelled_sidecar("nope", "x < 0").replace("[outcomes.stop]", "[outcomes.pass]"),
+        1.0,
+        "error",
+        "exit_code=1; outcomes evaluated to pass despite non-zero exit",
+    ),
+    "pass_is_negative_control": (
+        _labelled_sidecar("pass", "x > 0", extra='\n[controls]\nnegative_outcome = ["pass"]\n'),
+        1.0,
+        "error",
+        "exit_code=1; outcomes evaluated to pass despite non-zero exit",
+    ),
+    "fail": (_LEGACY_SIDECAR, -1.0, "fail", "exit_code=1"),
+    "x_failed": (_labelled_sidecar("x_failed", "x <= 0"), -1.0, "x_failed", "exit_code=1"),
+    "residual": (
+        _labelled_sidecar("pass", "x > 0").replace("[outcomes.stop]", "[outcomes.other]"),
+        -1.0,
+        "other",
+        "exit_code=1",
+    ),
+    "negative_control": (
+        _labelled_sidecar(
+            "null_hit", "x > 0", extra='\n[controls]\nnegative_outcome = ["null_hit"]\n'
+        ),
+        1.0,
+        "null_hit",
+        "exit_code=1",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CRASH_LABEL_CASES))
+def test_legacy_nonzero_exit_keeps_only_non_pass_labels(tmp_path, tmp_catalog, monkeypatch, case):
+    """A crash never stores a pass-direction label; fail/marginal/residual/negative-control labels stay."""
+    sidecar, x, want_outcome, want_reason = _CRASH_LABEL_CASES[case]
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_CRASH_AFTER_FAIL_SCRIPT",
+        _CRASH_AFTER_FAIL_SCRIPT.replace('{"x": -1.0}', f'{{"x": {x!r}}}'),
+    )
+    run = _crash_run_with(tmp_path, tmp_catalog, sidecar, name=f"run_crash_{case}")
+    assert run.epistemic_class == "legacy"
+    assert run.outcome == want_outcome
+    assert run.outcome_error_reason == want_reason
+
+
 def test_exploratory_nonzero_exit_keeps_no_pass_label(tmp_path, tmp_catalog, monkeypatch):
     """A crash keeps no pass-direction label, not even a tentative one (mirrors the legacy guard)."""
     monkeypatch.setattr(
@@ -261,6 +353,22 @@ def test_exploratory_nonzero_exit_keeps_no_pass_label(tmp_path, tmp_catalog, mon
     assert run.epistemic_class == "exploratory"
     assert run.outcome == "error"
     assert run.tentative_outcome is None
+
+
+def test_exploratory_nonzero_exit_keeps_non_residual_fail_as_tentative(
+    tmp_path, tmp_catalog, monkeypatch
+):
+    """Debt #4342: a non-residual `fail` branch of an exploratory run that crashed after a complete
+    payload is kept as tentative_outcome (it used to be dropped as if it were a pass)."""
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(tmp_path))
+    non_residual_fail = _EXPLORATORY_SIDECAR.replace(
+        'reasoning = "non-positive"\nis_residual = true\n', 'reasoning = "non-positive"\n'
+    )
+    assert non_residual_fail != _EXPLORATORY_SIDECAR
+    run = _crash_run_with(tmp_path, tmp_catalog, non_residual_fail, name="run_crash_fail")
+    assert run.epistemic_class == "exploratory"
+    assert run.outcome == "error"
+    assert run.tentative_outcome == "fail"
 
 
 def test_exploratory_tentative_pass_does_not_satisfy_requires_pass_stem(tmp_path, tmp_catalog):
@@ -282,3 +390,50 @@ def test_exploratory_tentative_pass_does_not_satisfy_requires_pass_stem(tmp_path
     assert legacy.outcome == "pass"
     compact(legacy_catalog)
     assert check_reproduction_prerequisite("legacy_stem", legacy_catalog) is True
+
+
+def test_exploratory_nonzero_exit_drops_custom_pass_direction_tentative(
+    tmp_path, tmp_catalog, monkeypatch
+):
+    """A custom label the pass-direction rule accepts (`unstable`) is not kept as tentative
+    either; a bare `!= "pass"` check would keep it."""
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_CRASH_AFTER_FAIL_SCRIPT",
+        _CRASH_AFTER_FAIL_SCRIPT.replace('{"x": -1.0}', '{"x": 1.0}'),
+    )
+    sidecar = _EXPLORATORY_SIDECAR.replace("[outcomes.pass]", "[outcomes.unstable]")
+    run = _crash_run_with(tmp_path, tmp_catalog, sidecar, name="run_crash_unstable")
+    assert run.epistemic_class == "exploratory"
+    assert run.outcome == "error"
+    assert run.tentative_outcome is None
+
+
+def _obligations_after_crash(tmp_path, tmp_catalog, monkeypatch, sidecar, x):
+    monkeypatch.setenv("BTH_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("BTH_OBLIGATION_OUTCOME_FAILED", "1")
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_CRASH_AFTER_FAIL_SCRIPT",
+        _CRASH_AFTER_FAIL_SCRIPT.replace('{"x": -1.0}', f'{{"x": {x!r}}}'),
+    )
+    run = _crash_run_with(tmp_path, tmp_catalog, sidecar, name="run_crash_obl")
+    assert run.outcome == "error"
+    return list_obligations(tmp_path)
+
+
+def test_crash_of_custom_pass_label_opens_no_postmortem_reminder(
+    tmp_path, tmp_catalog, monkeypatch
+):
+    """Owner decision: post-mortem reminders stay as before. Base stored `confirmed` on a crash and
+    opened nothing; storing `error` must not open an `outcome_failed` reminder."""
+    obligations = _obligations_after_crash(
+        tmp_path, tmp_catalog, monkeypatch, _labelled_sidecar("confirmed", "x > 0"), 1.0
+    )
+    assert obligations == []
+
+
+def test_crash_of_literal_pass_still_opens_postmortem_reminder(tmp_path, tmp_catalog, monkeypatch):
+    """Twin of the test above: base stored `error` for a crashed `pass`, which opened the reminder."""
+    obligations = _obligations_after_crash(tmp_path, tmp_catalog, monkeypatch, _LEGACY_SIDECAR, 1.0)
+    assert [o.trigger for o in obligations] == ["outcome_failed"]
