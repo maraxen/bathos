@@ -185,13 +185,13 @@ from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.run_order import (
     BEFORE,
     UNKNOWN,
+    add_stored_notes,
     apply_order_problems,
+    as_registered_scope,
     basis_run_ids,
     collecting_order_notes,
     entry_registered_before,
-    known_later,
-    note,
-    noted_run_ids,
+    note_stays,
     order_check,
     order_notes,
     order_pinned,
@@ -202,7 +202,6 @@ from bathos.parity.run_order import (
     run_vs_entry,
     set_cell_runs,
     strictly_later,
-    without_dead_ends,
 )
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -774,53 +773,6 @@ def _qualifying_superseded_runs_for_cell(
         adj.setdefault(entity_id, []).append(superseded_by_id)
 
     return set(adj.keys())
-
-
-def _superseded_outside_cells(
-    edges: Sequence[tuple[str, str, str]],
-    *,
-    cell_run_ids: Collection[str],
-    considered: Collection[str],
-    catalog_dir: Path | None,
-    portable_context: PortableReplayContext | None,
-    expected_slug_norm: str,
-) -> set[str]:
-    """Runs of no cell (an ablation arm, a replaced control) that a later run validly superseded.
-
-    Only their unresolved order stops counting (debt 4439): no verdict reads this set.
-    """
-    pairs = [
-        (o, n)
-        for o, n, why in edges
-        if why.strip() and o != n and o in considered and o not in cell_run_ids
-    ]
-    if not pairs:
-        return set()
-    runs = _load_runs_by_id(
-        catalog_dir, sorted({i for pair in pairs for i in pair}), portable_context=portable_context
-    )
-    validity: Mapping[str, ValidityResult] = {}
-    if portable_context is not None:
-        validity = portable_context.validity_by_id
-    elif catalog_dir is not None:
-        validity = resolve_validity([n for _, n in pairs], catalog_dir=catalog_dir)
-    out: set[str] = set()
-    for old_id, new_id in pairs:
-        old, new = runs.get(old_id), runs.get(new_id)
-        if old is None or new is None or new.status != "completed":
-            continue
-        if {r.project_slug.strip().lower() for r in (old, new)} != {expected_slug_norm}:
-            continue
-        val = validity.get(new_id)
-        if val is not None and val.is_hidden and val.state != "superseded":
-            continue
-        try:
-            later = known_later(new, old)
-        except ValueError:
-            continue  # an unreadable stamp retires nothing
-        if later:
-            out.add(old_id)
-    return out
 
 
 PRECISION_BLOCKING_FLAGS = frozenset(
@@ -1573,24 +1525,73 @@ def _resolve_first_nc_run_ids_by_use(
 ) -> dict[str, list[str]]:
     if replay and recorded_first is not None:
         return {str(k): [str(r) for r in v] for k, v in recorded_first.items()}
+    before, unknown_uses = _controls_before_amendment(
+        store,
+        record_id=record_id,
+        effective_baseline_sha=effective_baseline_sha,
+        decl_sha=decl_sha,
+        ledger_entries=ledger_entries,
+        catalog_dir=catalog_dir,
+        standalone_runs=standalone_runs,
+    )
+
+    def _chosen(found: dict[str, list[str]]) -> dict[str, list[str]]:
+        # No other control takes the place of one whose order is unknown.
+        return {**found, **{uid: [] for uid in unknown_uses}}
+
     if isinstance(stored_result, Mapping):
         gi = stored_result.get("grade_inputs")
         if isinstance(gi, Mapping):
             prev_first = gi.get("first_nc_run_ids_by_use")
             if isinstance(prev_first, Mapping) and prev_first:
-                return {
-                    str(k): [str(r) for r in v]
-                    for k, v in prev_first.items()
-                    if isinstance(v, Sequence)
-                }
+                return _chosen(
+                    {
+                        str(k): [str(r) for r in v]
+                        for k, v in prev_first.items()
+                        if isinstance(v, Sequence)
+                    }
+                )
             prev_curr = gi.get("nc_run_ids_by_use")
             if isinstance(prev_curr, Mapping) and prev_curr:
-                return {
-                    str(k): [str(r) for r in v]
-                    for k, v in prev_curr.items()
-                    if isinstance(v, Sequence)
-                }
+                return _chosen(
+                    {
+                        str(k): [str(r) for r in v]
+                        for k, v in prev_curr.items()
+                        if isinstance(v, Sequence)
+                    }
+                )
 
+    if before:
+        base_use_ids = {
+            str(u["id"])
+            for u in (effective_baseline_decl or {}).get("use", ())
+            if isinstance(u, Mapping) and u.get("id")
+        }
+        out: dict[str, list[str]] = {}
+        for uid in sorted(base_use_ids or set(before)):
+            if uid in before:
+                out[uid] = before[uid]
+            elif uid in nc_run_ids_by_use:
+                out[uid] = list(nc_run_ids_by_use[uid])
+        if out:
+            return _chosen(out)
+    return _chosen({k: list(v) for k, v in nc_run_ids_by_use.items()})
+
+
+def _controls_before_amendment(
+    store: ParityStore,
+    *,
+    record_id: str,
+    effective_baseline_sha: str | None,
+    decl_sha: str,
+    ledger_entries: Sequence[Any],
+    catalog_dir: Path | None,
+    standalone_runs: Mapping[str, Run],
+) -> tuple[dict[str, list[str]], set[str]]:
+    """The control of each use recorded before the first amendment, and the uses with none knowable."""
+
+    out: dict[str, list[str]] = {}
+    unknown_uses: set[str] = set()
     if effective_baseline_sha and decl_sha != effective_baseline_sha:
         am_ts: datetime | None = None
         am_entry: Any = None
@@ -1635,31 +1636,13 @@ def _resolve_first_nc_run_ids_by_use(
                     ledger = {e.entry_id: e for e in ledger_entries}
                     order = run_vs_entry(r_obj, am_entry, ledger, store.root)
                     if order.value == UNKNOWN:
-                        # Only a control known to be earlier counts, so retiring it may lift this.
-                        note(
-                            f"order unknown: negative control run {nc_rid} and ledger entry "
-                            f"{am_entry.entry_id}: {order.reason}",
-                            (nc_rid,),
-                            clearable=True,
-                        )
+                        unknown_uses.add(uid)
+                        note_stays(nc_rid, am_entry, order)
                     if order.value == BEFORE:
                         snaps_by_use.setdefault(uid, []).append((r_dt, nc_rid))
-                if snaps_by_use:
-                    base_use_ids = {
-                        str(u["id"])
-                        for u in (effective_baseline_decl or {}).get("use", ())
-                        if isinstance(u, Mapping) and u.get("id")
-                    }
-                    out: dict[str, list[str]] = {}
-                    for uid in sorted(base_use_ids or set(snaps_by_use)):
-                        if uid in snaps_by_use:
-                            snaps_by_use[uid].sort(key=lambda x: x[0])
-                            out[uid] = [snaps_by_use[uid][-1][1]]
-                        elif uid in nc_run_ids_by_use:
-                            out[uid] = list(nc_run_ids_by_use[uid])
-                    if out:
-                        return out
-    return {k: list(v) for k, v in nc_run_ids_by_use.items()}
+                for uid, found in snaps_by_use.items():
+                    out[uid] = [sorted(found, key=lambda x: x[0])[-1][1]]
+    return out, unknown_uses
 
 
 def _resolve_decision_fn(
@@ -5262,9 +5245,8 @@ def _build_result_payload(
         check = (stored_result.get("grade_inputs") or {}).get("order_check") or {}
         ordered_ids = [str(r) for r in check.get("run_ids") or ()]
     if (
-        (ordered_ids or (not replay and catalog_dir is not None and portable_context is None))
-        and isinstance(discrepancy_doc, Mapping)
-    ):
+        ordered_ids or (not replay and catalog_dir is not None and portable_context is None)
+    ) and isinstance(discrepancy_doc, Mapping):
         arm_script_fps: set[str] = set()
         for attr in discrepancy_doc.get("attribution") or ():
             if not isinstance(attr, Mapping):
@@ -5714,39 +5696,18 @@ def _build_result_payload(
                 if "input_mismatch" not in cell_row["flags"]:
                     cell_row["flags"].append("input_mismatch")
 
-    # A run set aside by a later run holds nothing (debt 4439). A tolerance basis or a control
-    # still in use is not set aside this way. A replay sets aside what its grade did.
-    if replay and isinstance(stored_result, Mapping):
-        check = (stored_result.get("grade_inputs") or {}).get("order_check") or {}
-        outside_cleared = {str(r) for r in check.get("cleared_run_ids") or ()}
-    else:
-        outside_cleared = set()
-
-    def _retired_outside(considered: Collection[str]) -> set[str]:
-        found = _superseded_outside_cells(
-            run_supersession_edges,
-            cell_run_ids=set(clock_runs_by_id),
-            considered=considered,
-            catalog_dir=catalog_dir,
-            portable_context=portable_context,
-            expected_slug_norm=expected_project_slug.strip().lower(),
-        )
-        return found - set(nc_run_ids) - set(basis_run_ids(declaration))
-    if not replay:
-        outside_cleared = _retired_outside({*all_runs_by_id, *clock_runs_by_id, *noted_run_ids()})
+    # A run set aside by a later run need not be run again. A tolerance basis or a control still
+    # in use is not set aside this way.
     cleared_run_ids = frozenset(
-        outside_cleared
-        | (
-            {str(r) for c in evaluated_cells for r in c.get("superseded_run_ids", [])}
-            - {
-                str(r)
-                for c in evaluated_cells
-                for r in c.get("evidence_run_ids", [])
-                if str(r) not in {str(x) for x in c.get("superseded_run_ids", [])}
-            }
-            - set(nc_run_ids)
-            - set(basis_run_ids(declaration))
-        )
+        {str(r) for c in evaluated_cells for r in c.get("superseded_run_ids", [])}
+        - {
+            str(r)
+            for c in evaluated_cells
+            for r in c.get("evidence_run_ids", [])
+            if str(r) not in {str(x) for x in c.get("superseded_run_ids", [])}
+        }
+        - set(nc_run_ids)
+        - set(basis_run_ids(declaration))
     )
     # The catalog alone may know a basis run, and a replay loads what its grade checked.
     wanted_run_ids = basis_run_ids(declaration)
@@ -5757,25 +5718,29 @@ def _build_result_payload(
         if wanted_run_ids
         else {}
     )
-    order_unknown = (
+    if mode_str == "confirmatory":
+        current_controls = {str(r) for ids in nc_run_ids_by_use.values() for r in ids}
+        cited = set(collect_discrepancy_run_ids(discrepancy_doc))
+        # A replaced control holds no role in the current result.
+        replaced = set(nc_run_ids) - current_controls - set(clock_runs_by_id) - cited
         order_problems(
             record_id=record_id,
             declaration=declaration,
             runs={**runs_by_id, **clock_runs_by_id},
-            other_runs={**all_runs_by_id, **wanted_runs},
+            other_runs={
+                k: v for k, v in {**all_runs_by_id, **wanted_runs}.items() if k not in replaced
+            },
             cell_run_ids=clock_runs_by_id,
             ledger_entries=grade_context.ledger_entries,
             store_root=grade_context.store_root,
+            controls=frozenset(current_controls),
             cleared=cleared_run_ids,
             basis_only=frozenset(basis_run_ids(declaration))
             - set(clock_runs_by_id)
             - set(nc_run_ids)
-            - set(collect_discrepancy_run_ids(discrepancy_doc)),
+            - cited,
         )
-        if mode_str == "confirmatory"
-        else []
-    )
-    apply_order_problems(evaluated_cells, order_unknown)
+        apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
     order_considered = list(
         order_pinned({**all_runs_by_id, **wanted_runs, **runs_by_id, **clock_runs_by_id}).values()
     )
@@ -6087,14 +6052,10 @@ def _build_result_payload(
         replay=replay,
     )
     # Orders the checks above could not establish (debt 4439).
-    if not replay:
-        # The later checks may have looked up further runs.
-        outside_cleared |= _retired_outside(noted_run_ids())
-        cleared_run_ids = cleared_run_ids | frozenset(outside_cleared)
-    late_notes = [n for n in order_notes(cleared_run_ids) if n not in order_unknown]
-    if late_notes and mode_str == "confirmatory":
-        order_unknown = without_dead_ends([*order_unknown, *late_notes])
-        apply_order_problems(evaluated_cells, late_notes)
+    add_stored_notes()
+    if mode_str == "confirmatory":
+        apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
+    as_registered_scope()
 
     if g26.union_violation_reason is not None:
         raise ParityGradeError(g26.union_violation_reason)
@@ -6231,6 +6192,7 @@ def _build_result_payload(
 
     # Dual display: whenever registration is AMENDED or graded differs from registered/first (§3.17.3, WP55)
     dual_display_result: dict[str, Any] | None = None
+    as_registered_confirmatory = False
     first_reg_check: RegistryDriftCheckResult | None = None
     first_knob_cov_res: Any = None
     first_nc_run_ids_by_use: dict[str, list[str]] = {}
@@ -6317,6 +6279,7 @@ def _build_result_payload(
                 )
         else:
             dual_mode = str((dual_decl.get("parity") or {}).get("mode", "")).strip()
+            as_registered_confirmatory = dual_mode == "confirmatory"
             dual_orderings: dict[str, RunOrdering] = {}
             if dual_mode == "confirmatory":
                 dual_orderings = (
@@ -6422,7 +6385,6 @@ def _build_result_payload(
                     )
                 )
             first_cells.sort(key=lambda c: str(c["cell_id"]))
-            apply_order_problems(first_cells, order_unknown)
             first_ev_paths = [p for paths, _ in first_ev_refs.values() for p in paths]
             first_ev_shas = [s for _, shas in first_ev_refs.values() for s in shas]
             first_loaded_files = [
@@ -6566,6 +6528,9 @@ def _build_result_payload(
                 recorded_proving_run_id=recorded_first_proving_run_id,
                 recorded_proving_sha256=recorded_first_proving_sha256,
             )
+            if mode_str == "confirmatory" or as_registered_confirmatory:
+                # The as-registered result is held by every note, of either scope.
+                apply_order_problems(first_cells, order_notes(cleared_run_ids))
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6706,7 +6671,7 @@ def _build_result_payload(
             grade_context.store_root,
             order_considered,
             grade_context.ledger_entries,
-            cleared_run_ids=outside_cleared,
+            cleared=cleared_run_ids,
         )
     if ordered_as is not None:
         grade_inputs["order_check"] = ordered_as
@@ -6816,8 +6781,10 @@ def _build_result_payload(
         "prior_records_on_pair": prior_records_count,
         "bundle_sha256": None,
     }
-    if order_unknown:
-        payload["order_unknown"] = order_unknown
+    if mode_str == "confirmatory" or as_registered_confirmatory:
+        scope = "" if mode_str == "confirmatory" else "as_registered"
+        if order_unknown := order_notes(cleared_run_ids, scope=scope):
+            payload["order_unknown"] = order_unknown
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:

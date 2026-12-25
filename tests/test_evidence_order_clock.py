@@ -136,13 +136,22 @@ def _bth_run(repo: Path, cat: Path) -> Run:
     return run
 
 
+def _grade_verify_report(decl_path: Path, store: Path, cat: Path, **kwargs: Any) -> Any:
+    """Grade, replay it with ``--verify``, then build its report: all three must work."""
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, track_run=False, **kwargs
+    )
+    assert grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, verify=True, track_run=False, **kwargs
+    ).verified
+    build_parity_report(
+        graded.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat, **kwargs
+    )
+    return graded.result
+
+
 def _grade(store: Path, cat: Path) -> dict[str, Any]:
-    return grade_parity_record(
-        store.parent / "repo" / "demo.parity.bth.toml",
-        parity_store=store,
-        catalog_dir=cat,
-        track_run=False,
-    ).result
+    return _grade_verify_report(store.parent / "repo" / "demo.parity.bth.toml", store, cat)
 
 
 def _report(store: Path, cat: Path, decl_path: Path, result: dict[str, Any], out: Path) -> str:
@@ -173,7 +182,9 @@ def test_control_steady_clock_declare_then_run_passes(tmp_path, monkeypatch) -> 
     assert "order_unknown" not in result
 
 
-def _write_manifest(store: Path, decl: dict[str, Any], run_id: str) -> None:
+def _write_manifest(
+    store: Path, decl: dict[str, Any], run_id: str, record_id: str = "demo-record-v1"
+) -> None:
     import numpy as np
 
     from bathos.parity.evidence import write_cell_evidence
@@ -183,7 +194,7 @@ def _write_manifest(store: Path, decl: dict[str, Any], run_id: str) -> None:
     a = np.array([1.0, 2.0], dtype=np.float32)
     write_cell_evidence(
         store=store,
-        record_id="demo-record-v1",
+        record_id=record_id,
         cell_id=_cell_id(decl),
         run_id=run_id,
         ours_arrays={"scores": a},

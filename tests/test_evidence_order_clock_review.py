@@ -81,7 +81,14 @@ def _rename_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run_order_mod, "socket", fake)
 
 
-def _nc(store: Path, cat: Path, decl_path: Path, run_id: str, **facts: Any) -> None:
+def _nc(
+    store: Path,
+    cat: Path,
+    decl_path: Path,
+    run_id: str,
+    record_id: str = "demo-record-v1",
+    **facts: Any,
+) -> None:
     """A stored negative control for the scaffold's use, with this run row in the catalog."""
     stamp = facts.pop("stamp", None) or _Sim.now()
     row = _anchored(decl_path, run_id, timestamp=stamp)
@@ -90,7 +97,7 @@ def _nc(store: Path, cat: Path, decl_path: Path, run_id: str, **facts: Any) -> N
     write_run(row, cat)
     use = tomllib.loads(decl_path.read_text(encoding="utf-8"))["use"][0]["id"]
     # The helper writes a run row of its own: send it to a throwaway catalog.
-    seed_passing_nc(store, cat.parent / f"spare-{run_id}", "demo-record-v1", use, nc_run_id=run_id)
+    seed_passing_nc(store, cat.parent / f"spare-{run_id}", record_id, use, nc_run_id=run_id)
 
 
 def _amend(decl_path: Path, store: Path, cat: Path) -> None:

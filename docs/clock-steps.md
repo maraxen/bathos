@@ -40,27 +40,38 @@ On other machines, check the time service (for example `timedatectl status`).
 - A run that sits entirely inside one wrong clock reading looks steady, and is not detected.
 - A run that read another copy of the parity ledger, or an earlier form of it (a synced copy, a
   moved or re-created store, a renamed host), cannot show that an entry did not exist yet. If the
-  timestamps say the run came after an entry it did not see, the result is `order unknown`. A run
-  that saw the entry at launch keeps its pass after a move or a rename.
+  timestamps say the run came after an entry it did not see, the result is `order unknown`.
 
-## Getting out of `order unknown`
+## `order unknown`
 
-The reason printed by `bth parity grade` and shown in the report names the run and the next
-step. Follow that step.
+A run whose order is unknown is not used, and no other run takes its place: the result it bears
+on cannot pass. `bth parity grade` and the report give the reason, which ends in one of two ways.
 
-1. A run that read another copy of the store: `bth parity sync` helps only when this store does
-   not yet hold the position the run read, and the reason says so then.
-2. Otherwise fix the clock (`bth doctor --clock`), run it again, record its evidence, and retire
-   the old run: `bth supersede add run <old run> run <new run> "<reason>"`.
-3. A supersession between two runs that cannot be ordered: run once more and retire both with
-   the new run.
-4. A negative control: record the new run with `bth parity nc record`. Nothing else is needed.
-5. An ablation arm: run it again, register the attribution with the new run, and retire the old.
-6. In `bth parity audit`, a tolerance basis run against its declaration: run the basis again and
-   name the new run in an amended declaration (after results this also needs an `amend`
-   judgement).
-7. A reason that says **This stays blocked** (an amendment or fallback that must precede all
-   results) cannot be cleared by running again.
+**Run it again.** An evidence run against the record's first declaration, a tolerance basis run
+against evidence, a supersession between two evidence runs, or the current negative control. Fix
+the clock and follow the printed step. An evidence run is retired with
+`bth supersede add run <old run> run <new run> "<reason>"`; a new control, recorded with
+`bth parity nc record`, replaces the old one by itself. The registration axis of the record can
+still read `retrospective`, because the retired run still counts as a result that existed.
 
-Superseding lifts the hold on the cells. It does not rewrite history: the registration axis of a
-record can still read `retrospective`, because the old run still counts as a result that existed.
+**This stays blocked for this record.** Everything else: a run compared with an amendment, a
+discrepancy or a fallback, the as-registered control, a confirmation run, an ablation arm, a
+re-execution, the basis of an amendment. Running again does not change when the run started.
+Declare a new record version and run its evidence again:
+
+```
+# copy the declaration to a new file and give it a new record_id
+bth parity declare <new declaration>
+# name the new declaration and record_id in each script sidecar's [parity], commit
+bth run <script>                 # each evidence script, then record its evidence
+bth parity nc record <new record_id> ...   # each control
+bth parity grade <new declaration>
+```
+
+Also copy a `.discrepancies.bth.toml` file under the new name and register it
+(`bth parity discrepancies register`), and record again, with `bth judgement add`, any judgement
+that names the old record.
+
+One limit: a discrepancy predicted before an ablation cannot be so in the new record if the arm
+script already ran, because those runs count. The new record is then ordered, but that
+discrepancy reads `discrepancy_basis_mismatch`.

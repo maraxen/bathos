@@ -68,6 +68,7 @@ from bathos.parity.run_order import (
     AFTER,
     BEFORE,
     UNKNOWN,
+    ending,
     recorded_store_key,
     run_order,
     run_vs_entry,
@@ -854,9 +855,7 @@ def _check_runs_env_inputs_and_order(
         if isinstance(declaration, Mapping)
         else ""
     )
-    ledger = (
-        {e.entry_id: e for e in read_entries(store.root)} if matched_entry is not None else {}
-    )
+    ledger = {e.entry_id: e for e in read_entries(store.root)} if matched_entry is not None else {}
     for rid, run in runs_by_id.items():
         run_status = getattr(run, "status", None)
         if run_status != "completed":
@@ -891,11 +890,17 @@ def _check_runs_env_inputs_and_order(
             _add_break(
                 breaks,
                 "ORDER_UNKNOWN",
-                f"Run {rid!r} and declaration ledger entry {matched_entry.entry_id}: {order.reason}",
+                f"Run {rid!r} and declaration ledger entry {matched_entry.entry_id}: "
+                f"{ending(rid, matched_entry, order, ledger)[0]}",
                 run_id=rid,
                 entry_id=matched_entry.entry_id,
             )
-        if matched_entry is not None and entry_dt is not None and order is not None and order.value == BEFORE:
+        if (
+            matched_entry is not None
+            and entry_dt is not None
+            and order is not None
+            and order.value == BEFORE
+        ):
             _add_break(
                 breaks,
                 "ORDER_VIOLATION",

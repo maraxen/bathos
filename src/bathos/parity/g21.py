@@ -641,7 +641,7 @@ def verify_known_code_defect_from_other_record(
         return _known_from_fail(
             f"source discrepancy {src_did!r} was anchored at/after {record_id!r} first declaration"
         )
-    if results_start is not None and not precedes_results(src_disc_ts, results_start):
+    if results_start is not None and precedes_results(src_disc_ts, results_start) is False:
         return _known_from_fail(
             f"source discrepancy {src_did!r} was anchored at/after {record_id!r} results start"
         )
@@ -898,8 +898,8 @@ def _verify_discrepancy_basis(
     cell_first_start = min((_aware(r.timestamp) for r in cell_runs), default=None)
     pre_results_ok = (
         (not first_has_prior_runs or bool(known_from_res and known_from_res["ok"]))
-        and precedes_results(created_at, results_start)
-        and (cell_first_start is None or precedes_runs(created_at, cell_runs))
+        and precedes_results(created_at, results_start) is not False
+        and (cell_first_start is None or precedes_runs(created_at, cell_runs) is not False)
     )
 
     current_entry_sha = discrepancy_entry_sha256(entry)
@@ -1023,7 +1023,7 @@ def _verify_discrepancy_basis(
                         continue
                     if _run_script_fingerprints(cand) & arm_script_fps:
                         cited_runs.append(cand)
-            if clock_ok and cited_runs and not precedes_runs(created_at, cited_runs):
+            if clock_ok and cited_runs and precedes_runs(created_at, cited_runs) is False:
                 clock_ok = False
 
         ok = hyp_ok and stage_b_ok and clock_ok
