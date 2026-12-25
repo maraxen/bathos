@@ -34,8 +34,10 @@ On other machines, check the time service (for example `timedatectl status`).
 - Only steps that bathos sampled are seen: at the start and end of `declare`, `amend` and
   discrepancy registration (at the moment the ledger entry is stamped), around the run's
   start stamp, and 50 times a second while `bth run` waits for its script.
-- A step that came and went while a run was working does not count against that run: what
-  matters is whether its start stamp was displaced. `bth run` prints a warning when it was.
+- A step seen anywhere while a run was recorded counts against its start stamp, because the
+  samples cannot say which of two clock readings was the right one. `bth run` prints a warning.
+  This matters only when the stamps decide the order and are within the step plus 60 s.
+- A run that sits entirely inside one wrong clock reading looks steady, and is not detected.
 - A run that read another copy of the parity ledger, or an earlier form of it (a synced copy, a
   moved or re-created store, a renamed host), cannot show that an entry did not exist yet. If the
   timestamps say the run came after an entry it did not see, the result is `order unknown`. A run
@@ -43,13 +45,22 @@ On other machines, check the time service (for example `timedatectl status`).
 
 ## Getting out of `order unknown`
 
-The reason printed by `bth parity grade` and shown in the report names the run.
+The reason printed by `bth parity grade` and shown in the report names the run and the next
+step. Follow that step.
 
-1. If it read another copy of the store, bring the two together with `bth parity sync` and grade
-   again.
+1. A run that read another copy of the store: `bth parity sync` helps only when this store does
+   not yet hold the position the run read, and the reason says so then.
 2. Otherwise fix the clock (`bth doctor --clock`), run it again, record its evidence, and retire
    the old run: `bth supersede add run <old run> run <new run> "<reason>"`.
-3. A negative control is replaced by recording the new run with `bth parity nc record`.
+3. A supersession between two runs that cannot be ordered: run once more and retire both with
+   the new run.
+4. A negative control: record the new run with `bth parity nc record`. Nothing else is needed.
+5. An ablation arm: run it again, register the attribution with the new run, and retire the old.
+6. In `bth parity audit`, a tolerance basis run against its declaration: run the basis again and
+   name the new run in an amended declaration (after results this also needs an `amend`
+   judgement).
+7. A reason that says **This stays blocked** (an amendment or fallback that must precede all
+   results) cannot be cleared by running again.
 
 Superseding lifts the hold on the cells. It does not rewrite history: the registration axis of a
 record can still read `retrospective`, because the old run still counts as a result that existed.

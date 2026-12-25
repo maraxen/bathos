@@ -154,7 +154,8 @@ def _seed_prod_registry(
             judgement_id=SCAFFOLD_USE_JUDGEMENT,
         ),
     )
-    ts = drift_timestamp or datetime.now(UTC).isoformat()
+    # A little in the past: a stamp taken during a wall clock step must not lie after the grade (G08).
+    ts = drift_timestamp or (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
     snap, _drift = seed_verified_registry(
         store,
         axes=axes,

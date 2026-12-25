@@ -1953,7 +1953,7 @@ def _evaluate_route_v_tolerance(
         b_run = _lookup_run(basis_rid, all_runs_by_id=all_runs_by_id, catalog_dir=catalog_dir)
         if b_run is None or b_run.status != "completed":
             return entry
-        if entry_ts is not None and not started_after(b_run, entry_ts):
+        if entry_ts is not None and not started_after(b_run, entry_ts, basis=True):
             return entry
         ok_ref, ref_reason = _is_reference_only_run(
             run=b_run,

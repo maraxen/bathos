@@ -56,6 +56,8 @@ class Order:
     value: str
     by_ledger: bool = False
     reason: str = ""
+    #: The part of *reason* that says why, without the next step.
+    cause: str = ""
 
 
 def store_key(store_root: Path | str) -> str:
@@ -106,12 +108,22 @@ def recorded_store_key(key: object) -> Iterator[None]:
         _KEY.reset(token)
 
 
-def _retire(run_id: str) -> str:
+def _supersede_command(run_id: str) -> str:
+    return f'`bth supersede add run {run_id} run <new run id> "<reason>"`'
+
+
+def _retire(run_id: str, again: str = "run it again") -> str:
     return (
-        f"run it again, then retire run {run_id} with `bth supersede add run {run_id} run "
-        '<new run id> "<reason>"` (for a negative control, record the new run with '
-        "`bth parity nc record`)"
+        f"{again}, then retire run {run_id} with {_supersede_command(run_id)} "
+        "(for a negative control, record the new run with `bth parity nc record`)"
     )
+
+
+_FIX_CLOCK = "Run `bth doctor --clock`, fix the clock, then "
+
+
+def _unknown(cause: str, next_step: str) -> Order:
+    return Order(UNKNOWN, reason=f"{cause}. {next_step}", cause=cause)
 
 
 def _ledger_order(
@@ -141,14 +153,19 @@ def _ledger_order(
     # What the run read is not this ledger as it stands. Its stamps may still say it came first,
     # which the rule below keeps; they may not turn an entry it did not see into one it did.
     if timestamp_order(run, entry) == AFTER:
-        return Order(
-            UNKNOWN,
-            reason=(
-                "the run read another copy or an earlier form of this parity ledger (a synced, "
-                "moved or re-created store, or a renamed host) that does not show this entry. "
-                "Sync the store the run read (`bth parity sync`) and grade again, or "
-                + _retire(run.id)
-            ),
+        step = _retire(run.id)
+        # A sync helps only when this ledger does not hold the run's position yet, and that
+        # position is not before the entry.
+        if mark and str(mark) not in ledger and entry.entry_id <= str(mark):
+            step = (
+                "Sync the store the run read (`bth parity sync`) and grade again, or " + step
+            )
+        else:
+            step = step[0].upper() + step[1:]
+        return _unknown(
+            "the run read another copy or an earlier form of this parity ledger (a synced, "
+            "moved or re-created store, or a renamed host) that does not show this entry",
+            step,
         )
     return None
 
@@ -174,12 +191,10 @@ def run_vs_entry(
         seen = f"the run saw a {run_jump} s step" if run_jump else ""
         if entry_jump:
             seen += (" and " if seen else "") + f"the entry's writer saw a {entry_jump} s step"
-        return Order(
-            UNKNOWN,
-            reason=(
-                f"only timestamps order them, and {seen} in the wall clock. Run "
-                f"`bth doctor --clock`, fix the clock, then {_retire(run.id)}"
-            ),
+        wait = f"run it again more than {entry_jump + JUMP_MARGIN_S:.0f} s after that entry"
+        return _unknown(
+            f"only timestamps order them, and {seen} in the wall clock",
+            _FIX_CLOCK + _retire(run.id, wait if entry_jump else "run it again"),
         )
     return Order(timestamp_order(run, entry))
 
@@ -215,10 +230,7 @@ def _run_vs_run(earlier: Run, later: Run) -> tuple[str, str]:
     jumps = _stamp_jump(a) + _stamp_jump(b)
     gap = abs((_aware(later.timestamp) - _aware(earlier.timestamp)).total_seconds())
     if jumps and gap <= jumps + JUMP_MARGIN_S:
-        return UNKNOWN, (
-            "a run saw its wall clock step and they share no boot clock. Run "
-            "`bth doctor --clock`, fix the clock, then run the later one again"
-        )
+        return UNKNOWN, "a run saw its wall clock step and they share no boot clock"
     return by_time, ""
 
 
@@ -288,6 +300,21 @@ def note(reason: str, run_ids: Iterable[str], *, clearable: bool = False) -> Non
     notes[reason] = (ids, clearable and (old is None or old[1]))
 
 
+#: Marks a reason that nothing lifts.
+_STAYS = "This stays blocked"
+
+
+def without_dead_ends(reasons: Sequence[str]) -> list[str]:
+    """Drop the next step printed for a run and entry that another reason says stays blocked."""
+    stays = {r.split(": ")[1] for r in reasons if _STAYS in r}
+    return [r for r in reasons if _STAYS in r or r.split(": ")[1] not in stays]
+
+
+def noted_run_ids() -> frozenset[str]:
+    """Every run a collected reason names."""
+    return frozenset(i for ids, _ in (_NOTES.get() or {}).values() for i in ids)
+
+
 def order_notes(cleared: frozenset[str] = frozenset()) -> list[str]:
     """The collected reasons, less those that superseding the *cleared* runs may lift."""
     return sorted(
@@ -301,6 +328,7 @@ def order_check(
     store_root: Path | str,
     runs: Iterable[Run],
     ledger_entries: Iterable[ParityLedgerEntry],
+    cleared_run_ids: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     """What a replay needs, or None when no clock fact or note was met (old records keep bytes)."""
     runs = list(runs)
@@ -311,10 +339,17 @@ def order_check(
         or any(_json_object(e.payload).get("clock_jump_s") for e in ledger_entries)
     ):
         return None
-    return {
+    check: dict[str, Any] = {
         "store_key": _grading_key(store_root),
         "run_ids": sorted({r.id for r in runs} | noted),
     }
+    if cleared := sorted(cleared_run_ids):
+        check["cleared_run_ids"] = cleared
+    return check
+
+
+def _where(run_id: str, entry: ParityLedgerEntry) -> str:
+    return f"run {run_id} and ledger entry {entry.entry_id} ({entry.kind})"
 
 
 def _ordered(
@@ -329,28 +364,37 @@ def _ordered(
     order = run_vs_entry(run, entry, ledger, store_root)
     if order.value == UNKNOWN:
         note(
-            f"order unknown: run {run.id} and ledger entry {entry.entry_id} ({entry.kind}): "
-            f"{order.reason}",
+            f"order unknown: {_where(run.id, entry)}: {order.reason}",
             (run.id,),
             clearable=clearable,
         )
     return order
 
 
-def strictly_later(later: Run, earlier: Run) -> bool:
-    """For supersession: True only when *later* is known to have started after *earlier*."""
+def known_later(later: Run, earlier: Run) -> bool:
+    """True only when *later* is known to have started after *earlier*."""
     a, b = run_facts(earlier), run_facts(later)
     if a.get("boot_id") and a.get("boot_id") == b.get("boot_id"):
         # One boot of one machine: the boot clock knows the order, whatever the stamps say.
         return _jump(b.get("start_boot_s")) > _jump(a.get("start_boot_s"))
+    value, _ = _run_vs_run(earlier, later)
+    return value == AFTER and _aware(later.timestamp) > _aware(earlier.timestamp)
+
+
+def strictly_later(later: Run, earlier: Run) -> bool:
+    """:func:`known_later` for supersession, noting an order it cannot establish."""
+    if known_later(later, earlier):
+        return True
     value, reason = _run_vs_run(earlier, later)
     if value == UNKNOWN:
         note(
-            f"order unknown: supersession of run {earlier.id} by run {later.id}: {reason}",
+            f"order unknown: supersession of run {earlier.id} by run {later.id}: {reason}. "
+            f"{_FIX_CLOCK}run it once more and retire both runs with the new one: "
+            f"{_supersede_command(earlier.id)} and {_supersede_command(later.id)}",
             (earlier.id, later.id),
+            clearable=True,
         )
-        return False
-    return value == AFTER and _aware(later.timestamp) > _aware(earlier.timestamp)
+    return False
 
 
 # The runs of the cell under evaluation, for the tolerance basis check.
@@ -409,13 +453,25 @@ def entry_at(stamp: datetime) -> ParityLedgerEntry | None:
     return max(found, key=lambda e: e.entry_id) if found else None
 
 
-def started_after(run: Run, stamp: datetime) -> bool:
+def started_after(run: Run, stamp: datetime, *, basis: bool = False) -> bool:
     """True only when *run* is known to have started after the entry stamped *stamp*."""
     ledger, store_root, _ = _view()
     entry = entry_at(stamp)
     if entry is None:
         return _aware(run.timestamp) >= stamp
-    return _ordered(run, entry, ledger, store_root).value == AFTER
+    if basis:
+        order = run_vs_entry(run, entry, ledger, store_root)
+        if order.value == UNKNOWN:
+            # The declaration names a basis run: retiring it changes nothing.
+            note(
+                f"order unknown: {_where(run.id, entry)}: {order.cause}. To clear this, run the "
+                "basis again and name the new run in an amended declaration (after results this "
+                "also needs an `amend` judgement)",
+                (run.id,),
+            )
+        return order.value == AFTER
+    # Every other caller counts a run only when this is True, so retiring it may lift the note.
+    return _ordered(run, entry, ledger, store_root, clearable=True).value == AFTER
 
 
 def precedes_runs(stamp: datetime, runs: Iterable[Run]) -> bool:
@@ -443,7 +499,20 @@ def result_known_before(
 ) -> bool:
     """True when some run is known to have started before *entry* (by timestamps, ties count)."""
     for run in runs:
-        order = _ordered(run, entry, ledger, store_root)
+        order = run_vs_entry(run, entry, ledger, store_root)
+        if order.value == UNKNOWN:
+            # Unknown reads as "not known before" here, so nothing may lift this note.
+            sync = (
+                " `bth parity sync` of the store the run read, then grading again, can."
+                if "`bth parity sync`" in order.reason
+                else ""
+            )
+            note(
+                f"order unknown: {_where(run.id, entry)}: {order.cause}. {_STAYS}: it "
+                "cannot be shown that no result existed before this entry, and running again or "
+                f"retiring the run does not change when it started.{sync}",
+                (run.id,),
+            )
         if order.value == BEFORE:
             return True
         if (
@@ -474,10 +543,12 @@ def order_problems(
     ledger_entries: Sequence[ParityLedgerEntry],
     store_root: Path | str | None,
     cleared: frozenset[str] = frozenset(),
+    basis_only: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Why no pass of this record can rest on its order: what nothing can order.
 
-    A *cleared* run is one that a later run of the same cells validly superseded.
+    A *cleared* run is one that a later run validly superseded. A *basis_only* run is compared
+    with the evidence runs, not with ledger entries: no gate of a grade depends on that order.
     Empty for every record without clock facts.
     """
     runs = {k: v for k, v in order_pinned(runs).items() if k not in cleared}
@@ -490,13 +561,12 @@ def order_problems(
     if len(versions) > 1 or any(e.kind != KIND_DECLARATION for e in entries):
         runs = {**other_runs, **runs}
     problems: list[str] = []
-    for run_id in sorted(runs):
+    for run_id in sorted(set(runs) - basis_only):
         run = runs[run_id]
         for entry in entries:
             order = run_vs_entry(run, entry, ledger, store_root)
-            where = f"run {run_id} and ledger entry {entry.entry_id} ({entry.kind})"
             if order.value == UNKNOWN:
-                problems.append(f"order unknown: {where}: {order.reason}")
+                problems.append(f"order unknown: {_where(run_id, entry)}: {order.reason}")
     cells = sorted({str(r) for r in cell_run_ids} & set(runs))
     runs = {**other_runs, **runs}
     for basis_id in basis_run_ids(declaration):
@@ -507,8 +577,10 @@ def order_problems(
                 continue
             value, reason = _run_vs_run(runs[basis_id], runs[run_id])
             if value == UNKNOWN:
+                again = f"run it again more than {JUMP_MARGIN_S:.0f} s plus the step later"
                 problems.append(
-                    f"order unknown: tolerance basis run {basis_id} and run {run_id}: {reason}"
+                    f"order unknown: tolerance basis run {basis_id} and run {run_id}: {reason}. "
+                    f"{_FIX_CLOCK}{_retire(run_id, again)}"
                 )
     return problems
 

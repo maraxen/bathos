@@ -64,8 +64,8 @@ class ClockWatch:
         self.start_boot_s = boot_s()
         self._last_boot = self.start_boot_s
         self._last_offset = _wall() - self.start_boot_s
-        # Each clock level seen: [offset when first seen, latest, boot time, samples].
-        self._levels = [[self._last_offset, self._last_offset, self.start_boot_s, 1]]
+        # Each clock level seen: [offset when first seen, latest, boot time].
+        self._levels = [[self._last_offset, self._last_offset, self.start_boot_s]]
         self._step = 0.0
         self.samples = 1
 
@@ -87,22 +87,21 @@ class ClockWatch:
             self.samples += 1
             for level in self._levels:
                 if abs(offset - level[1]) <= STEP_TOLERANCE_S + SLEW_ALLOWANCE * (now - level[2]):
-                    level[1:] = [offset, now, level[3] + 1]
+                    level[1:] = [offset, now]
                     break
             else:
-                self._levels.append([offset, offset, now, 1])
+                self._levels.append([offset, offset, now])
 
     def stamp_jump_s(self, stamp_offset: float) -> float:
-        """How far a stamp was displaced, from ``stamp - boot``.
+        """How far a stamp may be displaced, from ``stamp - boot``.
 
-        It is measured from the level most samples saw: a step that came and went after the
-        stamp does not count, and one that held the stamp and the first samples does. Levels
-        seen equally often all count.
+        It is the largest distance from any clock level seen. The samples cannot say which of
+        two levels is right: a step that came and went and a wrong clock that was corrected for a
+        moment give the same readings. So every level counts, whenever it was seen.
         """
         self.sample()
         with self._lock:
-            most = max(level[3] for level in self._levels)
-            moved = max(abs(stamp_offset - level[0]) for level in self._levels if level[3] == most)
+            moved = max(abs(stamp_offset - level[0]) for level in self._levels)
         return round(moved, 3) if moved > STEP_TOLERANCE_S else 0.0
 
     def jump_s(self) -> float:

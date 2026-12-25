@@ -991,7 +991,9 @@ def _check_runs_env_inputs_and_order(
                     _add_break(
                         breaks,
                         "ORDER_UNKNOWN",
-                        f"Tolerance {tid!r} basis_evidence run {tol_rid!r} and declaration ledger entry {matched_entry.entry_id}: {against.reason}",
+                        f"Tolerance {tid!r} basis_evidence run {tol_rid!r} and declaration ledger entry {matched_entry.entry_id}: {against.cause}. "
+                        "To clear this, run the basis again and name a new basis run in an amended declaration "
+                        "(an amendment made after results also needs an `amend` judgement)",
                         run_id=tol_rid,
                         tolerance_id=tid,
                         entry_id=matched_entry.entry_id,
@@ -1012,7 +1014,9 @@ def _check_runs_env_inputs_and_order(
                         _add_break(
                             breaks,
                             "ORDER_UNKNOWN",
-                            f"Evidence run {ev_rid!r} and tolerance {tid!r} basis_evidence run {tol_rid!r}: {why}",
+                            f"Evidence run {ev_rid!r} and tolerance {tid!r} basis_evidence run {tol_rid!r}: {why}. "
+                            "Run `bth doctor --clock`, fix the clock, then run the evidence run again later and retire it "
+                            f'with `bth supersede add run {ev_rid} run <new run id> "<reason>"`',
                             run_id=ev_rid,
                             tolerance_id=tid,
                             basis_run_id=tol_rid,

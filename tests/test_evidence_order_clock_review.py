@@ -227,7 +227,7 @@ def test_a_run_against_a_copy_of_the_store_is_order_unknown(tmp_path, monkeypatc
     result = _grade(store, cat)
     assert _cell(result, decl)["verdict"] == "inconclusive", _cell(result, decl)
     (reason,) = [r for r in result["order_unknown"] if run.id in r]
-    assert "bth parity sync" in reason, reason
+    assert "bth parity sync" not in reason, reason
 
 
 def test_a_moved_store_keeps_runs_that_read_the_declaration(tmp_path, monkeypatch) -> None:
@@ -332,7 +332,7 @@ def test_bth_run_records_whether_the_start_stamp_was_displaced(
         monkeypatch.setattr(subprocess, "Popen", _popen)
     meta = json.loads(_bth_run(repo, cat).metadata)["run_order"]
     assert meta["jump_s"] > 40, meta
-    assert (meta["stamp_jump_s"] > 40) is (in_step == "start"), meta
+    assert meta["stamp_jump_s"] > 40, meta
 
 
 # --- Opus W4, W5: tolerance basis --------------------------------------------
@@ -673,13 +673,13 @@ def test_a_copy_taken_after_another_declaration_is_order_unknown(tmp_path, monke
 @pytest.mark.parametrize(
     "offsets,stamp_offset,displaced",
     [
-        ([0, 0, 0, 42.6, 0, 0], 0, False),  # a step mid-run
+        ([0, 0, 0, 42.6, 0, 0], 0, True),  # mid-run: which level was right is not known
         ([42.6, 42.6, 0, 0, 0, 0, 0, 42.6], 42.6, True),  # first and last both stepped
         ([42.6, 42.6, 0, 0], 42.6, True),  # seen equally often
         ([0, 0, 0, 0], 0, False),
     ],
 )
-def test_the_start_stamp_is_judged_by_the_level_most_samples_saw(
+def test_the_start_stamp_is_judged_against_every_level_seen(
     monkeypatch, offsets, stamp_offset, displaced
 ) -> None:
     boot = [1000.0]

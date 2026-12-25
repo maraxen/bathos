@@ -4706,8 +4706,9 @@ def _run_script_body(
     )
     if order_facts.get("stamp_jump_s"):
         print(
-            f"warning: the wall clock stepped by {order_facts['stamp_jump_s']} s as run {run.id} "
-            "started, so its order against other records may be unknown. Run `bth doctor --clock`.",
+            f"warning: the wall clock stepped by {order_facts['stamp_jump_s']} s while run {run.id} "
+            "was recorded, so its order against other records may be unknown. Run "
+            "`bth doctor --clock`.",
             file=sys.stderr,
         )
     metadata = merge_run_order(metadata, order_facts)

@@ -2762,6 +2762,21 @@ def _slice_markdown_section(lines: Sequence[str], section: str) -> list[str]:
     return kept or list(lines)
 
 
+def _retrospective_after_retiring_note(report: Mapping[str, Any]) -> str:
+    """One sentence for a `retrospective` record that had a run superseded, else ""."""
+    retired = any(c.get("superseded_run_ids") for c in report.get("cells") or ())
+    reads = any(
+        ((cl.get("axes") or {}).get("registration") or {}).get("value") == "retrospective"
+        for cl in report.get("clauses") or ()
+    )
+    if not (retired and reads):
+        return ""
+    return (
+        "Superseding a run does not change registration: a superseded run still counts as a "
+        "result that existed, so a rerun cannot turn `retrospective` into `prospective`."
+    )
+
+
 def render_report_markdown(
     report: Mapping[str, Any],
     *,
@@ -2956,6 +2971,11 @@ def render_report_markdown(
             *(
                 f"- **Order unknown:** {str(r).removeprefix('order unknown: ')}"
                 for r in report.get("order_unknown") or ()
+            ),
+            *(
+                [f"- **Registration:** {said}"]
+                if (said := _retrospective_after_retiring_note(report))
+                else []
             ),
             f"- **First divergence:** {_format_first_divergence_summary(report.get('first_divergence', 'not computed'))}",
             f"- **Consistency flags:** {len(report.get('consistency_flags') or ())}",
@@ -3232,6 +3252,8 @@ def render_report_html(
         order_section_html = f"<h2>Order unknown</h2><ul>{items}</ul>"
     else:
         order_section_html = ""
+    if said := _retrospective_after_retiring_note(report):
+        order_section_html += f"<p><strong>Registration:</strong> {_e(said.replace('`', ''))}</p>"
 
     waivers = report.get("waivers") or ()
     instrumentation = _report_instrumentation(report)

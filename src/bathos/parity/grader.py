@@ -189,7 +189,9 @@ from bathos.parity.run_order import (
     basis_run_ids,
     collecting_order_notes,
     entry_registered_before,
+    known_later,
     note,
+    noted_run_ids,
     order_check,
     order_notes,
     order_pinned,
@@ -200,6 +202,7 @@ from bathos.parity.run_order import (
     run_vs_entry,
     set_cell_runs,
     strictly_later,
+    without_dead_ends,
 )
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -771,6 +774,53 @@ def _qualifying_superseded_runs_for_cell(
         adj.setdefault(entity_id, []).append(superseded_by_id)
 
     return set(adj.keys())
+
+
+def _superseded_outside_cells(
+    edges: Sequence[tuple[str, str, str]],
+    *,
+    cell_run_ids: Collection[str],
+    considered: Collection[str],
+    catalog_dir: Path | None,
+    portable_context: PortableReplayContext | None,
+    expected_slug_norm: str,
+) -> set[str]:
+    """Runs of no cell (an ablation arm, a replaced control) that a later run validly superseded.
+
+    Only their unresolved order stops counting (debt 4439): no verdict reads this set.
+    """
+    pairs = [
+        (o, n)
+        for o, n, why in edges
+        if why.strip() and o != n and o in considered and o not in cell_run_ids
+    ]
+    if not pairs:
+        return set()
+    runs = _load_runs_by_id(
+        catalog_dir, sorted({i for pair in pairs for i in pair}), portable_context=portable_context
+    )
+    validity: Mapping[str, ValidityResult] = {}
+    if portable_context is not None:
+        validity = portable_context.validity_by_id
+    elif catalog_dir is not None:
+        validity = resolve_validity([n for _, n in pairs], catalog_dir=catalog_dir)
+    out: set[str] = set()
+    for old_id, new_id in pairs:
+        old, new = runs.get(old_id), runs.get(new_id)
+        if old is None or new is None or new.status != "completed":
+            continue
+        if {r.project_slug.strip().lower() for r in (old, new)} != {expected_slug_norm}:
+            continue
+        val = validity.get(new_id)
+        if val is not None and val.is_hidden and val.state != "superseded":
+            continue
+        try:
+            later = known_later(new, old)
+        except ValueError:
+            continue  # an unreadable stamp retires nothing
+        if later:
+            out.add(old_id)
+    return out
 
 
 PRECISION_BLOCKING_FLAGS = frozenset(
@@ -1585,10 +1635,12 @@ def _resolve_first_nc_run_ids_by_use(
                     ledger = {e.entry_id: e for e in ledger_entries}
                     order = run_vs_entry(r_obj, am_entry, ledger, store.root)
                     if order.value == UNKNOWN:
+                        # Only a control known to be earlier counts, so retiring it may lift this.
                         note(
                             f"order unknown: negative control run {nc_rid} and ledger entry "
                             f"{am_entry.entry_id}: {order.reason}",
                             (nc_rid,),
+                            clearable=True,
                         )
                     if order.value == BEFORE:
                         snaps_by_use.setdefault(uid, []).append((r_dt, nc_rid))
@@ -5203,10 +5255,14 @@ def _build_result_payload(
                 aux_runs_by_id[rid] = standalone_runs[rid]
     else:
         aux_runs_by_id = {}
+    # A grade finds other runs of an arm's script in the catalog. A replay adds none, except those
+    # its grade recorded that it ordered (debt 4439): their unknown order may have decided it.
+    ordered_ids: list[str] = []
+    if replay and isinstance(stored_result, Mapping):
+        check = (stored_result.get("grade_inputs") or {}).get("order_check") or {}
+        ordered_ids = [str(r) for r in check.get("run_ids") or ()]
     if (
-        not replay
-        and catalog_dir is not None
-        and portable_context is None
+        (ordered_ids or (not replay and catalog_dir is not None and portable_context is None))
         and isinstance(discrepancy_doc, Mapping)
     ):
         arm_script_fps: set[str] = set()
@@ -5225,16 +5281,26 @@ def _build_result_payload(
                 if isinstance(rv, str) and rv.strip():
                     r_disc = aux_runs_by_id.get(rv.strip())
                     arm_script_fps.update(_run_script_fingerprints(r_disc))
-        if arm_script_fps and catalog_dir.is_dir():
-            for cand in list_runs(
+        found: Sequence[Run] = ()
+        if arm_script_fps and replay:
+            found = [
+                r
+                for r in _load_runs_by_id(
+                    catalog_dir, ordered_ids, portable_context=portable_context
+                ).values()
+                if r.status == "completed" and r.project_slug == expected_project_slug
+            ]
+        elif arm_script_fps and catalog_dir is not None and catalog_dir.is_dir():
+            found = list_runs(
                 catalog_dir,
                 project=expected_project_slug,
                 status="completed",
                 limit=1000,
                 include_superseded=True,
-            ):
-                if _run_script_fingerprints(cand) & arm_script_fps:
-                    aux_runs_by_id.setdefault(cand.id, cand)
+            )
+        for cand in found:
+            if _run_script_fingerprints(cand) & arm_script_fps:
+                aux_runs_by_id.setdefault(cand.id, cand)
     nc_run_ids = collect_nc_run_ids(store, record_id)
     if replay and recorded_nc_run_ids_by_use is not None:
         nc_run_ids_by_use = {
@@ -5648,16 +5714,40 @@ def _build_result_payload(
                 if "input_mismatch" not in cell_row["flags"]:
                     cell_row["flags"].append("input_mismatch")
 
-    # A run set aside by a later run of its own cells holds nothing (debt 4439). A negative
-    # control or a tolerance basis is not set aside this way.
+    # A run set aside by a later run holds nothing (debt 4439). A tolerance basis or a control
+    # still in use is not set aside this way. A replay sets aside what its grade did.
+    if replay and isinstance(stored_result, Mapping):
+        check = (stored_result.get("grade_inputs") or {}).get("order_check") or {}
+        outside_cleared = {str(r) for r in check.get("cleared_run_ids") or ()}
+    else:
+        outside_cleared = set()
+
+    def _retired_outside(considered: Collection[str]) -> set[str]:
+        found = _superseded_outside_cells(
+            run_supersession_edges,
+            cell_run_ids=set(clock_runs_by_id),
+            considered=considered,
+            catalog_dir=catalog_dir,
+            portable_context=portable_context,
+            expected_slug_norm=expected_project_slug.strip().lower(),
+        )
+        return found - set(nc_run_ids) - set(basis_run_ids(declaration))
+    if not replay:
+        outside_cleared = _retired_outside({*all_runs_by_id, *clock_runs_by_id, *noted_run_ids()})
     cleared_run_ids = frozenset(
-        str(r) for c in evaluated_cells for r in c.get("superseded_run_ids", [])
-    ) - {
-        str(r)
-        for c in evaluated_cells
-        for r in c.get("evidence_run_ids", [])
-        if str(r) not in {str(s) for s in c.get("superseded_run_ids", [])}
-    } - set(nc_run_ids) - set(basis_run_ids(declaration))
+        outside_cleared
+        | (
+            {str(r) for c in evaluated_cells for r in c.get("superseded_run_ids", [])}
+            - {
+                str(r)
+                for c in evaluated_cells
+                for r in c.get("evidence_run_ids", [])
+                if str(r) not in {str(x) for x in c.get("superseded_run_ids", [])}
+            }
+            - set(nc_run_ids)
+            - set(basis_run_ids(declaration))
+        )
+    )
     # The catalog alone may know a basis run, and a replay loads what its grade checked.
     wanted_run_ids = basis_run_ids(declaration)
     if replay and isinstance(stored_result, Mapping):
@@ -5673,10 +5763,14 @@ def _build_result_payload(
             declaration=declaration,
             runs={**runs_by_id, **clock_runs_by_id},
             other_runs={**all_runs_by_id, **wanted_runs},
-            cell_run_ids=runs_by_id,
+            cell_run_ids=clock_runs_by_id,
             ledger_entries=grade_context.ledger_entries,
             store_root=grade_context.store_root,
             cleared=cleared_run_ids,
+            basis_only=frozenset(basis_run_ids(declaration))
+            - set(clock_runs_by_id)
+            - set(nc_run_ids)
+            - set(collect_discrepancy_run_ids(discrepancy_doc)),
         )
         if mode_str == "confirmatory"
         else []
@@ -5993,9 +6087,13 @@ def _build_result_payload(
         replay=replay,
     )
     # Orders the checks above could not establish (debt 4439).
+    if not replay:
+        # The later checks may have looked up further runs.
+        outside_cleared |= _retired_outside(noted_run_ids())
+        cleared_run_ids = cleared_run_ids | frozenset(outside_cleared)
     late_notes = [n for n in order_notes(cleared_run_ids) if n not in order_unknown]
     if late_notes and mode_str == "confirmatory":
-        order_unknown = [*order_unknown, *late_notes]
+        order_unknown = without_dead_ends([*order_unknown, *late_notes])
         apply_order_problems(evaluated_cells, late_notes)
 
     if g26.union_violation_reason is not None:
@@ -6605,7 +6703,10 @@ def _build_result_payload(
         ordered_as = (stored_result.get("grade_inputs") or {}).get("order_check")
     else:
         ordered_as = order_check(
-            grade_context.store_root, order_considered, grade_context.ledger_entries
+            grade_context.store_root,
+            order_considered,
+            grade_context.ledger_entries,
+            cleared_run_ids=outside_cleared,
         )
     if ordered_as is not None:
         grade_inputs["order_check"] = ordered_as
