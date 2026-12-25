@@ -61,6 +61,14 @@ bth parity declare decl.parity.bth.toml --parity-store <store_dir> --json
 
 Place `<store_dir>` **outside** the git checkout (or opt in explicitly with `BTH_ALLOW_IN_REPO_PARITY_STORE=1`). Anchoring records the canonical declaration SHA-256 and `HEAD` commit in the ledger before any evidence run starts (`G03`, `G05`). For `clean_room` records, also pass `--verifier-toml <verifier.toml> --require-verifier-toml`.
 
+Declaring an unchanged file again keeps the commit stored the first time and says so. Nothing needs to change for the report, which takes the measured commit from the evidence runs. To record a new declaration version at the current commit anyway:
+
+```bash
+bth parity amend decl.parity.bth.toml --parity-store <store_dir> --reason "<why>"
+```
+
+In confirmatory mode after results, also pass `--judgement-id <id>` of a recorded `amend` judgement. Evidence run under the old version must then be run again.
+
 ### 4. Write adapter manifests and run `parity-run`
 
 Create an adapter TOML for `ours` and (for live comparison) `reference` (`kind = "cli" | "python_callable" | "http"`), then run:
@@ -90,6 +98,7 @@ bth parity audit --parity-store <store_dir> --json
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
 - Ingest every run of a record, one bundle at a time: each keeps its own receipt under `<store>/standalone_runs/<record_id>/`. Ingesting a bundle again changes nothing; a run id that comes back with other content is refused.
+- `RUN NOT FOUND` (cell `inconclusive`): the store holds evidence of a run that has no readable receipt and is in no catalog. Ingest that run's bundle again, then regrade. A store ingested with 0.24.0 needs every bundle ingested again.
 - `parity-run` cannot make evidence for a `pooling_rule = "per_input"` cell, and `ingest` refuses such a cell. Write it with `write_cell_evidence(per_input=...)`.
 
 **Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs> --compared-calls <records.json>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
@@ -102,6 +111,8 @@ A control counts only when all of these hold. The result lists each one that doe
 - The port's arrays differ from the reference and from the port arrays that passed. A control recorded cell by cell (`cell_specs`) is compared with that cell; one that names no cell is compared with every passing cell of the use. So a defect that yields another cell's output (such as an ignored knob) has to be recorded cell by cell.
 - No call raised, unless its exception or exit status is listed in the use's `rejects_with`, and `--per-input` is used only where the use is behavioural or declares per-input results.
 - A call made under `bth run` is stamped with that run's id; a stamp naming another run is refused. A call without a stamp counts, and the report marks the control "not tied to a run".
+
+To replace a control, record the new run the same way. That clears an `order unknown` on the current control; for every other `order unknown`, follow the printed reason (run it again, or declare a new record version).
 
 Call records are written by the caller; they do not prove that the code ran. `session_id` and a `person` actor are likewise self-declared. A recorded control is never rewritten: to repair one, record it again from a new finished run. A result graded before this rule still verifies if its control counts under it.
 
@@ -134,6 +145,8 @@ bth parity register decl.parity.bth.toml \
   --json
 ```
 
+A graded result that says `partial (N not run)` has N required cells that never ran. Stored grades keep that verdict, but a claim or campaign will not accept such a record: `bth campaign attest-parity` refuses it, and `bth claim validate` and `bth campaign conclude` flag it (see **bathos-campaigns**). To clear it, run the missing cells, grade again, and register the new result. `bth parity grade` prints the same count on its `graded …` line.
+
 ### 7. Build, verify, render, and audit the T0–T3 report
 
 ```bash
@@ -161,6 +174,7 @@ bth parity audit result.parity.result.json \
   --json
 ```
 
+- **Which commit the badge names:** `<IMPL>@<rev>` is the commit the counted evidence ran on (result field `grade_inputs.implementation_revision`), not the commit checked out at `declare`. A declared commit that differs appears as `declared at <rev>`, which is not a fault. If commits differ or are missing, `<rev>` reads `mixed` or `undetermined`; a dirty tree keeps the commit it sat on. Each has a risk flag saying why. A `parity-run` commit is the adapter's `[target].commit`, not read from a tree, and is flagged `implementation commit stated by adapter, tree not checked`. A `bth run` commit is the implementation's own (`commit_source = "implementation_checkout"`) when every counted run imported the implementation from the tracked files of one editable checkout, the port's own included; `import_check = "static"` and the flag `implementation commit confirmed without a loaded-files record` mean no parity store recorded what the runs loaded. Otherwise it is that of the checkout holding the run script (`commit_source = "run_script_checkout"`), not confirmed to be the implementation's, and when the declared commit differs the badge says `run-script checkout, declared at <rev>`: read that as "this commit may not be the code under test". For a `black_box` record it is not used and `<rev>` reads `undetermined`. Results graded before this field existed keep the declared commit in their badge; `bth parity regrade` adds the field.
 - Pass the **result JSON** (or `record_id`) as the positional target of `bth parity audit`, with `--report-path` for T0–T3 chain verification; passing a report file directly as target exits 2.
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
   - Bundles from separately graded projects need one import store each, or one shared grading store.

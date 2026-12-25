@@ -60,6 +60,8 @@ from bathos.parity.schema import (
     get_probe_contract_version,
     get_record_upgrader,
     get_schema_upgrader,
+    implementation_revision_block,
+    measured_revision_token,
     parse_semver,
     resolve_authoritative_reference_from_list,
     upgrade_record_view,
@@ -501,6 +503,9 @@ def _synthesize_report_from_result(
     raw_target_revs = gi.get("target_revisions")
     target_revs: Mapping[str, Any] = raw_target_revs if isinstance(raw_target_revs, Mapping) else {}
     impl_rev = str(target_revs.get("implementation") or impl_sec.get("revision") or "0" * 40)
+    impl_rev_block = implementation_revision_block(result_obj)
+    if impl_rev_block is not None:
+        impl_rev = measured_revision_token(impl_rev_block)
     cells = list(result_obj.get("cells") or ())
     evaluated = [c for c in cells if isinstance(c, Mapping) and c.get("evidence_level") not in (None, "none")]
     if evaluated and all(c.get("evidence_level") == "reexecuted" for c in evaluated):
@@ -528,6 +533,7 @@ def _synthesize_report_from_result(
         "record_id": result_obj["record_id"],
         "record_sha256": result_obj["record_sha256"],
         "result_sha256": result_sha256,
+        **({"implementation_revision": dict(impl_rev_block)} if impl_rev_block is not None else {}),
         "parity_metadata": {
             "prong": parity_sec.get("prong"),
             "layer_under_test": parity_sec.get("layer_under_test", "model"),
@@ -1179,6 +1185,9 @@ def _collect_versions(
                 or slot["head_commit"]
                 or ""
             )
+            impl_rev_block = implementation_revision_block(res_obj or {})
+            if impl_rev_block is not None:
+                impl_rev = measured_revision_token(impl_rev_block)
 
             std_ver = str(
                 (rep_obj or {}).get("standard_version")

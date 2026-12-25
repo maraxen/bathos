@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.errors import CitationVerificationError
-from bathos.schema import Run
+from bathos.schema import Run, run_failed_reason
 
 _SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _NUMBERED_LINE_RE = re.compile(r"^\[Page\s+(\d+),\s+Line\s+(\d+)\]\s*(.*)$")
@@ -208,6 +208,11 @@ def format_citation(
 
     port_prov = _extract_port_provenance(run)
 
+    # A citation of a failed run, or of a relabelled one, has to say so beside the outcome.
+    override = str(getattr(run, "postmortem_verdict_override", "") or "")
+    override = "" if override == "none" else override
+    failed_reason = run_failed_reason(run.status, run.exit_code, override)
+
     if fmt == "json":
         payload: dict[str, Any] = {
             "run_id": run.id,
@@ -218,8 +223,14 @@ def format_citation(
             "manifest_path": run.manifest_path,
             "git_sha": run.git_hash,
             "outcome": run.outcome or "unknown",
+            "status": run.status,
+            "exit_code": run.exit_code,
             "timestamp": str(run.timestamp),
         }
+        if override:
+            payload["postmortem_verdict_override"] = override
+        if failed_reason:
+            payload["failed_reason"] = failed_reason
         if getattr(run, "declaration_blob_sha256", None):
             payload["declaration_blob_sha256"] = run.declaration_blob_sha256
         if getattr(run, "env_blob_sha256", None):
@@ -264,9 +275,14 @@ def format_citation(
             f"  Manifest path:    {manifest_path_display}",
             f"  Git SHA:          {run.git_hash[:8] if run.git_hash else 'unknown'}",
             f"  Outcome:          {run.outcome or 'unknown'}",
+            f"  Status:           {run.status or 'unrecorded'} (exit code {run.exit_code})",
             f"  Timestamp:        {run.timestamp}",
         ]
     )
+    if override:
+        lines.append(f"  Outcome override: post-mortem verdict_override={override!r}")
+    if failed_reason:
+        lines.append(f"  NOT EVIDENCE:     this run is failed: {failed_reason}")
     if imported_host:
         lines.append(f"  Imported from:    {imported_host} ({imp_method}, bundle {sha_disp})")
     if port_prov is not None:

@@ -14,6 +14,7 @@ Implements Spec 261123 §3.2, §3.4, §3.11, §3.17.1-§3.17.3, §9.3.1-§9.3.2,
 from __future__ import annotations
 
 import copy
+import dataclasses
 import functools
 import hashlib
 import io
@@ -21,6 +22,8 @@ import json
 import logging
 import math
 import os
+import re
+import shlex
 import tomllib
 import zipfile
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -198,6 +201,27 @@ from bathos.parity.raised_calls import (
 )
 from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
 from bathos.parity.record_config import load_same_agent_rule
+from bathos.parity.run_order import (
+    BEFORE,
+    UNKNOWN,
+    add_stored_notes,
+    apply_order_problems,
+    as_registered_scope,
+    basis_run_ids,
+    collecting_order_notes,
+    entry_registered_before,
+    note_stays,
+    order_check,
+    order_notes,
+    order_pinned,
+    order_problems,
+    pin_replay,
+    recorded_run_ids,
+    result_known_before,
+    run_vs_entry,
+    set_cell_runs,
+    strictly_later,
+)
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     ENVIRONMENT_BACKEND_KEYS,
@@ -213,6 +237,7 @@ from bathos.parity.schema import (
     compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
+    implementation_revision_record,
     is_sha256_hex,
     parse_decision_function_spec,
     parse_use_metric_spec,
@@ -573,6 +598,26 @@ def _load_standalone_runs(
     return runs_out, receipts
 
 
+def _snapshot_precedes_results(
+    snapshot: Mapping[str, Any], context: GradeContext, results_start: datetime
+) -> bool:
+    """Whether a discrepancy snapshot existed before results (by its ledger entries)."""
+    ledger = {e.entry_id: e for e in context.ledger_entries}
+    created = snapshot.get("created_by_id")
+    ids = list(created.values()) if isinstance(created, Mapping) else []
+    entries = [ledger.get(str(i)) for i in ids]
+    found = [e for e in entries if e is not None]
+    if not found or len(found) != len(entries) or not context.results_runs:
+        return _aware(snapshot["appended_at"]) < results_start
+    # The snapshot is as old as its newest entry: every one of them must precede the results.
+    return all(
+        [
+            entry_registered_before(e, context.results_runs, ledger, context.store_root)
+            for e in found
+        ]
+    )
+
+
 def _classify_run_with_standalone(
     run: Run,
     entries_by_sha: Mapping[str, Any],
@@ -582,8 +627,10 @@ def _classify_run_with_standalone(
     standalone_canon_sha: str | None,
     graded_decl_canon_sha: str,
     graded_decl_sha: str,
+    ledger: Mapping[str, Any] | None = None,
+    store_root: Path | str | None = None,
 ) -> RunOrdering:
-    ordering = classify_run(run, entries_by_sha)
+    ordering = classify_run(run, entries_by_sha, ledger, store_root)
     if run.id not in standalone_run_ids:
         return ordering
     flags = list(ordering.flags)
@@ -654,7 +701,7 @@ def _parse_iso_utc(raw_ts: datetime | str) -> datetime:
 
 def _is_strictly_later(later_run: Run, earlier_run: Run) -> bool:
     try:
-        return _parse_iso_utc(later_run.timestamp) > _parse_iso_utc(earlier_run.timestamp)
+        return strictly_later(later_run, earlier_run)
     except ValueError:
         return False
 
@@ -1482,26 +1529,76 @@ def _resolve_first_nc_run_ids_by_use(
 ) -> dict[str, list[str]]:
     if replay and recorded_first is not None:
         return {str(k): [str(r) for r in v] for k, v in recorded_first.items()}
+    before, unknown_uses = _controls_before_amendment(
+        store,
+        record_id=record_id,
+        effective_baseline_sha=effective_baseline_sha,
+        decl_sha=decl_sha,
+        ledger_entries=ledger_entries,
+        catalog_dir=catalog_dir,
+        standalone_runs=standalone_runs,
+    )
+
+    def _chosen(found: dict[str, list[str]]) -> dict[str, list[str]]:
+        # No other control takes the place of one whose order is unknown.
+        return {**found, **{uid: [] for uid in unknown_uses}}
+
     if isinstance(stored_result, Mapping):
         gi = stored_result.get("grade_inputs")
         if isinstance(gi, Mapping):
             prev_first = gi.get("first_nc_run_ids_by_use")
             if isinstance(prev_first, Mapping) and prev_first:
-                return {
-                    str(k): [str(r) for r in v]
-                    for k, v in prev_first.items()
-                    if isinstance(v, Sequence)
-                }
+                return _chosen(
+                    {
+                        str(k): [str(r) for r in v]
+                        for k, v in prev_first.items()
+                        if isinstance(v, Sequence)
+                    }
+                )
             prev_curr = gi.get("nc_run_ids_by_use")
             if isinstance(prev_curr, Mapping) and prev_curr:
-                return {
-                    str(k): [str(r) for r in v]
-                    for k, v in prev_curr.items()
-                    if isinstance(v, Sequence)
-                }
+                return _chosen(
+                    {
+                        str(k): [str(r) for r in v]
+                        for k, v in prev_curr.items()
+                        if isinstance(v, Sequence)
+                    }
+                )
 
+    if before:
+        base_use_ids = {
+            str(u["id"])
+            for u in (effective_baseline_decl or {}).get("use", ())
+            if isinstance(u, Mapping) and u.get("id")
+        }
+        out: dict[str, list[str]] = {}
+        for uid in sorted(base_use_ids or set(before)):
+            if uid in before:
+                out[uid] = before[uid]
+            elif uid in nc_run_ids_by_use:
+                out[uid] = list(nc_run_ids_by_use[uid])
+        if out:
+            return _chosen(out)
+    return _chosen({k: list(v) for k, v in nc_run_ids_by_use.items()})
+
+
+def _controls_before_amendment(
+    store: ParityStore,
+    *,
+    record_id: str,
+    effective_baseline_sha: str | None,
+    decl_sha: str,
+    ledger_entries: Sequence[Any],
+    catalog_dir: Path | None,
+    standalone_runs: Mapping[str, Run],
+) -> tuple[dict[str, list[str]], set[str]]:
+    """The control of each use recorded before the first amendment, and the uses with none knowable."""
+
+    out: dict[str, list[str]] = {}
+    unknown_uses: set[str] = set()
     if effective_baseline_sha and decl_sha != effective_baseline_sha:
         am_ts: datetime | None = None
+        am_entry: Any = None
         after_base = False
         for ent in ledger_entries:
             if ent.kind == KIND_DECLARATION and ent.record_id == record_id:
@@ -1510,6 +1607,7 @@ def _resolve_first_nc_run_ids_by_use(
                     continue
                 if after_base and ent.appended_at:
                     am_ts = _aware(ent.appended_at)
+                    am_entry = ent
                     break
         safe_rid = validate_safe_store_segment(record_id, "record_id")
         nc_dir = store.root / "negative_controls" / safe_rid
@@ -1539,24 +1637,16 @@ def _resolve_first_nc_run_ids_by_use(
                     if r_obj is None:
                         continue
                     r_dt = _aware(r_obj.timestamp)
-                    if r_dt < am_ts:
+                    ledger = {e.entry_id: e for e in ledger_entries}
+                    order = run_vs_entry(r_obj, am_entry, ledger, store.root)
+                    if order.value == UNKNOWN:
+                        unknown_uses.add(uid)
+                        note_stays(nc_rid, am_entry, order)
+                    if order.value == BEFORE:
                         snaps_by_use.setdefault(uid, []).append((r_dt, nc_rid))
-                if snaps_by_use:
-                    base_use_ids = {
-                        str(u["id"])
-                        for u in (effective_baseline_decl or {}).get("use", ())
-                        if isinstance(u, Mapping) and u.get("id")
-                    }
-                    out: dict[str, list[str]] = {}
-                    for uid in sorted(base_use_ids or set(snaps_by_use)):
-                        if uid in snaps_by_use:
-                            snaps_by_use[uid].sort(key=lambda x: x[0])
-                            out[uid] = [snaps_by_use[uid][-1][1]]
-                        elif uid in nc_run_ids_by_use:
-                            out[uid] = list(nc_run_ids_by_use[uid])
-                    if out:
-                        return out
-    return {k: list(v) for k, v in nc_run_ids_by_use.items()}
+                for uid, found in snaps_by_use.items():
+                    out[uid] = [sorted(found, key=lambda x: x[0])[-1][1]]
+    return out, unknown_uses
 
 
 def _resolve_decision_fn(
@@ -3833,6 +3923,14 @@ def _evaluate_cell(
             and getattr(runs_by_id[str(m["run_id"])], "timestamp", None)
         ]
         cell_earliest_ts = min(run_ts_vals) if run_ts_vals else None
+        # Only a confirmatory grade reports an unknown order, so only it may leave one to that
+        # report; other modes keep the timestamp comparison.
+        set_cell_runs(
+            runs_by_id[str(m["run_id"])]
+            for m in usable_manifests
+            if str(m["run_id"]) in runs_by_id
+            and declaration.get("parity", {}).get("mode") == "confirmatory"
+        )
         g11_lookup_runs = all_runs_by_id if all_runs_by_id is not None else runs_by_id
         per_run_evals = [
             _evaluate_single_manifest(
@@ -4996,6 +5094,7 @@ def _apply_precision_qualification_and_reconcile_holm(
         )
 
 
+@collecting_order_notes
 def _build_result_payload(
     *,
     declaration: Mapping[str, Any],
@@ -5058,6 +5157,8 @@ def _build_result_payload(
             if not store.has(disc_sha):
                 store.put_bytes(raw_disc_bytes)
             discrepancy_doc = parse_discrepancies_toml(raw_disc_bytes)
+    if replay and isinstance(stored_result, Mapping):
+        pin_replay(stored_result)
     uses_by_id = {str(u["id"]): u for u in declaration.get("use", [])}
     tols_by_id = {
         str(t["id"]): t
@@ -5202,12 +5303,15 @@ def _build_result_payload(
                 aux_runs_by_id[rid] = standalone_runs[rid]
     else:
         aux_runs_by_id = {}
+    # A grade finds other runs of an arm's script in the catalog. A replay adds none, except those
+    # its grade recorded that it ordered (debt 4439): their unknown order may have decided it.
+    ordered_ids: list[str] = []
+    if replay and isinstance(stored_result, Mapping):
+        check = (stored_result.get("grade_inputs") or {}).get("order_check") or {}
+        ordered_ids = [str(r) for r in check.get("run_ids") or ()]
     if (
-        not replay
-        and catalog_dir is not None
-        and portable_context is None
-        and isinstance(discrepancy_doc, Mapping)
-    ):
+        ordered_ids or (not replay and catalog_dir is not None and portable_context is None)
+    ) and isinstance(discrepancy_doc, Mapping):
         arm_script_fps: set[str] = set()
         for attr in discrepancy_doc.get("attribution") or ():
             if not isinstance(attr, Mapping):
@@ -5224,16 +5328,26 @@ def _build_result_payload(
                 if isinstance(rv, str) and rv.strip():
                     r_disc = aux_runs_by_id.get(rv.strip())
                     arm_script_fps.update(_run_script_fingerprints(r_disc))
-        if arm_script_fps and catalog_dir.is_dir():
-            for cand in list_runs(
+        found: Sequence[Run] = ()
+        if arm_script_fps and replay:
+            found = [
+                r
+                for r in _load_runs_by_id(
+                    catalog_dir, ordered_ids, portable_context=portable_context
+                ).values()
+                if r.status == "completed" and r.project_slug == expected_project_slug
+            ]
+        elif arm_script_fps and catalog_dir is not None and catalog_dir.is_dir():
+            found = list_runs(
                 catalog_dir,
                 project=expected_project_slug,
                 status="completed",
                 limit=1000,
                 include_superseded=True,
-            ):
-                if _run_script_fingerprints(cand) & arm_script_fps:
-                    aux_runs_by_id.setdefault(cand.id, cand)
+            )
+        for cand in found:
+            if _run_script_fingerprints(cand) & arm_script_fps:
+                aux_runs_by_id.setdefault(cand.id, cand)
     nc_run_ids = collect_nc_run_ids(store, record_id)
     if replay and recorded_nc_run_ids_by_use is not None:
         nc_run_ids_by_use = {
@@ -5398,6 +5512,8 @@ def _build_result_payload(
                 ),
                 graded_decl_canon_sha=graded_decl_canon_sha,
                 graded_decl_sha=decl_sha,
+                ledger={e.entry_id: e for e in grade_context.ledger_entries},
+                store_root=grade_context.store_root,
             )
             for rid, run in runs_by_id.items()
         }
@@ -5410,11 +5526,22 @@ def _build_result_payload(
     results_start = first_result_start(
         [clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id]
     )
+    grade_context = dataclasses.replace(
+        grade_context,
+        results_runs=tuple(
+            clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id
+        ),
+    )
+    # Bounded at the grade's mark: an entry appended after it must not be read.
+    marked_ledger = {e.entry_id: e for e in grade_context.ledger_entries}
     check_fallback_declared_after_results(
         store,
         declaration,
         record_id=record_id,
         first_result_ts=results_start.isoformat() if results_start is not None else None,
+        stamped_after_results=lambda entry: result_known_before(
+            entry, grade_context.results_runs, marked_ledger, grade_context.store_root
+        ),
         result_decl_shas=[
             str(r.declaration_blob_sha256)
             for r in clock_runs_by_id.values()
@@ -5434,8 +5561,11 @@ def _build_result_payload(
             first_has_prior_runs
             or decl_has_prior_runs
             or graded_decl_entry is None
-            or (
-                results_start is not None and _aware(graded_decl_entry.appended_at) >= results_start
+            or result_known_before(
+                graded_decl_entry,
+                grade_context.results_runs,
+                {e.entry_id: e for e in grade_context.ledger_entries},
+                grade_context.store_root,
             )
         ):
             raise ParityGradeError("pre_results amendment cannot apply after results exist")
@@ -5443,6 +5573,7 @@ def _build_result_payload(
         grade_context,
         results_start=results_start,
         first_has_prior_runs=first_has_prior_runs,
+        runs=[clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id],
     )
     registered_decl: dict[str, Any] | None = None
     if registered_sha is not None:
@@ -5634,6 +5765,55 @@ def _build_result_payload(
                 if "input_mismatch" not in cell_row["flags"]:
                     cell_row["flags"].append("input_mismatch")
 
+    # A run set aside by a later run need not be run again. A tolerance basis or a control still
+    # in use is not set aside this way.
+    cleared_run_ids = frozenset(
+        {str(r) for c in evaluated_cells for r in c.get("superseded_run_ids", [])}
+        - {
+            str(r)
+            for c in evaluated_cells
+            for r in c.get("evidence_run_ids", [])
+            if str(r) not in {str(x) for x in c.get("superseded_run_ids", [])}
+        }
+        - set(nc_run_ids)
+        - set(basis_run_ids(declaration))
+    )
+    # The catalog alone may know a basis run, and a replay loads what its grade checked.
+    wanted_run_ids = basis_run_ids(declaration)
+    if replay and isinstance(stored_result, Mapping):
+        wanted_run_ids = sorted({*wanted_run_ids, *recorded_run_ids(stored_result)})
+    wanted_runs = (
+        _load_runs_by_id(catalog_dir, wanted_run_ids, portable_context=portable_context)
+        if wanted_run_ids
+        else {}
+    )
+    if mode_str == "confirmatory":
+        current_controls = {str(r) for ids in nc_run_ids_by_use.values() for r in ids}
+        cited = set(collect_discrepancy_run_ids(discrepancy_doc))
+        # A replaced control holds no role in the current result.
+        replaced = set(nc_run_ids) - current_controls - set(clock_runs_by_id) - cited
+        order_problems(
+            record_id=record_id,
+            declaration=declaration,
+            runs={**runs_by_id, **clock_runs_by_id},
+            other_runs={
+                k: v for k, v in {**all_runs_by_id, **wanted_runs}.items() if k not in replaced
+            },
+            cell_run_ids=clock_runs_by_id,
+            ledger_entries=grade_context.ledger_entries,
+            store_root=grade_context.store_root,
+            controls=frozenset(current_controls),
+            cleared=cleared_run_ids,
+            basis_only=frozenset(basis_run_ids(declaration))
+            - set(clock_runs_by_id)
+            - set(nc_run_ids)
+            - cited,
+        )
+        apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
+    order_considered = list(
+        order_pinned({**all_runs_by_id, **wanted_runs, **runs_by_id, **clock_runs_by_id}).values()
+    )
+
     all_ev_paths = [p for paths, _ in evidence_script_refs_by_cell.values() for p in paths]
     all_ev_shas = [s for _, shas in evidence_script_refs_by_cell.values() for s in shas]
     all_loaded_files = [lf for lf in loaded_files_cache.values() if isinstance(lf, Mapping)]
@@ -5734,6 +5914,8 @@ def _build_result_payload(
     # A run that G03 or G05 dropped is not evidence for this version, so it is not counted as cited (k).
     not_evidence = {rid for rid, o in ordering_by_run.items() if o.flags or o.cited_sha != decl_sha}
     cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration) - not_evidence
+    # A run named for a cell that stored nothing from our side measured no commit of ours.
+    runs_with_evidence = {str(m.get("run_id", "")) for m in manifests}
     for rid in referenced_run_ids:
         run = runs_by_id.get(rid)
         run_env_sha = getattr(run, "env_blob_sha256", None) if run is not None else None
@@ -5780,6 +5962,16 @@ def _build_result_payload(
         }
         if rid in standalone_run_ids:
             er_entry["provenance"] = "standalone"
+        if rid not in runs_with_evidence:
+            er_entry["no_cell_evidence"] = True
+        impl_checkout = _implementation_checkout(
+            run,
+            store,
+            str((declaration.get("implementation") or {}).get("name") or ""),
+            _load_loaded_files_for_run(store, rid, loaded_files_cache),
+        )
+        if impl_checkout is not None:
+            er_entry["implementation_checkout"] = impl_checkout
         if env_fields.get("bathos_commit") is not None:
             er_entry["bathos_commit"] = env_fields["bathos_commit"]
         if env_fields.get("bathos_version") is not None:
@@ -5946,6 +6138,12 @@ def _build_result_payload(
         stored_result=stored_result,
         replay=replay,
     )
+    # Orders the checks above could not establish (debt 4439).
+    add_stored_notes()
+    if mode_str == "confirmatory":
+        apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
+    as_registered_scope()
+
     if g26.union_violation_reason is not None:
         raise ParityGradeError(g26.union_violation_reason)
 
@@ -6040,7 +6238,7 @@ def _build_result_payload(
                 if isinstance(s.get("discrepancies_sha256"), str)
                 and store.has(str(s["discrepancies_sha256"]))
                 and isinstance(s.get("appended_at"), str)
-                and _aware(s["appended_at"]) < results_start
+                and _snapshot_precedes_results(s, grade_context, results_start)
                 and (
                     grade_context.ledger_high_water_mark is None
                     or not s.get("max_entry_id")
@@ -6063,8 +6261,12 @@ def _build_result_payload(
                 if entries_list and all(
                     isinstance(ent, Mapping)
                     and str(ent.get("created", "")).strip() in ledger_by_eid
-                    and _aware(ledger_by_eid[str(ent["created"]).strip()].appended_at)
-                    < results_start
+                    and entry_registered_before(
+                        ledger_by_eid[str(ent["created"]).strip()],
+                        grade_context.results_runs,
+                        {e.entry_id: e for e in grade_context.ledger_entries},
+                        grade_context.store_root,
+                    )
                     for ent in entries_list
                 ):
                     registered_disc_sha = disc_sha
@@ -6077,6 +6279,7 @@ def _build_result_payload(
 
     # Dual display: whenever registration is AMENDED or graded differs from registered/first (§3.17.3, WP55)
     dual_display_result: dict[str, Any] | None = None
+    as_registered_confirmatory = False
     first_reg_check: RegistryDriftCheckResult | None = None
     first_knob_cov_res: Any = None
     first_nc_run_ids_by_use: dict[str, list[str]] = {}
@@ -6163,6 +6366,7 @@ def _build_result_payload(
                 )
         else:
             dual_mode = str((dual_decl.get("parity") or {}).get("mode", "")).strip()
+            as_registered_confirmatory = dual_mode == "confirmatory"
             dual_orderings: dict[str, RunOrdering] = {}
             if dual_mode == "confirmatory":
                 dual_orderings = (
@@ -6179,6 +6383,8 @@ def _build_result_payload(
                             ),
                             graded_decl_canon_sha=graded_decl_canon_sha,
                             graded_decl_sha=decl_sha,
+                            ledger={e.entry_id: e for e in grade_context.ledger_entries},
+                            store_root=grade_context.store_root,
                         )
                         for rid, run in runs_by_id.items()
                     }
@@ -6415,6 +6621,9 @@ def _build_result_payload(
                 recorded_proving_run_id=recorded_first_proving_run_id,
                 recorded_proving_sha256=recorded_first_proving_sha256,
             )
+            if mode_str == "confirmatory" or as_registered_confirmatory:
+                # The as-registered result is held by every note, of either scope.
+                apply_order_problems(first_cells, order_notes(cleared_run_ids))
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6549,6 +6758,17 @@ def _build_result_payload(
         grade_inputs["judgement_high_water_hash"] = judgement_mark_hash
     if chained_base_axes is not None:
         grade_inputs["chained_base"] = chained_base_axes
+    if replay and isinstance(stored_result, Mapping):
+        ordered_as = (stored_result.get("grade_inputs") or {}).get("order_check")
+    else:
+        ordered_as = order_check(
+            grade_context.store_root,
+            order_considered,
+            grade_context.ledger_entries,
+            cleared=cleared_run_ids,
+        )
+    if ordered_as is not None:
+        grade_inputs["order_check"] = ordered_as
     if first_reg_check is not None and first_reg_check.drift_run_id is not None:
         grade_inputs["first_drift_run_id"] = first_reg_check.drift_run_id
         grade_inputs["first_drift_result_sha256"] = first_reg_check.drift_result_sha256
@@ -6581,6 +6801,11 @@ def _build_result_payload(
         grade_inputs["route_p_ref_reexec_states"] = dict(
             sorted(g26.route_p_ref_reexec_states.items())
         )
+    grade_inputs["implementation_revision"] = implementation_revision_record(
+        evidence_runs_summary,
+        impl_rev,
+        str(declaration.get("parity", {}).get("instrumentation") or "instrumented"),
+    )
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {
         code: list(rules) for code, rules in PARTIALLY_APPLIED.items()
@@ -6655,6 +6880,10 @@ def _build_result_payload(
         "prior_records_on_pair": prior_records_count,
         "bundle_sha256": None,
     }
+    if mode_str == "confirmatory" or as_registered_confirmatory:
+        scope = "" if mode_str == "confirmatory" else "as_registered"
+        if order_unknown := order_notes(cleared_run_ids, scope=scope):
+            payload["order_unknown"] = order_unknown
     if raised_calls:
         payload["raised_calls"] = raised_calls
     if nc_problems:
@@ -6770,6 +6999,137 @@ def _extract_bathos_provenance(
                     version = raw_v.strip()
 
     return commit, version
+
+
+def _import_check(found: Any, loaded: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    """How the import of one editable package was confirmed, or why it was not.
+
+    Returns ``(check, reason)``. ``check`` is ``"loaded_files"`` when every module of the package
+    that the run loaded is a tracked file of the checkout with the same bytes, ``"static"`` when the
+    run has no usable loaded-files list and only what ``import`` would find was checked, and None
+    when the commit is not confirmed.
+    """
+    if not isinstance(found, Mapping) or found.get("ok") is not True:
+        why = found.get("reason") if isinstance(found, Mapping) else None
+        return None, str(why or "the run did not record which files it would import")
+    # Before the loaded-files comparison, which cannot see a library opened with ``ctypes``.
+    native = found.get("native") or ()
+    if native:
+        return None, f"the package folder holds a compiled library git does not track: {native[0]}"
+    tops = set(found.get("tops") or ())
+    tracked = found.get("modules") or {}
+    rows: list[Mapping[str, Any]] = []
+    if isinstance(loaded, Mapping) and loaded.get("coverage") != "none":
+        rows = [
+            m
+            for m in loaded.get("modules") or ()
+            if isinstance(m, Mapping) and str(m.get("module", "")).split(".")[0] in tops
+        ]
+        if not rows:
+            return None, "the loaded-files record lists no module of the package"
+    complete = bool(rows)
+    for row in rows:
+        module, digest = str(row.get("module", "")), str(row.get("sha256", ""))
+        if not is_sha256_hex(digest):
+            complete = False
+        elif tracked.get(module) != digest:
+            return None, f"the run loaded module {module} from a file that is not in this commit"
+    if complete:
+        return "loaded_files", None
+    untracked = found.get("untracked") or ()
+    if untracked:
+        return None, f"the package folder holds files git does not track, such as {untracked[0]}"
+    return "static", None
+
+
+def _commit_remedy(reason: str) -> str:
+    """What to do about an unconfirmed commit, by the kind of reason ``_import_check`` gave."""
+    if "git does not track" in reason or "not in this commit" in reason:
+        return (
+            "Commit that file, rerun and regrade. If it is only a generated file such as "
+            "_version.py, you can instead keep the result with this caveat."
+        )
+    if "not imported from" in reason or "lists no module" in reason:
+        return "Make the run import the package from its checkout, then rerun and regrade."
+    return "Rerun with the current bathos and regrade."
+
+
+def implementation_commit_notes(result: Mapping[str, Any]) -> list[str]:
+    """Why a counted run's implementation commit was not confirmed, and what to do about it."""
+    notes = []
+    for entry in result.get("evidence_runs") or ():
+        own = entry.get("implementation_checkout") if isinstance(entry, Mapping) else None
+        if not isinstance(own, Mapping) or own.get("imported") or not own.get("reason"):
+            continue
+        if not entry.get("cited_by_counted_cell"):
+            continue
+        notes.append(
+            f"implementation commit not confirmed for run {str(entry.get('run_id', ''))[:8]}: "
+            f"{own['reason']}. {_commit_remedy(str(own['reason']))}"
+        )
+    return notes
+
+
+def _implementation_checkout(
+    run: Any, store: ParityStore, impl_name: str, loaded: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """The implementation's own editable checkout, when the run's env blob holds one.
+
+    ``bth run`` records the run script's checkout as ``git_hash``. The env blob lists the editable
+    packages in other repositories than the working folder's (``editable_siblings``) and in that
+    repository (``editable_in_checkout``). ``imported`` is true only when the files the run would
+    import, or did import, are tracked files of the one checkout named.
+    """
+    raw = getattr(run, "env_blob_inline", None)
+    sha = str(getattr(run, "env_blob_sha256", None) or "")
+    try:
+        if not raw and is_sha256_hex(sha) and store.has(sha):
+            raw = store.get_bytes(sha).decode("utf-8")
+        blob = json.loads(raw) if raw else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+    def _name(value: Any) -> str:
+        return re.sub(r"[-_.]+", "-", str(value)).lower()
+
+    matches: list[Mapping[str, Any]] = []
+    for group_name, key in (
+        ("editable_siblings", "siblings"),
+        ("editable_in_checkout", "packages"),
+    ):
+        group = blob.get(group_name) if isinstance(blob, Mapping) else None
+        if isinstance(group, Mapping):
+            matches += [
+                entry
+                for entry in group.get(key) or ()
+                if isinstance(entry, Mapping) and _name(entry.get("package")) == _name(impl_name)
+            ]
+    if not matches:
+        return None
+    first = matches[0]
+    commit = first.get("commit")
+    dirty = True if any(s.get("dirty") is True for s in matches) else first.get("dirty")
+    checkouts = blob.get("checkouts") if isinstance(blob, Mapping) else None
+    script = checkouts.get("script") if isinstance(checkouts, Mapping) else None
+    if (
+        isinstance(script, Mapping)
+        and script.get("git_root") == first.get("git_root")
+        and commit == getattr(run, "git_hash", None)
+        and isinstance(getattr(run, "git_dirty", None), bool)
+    ):
+        # The run's own flag for this same checkout leaves out what bathos writes into it.
+        dirty = run.git_dirty
+    checks = [_import_check(s.get("checkout_import"), loaded) for s in matches]
+    reasons = [reason for check, reason in checks if check is None]
+    if len({(str(s.get("git_root")), str(s.get("commit"))) for s in matches}) != 1:
+        reasons.append("the package is installed from more than one checkout")
+    out: dict[str, Any] = {"commit": commit, "dirty": dirty, "imported": not reasons}
+    if reasons:
+        out["reason"] = reasons[0]
+    else:
+        static = any(check == "static" for check, _ in checks)
+        out["import_check"] = "static" if static else "loaded_files"
+    return out
 
 
 def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:
@@ -7189,24 +7549,51 @@ def grade_parity_record(
         # reproduced by this one, so the failure names both versions before the byte comparison.
         recorded_grader = existing_obj.get("grader_version")
         running_grader = _package_version()
+
+        def regrade_how() -> str:
+            if portable_context is not None:
+                return (
+                    "An imported bundle cannot be regraded here: ask its exporter to grade and "
+                    "export it again."
+                )
+            store_args = ""
+            if parity_store is not None:
+                store_args += f" --parity-store {shlex.quote(str(parity_store))}"
+            if catalog_dir is not None:
+                store_args += f" --catalog-dir {shlex.quote(str(catalog_dir))}"
+            decl_arg, result_arg = shlex.quote(str(dpath)), shlex.quote(str(out_p))
+            return (
+                f"Grade it again with `bth parity grade {decl_arg} --out {result_arg}{store_args}`, "
+                f"rebuild the report with `bth parity report build {result_arg} --decl-path "
+                f"{decl_arg}{store_args}`, and register the new result with `bth parity register "
+                f"{decl_arg} --result-path {result_arg}{store_args}`."
+            )
+
         if recorded_grader != running_grader:
             raise ParityVerifyError(
                 f"recorded under grader {recorded_grader!r}, this is grader {running_grader!r}: "
-                "a different grader must reproduce the bytes or fail (spec §3.11); "
-                f"regenerated bytes differ from {out_p}"
+                "a different grader must reproduce the bytes or fail (spec §3.11). " + regrade_how()
             )
         # Same grader, but the result predates the revision 11 fields: say so first, and name the fields.
         pre_rev11 = revision11_missing_fields(existing_obj)
         if pre_rev11:
             raise ParityVerifyError(
                 "this result predates the dirty-run fields (revision 11) and was graded by an earlier build "
-                f"of grader {running_grader!r}; regrade it (missing: {', '.join(pre_rev11)}); "
-                f"regenerated bytes differ from {out_p}"
+                f"of grader {running_grader!r}; regrade it (missing: {', '.join(pre_rev11)}). "
+                + regrade_how()
             )
         recorded_inputs = existing_obj.get("grade_inputs")
         if not isinstance(recorded_inputs, Mapping) or not recorded_inputs.get("as_of"):
             raise ParityVerifyError(f"Result JSON at {out_p} missing grade_inputs.as_of")
         replay_as_of = str(recorded_inputs["as_of"])
+        # This grader always records which commit was measured, so a result without the field was
+        # either edited or written by an earlier build. Replaying it without the field would let
+        # the report name the declared commit again.
+        if "implementation_revision" not in recorded_inputs:
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} has no grade_inputs.implementation_revision, so it was "
+                "edited or written by an earlier build. " + regrade_how()
+            )
         # The store path and layer are recorded twice; a result whose copies disagree is refused.
         if recorded_inputs.get("parity_store") != existing_obj.get("parity_store"):
             raise ParityVerifyError(

@@ -65,6 +65,15 @@ from bathos.parity.ledger import (
 from bathos.parity.receipts import receipts_by_run
 from bathos.parity.register import _find_parity_anchors
 from bathos.parity.report import ParityReportVerifyError, verify_report_tier_chain_in_memory
+from bathos.parity.run_order import (
+    AFTER,
+    BEFORE,
+    UNKNOWN,
+    ending,
+    recorded_store_key,
+    run_order,
+    run_vs_entry,
+)
 from bathos.parity.schema import canonical_json
 from bathos.parity.store import (
     ParityStore,
@@ -837,6 +846,7 @@ def _check_runs_env_inputs_and_order(
         if isinstance(declaration, Mapping)
         else ""
     )
+    ledger = {e.entry_id: e for e in read_entries(store.root)} if matched_entry is not None else {}
     for rid, run in runs_by_id.items():
         run_status = getattr(run, "status", None)
         if run_status != "completed":
@@ -877,8 +887,23 @@ def _check_runs_env_inputs_and_order(
                     f"Standalone run {rid!r} ({run_dt.isoformat()}) precedes bundle anchor ({standalone_anchor_dt.isoformat()})",
                     run_id=rid,
                 )
-        if (not is_standalone or not standalone_self_attested) and (
-            matched_entry is not None and entry_dt is not None and run_dt < entry_dt
+        order = None
+        if matched_entry is not None and (not is_standalone or not standalone_self_attested):
+            order = run_vs_entry(run, matched_entry, ledger, store.root)
+        if matched_entry is not None and order is not None and order.value == UNKNOWN:
+            _add_break(
+                breaks,
+                "ORDER_UNKNOWN",
+                f"Run {rid!r} and declaration ledger entry {matched_entry.entry_id}: "
+                f"{ending(rid, matched_entry, order, ledger)[0]}",
+                run_id=rid,
+                entry_id=matched_entry.entry_id,
+            )
+        if (
+            matched_entry is not None
+            and entry_dt is not None
+            and order is not None
+            and order.value == BEFORE
         ):
             _add_break(
                 breaks,
@@ -965,7 +990,24 @@ def _check_runs_env_inputs_and_order(
                         status=tol_status,
                     )
                 tol_dt = _parse_iso_utc(tol_run.timestamp)
-                if matched_entry is not None and entry_dt is not None and tol_dt > entry_dt:
+                if matched_entry is None or entry_dt is None:
+                    against = None
+                else:
+                    against = run_vs_entry(tol_run, matched_entry, ledger, store.root)
+                if matched_entry is None or entry_dt is None or against is None:
+                    pass
+                elif against.value == UNKNOWN:
+                    _add_break(
+                        breaks,
+                        "ORDER_UNKNOWN",
+                        f"Tolerance {tid!r} basis_evidence run {tol_rid!r} and declaration ledger entry {matched_entry.entry_id}: {against.cause}. "
+                        "To clear this, run the basis again and name a new basis run in an amended declaration "
+                        "(an amendment made after results also needs an `amend` judgement)",
+                        run_id=tol_rid,
+                        tolerance_id=tid,
+                        entry_id=matched_entry.entry_id,
+                    )
+                elif against.value == AFTER and (against.by_ledger or tol_dt > entry_dt):
                     _add_break(
                         breaks,
                         "ORDER_VIOLATION",
@@ -976,7 +1018,19 @@ def _check_runs_env_inputs_and_order(
                     )
                 for ev_rid, ev_run in runs_by_id.items():
                     ev_dt = _parse_iso_utc(ev_run.timestamp)
-                    if ev_dt < tol_dt:
+                    value, why = run_order(tol_run, ev_run)
+                    if value == UNKNOWN and ev_rid != tol_rid:
+                        _add_break(
+                            breaks,
+                            "ORDER_UNKNOWN",
+                            f"Evidence run {ev_rid!r} and tolerance {tid!r} basis_evidence run {tol_rid!r}: {why}. "
+                            "Run `bth doctor --clock`, fix the clock, then run the evidence run again later and retire it "
+                            f'with `bth supersede add run {ev_rid} run <new run id> "<reason>"`',
+                            run_id=ev_rid,
+                            tolerance_id=tid,
+                            basis_run_id=tol_rid,
+                        )
+                    elif value == BEFORE:
                         _add_break(
                             breaks,
                             "ORDER_VIOLATION",
@@ -2715,20 +2769,23 @@ def audit_parity_record(
         breaks=breaks,
     )
 
-    superseded_runs_info = _check_runs_env_inputs_and_order(
-        store=store,
-        cat_dir=cat_dir,
-        record_id=record_id,
-        declaration=declaration,
-        decl_sha=decl_sha,
-        matched_entry=matched_entry,
-        result_obj=result_obj,
-        cell_filter=norm_cell_filter,
-        breaks=breaks,
-        decl_path=resolved_decl_p,
-        result_path=resolved_res_p,
-        start_dir=start_dir,
-    )
+    inputs = (result_obj or {}).get("grade_inputs") or {}
+    graded_key = (inputs.get("order_check") or {}).get("store_key")
+    with recorded_store_key(graded_key):  # an imported result orders as its grade did
+        superseded_runs_info = _check_runs_env_inputs_and_order(
+            store=store,
+            cat_dir=cat_dir,
+            record_id=record_id,
+            declaration=declaration,
+            decl_sha=decl_sha,
+            matched_entry=matched_entry,
+            result_obj=result_obj,
+            cell_filter=norm_cell_filter,
+            breaks=breaks,
+            decl_path=resolved_decl_p,
+            result_path=resolved_res_p,
+            start_dir=start_dir,
+        )
 
     project_root = (
         resolve_workspace(resolved_decl_p.parent).fs_root if resolved_decl_p is not None else None

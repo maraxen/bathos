@@ -5,6 +5,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 import pyarrow as pa
@@ -420,6 +421,53 @@ WARM_SCHEMA = pa.schema(
         pa.field("coverage_run_type", pa.string(), nullable=True),
     ]
 )
+
+
+def run_failed_reason(status: object, exit_code: object, override: object = None) -> str | None:
+    """Why a run is failed (so it is never scored as a pass or used as evidence), else None.
+
+    A failed run is one whose status is neither ``completed`` nor empty, or whose recorded exit
+    code is not 0, whatever its status says (-1 means no exit code was recorded). A post-mortem ``verdict_override`` rewrites the outcome and leaves the status, so an
+    overridden failed run is still failed; the reason says so.
+    """
+    state = str(status or "").strip()
+    if state in ("", "completed") and exit_code in (None, 0, -1):
+        return None
+    reason = f"it did not complete (status={state or 'unrecorded'}, exit_code={exit_code})"
+    label = str(override or "").strip()
+    if label and label != "none":
+        reason += (
+            f"; its post-mortem verdict_override={label!r} is recorded, but an override does not "
+            "make a failed run evidence"
+        )
+    return reason
+
+
+def lookup_run_failed_reason(db: Any, run_id: str, table: str = "runs") -> str | None:
+    """:func:`run_failed_reason` for one stored run; None when the row or columns are absent."""
+    for columns in ("status, exit_code, postmortem_verdict_override", "status, exit_code", "status"):
+        try:
+            row = db.execute(f"SELECT {columns} FROM {table} WHERE id = ?", [run_id]).fetchone()
+        except Exception:  # noqa: BLE001 - older tables lack some columns
+            continue
+        if not row:
+            return None
+        return run_failed_reason(*row, *([None] * (3 - len(row))))
+    return None
+
+
+def capped_evalue_sql(runs_alias: str = "r", evalue: str = "cr.evalue") -> str:
+    """SQL for an e-value that never counts a failed run in favour of the hypothesis.
+
+    Applied where stored values are read, so runs stored before this rule and imported runs that
+    carry their own e-value are covered. Mirrors :func:`run_failed_reason`.
+    """
+    a = runs_alias
+    return (
+        f"CASE WHEN COALESCE({a}.status, '') NOT IN ('', 'completed') "
+        f"OR COALESCE({a}.exit_code, 0) NOT IN (0, -1) "
+        f"THEN LEAST({evalue}, 1.0) ELSE {evalue} END"
+    )
 
 
 @dataclass

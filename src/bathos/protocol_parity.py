@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from bathos.schema import run_failed_reason
 from bathos.sidecar import Sidecar
 
 if TYPE_CHECKING:
@@ -177,7 +178,7 @@ def _resolve_baseline_run(
     for ref in ref_candidates:
         try:
             run = get_run(ref, catalog_dir, allow_cool_fallback=True, include_superseded=False)
-            if run is not None:
+            if run is not None and not run_failed_reason(run.status, run.exit_code):
                 return run
         except Exception:
             continue
@@ -197,7 +198,7 @@ def _resolve_baseline_run(
             except Exception:
                 runs = []
             for r in runs:
-                if r.outcome != "pass":
+                if r.outcome != "pass" or run_failed_reason(r.status, r.exit_code):
                     continue
                 if _matches_exact_stem(
                     stem,

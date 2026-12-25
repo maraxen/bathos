@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -21,6 +22,8 @@ import pytest
 from bathos.campaigns import CampaignError, add_run_to_campaign, conclude_campaign, create_campaign
 from bathos.catalog import init_catalog, write_run
 from bathos.claim import (
+    _evaluate_parity_record_for_claim,
+    _resolve_parity_record_bundle,
     attest_parity,
     parity_confound_check,
     parse_claim,
@@ -955,3 +958,532 @@ hypothesis_ids = ["H_primary", "H_null"]
                 add_run_to_campaign(db, cid, "run-blob-only-exp", catalog_dir=cat, cwd=repo)
         finally:
             db.close()
+
+
+def _extra_cells_toml(count: int) -> str:
+    """``[[cell_plan]]`` blocks on the toy tier, each a copy of cell 0 with its own axis value."""
+    base = tomllib.loads(render_test_declaration("demo-wp51-v1", impl_name="demo-impl"))[
+        "cell_plan"
+    ][0]
+    blocks: list[str] = []
+    for i in range(count):
+        lines = ["", "[[cell_plan]]"]
+        for key, val in base.items():
+            if key == "data_tier":
+                val = "toy"
+            elif key == "axis_value":
+                val = {k: f"extra{i}" for k in val}
+            if isinstance(val, dict):
+                inner = ", ".join(f"{a} = {json.dumps(b)}" for a, b in val.items())
+                lines.append(f"{key} = {{ {inner} }}")
+            else:
+                lines.append(f"{key} = {json.dumps(val)}")
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks) + "\n"
+
+
+def _run_extra_cells(fx: dict[str, Any], count: int) -> None:
+    """Give each extra cell a passing run and evidence, as cell 0 already has."""
+    decl = tomllib.loads(fx["decl_path"].read_text(encoding="utf-8"))
+    for i in range(count):
+        cid = _cell_id_from_decl(decl, i + 1)
+        run_id = f"r-ev-extra-{i}"
+        write_run(
+            Run(
+                project_slug="demo",
+                command="bth run ev.py",
+                argv=[],
+                git_hash="0" * 40,
+                git_branch="main",
+                git_dirty=False,
+                declaration_blob_sha256=fx["decl_sha"],
+                epistemic_class="confirmatory",
+                stage_name="validation",
+                env_completeness="complete",
+                id=run_id,
+                exit_code=0,
+                status="completed",
+                outcome="pass",
+            ),
+            fx["cat"],
+        )
+        arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+        write_cell_evidence(
+            store=fx["store"],
+            record_id=fx["record_id"],
+            cell_id=cid,
+            run_id=run_id,
+            ours_arrays=arr,
+            reference_arrays=arr,
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=keyed_both_sides(fx["store"], run_id, ours_arrays=arr, ref_arrays=arr),
+            witnesses={
+                "reference_checkout": {
+                    "commit": "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+                    "dirty": False,
+                    "status": "ok",
+                }
+            },
+            ref_env_blob_sha256=complete_reference_env_blob(fx["store"]),
+        )
+    compact(fx["cat"])
+
+
+def _regrade_and_register(fx: dict[str, Any]) -> None:
+    graded = grade_parity_record(
+        fx["decl_path"],
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        as_of="2026-11-30T12:00:00Z",
+        track_run=False,
+    )
+    register_parity_record(
+        fx["decl_path"],
+        result_path=graded.result_path,
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+    )
+    compact(fx["cat"])
+
+
+class TestWP51NotRunRefusal:
+    """A parity record with required cells that never ran cannot back a claim or campaign."""
+
+    RECORD_ID = "demo-notrun-v1"
+
+    def _partial_fx(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int = 9
+    ) -> dict[str, Any]:
+        fx = _setup_parity_workspace(
+            tmp_path, record_id=self.RECORD_ID, extra_toml=_extra_cells_toml(count)
+        )
+        monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+        return fx
+
+    def test_one_pass_nine_not_run_refused_by_attest_validate_confound_and_conclude(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = self._partial_fx(tmp_path, monkeypatch)
+        assert fx["graded"].result["clauses"][0]["axes"]["coverage"]["not_run"] == 9
+
+        db, cid, _cp = _create_claim_campaign(
+            fx["repo"], fx["cat"], claim_text=_make_claim_text(), with_member_run=False
+        )
+        try:
+            with pytest.raises(ValueError, match="never ran"):
+                attest_parity(
+                    cid,
+                    db=db,
+                    workspace_root=fx["repo"],
+                    parity_record=fx["record_ref"],
+                    parity_store=fx["store"],
+                    catalog_dir=fx["cat"],
+                )
+        finally:
+            db.close()
+
+        db, cid, claim_path = _create_claim_campaign(
+            fx["repo"],
+            fx["cat"],
+            claim_text=_make_claim_text(parity_line=f'parity_record = "{fx["record_ref"]}"'),
+        )
+        try:
+            vres = validate_claim(
+                parse_claim(claim_path),
+                db=db,
+                workspace_root=fx["repo"],
+                catalog_dir=fx["cat"],
+                campaign_id=cid,
+                parity_store=fx["store"],
+            )
+            assert not vres.ok
+            assert any("never ran" in e.message and "9" in e.message for e in vres.errors), [
+                e.message for e in vres.errors
+            ]
+
+            pchk = parity_confound_check(claim_path, db, campaign_id=cid, parity_store=fx["store"])
+            assert pchk["confounds"][0]["status"] == "uncontrolled"
+            assert pchk["confounds"][0]["flagged"] is True
+
+            conclude_campaign(
+                db,
+                cid,
+                "pass",
+                "Must not conclude pass",
+                workspace_root=fx["repo"],
+                catalog_dir=fx["cat"],
+            )
+            row = db.execute("SELECT outcome_label FROM campaigns WHERE id = ?", [cid]).fetchone()
+            assert row is not None and row[0] == "confounded"
+        finally:
+            db.close()
+
+    def test_decision_scope_covering_passing_cells_does_not_exempt_not_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = self._partial_fx(tmp_path, monkeypatch)
+        db, cid, claim_path = _create_claim_campaign(
+            fx["repo"],
+            fx["cat"],
+            claim_text=_make_claim_text(
+                parity_line=f'parity_record = "{fx["record_ref"]}"',
+                decision_scope_block='[claim.decision_scope]\ndata_tier = ["toy"]\n',
+            ),
+        )
+        try:
+            vres = validate_claim(
+                parse_claim(claim_path),
+                db=db,
+                workspace_root=fx["repo"],
+                catalog_dir=fx["cat"],
+                campaign_id=cid,
+                parity_store=fx["store"],
+            )
+            assert not vres.ok
+            assert any("never ran" in e.message for e in vres.errors)
+        finally:
+            db.close()
+
+    def test_cli_and_mcp_attest_refuse_partial_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = self._partial_fx(tmp_path, monkeypatch)
+        db, cid, _cp = _create_claim_campaign(
+            fx["repo"], fx["cat"], claim_text=_make_claim_text(), with_member_run=False
+        )
+        db.close()
+        res_cli = runner.invoke(
+            app,
+            [
+                "campaign",
+                "attest-parity",
+                cid,
+                "--parity-record",
+                fx["record_ref"],
+                "--parity-store",
+                str(fx["store"]),
+                "--catalog-dir",
+                str(fx["cat"]),
+                "--workspace-root",
+                str(fx["repo"]),
+            ],
+        )
+        assert res_cli.exit_code != 0, res_cli.output
+        assert "never ran" in res_cli.output
+
+        from bathos.mcp_auth import get_or_create_token
+
+        monkeypatch.setenv("BTH_MCP_TOKEN_PATH", str(tmp_path / "mcp_token"))
+        token = get_or_create_token()
+        db2, cid2, _cp2 = _create_claim_campaign(
+            fx["repo"], fx["cat"], claim_text=_make_claim_text(), with_member_run=False
+        )
+        db2.close()
+        mcp_res = asyncio.run(
+            claim_attest_parity(
+                campaign_id=cid2,
+                parity_record=fx["record_ref"],
+                parity_store=str(fx["store"]),
+                catalog_dir=str(fx["cat"]),
+                workspace_root=str(fx["repo"]),
+                token=token,
+            )
+        )
+        assert "error" in mcp_res and "never ran" in mcp_res["error"], mcp_res
+
+    def test_grade_line_states_the_number_not_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = self._partial_fx(tmp_path, monkeypatch)
+        res = runner.invoke(
+            app,
+            [
+                "parity",
+                "grade",
+                str(fx["decl_path"]),
+                "--parity-store",
+                str(fx["store"]),
+                "--catalog-dir",
+                str(fx["cat"]),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        graded_lines = [ln for ln in res.output.splitlines() if ln.startswith("graded ")]
+        assert graded_lines, res.output
+        assert "1/10 · partial (9 not run)" in graded_lines[0], graded_lines[0]
+
+    def test_record_refused_until_missing_cells_run_then_accepted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = self._partial_fx(tmp_path, monkeypatch)
+        db, cid, _cp = _create_claim_campaign(
+            fx["repo"], fx["cat"], claim_text=_make_claim_text(), with_member_run=False
+        )
+        try:
+            with pytest.raises(ValueError, match="never ran"):
+                attest_parity(
+                    cid,
+                    db=db,
+                    workspace_root=fx["repo"],
+                    parity_record=fx["record_ref"],
+                    parity_store=fx["store"],
+                    catalog_dir=fx["cat"],
+                )
+        finally:
+            db.close()
+
+        _run_extra_cells(fx, 9)
+        _regrade_and_register(fx)
+
+        db = duckdb.connect(str(fx["cat"] / "bathos.db"))
+        try:
+            attest_parity(
+                cid,
+                db=db,
+                workspace_root=fx["repo"],
+                parity_record=fx["record_ref"],
+                parity_store=fx["store"],
+                catalog_dir=fx["cat"],
+            )
+        finally:
+            db.close()
+
+    def test_uncovered_knobs_only_still_accepted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_parity_workspace(tmp_path, record_id="demo-knobs-v1")
+        monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+        bundle = _resolve_parity_record_bundle(
+            fx["record_ref"],
+            parity_store=fx["store"],
+            workspace_root=fx["repo"],
+            catalog_dir=fx["cat"],
+        )
+        result = copy.deepcopy(bundle["result"])
+        for cl in result["clauses"]:
+            cl["axes"]["coverage"] = {
+                **cl["axes"]["coverage"],
+                "value": "partial",
+                "knobs_uncovered": 2,
+            }
+        bundle["result"] = result
+        res = _evaluate_parity_record_for_claim(bundle)
+        assert not any("never ran" in r for r in res["flag_reasons"]), res["flag_reasons"]
+        assert res["flagged"] is False
+
+    def _mutated_partial_bundle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate
+    ) -> dict[str, Any]:
+        fx = self._partial_fx(tmp_path, monkeypatch)
+        bundle = _resolve_parity_record_bundle(
+            fx["record_ref"],
+            parity_store=fx["store"],
+            workspace_root=fx["repo"],
+            catalog_dir=fx["cat"],
+        )
+        result = copy.deepcopy(bundle["result"])
+        mutate(result)
+        bundle["result"] = result
+        return bundle
+
+    def test_missing_count_with_cells_decides_from_cells(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def drop_count(result: dict[str, Any]) -> None:
+            for cl in result["clauses"]:
+                cl["axes"]["coverage"].pop("not_run", None)
+
+        bundle = self._mutated_partial_bundle(tmp_path, monkeypatch, drop_count)
+        res = _evaluate_parity_record_for_claim(bundle)
+        assert res["flagged"] is True
+        assert any("never ran" in r and "9" in r for r in res["flag_reasons"]), res["flag_reasons"]
+
+    def test_missing_count_without_cells_refused_as_undetermined(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def drop_all(result: dict[str, Any]) -> None:
+            for cl in result["clauses"]:
+                cl["axes"]["coverage"].pop("not_run", None)
+            result["cells"] = []
+
+        bundle = self._mutated_partial_bundle(tmp_path, monkeypatch, drop_all)
+        res = _evaluate_parity_record_for_claim(bundle)
+        assert res["flagged"] is True
+        assert any("undetermined" in r for r in res["flag_reasons"]), res["flag_reasons"]
+
+
+def _declare_chained_on(
+    fx: dict[str, Any], *, record_id: str, base_decl_sha: str, base_result_path: Path
+) -> dict[str, Any]:
+    """Declare, run, grade and register a one-cell record chained to the base record of ``fx``."""
+    from bathos.parity.store import ParityStore
+
+    store = fx["store"]
+    cat = fx["cat"]
+    base_res_sha = ParityStore(store).put_bytes(base_result_path.read_bytes())
+    chain_commit = hashlib.sha256(b"chain-commit-wp51").hexdigest()[:40]
+    raw = render_test_declaration(record_id, impl_name="demo-impl")
+    raw = raw.replace(
+        'kind = "sealed_dump"\n'
+        'identity = { dump_sha256 = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180", '
+        'producer_run_id = "run_prod_71c2", upstream_commit = "4f8e2c1a9b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f" }',
+        'kind = "chained_record"\n'
+        f'identity = {{ base_record = "{fx["record_id"]}@{base_decl_sha[:12]}", '
+        f'base_result_sha256 = "{base_res_sha}", '
+        f'repo = "https://bathos-tests.invalid/base", commit = "{chain_commit}" }}',
+    )
+    raw = without_declared_frameworks(raw)
+    raw = raw.replace('data_tier = "production_shape"', 'data_tier = "toy"')
+    raw = raw.replace('badge_min_tier = "production_shape"', 'badge_min_tier = "toy"')
+    decl_path = fx["repo"] / f"{record_id}.parity.bth.toml"
+    decl_path.write_text(raw, encoding="utf-8")
+    decl = tomllib.loads(raw)
+    decl_sha = hashlib.sha256(decl_path.read_bytes()).hexdigest()
+    declare_parity_record(decl_path, parity_store=store)
+    run_id = f"r-ev-{record_id}"
+    write_run(
+        Run(
+            project_slug="demo",
+            command="bth run ev.py",
+            argv=[],
+            git_hash="0" * 40,
+            git_branch="main",
+            git_dirty=False,
+            declaration_blob_sha256=decl_sha,
+            epistemic_class="confirmatory",
+            stage_name="validation",
+            env_completeness="complete",
+            id=run_id,
+            exit_code=0,
+            status="completed",
+            outcome="pass",
+        ),
+        cat,
+    )
+    arr = {"scores": np.array([1.0, 2.0], dtype=np.float32)}
+    write_cell_evidence(
+        store=store,
+        record_id=record_id,
+        cell_id=_cell_id_from_decl(decl),
+        run_id=run_id,
+        ours_arrays=arr,
+        reference_arrays=arr,
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=keyed_both_sides(store, run_id, ours_arrays=arr, ref_arrays=arr),
+        witnesses={"reference_checkout": {"commit": chain_commit, "dirty": False, "status": "ok"}},
+        ref_env_blob_sha256=complete_reference_env_blob(store),
+    )
+    seed_passing_nc(store, cat, record_id, "score-main", decl_sha=decl_sha, project_slug="demo")
+    graded = grade_parity_record(
+        decl_path,
+        parity_store=store,
+        catalog_dir=cat,
+        as_of="2026-11-30T12:00:00Z",
+        track_run=False,
+    )
+    register_parity_record(
+        decl_path, result_path=graded.result_path, parity_store=store, catalog_dir=cat
+    )
+    compact(cat)
+    return {"graded": graded, "record_ref": f"{record_id}@{decl_sha[:12]}"}
+
+
+class TestWP51ChainedBaseNotRun:
+    """A record chained to a base with required cells never run cannot back a claim."""
+
+    def _attest(self, fx: dict[str, Any], ref: str) -> None:
+        db, cid, _cp = _create_claim_campaign(
+            fx["repo"], fx["cat"], claim_text=_make_claim_text(), with_member_run=False
+        )
+        try:
+            attest_parity(
+                cid,
+                db=db,
+                workspace_root=fx["repo"],
+                parity_record=ref,
+                parity_store=fx["store"],
+                catalog_dir=fx["cat"],
+            )
+        finally:
+            db.close()
+
+    def test_chained_record_on_partial_base_refused_then_accepted_when_base_complete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_parity_workspace(
+            tmp_path, record_id="demo-chbase-v1", extra_toml=_extra_cells_toml(9)
+        )
+        monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+        assert fx["graded"].result["clauses"][0]["axes"]["coverage"]["not_run"] == 9
+        ch = _declare_chained_on(
+            fx,
+            record_id="demo-chain-v1",
+            base_decl_sha=fx["decl_sha"],
+            base_result_path=fx["graded"].result_path,
+        )
+        # The chained record itself ran every one of its cells.
+        assert ch["graded"].result["clauses"][0]["axes"]["coverage"]["not_run"] == 0
+        with pytest.raises(ValueError, match=r"chained to 'demo-chbase-v1@\w+'.*9 required cell"):
+            self._attest(fx, ch["record_ref"])
+
+        # Finish the base, grade and register it again, then chain a new record to the new result.
+        _run_extra_cells(fx, 9)
+        _regrade_and_register(fx)
+        done = grade_parity_record(
+            fx["decl_path"],
+            parity_store=fx["store"],
+            catalog_dir=fx["cat"],
+            as_of="2026-11-30T12:00:00Z",
+            track_run=False,
+        )
+        assert done.result["clauses"][0]["axes"]["coverage"]["not_run"] == 0
+        ch2 = _declare_chained_on(
+            fx,
+            record_id="demo-chain-v2",
+            base_decl_sha=fx["decl_sha"],
+            base_result_path=done.result_path,
+        )
+        self._attest(fx, ch2["record_ref"])
+
+    def test_chained_base_with_one_not_run_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fx = _setup_parity_workspace(
+            tmp_path, record_id="demo-chbase1-v1", extra_toml=_extra_cells_toml(1)
+        )
+        monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+        ch = _declare_chained_on(
+            fx,
+            record_id="demo-chain1-v1",
+            base_decl_sha=fx["decl_sha"],
+            base_result_path=fx["graded"].result_path,
+        )
+        with pytest.raises(ValueError, match=r"which has 1 required cell"):
+            self._attest(fx, ch["record_ref"])
+
+
+def test_exploration_conclude_warns_with_the_not_run_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Exploration keeps its verdict (existing rule) but the warning now says why."""
+    fx = _setup_parity_workspace(
+        tmp_path, record_id="demo-explnr-v1", extra_toml=_extra_cells_toml(9)
+    )
+    monkeypatch.setenv("BTH_PARITY_STORE", str(fx["store"]))
+    db, cid, _cp = _create_claim_campaign(
+        fx["repo"],
+        fx["cat"],
+        claim_text=_make_claim_text(parity_line=f'parity_record = "{fx["record_ref"]}"'),
+        mode="exploration",
+    )
+    try:
+        conclude_campaign(
+            db, cid, "pass", "exploration", workspace_root=fx["repo"], catalog_dir=fx["cat"]
+        )
+        out = capsys.readouterr().out
+        assert "exploration mode, no downgrade" in out
+        assert "9 required cell(s) that never ran" in out, out
+        row = db.execute("SELECT outcome_label FROM campaigns WHERE id = ?", [cid]).fetchone()
+        assert row is not None and row[0] != "confounded"
+    finally:
+        db.close()

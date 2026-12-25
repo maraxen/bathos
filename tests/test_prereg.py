@@ -1,6 +1,8 @@
 import textwrap
 from pathlib import Path
 
+import pytest
+
 
 def _write_toml(tmp_path: Path, content: str) -> Path:
     p = tmp_path / "run_test.bth.toml"
@@ -29,6 +31,28 @@ def _write_valid_sidecar(tmp_path: Path, script_stem: str = "run_test") -> Path:
     """)
     )
     return p
+
+
+def _write_autonomous_sidecar(script_dir: Path, stem: str) -> None:
+    """A sidecar the gate accepts in autonomous mode (needs an outcomes.pass adversarial_check)."""
+    (script_dir / f"{stem}.bth.toml").write_text(
+        textwrap.dedent("""
+        [experiment]
+        hypothesis = "Test hypothesis"
+        [outcomes.pass]
+        condition = "value > 0"
+        adversarial_check = "value >= 0"
+        decision = "proceed"
+        reasoning = "Good value"
+        [outcomes.fallback]
+        condition = "TRUE"
+        decision = "review"
+        reasoning = "Catch-all outcome"
+        is_residual = true
+        [result_schema]
+        value = "float"
+    """)
+    )
 
 
 def test_resolve_sidecar_found(tmp_path):
@@ -589,6 +613,9 @@ def test_check_reproduction_prerequisite_cool_tier_found(tmp_path):
         command="python scripts/experiments/alanine_dipeptide.py",
         argv=["python", "scripts/experiments/alanine_dipeptide.py"],
         outcome="pass",
+        # a run that never completed is not a passing run
+        status="completed",
+        exit_code=0,
         git_hash="abc123",
         git_branch="main",
         git_dirty=False,
@@ -937,6 +964,9 @@ def test_reproduction_prerequisite_exact_stem_and_hashpin_warm_and_cool(tmp_path
             git_branch="main",
             git_dirty=False,
             outcome=outcome,
+            # a run that never completed is not a passing run
+            status="completed",
+            exit_code=0,
             sidecar_sha256=sc_sha,
             script_sha256=sr_sha,
         )
@@ -1137,6 +1167,238 @@ def test_check_sidecar_drift_cool_parquet_fallback_when_warm_misses(tmp_path):
 
     assert check_sidecar_drift(script, catalog_dir, "edited_sha_xyz") is True
     assert check_sidecar_drift(script, catalog_dir, "cool_sha_abc") is False
+
+
+def _write_drift_run(catalog_dir, project_slug: str, command: str, sha: str) -> None:
+    from bathos.catalog import write_run
+    from bathos.schema import Run
+
+    write_run(
+        Run(
+            project_slug=project_slug,
+            command=command,
+            argv=command.split(),
+            git_hash="abc123",
+            git_branch="main",
+            git_dirty=False,
+            sidecar_sha256=sha,
+        ),
+        catalog_dir,
+    )
+
+
+def _two_project_drift_fixture(tmp_path):
+    """Two projects, each with scripts/experiments/exp.py; alpha has a prior run."""
+    cat = tmp_path / "catalog"
+    cat.mkdir()
+    scripts = {}
+    for name in ("alpha", "beta"):
+        p = tmp_path / name / "scripts" / "experiments" / "exp.py"
+        p.parent.mkdir(parents=True)
+        p.touch()
+        scripts[name] = p
+    _write_drift_run(cat, "alpha", "python scripts/experiments/exp.py", "alpha_sha")
+    return cat, scripts
+
+
+def test_check_sidecar_drift_empty_slug_matches_exact_path_only(tmp_path):
+    """An empty slug (project unknown) keeps only exact-resolved-path matches, so a prior
+    relative-path run in another project is not this script's baseline."""
+    from bathos.prereg import check_sidecar_drift
+
+    cat, scripts = _two_project_drift_fixture(tmp_path)
+    assert check_sidecar_drift(scripts["beta"], cat, "beta_sha", project_slug="") is False
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cool"])
+def test_check_sidecar_drift_baseline_is_scoped_to_project(tmp_path, warm):
+    """Another project's same-relative-path script never sets this project's baseline."""
+    from bathos.compact import compact
+    from bathos.prereg import check_sidecar_drift
+
+    cat, scripts = _two_project_drift_fixture(tmp_path)
+    if warm:
+        compact(cat)
+    assert check_sidecar_drift(scripts["beta"], cat, "beta_sha", project_slug="beta") is False
+    assert check_sidecar_drift(scripts["alpha"], cat, "alpha_sha", project_slug="alpha") is False
+    assert check_sidecar_drift(scripts["alpha"], cat, "edited_sha", project_slug="alpha") is True
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cool"])
+def test_check_sidecar_drift_worktrees_of_one_project_share_baseline(tmp_path, warm):
+    """Worktrees of the same project still share one baseline, scoped by project slug."""
+    from bathos.compact import compact
+    from bathos.prereg import check_sidecar_drift
+
+    cat = tmp_path / "catalog"
+    cat.mkdir()
+    wt0 = tmp_path / "alpha-wt0" / "scripts" / "experiments" / "exp.py"
+    wt1 = tmp_path / "alpha-wt1" / "scripts" / "experiments" / "exp.py"
+    for p in (wt0, wt1):
+        p.parent.mkdir(parents=True)
+        p.touch()
+    _write_drift_run(cat, "alpha", f"python {wt0}", "alpha_sha")
+    if warm:
+        compact(cat)
+    assert check_sidecar_drift(wt1, cat, "alpha_sha", project_slug="alpha") is False
+    assert check_sidecar_drift(wt1, cat, "edited_sha", project_slug="alpha") is True
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cool"])
+def test_run_script_gate_drift_ignores_other_project_baseline(tmp_path, monkeypatch, warm):
+    """Through the real gate (run_script -> gate_check): project beta's prior run with the same
+    relative path must not deny project alpha's first run in autonomous mode."""
+    import sys
+
+    from bathos.catalog import init_catalog, write_run
+    from bathos.compact import compact
+    from bathos.runner import run_script
+    from bathos.schema import Run
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    alpha = tmp_path / "alpha"
+    script = alpha / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("pass\n")
+    _write_autonomous_sidecar(script.parent, "exp")
+    write_run(
+        Run(
+            project_slug="beta",
+            command="python scripts/experiments/exp.py",
+            argv=["python", "scripts/experiments/exp.py"],
+            git_hash="abc123",
+            git_branch="main",
+            git_dirty=False,
+            sidecar_sha256="beta_other_sha",
+        ),
+        cat,
+    )
+    if warm:
+        compact(cat)
+    rc = run_script(
+        argv=[sys.executable, "scripts/experiments/exp.py"],
+        project_slug="alpha",
+        catalog_dir=cat,
+        output_paths=[],
+        tags=[],
+        cwd=alpha,
+        agent_mode="autonomous",
+    )
+    assert rc == 0
+
+
+def test_run_script_passes_resolved_slug_to_drift_check(tmp_path, monkeypatch):
+    """Guards against a gate route that forgets the slug: the gate must hand the caller's
+    resolved project slug to the drift check, never None."""
+    import sys
+
+    import bathos.prereg as prereg
+    from bathos.catalog import init_catalog
+    from bathos.runner import run_script
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    alpha = tmp_path / "alpha"
+    script = alpha / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("pass\n")
+    _write_autonomous_sidecar(script.parent, "exp")
+    seen: list[object] = []
+    real = prereg.check_sidecar_drift
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("project_slug", "<missing>"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(prereg, "check_sidecar_drift", spy)
+    run_script(
+        argv=[sys.executable, "scripts/experiments/exp.py"],
+        project_slug="alpha",
+        catalog_dir=cat,
+        output_paths=[],
+        tags=[],
+        cwd=alpha,
+        agent_mode="autonomous",
+    )
+    assert seen == ["alpha"]
+
+
+def _run_alpha(alpha, cat, slug, advisories=None):
+    import sys
+
+    from bathos.runner import run_script
+    from bathos.telemetry import run_advisories_var
+
+    token = run_advisories_var.set(advisories) if advisories is not None else None
+    try:
+        return run_script(
+            argv=[sys.executable, "scripts/experiments/exp.py"],
+            project_slug=slug,
+            catalog_dir=cat,
+            output_paths=[],
+            tags=[],
+            cwd=alpha,
+            agent_mode="autonomous",
+        )
+    finally:
+        if token is not None:
+            run_advisories_var.reset(token)
+
+
+def _first_run_then_edit(tmp_path, monkeypatch):
+    from bathos.catalog import init_catalog
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cat = tmp_path / "catalog"
+    init_catalog(cat)
+    alpha = tmp_path / "alpha"
+    script = alpha / "scripts" / "experiments" / "exp.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("pass\n")
+    _write_autonomous_sidecar(script.parent, "exp")
+    assert _run_alpha(alpha, cat, "alpha") == 0
+    sidecar = script.parent / "exp.bth.toml"
+    sidecar.write_text(sidecar.read_text().replace("Test hypothesis", "Edited hypothesis"))
+    return alpha, cat
+
+
+def test_run_script_gate_drift_still_blocks_same_project_edit(tmp_path, monkeypatch):
+    """The slug scoping must not weaken the block: the same project's edited sidecar is refused."""
+    alpha, cat = _first_run_then_edit(tmp_path, monkeypatch)
+    advisories: list[dict] = []
+    assert _run_alpha(alpha, cat, "alpha", advisories) != 0
+    assert not [a for a in advisories if a["code"] == "sidecar_drift.not_enforced"]
+
+
+def test_run_script_gate_drift_warns_when_project_slug_changes(tmp_path, monkeypatch, capsys):
+    """A different `--project-slug` (or a renamed project) has no baseline of its own; the edit is
+    let through but must be said out loud, on stderr and as an MCP advisory."""
+    alpha, cat = _first_run_then_edit(tmp_path, monkeypatch)
+    capsys.readouterr()
+    advisories: list[dict] = []
+    assert _run_alpha(alpha, cat, "zzz", advisories) == 0
+    codes = [a["code"] for a in advisories]
+    assert "sidecar_drift.not_enforced" in codes
+    assert "sidecar drift not enforced" in capsys.readouterr().err
+
+
+def test_drift_only_under_other_project_cases(tmp_path):
+    from bathos.prereg import drift_only_under_other_project
+
+    cat, scripts = _two_project_drift_fixture(tmp_path)
+    script = scripts["beta"]
+    # beta has no baseline; alpha's differs -> only-under-other-project
+    assert drift_only_under_other_project(script, cat, "edited", "beta") is True
+    # same hash as alpha's: nothing to say
+    assert drift_only_under_other_project(script, cat, "alpha_sha", "beta") is False
+    # alpha has its own baseline: the normal check applies, not this advisory
+    assert drift_only_under_other_project(scripts["alpha"], cat, "edited", "alpha") is False
+    # no slug or no hash: no advisory
+    assert drift_only_under_other_project(script, cat, "edited", "") is False
+    assert drift_only_under_other_project(script, cat, "", "beta") is False
 
 
 def test_matches_exact_stem_srun_and_python_m_sidecar_fallback():
