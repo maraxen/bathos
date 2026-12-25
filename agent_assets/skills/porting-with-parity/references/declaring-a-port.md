@@ -5,7 +5,7 @@
 ## Draft early, anchor later
 
 1. **Stage 4, before the port exists:** `bth parity scaffold <record> --out <file>`, fill in uses, metrics, tolerances and inputs, record the judgements, check with `bth parity validate --draft <file>`, and commit it. The commit shows that the criteria came first.
-2. **Stage 6, once a plain version of the port is committed:** build the registry from the port, complete the ids, commit, and run `bth parity declare`. Do this before any run that compares the two.
+2. **Stage 6, once a plain version of the port is committed:** build the registry from the port, complete the ids, commit, and run `bth parity declare`. Do this before any run that compares the two. A clean-room port declares earlier: see [clean-room-order.md](clean-room-order.md).
 
 Declaring checks the form of ids and hashes, not whether they are real. **Never fill in an invented one.** If a value does not exist yet, stay in draft.
 

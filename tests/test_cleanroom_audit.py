@@ -32,8 +32,12 @@ from bathos.parity.cleanroom_audit import (
 )
 from bathos.parity.cleanroom_evidence import SessionPair
 from bathos.parity.cleanroom_mcp import policy_generate_payload, policy_latch_payload
-from bathos.parity.cleanroom_policy import deny_log_path, record_canary_result_in_log
-from bathos.parity.cleanroom_session import open_session
+from bathos.parity.cleanroom_policy import (
+    deny_log_path,
+    evaluate_cleanroom_hook,
+    record_canary_result_in_log,
+)
+from bathos.parity.cleanroom_session import open_session, seal_session
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
@@ -158,12 +162,19 @@ def _setup_wp25_workspace(
     record_id: str = "cr-audit-rec-1",
     surface: str = "claude_code",
     with_l2_os: bool = True,
+    seal: bool = True,
+    hook_call: bool = True,
+    preexisting: bool = False,
+    declared_spec: bool = True,
+    declared_policy: str = "",
 ) -> dict[str, Any]:
     store_dir = tmp_path / "parity_store"
     store = ParityStore(store_dir)
     repo = tmp_path / "impl_repo"
     repo.mkdir(parents=True)
     base_sha = _git_init(repo)
+    if preexisting:
+        _git_commit_file(repo, "src/clean_impl.py", "def dot_product():\n    ...\n", "stub")
 
     upstream = tmp_path / "upstream_pkg"
     (upstream / "src").mkdir(parents=True)
@@ -206,6 +217,10 @@ identity = {{ repo = "https://github.com/bathos-tests/upstream", commit = "3b7d1
 spec_sha256 = "{spec_sha}"
 implementer_sessions = ["{session_id}"]
 """
+    if not declared_spec:
+        decl_toml = decl_toml.replace(f'spec_sha256 = "{spec_sha}"\n', "")
+    if declared_policy:
+        decl_toml += f'deny_policy_sha256 = "{declared_policy}"\n'
     decl_sha = store.put_bytes(decl_toml.encode("utf-8"))
     decl_dict = tomllib.loads(decl_toml)
     append_entry(
@@ -231,7 +246,7 @@ implementer_sessions = ["{session_id}"]
     deny_policy_sha = gen["deny_policy_sha256"]
 
     person = JudgementActor(kind="person", name="Marielle Rossi")
-    open_session(
+    opened = open_session(
         store,
         record_id=record_id,
         role="implementer",
@@ -311,7 +326,20 @@ implementer_sessions = ["{session_id}"]
         read_target=spec_file,
     )
 
-    return {
+    # A clean session has at least one tool call that went through the hook, and is sealed.
+    if hook_call:
+        evaluate_cleanroom_hook(
+            {
+                "session_id": session_id,
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(spec_file)},
+                "cwd": str(repo),
+            },
+            store=store,
+        )
+    session_key = json.loads(opened.payload)["session_key"]
+    fx = {
+        "session_key": session_key,
         "store_dir": store_dir,
         "store": store,
         "repo": repo,
@@ -329,6 +357,21 @@ implementer_sessions = ["{session_id}"]
         "transcript_file": transcript_file,
         "record_id": record_id,
     }
+    if seal:
+        _seal_fixture_session(fx)
+    return fx
+
+
+def _seal_fixture_session(fx: dict[str, Any]) -> None:
+    seal_session(
+        fx["store"],
+        record_id=fx["record_id"],
+        role="implementer",
+        key=fx["session_key"],
+        segment=0,
+        transcript=fx["transcript_file"],
+        dispatch_records=fx["dispatch_file"],
+    )
 
 
 def test_wp25_clean_session_achieves_l3_and_persists_record(tmp_path: Path) -> None:
@@ -346,9 +389,12 @@ def test_wp25_clean_session_achieves_l3_and_persists_record(tmp_path: Path) -> N
         base_commit=fx["base_sha"],
     )
 
-    assert res["level_achieved"] == "L2-os"
+    assert res["level_achieved"] == "L2-hook"
     assert res["l3"] is True
-    assert res["display_level"] == "L2-os + L3"
+    assert (
+        res["display_level"]
+        == "L2-hook; transcript search clean (arguments of 1 of 1 tool calls searched)"
+    )
     assert res["primary_finding_count"] == 0
     assert any(
         s["session_id"] == fx["session_id"]
@@ -616,7 +662,7 @@ def test_wp25_spec_leak_scan_deterministic_and_adjudicated(tmp_path: Path) -> No
 
 
 def test_wp25_similarity_scan_flags_copied_function_as_supplementary(tmp_path: Path) -> None:
-    fx = _setup_wp25_workspace(tmp_path)
+    fx = _setup_wp25_workspace(tmp_path, seal=False)
     copied_impl = (
         "def compute_renamed_scores(q_inputs, k_inputs, factor_scale=1.0):\n"
         "    accum = 0.0\n"
@@ -630,6 +676,7 @@ def test_wp25_similarity_scan_flags_copied_function_as_supplementary(tmp_path: P
         copied_impl,
         f"Rewrite helper cleanly\n\nBathos-Session: {fx['session_id']}\n",
     )
+    _seal_fixture_session(fx)
 
     res = audit_cleanroom_record(
         fx["record_id"],
@@ -741,7 +788,10 @@ def test_wp25_cli_and_mcp_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     audit_data = json.loads(audit_cli.stdout)
     assert audit_data["ok"] is True
     assert audit_data["l3"] is True
-    assert audit_data["display_level"] == "L2-os + L3"
+    assert (
+        audit_data["display_level"]
+        == "L2-hook; transcript search clean (arguments of 1 of 1 tool calls searched)"
+    )
 
     mcp_scan = asyncio.run(
         mcp_cleanroom_spec_scan_tool(
@@ -1139,21 +1189,32 @@ def test_wp29b_record_audit_cleanroom_links_and_non_cleanroom_unaffected(tmp_pat
 def test_wp25_nc_zero_commits_and_dirty_worktree_withhold_l3(tmp_path: Path) -> None:
     fx = _setup_wp25_workspace(tmp_path)
 
+    # A later base_commit does not replace the base recorded at open.
+    res_later = audit_cleanroom_record(
+        fx["record_id"],
+        store=fx["store"],
+        worktree=fx["repo"],
+        upstream_checkout=fx["upstream"],
+        spec_path=fx["spec_file"],
+        transcript_paths=[fx["transcript_file"]],
+        base_commit=fx["impl_commit"],
+    )
+    assert res_later["l3"] is False
+    assert any(f["code"] == "OVERRIDE_DIFFERS" for f in res_later["findings"])
+
     # Zero commits in base..HEAD range must fail closed (l3=False).
+    subprocess.run(["git", "reset", "-q", "--hard", fx["base_sha"]], cwd=fx["repo"], check=True)
     res_zero = audit_cleanroom_record(
         fx["record_id"],
         store=fx["store"],
         worktree=fx["repo"],
-        impl_paths=["src/clean_impl.py"],
-        policy_path=fx["policy_path"],
         upstream_checkout=fx["upstream"],
         spec_path=fx["spec_file"],
-        dispatch_records=[fx["dispatch_file"]],
         transcript_paths=[fx["transcript_file"]],
-        base_commit=fx["impl_commit"],
     )
     assert res_zero["l3"] is False
     assert any(f["code"] == "UNVERIFIED_COMMIT_HISTORY" for f in res_zero["findings"])
+    subprocess.run(["git", "reset", "-q", "--hard", fx["impl_commit"]], cwd=fx["repo"], check=True)
 
     # Missing/nonexistent worktree must fail closed (l3=False).
     res_no_wt = audit_cleanroom_record(
@@ -1232,6 +1293,7 @@ repo = "https://github.com/bathos-tests/cross"
 paths = ["src/clean_impl.py"]
 
 [provenance]
+spec_sha256 = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 implementer_sessions = ["sess-cross-rec"]
 """
     d_sha = cross_store.put_bytes(decl_cross.encode("utf-8"))
