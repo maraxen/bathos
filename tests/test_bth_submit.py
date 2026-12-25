@@ -458,6 +458,9 @@ def test_submit_ac3_hard_gate_validation_stage_prerequisite_found(tmp_path: Path
         command="python scripts/experiments/baseline_script.py",
         argv=["python", "scripts/experiments/baseline_script.py"],
         outcome="pass",
+        # a run that passed has finished; the Run default is status="running"
+        status="completed",
+        exit_code=0,
         git_hash="abc123",
         git_branch="main",
         git_dirty=False,

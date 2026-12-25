@@ -67,6 +67,7 @@ from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIER_RANK,
     STANDARD_POOL_CRITICAL_1_0_0,
+    implementation_revision_block,
 )
 from bathos.parity.store import (
     ParityStore,
@@ -1174,6 +1175,19 @@ def _evaluate_c8(
         or ((report_obj or {}).get("tool") or {}).get("revision")
         or ""
     ).strip()
+    # The measured commit is the one CI must be green on. With none determined, the lookup keeps the
+    # declared commit (the pass rule is unchanged) and the summary says which commit that is.
+    declared_note = ""
+    impl_rev_block = implementation_revision_block(result_obj)
+    if impl_rev_block is not None:
+        if impl_rev_block.get("commit"):
+            impl_rev = str(impl_rev_block["commit"])
+            if impl_rev_block.get("status") == "dirty":
+                declared_note = " (evidence tree had uncommitted changes)"
+        else:
+            declared_note = (
+                f" (declared commit, not the measured code: {impl_rev_block.get('status')})"
+            )
 
     status_source = "unrecorded_fixture"
     observed_status: str | None = None
@@ -1243,19 +1257,38 @@ def _evaluate_c8(
                 f"CI status revision {observed_rev!r} != implementation revision {impl_rev!r}"
             )
 
+    if (
+        impl_rev_block is not None
+        and not impl_rev_block.get("commit")
+        and (declaration.get("parity") or {}).get("instrumentation") != "black_box"
+    ):
+        reason = "implementation_revision_unknown"
+        issues.append(
+            f"the evidence names no single implementation commit ({impl_rev_block.get('status')}), "
+            "so CI cannot be checked for it"
+        )
+
     met = len(issues) == 0
     return _criterion(
         "C8",
         "Main CI green at implementation revision",
         met=met,
         summary=(
-            f"CI green ({status_source}) at {impl_rev[:12] or 'unknown'}"
-            if met
-            else "; ".join(issues)
+            (
+                f"CI green ({status_source}) at {impl_rev[:12] or 'unknown'}"
+                if met
+                else "; ".join(issues)
+            )
+            + declared_note
         ),
         details={
             "repo": repo,
             "implementation_revision": impl_rev,
+            **(
+                {"implementation_revision_status": str(impl_rev_block.get("status"))}
+                if impl_rev_block is not None
+                else {}
+            ),
             "status_source": status_source,
             "observed_status": observed_status,
             "reason": reason,
@@ -1342,6 +1375,17 @@ def _evaluate_c10(
                 issues.append(
                     f"declared_deviation cell {cell.get('cell_id')} missing single discrepancy_id"
                 )
+
+    from bathos.parity.not_run import required_not_run
+
+    n_missing, _src = required_not_run(
+        result_obj,
+        badge_min_tier=str((declaration.get("parity") or {}).get("badge_min_tier") or "production_shape"),
+    )
+    if n_missing != 0:
+        issues.append(
+            f"{'an unknown number of' if n_missing is None else n_missing} required cell(s) never ran"
+        )
 
     if (against_rev or reference_heads) and decl_path is not None:
         stale_res = assess_record_staleness(

@@ -302,7 +302,7 @@ An autonomous agent can **NEVER** close, resolve, or de-escalate a Level 3 escal
 ### Decision D1 Posture
 Step-back reviews recommend rather than act:
 - **`bth run` / `bth submit`**: Emits a prominent warning banner to stderr. Never blocks unless opted in via `[stepback] enforce = true` or `BTH_STEP_BACK_ENFORCE=1`.
-- **`bth campaign conclude`**: For confirmation and sequential campaigns with an active Level 2 or 3 hold, the conclusion outcome is automatically downgraded to `"confounded"` unless `--force-verdict` / `--force` is supplied.
+- **`bth campaign conclude`**: For confirmation and sequential campaigns with an active Level 2 or 3 hold, the conclusion outcome is automatically downgraded to `"confounded"`. There is no command-line or MCP bypass (only Python `conclude_campaign(..., force_verdict=True)`).
 
 ---
 

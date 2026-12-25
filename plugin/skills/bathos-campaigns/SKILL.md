@@ -386,6 +386,8 @@ hypothesis_ids = ["H_main_effect", "H_null_misspec"]      # cross-ref to [[hypot
 
 **Distinction between sidecar and parity manifest:** Declare per-run `[parity.regime]` in `<script-stem>.bth.toml` (not `parity.bth.toml`, which configures the 5-phase C2 protocol inputs). `bth campaign attest-parity` (F4), `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 fail closed (`scope-differs`) when an attested parity run omits or narrows an active production regime axis. If the parity run's sidecar declares `[port_provenance]` (`#2314`, WP22), `bth cite` and `claim.py` surface `port_provenance` with the reminder **"parity proves behaviour, never independence"**, fail closed on upstream `revision` mismatches against `[confounds.reference_parity]`, and refuse independence/`clean_room` claims contradicted by `relationship` or `read_upstream_source = true`.
 
+**A parity record with required cells that never ran is refused.** A `parity_record` whose graded result has required cells with verdict `not_run` (`partial (N not run)`) cannot back a claim, whatever its clause result says. `bth campaign attest-parity` (and MCP `claim_attest_parity`) refuse it; `bth claim validate` and `parity_confound_check` report it as uncontrolled; `bth campaign conclude` downgrades a confirmation or sequential campaign to `confounded` (exploration mode only warns). Coverage that is partial only because knobs are uncovered is not refused. A `decision_scope` does not exempt a missing cell. Stored grades do not change, so a claim that already cites such a record is flagged at its next validate. To clear it, run the missing cells, grade again, and register the new result.
+
 Confirmatory **sidecars** cross-reference the claim by short id:
 
 ```toml
@@ -400,11 +402,11 @@ claim_isolates      = ["C_baseline"]                        # confound / variabl
 
 ### The Union Gate at `conclude`
 
-- A clause is **covered** when some completed run has all of its `hypothesis_ids` in its `claim_discriminates`.
+- A clause counts the runs that have all of its `hypothesis_ids` in their `claim_discriminates`, completed with exit code 0, and are confirmatory (unless the clause is exploratory). It is **covered** when at least one such run has a pass-direction outcome and none has any other verdict. A finished `fail` (or `rejected`, `*_failed`, a `[controls] negative_outcome` label, and so on) **contradicts** the clause, and a later passing run in the same campaign does not clear it. Which names count as a pass is stated in **using-bathos**. A `positive_control = true` clause also needs its differential check.
 - **Validity Gate (Invariant I2):** Covering runs must resolve to validity state `current`. If any covering or member run is in a hidden state (`void`, `affected`, `superseded`, `archived`), `conclude` is refused (`RESULT_VOID`, `RESULT_AFFECTED`, etc.). If suspect or unverifiable, `--ack-suspect` or `--ack-unverifiable` is required (OD-5).
 - **Estimand Boundary Check (OD-6):** Pooling across different estimand epochs without `--allow-mixed-estimand` is refused (`ESTIMAND_BOUNDARY_MIXED`).
 - **confirmation / sequential** campaign: an uncovered clause downgrades the verdict to `confounded`
-  (not `pass`). `bth campaign conclude --force` bypasses, recording `claim_mode='bypassed'`.
+  (not `pass`). There is **no bypass on the command line or over MCP** (`bth campaign conclude` has no `--force`). If a finished run's label is wrong, correct it with a post-mortem `verdict_override` that names a pass label of its sidecar, run `bth compact`, and conclude again; a failed run cannot be overridden into evidence. Otherwise the result stands. The Python API `conclude_campaign(..., force_verdict=True)` bypasses and records `claim_mode='bypassed'`.
 - **exploration** campaign: the checks still run but are warn-only — no downgrade.
 - Modifying the claim file after registration → `conclude` errors on the SHA mismatch; re-register with `--force`.
 - **Signal 12** (`bth sprint-audit`) flags a confirmation campaign with no registered claim — the one case
@@ -449,7 +451,7 @@ Sidecar field: `claim_isolates = ["V_sequence_identity"]`
 ### Connecting probes to the Union Gate
 
 Each probe maps to one or more `[[claim.union_gate.clauses]]` in `claim.bth.toml`.
-A clause is covered when at least one run has all of its `hypothesis_ids` in `claim_discriminates`.
+What covers or contradicts a clause is stated under the Union Gate rules above: a counted run with a pass-direction outcome, and no counted run without one.
 
 Typical pattern: one scaled-divergence probe covers the main-effect clause; one null-injection probe covers the eval-validity clause; one information-ablation probe covers each isolation clause.
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from bathos.index import catalog_readable, connect_read
-from bathos.schema import Run
+from bathos.schema import Run, lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import Sidecar, find_sidecar, parse_sidecar, snapshot_sidecar_file
 from bathos.telemetry import event
 from bathos.validate import ValidationResult, validate_sidecar
@@ -311,8 +311,32 @@ def _run_matches_script(
     return False
 
 
-def _baseline_from_run_rows(script_path: Path, rows: list[tuple]) -> str | None:
-    """Earliest sidecar_sha256 among rows that match `script_path`."""
+def _run_matches_exact_path(script_path: Path, *, command: str = "", argv: object = None) -> bool:
+    """True only when the run's script token is an absolute path resolving to `script_path`.
+
+    Used when the caller's project is unknown: relative and suffix matches are not allowed,
+    because they can name another project's checkout of the same relative path.
+    """
+    tok = _extract_script_token(command, argv)
+    if not tok:
+        return False
+    candidate = Path(tok)
+    if not candidate.is_absolute():
+        return False
+    try:
+        resolved_tok = _norm_path_str(str(candidate.resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved_tok == _norm_path_str(str(script_path.resolve()))
+
+
+def _baseline_from_run_rows(
+    script_path: Path, rows: list[tuple], *, exact_only: bool = False
+) -> str | None:
+    """Earliest sidecar_sha256 among rows that match `script_path`.
+
+    `exact_only` (the project is unknown) keeps only absolute exact-path matches.
+    """
     matched: list[tuple[object, str]] = []
     for row in rows:
         sha = row[0] if row else ""
@@ -321,6 +345,10 @@ def _baseline_from_run_rows(script_path: Path, rows: list[tuple]) -> str | None:
         sidecar_path = row[3] if len(row) > 3 else ""
         timestamp = row[4] if len(row) > 4 else None
         if not sha:
+            continue
+        if exact_only:
+            if _run_matches_exact_path(script_path, command=command or "", argv=argv):
+                matched.append((timestamp, sha))
             continue
         if _run_matches_script(
             script_path,
@@ -335,7 +363,13 @@ def _baseline_from_run_rows(script_path: Path, rows: list[tuple]) -> str | None:
     return matched[0][1]
 
 
-def check_sidecar_drift(script_path: Path, catalog_dir: Path, current_sidecar_sha256: str) -> bool:
+def check_sidecar_drift(
+    script_path: Path,
+    catalog_dir: Path,
+    current_sidecar_sha256: str,
+    *,
+    project_slug: str | None = None,
+) -> bool:
     """Return True if `current_sidecar_sha256` drifted from the script's first-run manifest.
 
     B2-04 (AC-18): the sidecar hash recorded on a script's earliest catalog run (by
@@ -352,49 +386,81 @@ def check_sidecar_drift(script_path: Path, catalog_dir: Path, current_sidecar_sh
     `list_runs` (which `_resolve_backend` would route back to warm/index). Never raises
     on backend failure, since B2-04's own call site chooses deny-vs-warn by agent_mode
     after this returns, not on a gate-internal error.
+
+    `project_slug` scopes the baseline to one project, so another project's script with the
+    same relative path never sets this script's baseline. Worktrees of one project share it.
+    ``None`` (a library caller that says nothing) keeps the unscoped matching. An empty
+    string means the project is unknown: only an absolute exact-resolved-path match counts.
     """
     if not current_sidecar_sha256:
         return False
 
-    baseline: str | None = None
     try:
-        if catalog_readable(catalog_dir):
-            con = connect_read(catalog_dir, read_only=True)
-            try:
-                try:
-                    rows = con.execute(
-                        "SELECT sidecar_sha256, command, argv, sidecar_path, timestamp "
-                        "FROM runs WHERE sidecar_sha256 IS NOT NULL AND sidecar_sha256 != '' "
-                        "ORDER BY timestamp ASC"
-                    ).fetchall()
-                except Exception:
-                    rows = [
-                        (sha, cmd, None, "", ts)
-                        for sha, cmd, ts in con.execute(
-                            "SELECT sidecar_sha256, command, timestamp FROM runs "
-                            "WHERE sidecar_sha256 IS NOT NULL AND sidecar_sha256 != '' "
-                            "ORDER BY timestamp ASC"
-                        ).fetchall()
-                    ]
-                baseline = _baseline_from_run_rows(script_path, list(rows))
-            finally:
-                con.close()
-        if baseline is None:
-            from bathos.catalog import read_runs
-
-            cool_rows = [
-                (r.sidecar_sha256, r.command, r.argv, r.sidecar_path, r.timestamp)
-                for r in read_runs(catalog_dir)
-                if r.sidecar_sha256
-            ]
-            baseline = _baseline_from_run_rows(script_path, cool_rows)
+        baseline = _drift_baseline(script_path, catalog_dir, project_slug)
     except Exception as e:
         logger.warning(f"Sidecar drift check failed: {e}")
         return False
 
-    if baseline is None:
+    return baseline is not None and baseline != current_sidecar_sha256
+
+
+def drift_only_under_other_project(
+    script_path: Path, catalog_dir: Path, current_sidecar_sha256: str, project_slug: str
+) -> bool:
+    """True when this project has no baseline but the unscoped one differs (rename/override)."""
+    if not project_slug or not current_sidecar_sha256:
         return False
-    return baseline != current_sidecar_sha256
+    try:
+        # Unscoped first: when it finds nothing different, the second scan is not needed.
+        other = _drift_baseline(script_path, catalog_dir, None)
+        if other is None or other == current_sidecar_sha256:
+            return False
+        return _drift_baseline(script_path, catalog_dir, project_slug) is None
+    except Exception as e:
+        logger.warning(f"Sidecar drift check failed: {e}")
+        return False
+
+
+def _drift_baseline(script_path: Path, catalog_dir: Path, project_slug: str | None) -> str | None:
+    """Sidecar hash of the script's first run, scoped as `check_sidecar_drift` describes."""
+    scope = project_slug or None  # non-empty slug -> only that project's runs
+    exact_only = project_slug == ""
+    baseline: str | None = None
+    if catalog_readable(catalog_dir):
+        con = connect_read(catalog_dir, read_only=True)
+        try:
+            params: list[object] = [scope] if scope else []
+            scope_sql = " AND project_slug = ?" if scope else ""
+            try:
+                rows = con.execute(
+                    "SELECT sidecar_sha256, command, argv, sidecar_path, timestamp "
+                    "FROM runs WHERE sidecar_sha256 IS NOT NULL AND sidecar_sha256 != ''"
+                    f"{scope_sql} ORDER BY timestamp ASC",
+                    params,
+                ).fetchall()
+            except Exception:
+                rows = [
+                    (sha, cmd, None, "", ts)
+                    for sha, cmd, ts in con.execute(
+                        "SELECT sidecar_sha256, command, timestamp FROM runs "
+                        "WHERE sidecar_sha256 IS NOT NULL AND sidecar_sha256 != ''"
+                        f"{scope_sql} ORDER BY timestamp ASC",
+                        params,
+                    ).fetchall()
+                ]
+            baseline = _baseline_from_run_rows(script_path, list(rows), exact_only=exact_only)
+        finally:
+            con.close()
+    if baseline is None:
+        from bathos.catalog import read_runs
+
+        cool_rows = [
+            (r.sidecar_sha256, r.command, r.argv, r.sidecar_path, r.timestamp)
+            for r in read_runs(catalog_dir)
+            if r.sidecar_sha256 and (scope is None or r.project_slug == scope)
+        ]
+        baseline = _baseline_from_run_rows(script_path, cool_rows, exact_only=exact_only)
+    return baseline
 
 
 def _sidecar_match_keys(path: Path) -> tuple[str, str]:
@@ -1003,20 +1069,22 @@ def check_reproduction_prerequisite(
                 like_pat = f"%{leaf}%"
                 try:
                     rows = conn.execute(
-                        "SELECT command, argv, sidecar_path, sidecar_sha256, script_sha256 "
+                        "SELECT command, argv, sidecar_path, sidecar_sha256, script_sha256, id "
                         "FROM runs WHERE outcome = 'pass' "
                         "AND (command LIKE ? OR sidecar_path LIKE ?)",
                         [like_pat, like_pat],
                     ).fetchall()
                 except Exception:
                     rows = [
-                        (cmd, None, "", "", "")
-                        for (cmd,) in conn.execute(
-                            "SELECT command FROM runs WHERE outcome = 'pass' AND command LIKE ?",
+                        (cmd, None, "", "", "", rid)
+                        for (cmd, rid) in conn.execute(
+                            "SELECT command, id FROM runs WHERE outcome = 'pass' AND command LIKE ?",
                             [like_pat],
                         ).fetchall()
                     ]
-                for cmd, argv_val, sp_val, sc_sha, sr_sha in rows:
+                for cmd, argv_val, sp_val, sc_sha, sr_sha, run_id in rows:
+                    if lookup_run_failed_reason(conn, run_id):
+                        continue
                     if _matches_exact_stem(
                         stem,
                         command=cmd or "",
@@ -1046,6 +1114,8 @@ def check_reproduction_prerequisite(
             "outcome",
             "sidecar_sha256",
             "script_sha256",
+            "status",
+            "exit_code",
         ]
         for parquet_file in sorted(runs_dir.glob("**/*.parquet")):
             try:
@@ -1059,7 +1129,10 @@ def check_reproduction_prerequisite(
                 data = table.to_pydict()
                 n_rows = len(data["outcome"])
                 for idx in range(n_rows):
-                    if data["outcome"][idx] != "pass":
+                    if data["outcome"][idx] != "pass" or run_failed_reason(
+                        data.get("status", [""] * n_rows)[idx],
+                        data.get("exit_code", [None] * n_rows)[idx],
+                    ):
                         continue
                     cmd = data.get("command", [""] * n_rows)[idx] or ""
                     argv_val = data.get("argv", [None] * n_rows)[idx]
@@ -1184,8 +1257,13 @@ def gate_check(
     git_hash: str = "",
     allow_stale: bool = False,
     enforce_stat005: bool = False,
+    project_slug: str | None = None,
 ) -> GateResult:
-    """Run the pre-registration gate. Returns GateResult with ok=True or structured error."""
+    """Run the pre-registration gate. Returns GateResult with ok=True or structured error.
+
+    `project_slug` is the caller's resolved project. The drift check never receives None:
+    a caller that does not know its project gets the exact-path-only baseline (``""``).
+    """
     from bathos.config import EnforcementConfigError
     from bathos.sidecar import is_in_enforced_dir
 
@@ -1393,7 +1471,10 @@ def gate_check(
     # Sidecar drift (B2-04, AC-18): deny in autonomous mode, warn (non-blocking) in
     # collaborative mode — a human is presumed to have a reason for the edit, an
     # autonomous agent is not.
-    if catalog_dir and check_sidecar_drift(script_path, catalog_dir, bundle.sha256):
+    drift_slug = project_slug if project_slug is not None else ""
+    if catalog_dir and check_sidecar_drift(
+        script_path, catalog_dir, bundle.sha256, project_slug=drift_slug
+    ):
         if mode == "autonomous":
             payload = _gate_failure_payload(
                 error_code=GateErrorCode.SIDECAR_HASH_MISMATCH,
