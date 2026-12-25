@@ -124,6 +124,13 @@ TABLE_COLUMNS: tuple[str, ...] = (
 _ESCAPED_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")
 
 
+#: Why a stored Markdown report can read as stale, and the way out.
+_STALE_HINT = (
+    ". A clean-room report rendered by an older bathos differs in its level sentence: render it "
+    "again with `bth parity report render <report.json> --out <report.md>`"
+)
+
+
 def _criterion(
     cid: str,
     name: str,
@@ -1121,7 +1128,9 @@ def _evaluate_c7(
             if not rp.is_file():
                 issues.append(f"rendered report missing at {rp}")
             elif rendered_md and rp.read_text(encoding="utf-8") != rendered_md:
-                issues.append(f"rendered report at {rp} is stale relative to report JSON")
+                issues.append(
+                    f"rendered report at {rp} is stale relative to report JSON{_STALE_HINT}"
+                )
         elif report_path is not None:
             cand_md = report_path.with_suffix(".md")
             if (
@@ -1129,7 +1138,9 @@ def _evaluate_c7(
                 and rendered_md
                 and cand_md.read_text(encoding="utf-8") != rendered_md
             ):
-                issues.append(f"rendered markdown at {cand_md} is stale relative to report JSON")
+                issues.append(
+                    f"rendered markdown at {cand_md} is stale relative to report JSON{_STALE_HINT}"
+                )
 
     met = len(issues) == 0
     return _criterion(

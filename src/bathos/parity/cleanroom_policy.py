@@ -57,7 +57,10 @@ __all__ = [
     "HookEvaluationResult",
     "ProbeReadResult",
     "SessionLatch",
+    "L2_REASON_TEXT",
     "build_l2_evidence_bundle",
+    "hook_decision_entries",
+    "withhold_l2",
     "deny_log_path",
     "evaluate_cleanroom_hook",
     "find_cleanroom_marker",
@@ -99,6 +102,15 @@ _SCP_GIT_RE = re.compile(r"^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):(.+)$")
 _DIST_NAME_VERSION_RE = re.compile(r"^(.+?)-(\d.*)$")
 _MARKER_ALLOWED_KEYS = frozenset(
     {"record_id", "deny_policy_sha256", "mode", "policy_path", "parity_store", "surface"}
+)
+
+
+L1_PROVES = ("The record declares a specification (provenance.spec_sha256)",)
+L1_DOES_NOT_PROVE = (
+    "That the specification existed before the code, or what the implementer was given",
+    "That the implementer did not read upstream",
+    "Reads by executed code, child processes and scripts",
+    "network fetches by child processes",
 )
 
 
@@ -994,18 +1006,50 @@ def _append_deny_log_record(store: ParityStore, record: Mapping[str, Any]) -> Pa
     return target
 
 
-def read_deny_log(store: ParityStore, *, session_id: str | None = None) -> list[dict[str, Any]]:
-    """Read all entries (or entries for *session_id*) from the parity store's deny log."""
+def _deny_log_bytes(store: ParityStore) -> bytes:
+    target = deny_log_path(store)
+    if not target.is_file():
+        return b""
+    try:
+        return target.read_bytes()
+    except OSError as exc:
+        raise CleanroomDenyLogError(f"Failed reading deny log {target}: {exc}") from exc
+
+
+def deny_log_position(store: ParityStore) -> dict[str, Any]:
+    """The length of the deny log and the sha256 of that much of it, for ``open`` and ``seal``."""
+    data = _deny_log_bytes(store)
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def deny_log_position_holds(store: ParityStore, position: Mapping[str, Any]) -> bool:
+    """Whether the log still starts with what it held when *position* was recorded."""
+    data = _deny_log_bytes(store)
+    size = int(position.get("bytes", -1))
+    if size < 0 or size > len(data):
+        return False
+    return hashlib.sha256(data[:size]).hexdigest() == position.get("sha256")
+
+
+def read_deny_log(
+    store: ParityStore, *, session_id: str | None = None, offsets: bool = False
+) -> list[dict[str, Any]]:
+    """Read all entries (or entries for *session_id*) from the parity store's deny log.
+
+    With ``offsets``, each entry also carries ``_offset``, the byte at which its line starts.
+    """
     target = deny_log_path(store)
     if not target.is_file():
         return []
     entries: list[dict[str, Any]] = []
     try:
-        raw_lines = target.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as exc:
+        raw_lines = _deny_log_bytes(store).decode("utf-8").split("\n")
+    except UnicodeDecodeError as exc:
         raise CleanroomDenyLogError(f"Failed reading deny log {target}: {exc}") from exc
 
+    start = 0
     for lineno, raw in enumerate(raw_lines, start=1):
+        offset, start = start, start + len(raw.encode("utf-8")) + 1
         if not raw.strip():
             continue
         try:
@@ -1019,7 +1063,7 @@ def read_deny_log(store: ParityStore, *, session_id: str | None = None) -> list[
                 f"Corrupted entry in deny log {target} at line {lineno}: expected JSON object"
             )
         if session_id is None or obj.get("session_id") == session_id:
-            entries.append(obj)
+            entries.append({**obj, "_offset": offset} if offsets else obj)
     return entries
 
 
@@ -1486,6 +1530,7 @@ def evaluate_cleanroom_hook(
                     "mode": "unwired",
                     "decision": "allow",
                     "tool": decision.tool_name,
+                    "tool_use_id": str(parsed.get("tool_use_id") or ""),
                     "arg_digest": decision.argument_digest,
                     "argument_digest": decision.argument_digest,
                     "matched_rule": decision.matched_rule,
@@ -1519,6 +1564,7 @@ def evaluate_cleanroom_hook(
                 "mode": decision.mode,
                 "decision": decision.decision,
                 "tool": decision.tool_name,
+                "tool_use_id": str(parsed.get("tool_use_id") or ""),
                 "arg_digest": decision.argument_digest,
                 "argument_digest": decision.argument_digest,
                 "matched_rule": decision.matched_rule,
@@ -1563,7 +1609,7 @@ def run_session_start_probe(
 ) -> ProbeReadResult:
     """Execute and log a session-start probe ``Read`` of a denied path (§5.3).
 
-    An enforced level (``L2-hook`` / ``L2-os``) requires this probe to have run in ``enforce``
+    The enforced level (``L2-hook``) requires this probe to have run in ``enforce``
     mode on a wired surface and been denied and logged in the session's deny log.
     """
     sid = _validate_session_id(session_id)
@@ -1785,6 +1831,74 @@ def record_egress_probe_in_log(
 # --------------------------------------------------------------------------- L2 evidence bundle
 
 
+#: Why the deny log does not support L2. ``policy evidence`` and the audit state the same reason codes.
+L2_REASON_TEXT = {
+    "no_hook_decision": (
+        "the deny log holds no PreToolUse hook decision in enforce mode under the latched policy"
+    ),
+    "policy_not_declared": ("the latched deny policy is not the declared deny_policy_sha256"),
+    "tool_calls_without_hook_decision": (
+        "the deny log holds no PreToolUse hook decision for some of the transcript's tool calls"
+    ),
+    "tool_input_differs_from_hook": (
+        "a call ran with other input than the hook checked, and the policy denies that input"
+    ),
+    "no_log_position": (
+        "a sealed segment records no deny log position (opened or sealed by an older bathos)"
+    ),
+    "deny_log_changed": "the deny log changed before a recorded open or seal",
+    "transcript_broken": "a collected transcript holds a broken line, which may hide a tool call",
+    "evidence_unaccounted": (
+        "something declared, opened or logged is not in the evidence (see the findings)"
+    ),
+    "user_shell_command": "the user ran a shell command with `!`, which no hook sees",
+    "server_tool_call": "the API ran a tool itself, which no hook sees",
+    "no_declared_spec": (
+        "no declaration names a specification for this session (provenance.spec_sha256)"
+    ),
+}
+
+
+def hook_decision_entries(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    policy_sha256: str,
+    windows: Sequence[tuple[int, int]] | None = None,
+) -> list[Mapping[str, Any]]:
+    """The deny-log entries that the PreToolUse hook wrote in enforce mode under *policy_sha256*.
+
+    ``latch`` and ``probe_read`` entries are written by ``policy latch`` itself, so only a
+    ``decision`` entry shows that the hook ran on a tool call. ``windows`` holds (start, end) byte
+    positions in the log; when it is given, an entry outside every window is left out, and the
+    entries must carry ``_offset``. Position is used because the wall clock can jump.
+    """
+    out: list[Mapping[str, Any]] = []
+    for e in entries:
+        if not (
+            e.get("event") == "decision"
+            and e.get("is_probe") is False
+            and e.get("mode") == "enforce"
+            and (e.get("deny_policy_sha256") or e.get("policy_sha256")) == policy_sha256
+        ):
+            continue
+        if windows is not None and not any(lo <= e["_offset"] < hi for lo, hi in windows):
+            continue
+        out.append(e)
+    return out
+
+
+def withhold_l2(bundle: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    """*bundle* lowered to L1 for *reason*, a key of :data:`L2_REASON_TEXT`."""
+    return {
+        **bundle,
+        "level_achieved": "L1",
+        "enforced": False,
+        "proves": list(L1_PROVES),
+        "does_not_prove": list(L1_DOES_NOT_PROVE),
+        "reasons": [*(bundle.get("reasons") or ()), reason],
+    }
+
+
 def build_l2_evidence_bundle(
     store: ParityStore,
     *,
@@ -1793,11 +1907,16 @@ def build_l2_evidence_bundle(
     os_layer_active: bool | None = None,
     canary_result: Mapping[str, Any] | None = None,
     egress_probe: Mapping[str, Any] | None = None,
+    windows: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Build the WP24 L2 evidence bundle for *session_id* from the parity-store deny log (§5.3, §5.5)."""
+    """Build the WP24 L2 evidence bundle for *session_id* from the parity-store deny log (§5.3, §5.5).
+
+    L2 needs at least one hook decision. The audit passes ``windows`` (session open to seal) so
+    that a decision made outside them does not count; without ``windows`` every decision counts.
+    """
     sid = _validate_session_id(session_id)
     latch = load_session_latch(store, sid)
-    entries = read_deny_log(store, session_id=sid)
+    entries = read_deny_log(store, session_id=sid, offsets=True)
 
     if latch is None:
         return {
@@ -1831,14 +1950,8 @@ def build_l2_evidence_bundle(
                 "egress_probed": False,
                 "egress_denied": False,
             },
-            "proves": [
-                "A commitment and a spec existed before implementation; what the implementer was given"
-            ],
-            "does_not_prove": [
-                "That the implementer did not read upstream",
-                "Reads by executed code, child processes and scripts",
-                "network fetches by child processes",
-            ],
+            "proves": list(L1_PROVES),
+            "does_not_prove": list(L1_DOES_NOT_PROVE),
             "deny_log_count": len(entries),
             "deny_count": 0,
             "reasons": ["session_not_latched"],
@@ -1864,6 +1977,11 @@ def build_l2_evidence_bundle(
     latest_probe = (
         denied_probes[-1] if denied_probes else (probe_entries[-1] if probe_entries else None)
     )
+
+    hook_decisions = hook_decision_entries(
+        entries, policy_sha256=latch.deny_policy_sha256, windows=windows
+    )
+    hook_denies = sum(1 for e in hook_decisions if e.get("decision") == "deny")
 
     canary_entries = [
         e
@@ -1929,38 +2047,38 @@ def build_l2_evidence_bundle(
     if not denied_probes:
         reasons.append("no_denied_probe_read")
 
-    enforced_base = wired and latch.mode == "enforce" and bool(denied_probes)
+    if not hook_decisions:
+        reasons.append("no_hook_decision")
+
+    enforced_base = (
+        wired and latch.mode == "enforce" and bool(denied_probes) and bool(hook_decisions)
+    )
     if not enforced_base:
         level_achieved = "L1"
-    elif c_os_active and c_checked and c_passed:
-        level_achieved = "L2-os"
     else:
+        # ``canary verify`` tests a sandbox that it starts itself, not the session's, so no
+        # evidence here gives L2-os.
         level_achieved = "L2-hook"
-        if not c_os_active:
+        if c_os_active and c_checked and c_passed:
+            reasons.append("os_layer_not_tied_to_session")
+        elif not c_os_active:
             reasons.append("os_layer_inactive")
         elif not c_checked:
             reasons.append("canary_not_checked")
         elif not c_passed:
             reasons.append("canary_visible")
 
-    egress_covered = (
-        level_achieved == "L2-os" and egress_restricted and egress_probed and egress_denied
-    )
-
     if level_achieved == "L1":
+        proves = list(L1_PROVES)
+        does_not_prove = list(L1_DOES_NOT_PROVE)
+    else:
         proves = [
-            "A commitment and a spec existed before implementation; what the implementer was given"
+            f"The hook recorded {len(hook_decisions)} tool-call decision(s) in enforce mode under "
+            f"the latched policy, {hook_denies} of them denied, and a denied probe read is logged"
         ]
         does_not_prove = [
-            "That the implementer did not read upstream",
-            "Reads by executed code, child processes and scripts",
-            "network fetches by child processes",
-        ]
-    elif level_achieved == "L2-hook":
-        proves = [
-            "No tool-call argument (or Write/Edit content) in the session matched the policy, with the hook in enforce and a denied probe read"
-        ]
-        does_not_prove = [
+            "That the hook ran for a tool call that no collected transcript holds",
+            "That the deny policy covers the reference",
             "Reads by executed code, child processes and scripts",
             "network fetches by child processes",
             "Access outside the policy (unlisted mirrors, copies)",
@@ -1968,25 +2086,6 @@ def build_l2_evidence_bundle(
             "Human copy-paste",
             "Memorisation",
         ]
-    else:
-        proves = [
-            "L2-hook, and that the session and its child processes could not read the denied roots and package caches, verified by a canary invisible inside the session (ENOENT)"
-        ]
-        if egress_covered:
-            proves.append("Upstream network egress denied (verified by session-start probe)")
-        does_not_prove = [
-            "That no read was attempted (denial looks like absence and leaves no error, S19)",
-        ]
-        if not egress_covered:
-            does_not_prove.append("network fetches by child processes")
-        does_not_prove.extend(
-            [
-                "Access outside the policy",
-                "Undeclared sessions",
-                "Human copy-paste",
-                "Memorisation",
-            ]
-        )
 
     deny_count = sum(1 for e in entries if e.get("decision") == "deny")
     return {
@@ -1998,7 +2097,7 @@ def build_l2_evidence_bundle(
         "deny_policy_sha256": latch.deny_policy_sha256,
         "mode": latch.mode,
         "level_achieved": level_achieved,
-        "enforced": level_achieved in ("L2-hook", "L2-os"),
+        "enforced": level_achieved == "L2-hook",
         "probe_read": {
             "passed": probe_passed,
             "decision": latest_probe.get("decision") if latest_probe else None,
@@ -2024,5 +2123,7 @@ def build_l2_evidence_bundle(
         "does_not_prove": does_not_prove,
         "deny_log_count": len(entries),
         "deny_count": deny_count,
+        "hook_decision_count": len(hook_decisions),
+        "hook_deny_count": hook_denies,
         "reasons": reasons,
     }

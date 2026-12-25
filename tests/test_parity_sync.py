@@ -186,6 +186,24 @@ def test_sync_parity_store_pushes_metadata_and_pulls_evidence_and_blobs(tmp_path
         assert any("BatchMode=yes" in str(a) for a in cmd)
 
 
+def test_sync_parity_store_sends_the_import_list_first(tmp_path: Path) -> None:
+    local_root, remote_root = tmp_path / "local_store", tmp_path / "remote_store"
+    for sub in ("import_provenance", "declarations"):
+        (local_root / sub).mkdir(parents=True)
+    (local_root / "import_provenance" / "a.json").write_text('{"members": {}}', encoding="utf-8")
+    cfg = _make_project_config(tmp_path, remote_store=str(remote_root))
+    popen_fn, _ = _mock_popen_from_remote()
+
+    with (
+        patch("bathos.parity.sync._ensure_remote_dirs"),
+        patch("bathos.parity.sync._popen_rsync_watchdog", side_effect=lambda c: (popen_fn(c), MagicMock(is_set=lambda: False))),
+    ):
+        res = sync_parity_store("engaging", config=cfg, parity_store=local_root)
+
+    assert res.pushed_dirs == ("import_provenance", "declarations")
+    assert (remote_root / "import_provenance" / "a.json").is_file()
+
+
 def test_sync_parity_store_probes_remote_store_over_ssh_when_unspecified(tmp_path: Path) -> None:
     local_root = tmp_path / "local_store"
     remote_root = tmp_path / "remote_store"

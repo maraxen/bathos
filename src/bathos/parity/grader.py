@@ -7478,11 +7478,13 @@ def grade_parity_record(
     if any(bool(m.get("requires_scipy")) for m in fresh_decl_metrics.values()):
         fresh_backend["scipy_version"] = _get_scipy_version()
 
+    from bathos.parity.history import brought_by_import  # history imports this module's users
+
     baseline_stored_result: Mapping[str, Any] | None = None
     try:
         safe_rid = validate_safe_store_segment(record_id, "record_id")
         res_file = store.root / "results" / f"{safe_rid}.json"
-        if res_file.is_file():
+        if res_file.is_file() and not brought_by_import(store.root)(res_file):
             loaded_res = json.loads(res_file.read_text(encoding="utf-8"))
             if isinstance(loaded_res, Mapping):
                 baseline_stored_result = loaded_res

@@ -609,3 +609,43 @@ def test_show_verify_include_t3_and_portable_context(
     assert verified["store_verified"] is True
     assert L3_BANNER_STORE_VERIFIED in verified["markdown"]
     assert verified["verification_banner"] == L3_BANNER_STORE_VERIFIED
+
+
+def test_arrays_withheld_overlay_matches_bundle_and_canonical_keys() -> None:
+    """Arrays members are keyed bundle_sha256 + canonical_digest, as the real bundle writes them."""
+    bundle_a = "b" * 64
+    canon_a = "c" * 64
+    bundle_b = "d" * 64
+    canon_b = "e" * 64
+    manifest = {
+        "arrays": [
+            {
+                "side": "ours",
+                "name": "x",
+                "canonical_digest": canon_a,
+                "dtype": "float64",
+                "shape": [2],
+                "bundle_sha256": bundle_a,
+                "status": "present",
+            },
+            {
+                "side": "ours",
+                "name": "y",
+                "canonical_digest": canon_b,
+                "dtype": "float64",
+                "shape": [3],
+                "bundle_sha256": bundle_b,
+                "status": "present",
+            },
+        ]
+    }
+    out = _summarize_t3_members(
+        manifest, withheld_reasons={bundle_a: "licence restricted", canon_b: "other"}
+    )
+    assert out["withheld"] == 2
+    assert out["present"] == 0
+    rows = {m["full_id"]: m for m in out["members"]}
+    assert rows[bundle_a]["status"] == "withheld"
+    assert rows[bundle_a]["reason"] == "licence restricted"
+    assert rows[bundle_b]["status"] == "withheld"
+    assert all(m["id"] for m in out["members"]), "array rows need a non-empty id"

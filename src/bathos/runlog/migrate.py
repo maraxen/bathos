@@ -46,7 +46,7 @@ from typing import Any
 import duckdb
 
 from bathos.config import ProjectConfig, default_catalog_dir, load_project_config
-from bathos.index import connect_legacy, index_db_path
+from bathos.index import connect_legacy, connect_read, index_db_path
 from bathos.runlog.envelope import build_envelope
 from bathos.runlog.importer import (
     CANON_VERSION,
@@ -56,11 +56,14 @@ from bathos.runlog.importer import (
     _import_eid,
     _read_staging_events,
     _source_sha256,
+    supersession_rows,
+    warm_supersession_ids,
 )
 from bathos.runlog.ingest import (
     delete_staging_watermarks,
     discover_roots,
     fold_roots_into,
+    ingest_after_write,
     ingest_lock,
     read_folded_tables,
     staging_roots_for_attempt,
@@ -83,6 +86,7 @@ _TABLE_KEYS: dict[str, list[str]] = {
     "blast_radius_ledger": ["id"],
     "trust_ledger": ["id"],
     "archived_items": ["record_id"],
+    "supersession_edges": ["id"],
     "submits": ["id"],
 }
 
@@ -229,9 +233,7 @@ class MigrateToLogResult:
 
 def _run_git_text(args: list[str], cwd: Path) -> str | None:
     try:
-        result = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=30
-        )
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
@@ -537,9 +539,7 @@ def squeue_conflict(catalog_dir: Path) -> list[str]:
     return sorted(j for j in mine if j in known)
 
 
-def _check_squeue(
-    catalog_dir: Path, *, no_scheduler: bool = False
-) -> tuple[list[str], str | None]:
+def _check_squeue(catalog_dir: Path, *, no_scheduler: bool = False) -> tuple[list[str], str | None]:
     """`(conflicting_jobs, unavailable_message)`. `unavailable_message` is
     set (and `conflicting_jobs` empty) when `squeue` itself could not be
     queried -- callers must refuse on this UNCONDITIONALLY, `--force` or
@@ -829,6 +829,9 @@ def _route_candidates(
             if etype == "campaign":
                 return campaign_project.get(src)
             return run_project.get(src)
+        if cand.kind == "supersession.imported":
+            owners = campaign_project if fields.get("entity_type") == "campaign" else run_project
+            return owners.get(fields.get("entity_id"))
         if cand.kind == "trust_ledger.imported":
             return run_project.get(fields.get("run_id"))
         if cand.kind == "blast_radius.imported":
@@ -982,10 +985,15 @@ def _read_all_tables(
             continue
         exists[table] = True
         cols = [d[0] for d in cur.description]
+        found = [
+            {c: _jsonify_value(v) for c, v in zip(cols, r, strict=True)} for r in cur.fetchall()
+        ]
+        if table == "supersession_edges":
+            found = supersession_rows(found)
+            cols = list(found[0]) if found else cols
         columns[table] = set(cols)
         rows: dict[tuple, dict[str, Any]] = {}
-        for r in cur.fetchall():
-            row = {c: _jsonify_value(v) for c, v in zip(cols, r, strict=True)}
+        for row in found:
             key = tuple(row.get(k) for k in keys)
             rows[key] = row
         out[table] = rows
@@ -1238,9 +1246,7 @@ def _classify(
         member_run_id = key[-1] if table == "campaign_runs" and key else run_id
         run_row = cool_run_rows.get(member_run_id) if member_run_id else None
         sidecar_path = (run_row or {}).get("sidecar_path") or (srow or {}).get("sidecar_path")
-        sidecar_sha256 = (run_row or {}).get("sidecar_sha256") or (srow or {}).get(
-            "sidecar_sha256"
-        )
+        sidecar_sha256 = (run_row or {}).get("sidecar_sha256") or (srow or {}).get("sidecar_sha256")
         if sidecar_path:
             current_sha = _sidecar_current_sha256(sidecar_path)
             if current_sha != (sidecar_sha256 or None):
@@ -1446,9 +1452,7 @@ def _build_and_diff(
     fold_roots_into(idx_path, roots)
 
     staged_tables = {
-        table: {
-            key: {c: _jsonify_value(v) for c, v in row.items()} for key, row in rows.items()
-        }
+        table: {key: {c: _jsonify_value(v) for c, v in row.items()} for key, row in rows.items()}
         for table, rows in read_folded_tables(idx_path, _TABLE_KEYS).items()
     }
 
@@ -1937,8 +1941,7 @@ def migrate_to_log(
                 residual_lines=[rl.to_dict() for rl in diff.lines],
                 unresolved_routing_count=unresolved_routing,
                 detail=(
-                    "review the residual report, then re-run with "
-                    f"--accept-residual {diff.sha256}"
+                    f"review the residual report, then re-run with --accept-residual {diff.sha256}"
                 ),
             )
 
@@ -1987,6 +1990,9 @@ def import_legacy_post_cutover(
             locked_source=report.locked[0],
             detail="a legacy source is locked by another process; retry once it is free",
         )
+    if not dry_run and report.appended:
+        # Readers do not ingest: fold now, or what was restored stays unseen until the next write.
+        ingest_after_write(cd)
     verb = "would_append" if dry_run else "appended"
     lines = [f"{verb}={report.appended} unchanged={report.unchanged}"]
     for d in report.destinations:
@@ -2000,6 +2006,22 @@ def import_legacy_post_cutover(
         unresolved_routing_count=unresolved_routing,
         detail="\n".join(lines),
     )
+
+
+def missing_supersessions(catalog_dir: Path) -> int:
+    """Supersessions in the frozen database that the run log does not hold (a cut-over before
+    0.24.1 dropped them). 0 before cut-over. `OSError` or `duckdb.Error` if it cannot tell."""
+    if _read_marker(catalog_dir) is None:
+        return 0
+    frozen = warm_supersession_ids(catalog_dir)
+    if not frozen:
+        return 0
+    con = connect_read(catalog_dir)
+    try:
+        held = {r[0] for r in con.execute("SELECT id FROM supersession_edges").fetchall()}
+    finally:
+        con.close()
+    return len(frozen - held)
 
 
 # --------------------------------------------------------------------------

@@ -40,6 +40,22 @@ def catalog_dir(tmp_path):
     return cat
 
 
+def _catalogued(run_id: str, catalog_dir) -> None:
+    """`clear` and `blast-status` refuse a run id that is not in the catalog."""
+    write_run(
+        Run(
+            id=run_id,
+            project_slug="p",
+            command="x.py",
+            argv=["x.py"],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+        ),
+        catalog_dir,
+    )
+
+
 def test_assess_tool_flags_matching_run(repo, catalog_dir):
     from bathos.mcp import blast_radius_assess_tool
 
@@ -87,6 +103,7 @@ def test_clear_tool_requires_reason(catalog_dir):
 def test_status_tool_returns_clean_by_default(catalog_dir):
     from bathos.mcp import get_blast_radius_status_tool
 
+    _catalogued("never-flagged", catalog_dir)
     result = get_blast_radius_status_tool(
         catalog_dir=str(catalog_dir), entity_type="run", entity_id="never-flagged"
     )

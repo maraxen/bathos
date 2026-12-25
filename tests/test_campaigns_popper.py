@@ -408,3 +408,51 @@ def test_invalid_measurement_outcome_is_evalue_neutral(tmp_path, warm_db):
         [campaign.id, run_id],
     ).fetchone()[0]
     assert abs(evalue - 1.0) < 1e-9
+
+
+def test_a_superseded_run_does_not_count_toward_the_e_value(tmp_path, warm_db):
+    """Four passes meet the threshold; with one superseded by an unrelated run they do not."""
+    from bathos.supersession import add_supersession_edge
+
+    sidecar_path = _write_popper_sidecar(tmp_path, null=0.30, alt=0.75, threshold=20.0)
+    campaign = create_campaign(warm_db, name="Superseded", project_slug="test", mode="sequential")
+    ids = [str(uuid.uuid4()) for _ in range(5)]
+    for run_id in ids:
+        _insert_run(warm_db, run_id, "pass", str(sidecar_path))
+    for run_id in ids[:4]:
+        add_run_to_campaign(warm_db, campaign.id, run_id)
+    assert _campaign_threshold_met(warm_db, campaign.id, 20.0) is True
+
+    catalog_dir = Path(warm_db.execute("PRAGMA database_list").fetchone()[2]).parent
+    warm_db.close()
+    add_supersession_edge("run", ids[0], "run", ids[4], "rerun", catalog_dir=catalog_dir)
+    with duckdb.connect(str(catalog_dir / "bathos.db")) as db:
+        assert _campaign_threshold_met(db, campaign.id, 20.0) is False
+        popper = review_campaign(db, campaign.id, catalog_dir=catalog_dir)["popper"]
+    assert popper["threshold_met"] is False
+    assert [(s["n_effective"], s["n_excluded"]) for s in popper["scripts"]] == [(3, 1)]
+
+
+def test_superseding_a_failed_run_does_not_raise_the_e_value(tmp_path, warm_db):
+    """Four passes and a fail are under the threshold; superseding the fail must not change that."""
+    from bathos.supersession import add_supersession_edge
+
+    sidecar_path = _write_popper_sidecar(tmp_path, null=0.30, alt=0.75, threshold=20.0)
+    campaign = create_campaign(warm_db, name="Failed", project_slug="test", mode="sequential")
+    ids = [str(uuid.uuid4()) for _ in range(6)]
+    for run_id, outcome in zip(ids, ["pass"] * 4 + ["fail", "pass"], strict=True):
+        _insert_run(warm_db, run_id, outcome, str(sidecar_path))
+    for run_id in ids[:5]:
+        add_run_to_campaign(warm_db, campaign.id, run_id)
+    assert _campaign_threshold_met(warm_db, campaign.id, 20.0) is False
+
+    catalog_dir = Path(warm_db.execute("PRAGMA database_list").fetchone()[2]).parent
+    before = review_campaign(warm_db, campaign.id, catalog_dir=catalog_dir)["popper"]
+    warm_db.close()
+    add_supersession_edge("run", ids[4], "run", ids[5], "rerun", catalog_dir=catalog_dir)
+    with duckdb.connect(str(catalog_dir / "bathos.db")) as db:
+        assert _campaign_threshold_met(db, campaign.id, 20.0) is False
+        after = review_campaign(db, campaign.id, catalog_dir=catalog_dir)["popper"]
+    assert after["scripts"][0]["evalue_product"] == pytest.approx(
+        before["scripts"][0]["evalue_product"]
+    )

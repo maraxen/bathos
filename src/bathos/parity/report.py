@@ -1991,12 +1991,24 @@ def _format_audit_summary(val: Any) -> str:
     return str(val)
 
 
+def _level_achieved_text(prov: Mapping[str, Any]) -> str:
+    """The level as rendered. ``_build_provenance_section`` reads it from the result, where the
+    grader does not write it; the clean-room audit is a separate record that no report pins."""
+    level = prov.get("level_achieved", "not computed")
+    if level == "not computed" and prov.get("clean_room"):
+        return (
+            "not in this report (`bth cleanroom audit` with this record's id computes it, and "
+            "states the transcript search beside it; the search is separate from the L levels)"
+        )
+    return str(level)
+
+
 def _format_provenance_summary(val: Any) -> str:
     if isinstance(val, Mapping):
         mods = val.get("modules") or []
         return (
             f"clean_room={val.get('clean_room')}, level_claimed={val.get('level_claimed')}, "
-            f"level_achieved={val.get('level_achieved', 'not computed')}, modules={len(mods)}"
+            f"level_achieved={_level_achieved_text(val)}, modules={len(mods)}"
         )
     return str(val)
 
@@ -2087,25 +2099,37 @@ def _summarize_t3_members(
         for item in manifest.get(section) or ():
             if not isinstance(item, Mapping):
                 continue
-            status = str(item.get("status") or "absent")
+            # A compared-call entry has no status: the bundle manifest holds it.
+            status = str(
+                item.get("status") or ("present" if section == "compared_calls" else "absent")
+            )
             if status not in counts:
                 status = "absent" if status in ("", "unknown") else status
-            ident = (
-                item.get("sha256")
-                or item.get("run_id")
-                or item.get("judgement_id")
-                or item.get("dump_sha256")
-                or item.get("canonical_digest")
-                or item.get("use_id")
-                or ""
-            )
+            if section == "arrays":
+                # Arrays are addressed by bundle_sha256; verify_parity_report also matches canonical_digest.
+                ident = item.get("bundle_sha256") or item.get("canonical_digest") or ""
+                sha_keys = [
+                    str(item.get("bundle_sha256") or "").strip().lower(),
+                    str(item.get("canonical_digest") or "").strip().lower(),
+                ]
+            else:
+                ident = (
+                    item.get("sha256")
+                    or item.get("run_id")
+                    or item.get("judgement_id")
+                    or item.get("dump_sha256")
+                    or item.get("canonical_digest")
+                    or item.get("use_id")
+                    or ""
+                )
+                sha_keys = [str(item.get("sha256") or str(ident)).strip().lower()]
             ident_s = str(ident)
-            sha_key = str(item.get("sha256") or ident_s).strip().lower()
             reason = str(item["reason"]) if item.get("reason") else ""
-            if overlay and status == "present" and sha_key in overlay:
+            hit = next((k for k in sha_keys if k and k in overlay), "") if overlay else ""
+            if status == "present" and hit:
                 status = "withheld"
-                if overlay[sha_key]:
-                    reason = overlay[sha_key]
+                if overlay[hit]:
+                    reason = overlay[hit]
             if status in counts:
                 counts[status] += 1
             members.append(
@@ -3122,7 +3146,7 @@ def render_report_markdown(
         l2_lines.append(
             f"- **Clean-room:** {prov_obj.get('clean_room')}, "
             f"level_claimed={prov_obj.get('level_claimed')}, "
-            f"level_achieved={prov_obj.get('level_achieved', 'not computed')}"
+            f"level_achieved={_level_achieved_text(prov_obj)}"
         )
         for mod in prov_obj.get("modules") or ():
             if isinstance(mod, Mapping):
@@ -3505,7 +3529,7 @@ def render_report_html(
         prov_html = (
             f"<p>Clean-room={_e(prov_obj.get('clean_room'))}, "
             f"level_claimed={_e(prov_obj.get('level_claimed'))}, "
-            f"level_achieved={_e(prov_obj.get('level_achieved', 'not computed'))}</p>"
+            f"level_achieved={_e(_level_achieved_text(prov_obj))}</p>"
             f"<ul>{prov_items}</ul>"
         )
     else:
@@ -4134,6 +4158,79 @@ def _load_withheld_reasons_from_portable(path: Path) -> dict[str, str]:
     return reasons
 
 
+def _sibling_manifest_matches(path: Path, report: Mapping[str, Any]) -> bool:
+    """True when the portable manifest beside a report describes that report's record."""
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(obj, dict) and all(
+        obj.get(k) == report.get(k) for k in ("record_id", "record_sha256")
+    )
+
+
+def _show_stale_note(
+    report: Mapping[str, Any],
+    report_path: Path,
+    *,
+    decl_path: Path | None,
+    parity_store: str | Path,
+    start_dir: Path,
+) -> str:
+    """Why *report* may not be the newest local result's, or that a bundle brought it."""
+    from bathos.errors import ParityStoreError
+    from bathos.parity.history import (  # history imports this module
+        IMPORTED_DIR,
+        _name_version,
+        brought_by_import,
+        is_imported_file,
+        local_record_files,
+        stale_result_note,
+    )
+    from bathos.parity.store import ParityStoreUnavailableError
+
+    rid = str(report.get("record_id") or "")
+    try:
+        store, _res = require_parity_store(
+            explicit=str(parity_store) if parity_store else None, start_dir=start_dir
+        )
+    except (ParityStoreError, ParityStoreUnavailableError, OSError, ValueError):
+        store = None
+    imported_root = (store.root if store else report_path.parent) / IMPORTED_DIR
+    manifest = report_path.with_name("portable_manifest.json")
+    if is_imported_file(report_path, imported_root) or (
+        manifest.is_file() and _sibling_manifest_matches(manifest, report)
+    ):
+        return "IMPORTED: a bundle brought this report; this store did not grade it"
+    _reports, results = local_record_files(rid, [str(decl_path)] if decl_path else [], [])
+    # Results are named after the declaration, which need not match the report's name, so
+    # every result here is read. One that cannot be read counts only if it shares the name.
+    stem = re.sub(r"(\.v\d+)?\.parity\.report\.json$", "", report_path.name)
+    named = re.compile(re.escape(stem) + r"(\.v\d+)?\.parity\.result\.json")
+    for path in report_path.parent.glob("*.parity.result.json"):
+        try:
+            owner = json.loads(path.read_text(encoding="utf-8")).get("record_id")
+        except (OSError, ValueError, AttributeError, RecursionError):
+            owner = rid if named.fullmatch(path.name) else None
+        if owner == rid:
+            results.append((_name_version(path.name), path.resolve()))
+    results = [e for e in results if not is_imported_file(e[1], imported_root)]
+    if store is not None:
+        brought = brought_by_import(store.root)
+        results += [
+            (_name_version(p.name), p)
+            for p in sorted((store.root / "results").glob("*.json"))
+            if not (is_imported_file(p, imported_root) or brought(p))
+        ]
+    return stale_result_note(
+        str(report.get("result_sha256") or ""),
+        results,
+        rid,
+        str(report.get("record_sha256") or "").lower(),
+        {},
+    )
+
+
 def show_parity_report(
     report_path: str | Path = "",
     *,
@@ -4231,7 +4328,7 @@ def show_parity_report(
             if not pm_candidate.is_absolute():
                 pm_candidate = root / pm_candidate
             pm_candidate = _contain_under_root(pm_candidate, root, label="portable_manifest")
-        elif sibling.is_file():
+        elif sibling.is_file() and _sibling_manifest_matches(sibling, report):
             pm_candidate = _contain_under_root(sibling, root, label="portable_manifest")
         if pm_candidate is not None and pm_candidate.is_file():
             withheld_reasons = _load_withheld_reasons_from_portable(pm_candidate)
@@ -4244,7 +4341,7 @@ def show_parity_report(
             if not pm_candidate.is_absolute():
                 pm_candidate = root / pm_candidate
             pm_candidate = _contain_under_root(pm_candidate, root, label="portable_manifest")
-        elif sibling.is_file():
+        elif sibling.is_file() and _sibling_manifest_matches(sibling, report):
             pm_candidate = _contain_under_root(sibling, root, label="portable_manifest")
 
     verified_info: Mapping[str, Any] | None = None
@@ -4376,7 +4473,15 @@ def show_parity_report(
             for c in (report.get("cells") or ())
             if isinstance(c, Mapping)
         }
-    slice_out["markdown"] = render_report_markdown(
+    stale_note = _show_stale_note(
+        report,
+        rpath,
+        decl_path=contained_decl,
+        parity_store=parity_store,
+        start_dir=root,
+    )
+    slice_out["stale_note"] = stale_note
+    slice_out["markdown"] = (f"> {stale_note}\n\n" if stale_note else "") + render_report_markdown(
         report,
         t3_manifest=t3_manifest,
         withheld_reasons=withheld_reasons or None,
