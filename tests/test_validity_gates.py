@@ -212,6 +212,7 @@ class TestInvariantsGate:
         assert matched == "pass"
         assert any(e.field == "invariants.nonzero_delta" for e in errs)
 
+    @pytest.mark.usefixtures("no_remote_repo")
     def test_runner_hard_fails_green_run_on_invariant_violation(self, tmp_path: Path):
         _setup_git_project(tmp_path)
         catalog_dir = tmp_path / ".bth" / "catalog"
@@ -459,6 +460,7 @@ class TestConfirmatorySanityGate:
         assert any(e.field == "sanity.argv_suffix" for e in res.errors)
         assert any(e.field == "sanity.assertions" for e in res.errors)
 
+    @pytest.mark.usefixtures("no_remote_repo")
     def test_runner_sanity_failure_blocks_main_run_and_caches_pass(self, tmp_path: Path):
         _setup_git_project(tmp_path)
         catalog_dir = tmp_path / ".bth" / "catalog"

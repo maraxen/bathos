@@ -603,11 +603,16 @@ def test_shim_gate_allows_uv_run_python_console_script(
 
 
 def test_runner_warns_when_parity_bound_run_skips_shim_as_non_python(
-    clean_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    clean_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("BTH_PARITY_STORE", str(clean_env / "store"))
     repo = clean_env / "repo"
     repo.mkdir()
+    # The repo is its own git root, no commit and no remote (#4272). The store stays outside it:
+    # the parity store refuses a path inside a .git root, and clean_env itself is not a repository.
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
     decl = repo / "demo.parity.bth.toml"
     decl.write_text("[parity]\nrecord_id = 'demo-record-v1'\n", encoding="utf-8")
     script = repo / "nonpy.sh"

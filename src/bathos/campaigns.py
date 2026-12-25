@@ -629,6 +629,67 @@ def create_campaign(
     return campaign
 
 
+def campaign_add_warnings_for_run(run) -> list[str]:
+    """One warning when a run's stored gate record does not say its code was pushed (#4272).
+    Advisory only: the add is never refused for it."""
+    import json as _json
+
+    meta = run.get("metadata") if isinstance(run, dict) else getattr(run, "metadata", None)
+    if isinstance(meta, str):
+        try:
+            meta = _json.loads(meta) if meta else {}
+        except ValueError:
+            meta = {}
+    gate = meta.get("pushed_gate") if isinstance(meta, dict) else None
+    if not isinstance(gate, dict) or gate.get("status") == "passed":
+        return []
+    run_id = run.get("id", "") if isinstance(run, dict) else getattr(run, "id", "")
+    return [
+        f"warning: run {str(run_id)[:8]}: not verified as pushed "
+        f"(gate status {gate.get('status')}); the campaign add was kept"
+    ]
+
+
+def campaign_add_warnings(run_id: str, catalog_dir: Path, db=None) -> list[str]:
+    """`campaign_add_warnings_for_run` for a stored run, looked up as `bth show` does (index in
+    log mode), or on ``db`` when the caller holds the warm catalog open. Never raises."""
+    from bathos.query import get_run
+
+    try:
+        if db is not None:
+            row = db.execute("SELECT metadata FROM runs WHERE id = ?", [run_id]).fetchone()
+            if row:
+                found = {"id": run_id, "metadata": row[0]}
+                if warned := campaign_add_warnings_for_run(found):
+                    return warned
+                return _no_record_warning(row[0], run_id)
+        run = get_run(run_id, Path(catalog_dir), allow_cool_fallback=True)
+    except Exception:  # noqa: BLE001 - advisory only; the add must not fail for it
+        return []
+    if run is None:
+        return []
+    return campaign_add_warnings_for_run(run) or _no_record_warning(run.metadata, run_id)
+
+
+def _no_record_warning(meta, run_id: str) -> list[str]:
+    """A stored run with no gate record was never checked: say so rather than stay silent."""
+    stored = _json_or_empty(meta) if isinstance(meta, str) else (meta or {})
+    if "pushed_gate" in stored:
+        return []
+    return [
+        f"warning: run {run_id[:8]}: no pushed-branch record, so nothing was checked; "
+        "the campaign add was kept"
+    ]
+
+
+def _json_or_empty(text: str) -> dict:
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def add_run_to_campaign(
     db,
     campaign_id: str,
@@ -686,6 +747,11 @@ def add_run_to_campaign(
             _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
             # A connection the caller still holds open is the only one DuckDB lets us read on.
             hook_db = db
+    if catalog_dir is not None:
+        import sys as _sys
+
+        for line in campaign_add_warnings(run_id, catalog_dir, db=hook_db):
+            print(line, file=_sys.stderr)
     run_stepback_triggers_nonblocking(
         campaign_id,
         catalog_dir,

@@ -691,6 +691,7 @@ hypothesis_ids = ["H_primary", "H_null"]
         db.close()
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_conclude_campaign_union_gate_covered_via_real_sidecar_origin(
     populated_warm_catalog: Path, tmp_path
 ):

@@ -1,0 +1,43 @@
+[validation]
+property = "On a real cluster the pushed-branch gate (#4272) carries its attestation to the node intact, the node skips its check only for attested bytes, and the stored record says so"
+reference = "spec 261221_pushed-branch-provenance-gate-4272; PR 283 review dsp_7c1e4914c077134e, and dsp_7c73855082a38444, section on the cluster test. Procedure: the script's docstring"
+tolerance = "exact: all booleans true; node_has_provenance and head_match are recorded facts; node_has_git makes the result inconclusive; pass needs on_cluster and commit_matches"
+
+[outcomes.pass]
+condition = "NOT node_has_git AND on_cluster AND commit_matches AND attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused AND override_ran AND moved_module_named"
+decision = "The gate may ship with policy = refuse as the default for cluster projects"
+reasoning = "Each link is needed for a queued finding job to run when its code is pushed and to stop when it is not, shown by real jobs running this commit"
+
+[outcomes.fail]
+condition = "NOT attestation_intact OR (NOT node_has_git AND NOT (attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused AND override_ran AND moved_module_named))"
+decision = "Keep policy = warn committed in cluster projects until the failing link is fixed"
+reasoning = "The gate fails closed, so a transport fault refuses jobs after they have queued"
+
+[outcomes.inconclusive]
+condition = "attestation_intact AND (node_has_git OR ((attestation_intact AND node_attested AND wrapper_attested AND unattested_refused AND head_match_right AND stale_refused AND override_ran AND moved_module_named) AND NOT (on_cluster AND commit_matches)))"
+decision = "The attestation path or this commit on a real node was not exercised; do not change the default on this run"
+reasoning = "A correct gate passes pushed code on a node with .git, and a rehearsal or another bathos version says nothing about the cluster"
+
+[outcomes.residual]
+condition = "TRUE"
+decision = "A field is missing or null; treat as fail and read the job logs"
+reasoning = "Catch-all so a malformed result is never labelled pass"
+is_residual = true
+
+[result_schema]
+node_job_ids = "str"
+node_hosts = "str"
+node_bathos_commit = "str"
+on_cluster = "bool"
+commit_matches = "bool"
+attestation_intact = "bool"
+node_has_git = "bool"
+node_has_provenance = "bool"
+node_attested = "bool"
+wrapper_attested = "bool"
+unattested_refused = "bool"
+head_match = "str"
+head_match_right = "bool"
+stale_refused = "bool"
+override_ran = "bool"
+moved_module_named = "bool"

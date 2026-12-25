@@ -685,6 +685,7 @@ def test_scaffold_from_observation_cli_and_mcp(s4_env, monkeypatch):
 # ── 5. Runner linkage, enforcement & status promotion ────────────────────────
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_observation_linkage_and_promotion(s4_env, monkeypatch):
     proj = s4_env["proj"]
     cat = s4_env["cat"]
@@ -913,6 +914,7 @@ def test_runner_observation_linkage_and_promotion(s4_env, monkeypatch):
     assert obs_kill_after.status == "open"
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_legacy_mode_records_holdout_verified_false(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("BTH_LOG_MODE", "0")
     cat = tmp_path / "cat"

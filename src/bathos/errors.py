@@ -351,6 +351,8 @@ class BathosErrorCode(str, Enum):  # noqa: UP042 - inheriting str preserves str(
     PROVENANCE_PATH_IGNORED = "provenance_path_ignored"
     DIRTY_WORKING_TREE = "dirty_working_tree"
     BTH_DOCTOR_ERROR = "bth_doctor_error"
+    # Pushed-branch provenance gate (#4272, Phase 1): a finding run whose code is not on a pushed branch.
+    UNPUSHED_RUN_CODE = "unpushed_run_code"
 
     # Declare-time HiTL dialogue (#4147 Phase 1).
     OWNER_ATTESTATION_REQUIRED = "owner_attestation_required"
@@ -610,6 +612,7 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.PROVENANCE_PATH_IGNORED: "Narrow `.git/info/exclude` or `.gitignore` (run `bth doctor --fix-ignores`) so committed `.bth/` provenance paths can be tracked.",
     BathosErrorCode.DIRTY_WORKING_TREE: "Clean tracked/untracked files shown, update `.git/info/exclude` (`bth doctor --fix-ignores`), or run with `--bth-pristine`.",
     BathosErrorCode.BTH_DOCTOR_ERROR: "Inspect reported rules from `git check-ignore -v` (edit `.gitignore` or global excludes manually if outside `.git/info/exclude`).",
+    BathosErrorCode.UNPUSHED_RUN_CODE: "Commit and push the code the run uses (see the commands in the refusal), or pass `--bth-allow-unpushed-reason '<why>'` for a one-off exemption. `[run.pushed] policy = \"warn\"` in `.bth.toml` lowers the gate to a warning.",
     # Parity attribution & traceability (#4126, #4127, #4128, #7096).
     BathosErrorCode.SELECTOR_INVALID: "Fix the cell selector keys/types (`cell_ids`, `use_id`, `component_id`, `knob_setting`, `axis_value`/`axis_values`, `data_tier`, `pairing`) and ensure every selector matches at least one planned cell.",
     BathosErrorCode.NC_EXPECT_CELLS_FAILED: "Ensure negative control evidence tests the complete required domain, recomputes failures matching expect_cells, and does not include baseline-failing cells under domain_scope='agreeing_only'.",
@@ -1041,6 +1044,12 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "PristineRequiresCommittedCodeError": BathosErrorCode.DIRTY_WORKING_TREE,
     "PristineUnsupportedError": BathosErrorCode.INVALID_PARAM,
     "BthDoctorError": BathosErrorCode.BTH_DOCTOR_ERROR,
+    # Pushed-branch provenance gate (#4272). A bad [run.pushed] table is an invalid parameter.
+    # `_GitError` is private to pushed_gate: a failed or timed-out git call is caught inside the
+    # check and becomes a `git_error` problem (never "pushed"), so it never reaches the envelope.
+    "_GitError": BathosErrorCode.INTERNAL,
+    "UnpushedRunCodeError": BathosErrorCode.UNPUSHED_RUN_CODE,
+    "PushedGateConfigError": BathosErrorCode.INVALID_PARAM,
     # Parity attribution & traceability (#4126, #4127, #4128, #7096).
     "SelectorSchemaError": BathosErrorCode.SELECTOR_INVALID,
     "SelectorEmptyMatchError": BathosErrorCode.SELECTOR_INVALID,
@@ -2191,6 +2200,30 @@ class BthDoctorError(BathosError):
     """Raised when `bth doctor --fix-ignores` cannot repair unfixable ignore rules outside info/exclude (#4146)."""
 
     code: BathosErrorCode = BathosErrorCode.BTH_DOCTOR_ERROR
+
+
+class UnpushedRunCodeError(BathosError):
+    """Raised when a finding run's code is not on a pushed branch (#4272).
+
+    ``payload`` is the JSON-ready refusal (``error_code``, ``error``, ``resolution_hint`` and
+    ``pushed_gate``) that the CLI prints and the MCP envelope returns.
+    """
+
+    code: BathosErrorCode = BathosErrorCode.UNPUSHED_RUN_CODE
+
+    def __init__(self, message: str, *, payload: dict | None = None) -> None:
+        super().__init__(message)
+        self.payload: dict = dict(payload or {})
+
+
+class PushedGateConfigError(BathosError):
+    """Raised when a `[run.pushed]` table or `BTH_PUSHED_POLICY` is malformed (#4272)."""
+
+    code: BathosErrorCode = BathosErrorCode.INVALID_PARAM
+
+    def __init__(self, message: str, *, hint: str = "") -> None:
+        super().__init__(message)
+        self.hint = hint or "fix the [run.pushed] table named above"
 
 
 class ParityDialogueError(BathosError):
