@@ -1,0 +1,76 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>History of <span class="mono">{{ record_id }}</span></h1>
+<p><a href="/parity/records/{{ record_id|urlencode }}">Back to the record</a></p>
+{% include "_parity_store.html" %}
+{% if store_status != "not_configured" %}
+  {% if history.status == "ok" %}
+  {% if history.reason %}<p class="banner banner-bad" role="alert">{{ history.reason }}</p>{% endif %}
+  <h2>Declarations</h2>
+  <p>{{ history.count }} declaration(s) in the store, oldest first.</p>
+  {% for rec in history.records %}
+  <details {% if loop.last %}open{% endif %}>
+    <summary>Declaration {{ loop.index }}{% if rec.timestamp %} · {{ rec.timestamp }}{% endif %}</summary>
+    <dl>
+      {% for k, v in rec|dictsort %}
+      {% if v is string or v is number or v is boolean or v is none %}
+      <dt class="mono">{{ k }}</dt><dd class="mono">{{ "—" if v is none else v }}</dd>
+      {% endif %}
+      {% endfor %}
+    </dl>
+  </details>
+  {% endfor %}
+  {% elif history.status != "not_configured" %}
+  <p class="banner banner-bad" role="alert">Declarations could not be read. {{ history.status|upper|replace("_", " ") }}: {{ history.reason }}</p>
+  {% endif %}
+
+  {% if error_rows %}
+  <h2>Unreadable or conflicting files for this record</h2>
+  <ul>
+    {% for r in error_rows %}
+    <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ row_note(r) }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if imported_rows %}
+  <h2>Imported reports that are not used</h2>
+  <ul>
+    {% for r in imported_rows %}
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if unattributed %}
+  <h2>Unreadable files that cannot be tied to a record</h2>
+  <p>These files may or may not belong to this record.</p>
+  <ul>
+    {% for r in unattributed %}
+    <li><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <h2>Report versions</h2>
+  {% for g in report_groups %}
+  <h3 class="mono">Declaration sha256 {{ g.sha[:12] }}</h3>
+  <table>
+    <thead><tr><th>Version</th><th>State</th><th>Cell verdicts</th><th>File</th></tr></thead>
+    <tbody>
+    {% for v in g.versions %}
+      <tr>
+        <td><a href="{{ v.href }}">version {{ v.version }}</a></td>
+        <td><span class="state-tag">{{ v.state }}</span>{% if v.note %}<br>{{ v.note }}{% endif %}</td>
+        <td>{{ v.verdicts or "—" }}</td>
+        <td class="mono">{{ v.file }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% for d in g.diffs %}
+  <p><a href="{{ d.href }}">Compare version {{ d.a }} with version {{ d.b }}</a></p>
+  {% endfor %}
+  {% else %}
+  <p>No report versions are readable for this record.</p>
+  {% endfor %}
+{% endif %}
+{% endblock %}
