@@ -52,6 +52,22 @@ def _fix_commit(repo):
     ).stdout.strip()
 
 
+
+def _catalogued(run_id: str, catalog_dir) -> None:
+    """`clear` and `blast-status` refuse a run id that is not in the catalog."""
+    write_run(
+        Run(
+            id=run_id,
+            project_slug="p",
+            command="x.py",
+            argv=["x.py"],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+        ),
+        catalog_dir,
+    )
+
 class TestBlastRadiusAssessCmd:
     def test_assess_by_commit_flags_matching_run(self, repo, catalog_dir, monkeypatch):
         pre_sha = subprocess.run(
@@ -195,6 +211,7 @@ class TestBlastRadiusClearCmd:
 
     def test_clear_writes_record(self, catalog_dir, monkeypatch):
         monkeypatch.setenv("BTH_CATALOG_DIR", str(catalog_dir))
+        _catalogued("run-x", catalog_dir)
         result = runner.invoke(
             app,
             [

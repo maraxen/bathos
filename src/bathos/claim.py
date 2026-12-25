@@ -569,6 +569,7 @@ def _resolve_parity_record_bundle(
     catalog_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Resolve and validate ``<record_id>@<sha12>`` against the parity store (WP51)."""
+    from bathos.parity.history import brought_by_import
     from bathos.parity.ledger import KIND_DECLARATION, KIND_REGISTRATION, read_entries
     from bathos.parity.store import ParityStore, require_parity_store, resolve_start_dir
 
@@ -651,6 +652,7 @@ def _resolve_parity_record_bundle(
                     result_shas_by_decl[dsha] = rsha.strip().lower()
 
     cand_result_files: list[Path] = []
+    brought = brought_by_import(store.root)  # an imported base result is not a local grading
     rdir = store.root / "results"
     if rdir.is_dir():
         for name in (
@@ -659,10 +661,10 @@ def _resolve_parity_record_bundle(
             f"{record_id}.json",
         ):
             p = rdir / name
-            if p.is_file():
+            if p.is_file() and not brought(p):
                 cand_result_files.append(p)
         for p in sorted(rdir.glob(f"{record_id}*.json")):
-            if p not in cand_result_files:
+            if p not in cand_result_files and not brought(p):
                 cand_result_files.append(p)
 
     if not decl_shas and not cand_result_files:

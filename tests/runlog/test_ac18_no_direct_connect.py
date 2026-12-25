@@ -120,6 +120,9 @@ NON_CATALOG: dict[tuple[str, str], str] = {
     ("validity.py", "ensure_validity_cache"): (
         "reads/populates validity_cache.db (validity_cache_db_path) under its own flock"
     ),
+    ("validity.py", "_cached_inputs_hash"): (
+        "reads the validity_cache_meta table in validity_cache.db"
+    ),
     ("version_resolver.py", "_read_version_cache"): (
         "reads the version_cache table in validity_cache.db"
     ),

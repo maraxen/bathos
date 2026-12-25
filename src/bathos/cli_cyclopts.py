@@ -1173,6 +1173,10 @@ def submit(
     bth_pristine: Annotated[
         bool, cyclopts.Parameter(name=("--bth-pristine", "--pristine"))
     ] = False,
+    bth_attest: Annotated[list[str] | None, cyclopts.Parameter(name="--bth-attest")] = None,
+    bth_allow_unpushed_reason: Annotated[
+        str, cyclopts.Parameter(name="--bth-allow-unpushed-reason")
+    ] = "",
 ) -> None:
     """Submit a command to the cluster using a configured preset.
 
@@ -1190,6 +1194,8 @@ def submit(
     wait: Block until job reaches terminal state.
     then_pull: Pull results after job completes (implies --wait).
     then_sync: Run bth sync after pull (implies --then-pull --wait).
+    bth_attest: Repeatable. A script the gate should check and attest when it sits behind a wrapper.
+    bth_allow_unpushed_reason: Run the unpushed code once with this recorded reason (covers every entry).
     """
     import tomllib
     from pathlib import Path
@@ -1199,6 +1205,7 @@ def submit(
         build_submit_command,
         capture_submit_env_snapshot,
         compare_submitted_job_env,
+        default_job_name,
         job_wait,
         pull_project,
         push_project,
@@ -1234,6 +1241,8 @@ def submit(
             sidecar_path = Path(sidecar)
             with open(sidecar, "rb") as f:
                 sidecar_data = tomllib.load(f)
+        except tomllib.TOMLDecodeError:
+            sidecar_data = None  # the pushed-branch gate reports sidecar_invalid before any push
         except (FileNotFoundError, OSError) as e:
             print(f"Failed to parse sidecar: {e}", file=sys.stderr)
             raise SystemExit(1) from None
@@ -1247,6 +1256,10 @@ def submit(
             try:
                 with open(sidecar_path, "rb") as f:
                     sidecar_data = tomllib.load(f)
+            except tomllib.TOMLDecodeError:
+                sidecar_data = (
+                    None  # the pushed-branch gate reports sidecar_invalid before any push
+                )
             except (FileNotFoundError, OSError) as e:
                 print(f"Failed to read sidecar {sidecar_path}: {e}", file=sys.stderr)
                 raise SystemExit(1) from None
@@ -1530,6 +1543,47 @@ def submit(
                 raise SystemExit(1)
             print(f"WARNING: {msg}", file=sys.stderr)
 
+    # 3-gate. Pushed-branch gate (#4272, FR-6): every submit, with or without --bth-pristine, before
+    # resolve_cluster_config, so before any push or cluster contact.
+    from bathos.errors import BathosErrorCode as _GateCode
+    from bathos.errors import PushedGateConfigError
+    from bathos.pushed_gate import submit_gate
+
+    try:
+        gate = submit_gate(
+            command,
+            cwd=Path.cwd(),
+            config_start=cfg_path.parent,
+            submit_sidecar=Path(sidecar) if sidecar else None,
+            submit_override=bth_allow_unpushed_reason.strip(),
+            submit_campaign=_extract_cmd_flag(tokenized_cmd, "--campaign-id"),
+            submit_deciding=_extract_cmd_flag(tokenized_cmd, "--deciding-check-for"),
+            attest_paths=list(bth_attest or []),
+        )
+    except PushedGateConfigError as exc:
+        print(
+            json.dumps(
+                {
+                    "error_code": _GateCode.INVALID_PARAM.value,
+                    "error": str(exc),
+                    "resolution_hint": exc.hint,
+                }
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+    for gate_line in gate.lines:
+        print(gate_line, file=sys.stderr)
+    if gate.refusal is not None:
+        print(f"BLOCKED [{gate.refusal['error_code']}]: {gate.refusal['error']}", file=sys.stderr)
+        if gate.refusal.get("summary"):
+            print(f"  {gate.refusal['summary']}", file=sys.stderr)
+        # Bare lines: each is a git command or a `#` comment, so it can be pasted.
+        for hint_line in str(gate.refusal.get("resolution_hint", "")).splitlines():
+            if hint_line:
+                print(hint_line, file=sys.stderr)
+        raise SystemExit(1)
+
     # 4. Resolve cluster config
     try:
         cluster = resolve_cluster_config(
@@ -1563,7 +1617,7 @@ def submit(
             raise SystemExit(1) from None
 
     # 5. Derive job_name
-    job_name = name or (command[0].split("/")[-1] if command else "bth-submit")
+    job_name = name or default_job_name(command)
 
     # 6. Push if requested
     if push_first:
@@ -1625,6 +1679,7 @@ def submit(
         require_capabilities=req_caps,
         require_commit=req_commit,
         pristine=bth_pristine,
+        attestation=gate.attestation,
     )
     try:
         result = submit_job(
@@ -2333,6 +2388,7 @@ def view(
     host: str = "127.0.0.1",
     no_open: bool = False,
     project: str | None = None,
+    parity_store: str | None = None,
 ) -> None:
     """Launch a local FastAPI dashboard to visualize runs and campaigns.
 
@@ -2342,6 +2398,8 @@ def view(
     host: Host to bind to.
     no_open: Do not open browser automatically.
     project: Scope to single project.
+    parity_store: Parity store directory for the read-only /parity pages. When omitted,
+        the store is resolved from BTH_PARITY_STORE or the config files.
     """
     try:
         from bathos.viz.server import run_server
@@ -2355,6 +2413,7 @@ def view(
     from bathos.campaigns import connect_catalog_db, list_campaigns
     from bathos.cli_common import catalog_dir
     from bathos.query import list_runs
+    from bathos.viz.parity_data import resolve_store_argument
 
     catalog = catalog_dir()
     runs = list_runs(catalog, project=project, limit=1001)
@@ -2384,6 +2443,8 @@ def view(
             port=port,
             open_browser=not no_open,
             workspace_root=ws_root,
+            parity_store=resolve_store_argument(parity_store),
+            parity_link=True,
         )
     except OSError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -4052,7 +4113,9 @@ def parity_grade_cmd(
         find_stale_declaration_pooled_runs,
         grade_parity_record,
     )
+    from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.record_config import same_agent_rule_warnings
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
     from bathos.parity.store import (
@@ -4158,6 +4221,16 @@ def parity_grade_cmd(
         if not_run_total > 0:
             summary += f" · partial ({not_run_total} not run)"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
+        rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
+        if rule in LOOSER_SAME_AGENT_RULES:
+            print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
+        for note in same_agent_rule_warnings(Path(resolved.declaration).parent):
+            print(f"WARNING: {note}", file=sys.stderr)
+        for p in res.result.get("negative_control_problems") or ():
+            label = f"{p['use_id']} / {p['nc_id']}" if p.get("nc_id") else p["use_id"]
+            print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
+        for p in res.result.get("raised_calls") or ():
+            print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "
@@ -5219,7 +5292,12 @@ def parity_import_cmd(
     allow_in_repo_store: Annotated[bool, cyclopts.Parameter(name="--allow-in-repo-store")] = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58)."""
+    """Verify and import a portable parity ``.tar`` into ``--parity-store`` and verify clean-shell (WP58).
+
+    Bundles from separately graded projects need one import store each, or one shared grading
+    store. A store that imported with bathos 0.24.0 is not repaired by importing again: import
+    into a new store.
+    """
     from bathos.errors import ParityStoreError
     from bathos.parity.badge import BadgeValidationError
     from bathos.parity.declare import ParityDeclareError
@@ -5924,7 +6002,13 @@ def parity_nc_record_cmd(
     ours_npz: Annotated[str, cyclopts.Parameter(name="--ours-npz")] = "",
     reference_npz: Annotated[str, cyclopts.Parameter(name="--reference-npz")] = "",
     per_input: Annotated[str, cyclopts.Parameter(name="--per-input")] = "",
-    compared_calls: Annotated[str, cyclopts.Parameter(name="--compared-calls")] = "",
+    compared_calls: Annotated[
+        str,
+        cyclopts.Parameter(
+            name="--compared-calls",
+            help="JSON array, or a file of it: cc.records from bathos.parity.compared_call.",
+        ),
+    ] = "",
     n_crashed: Annotated[int, cyclopts.Parameter(name="--n-crashed")] = 0,
     defect_location: Annotated[
         str, cyclopts.Parameter(name="--defect-location")
@@ -6035,6 +6119,14 @@ def parity_nc_record_cmd(
                 tested_cell_ids=list(tested_cell_id) if tested_cell_id else None,
                 cell_specs=cell_specs_obj,
             )
+        if not compared_calls_obj and not any(
+            cs.get("compared_calls") for cs in cell_specs_obj or ()
+        ):
+            print(
+                "WARNING: no --compared-calls: this control will not count. A recorded control is "
+                "never rewritten, so record it with its calls under a new run.",
+                file=sys.stderr,
+            )
     except (
         ParityRecordConfigError,
         ParityStoreError,
@@ -6069,6 +6161,57 @@ parity_history_app = cyclopts.App(
     help="Query parity record history and diff historical revisions (WP47).",
 )
 parity_app.command(parity_history_app)
+
+
+_HISTORY_SOURCE_TAGS = {
+    "imported": " [imported report]",
+    "local_result": " [rebuilt from a result; no report file]",
+}
+
+
+def _one_line(value: object) -> str:
+    """Text taken from a file, kept on one line."""
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def _history_tags(rec: dict) -> str:
+    """Where a row's report came from, and what is wrong with it."""
+    tags = _HISTORY_SOURCE_TAGS.get(str(rec.get("report_source") or ""), "")
+    if rec.get("report_stale"):
+        tags += " [OUT OF DATE]"
+    if rec.get("report_check"):
+        tags += f" [{rec['report_check']}]"
+    return tags
+
+
+def _report_unreadable_history(res: dict, *, json_out: bool, record: str = "") -> None:
+    """Show each unreadable file that may belong to this request, once, on one stream.
+
+    Text mode prints on stdout with the result. With ``--json`` the lines go to stderr.
+    """
+    files = res.get("unreadable_files") or []
+    other = res.get("unreadable_other_records") or 0
+    stream = sys.stderr if json_out else sys.stdout
+
+    def _clean(value: object) -> str:
+        return "".join(c if c.isprintable() else " " for c in str(value))
+
+    if res.get("ledger_note"):
+        print(f"WARNING: {_clean(res['ledger_note'])}", file=stream)
+    if files:
+        print(
+            f"PARTIAL: {len(files)} unreadable file(s) may belong to "
+            f"{record or 'this request'}; this history may be incomplete:",
+            file=stream,
+        )
+        for item in files:
+            print(f"  - {_clean(item['path'])}: {_clean(item['reason'])}", file=stream)
+    if other:
+        print(
+            f"note: {other} unreadable file(s) of other records not shown; run "
+            "`bth parity history` without --record to list them.",
+            file=stream,
+        )
 
 
 @parity_history_app.default
@@ -6122,6 +6265,7 @@ def parity_history_cmd(
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
+    _report_unreadable_history(res, json_out=json_out, record=record)
     if json_out:
         print(json.dumps(res, indent=2, sort_keys=True))
         return
@@ -6134,9 +6278,20 @@ def parity_history_cmd(
         badge_t0 = (rec.get("badge") or {}).get("t0") or "(no badge)"
         label_suffix = f" [{rec['schema_label']}]" if rec.get("schema_label") else ""
         ref_rel = f" ref={rec['reference_release']}" if rec.get("reference_release") else ""
+        source = _history_tags(rec)
         print(
-            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel}){label_suffix}: {badge_t0}"
+            f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel})"
+            f"{label_suffix}{source}: {_one_line(badge_t0)}"
         )
+        if rec.get("report_note"):
+            print(f"    note: {_one_line(rec['report_note'])}")
+        for member in rec.get("withheld") or ():
+            line = (
+                f"    withheld {member.get('section') or 'member'} "
+                f"{str(member.get('sha256') or '')[:12]}: {member.get('reason') or ''}"
+            )
+            # The reason comes from an imported bundle: keep it on one line.
+            print(_one_line(line))
 
 
 @parity_history_app.command(name="diff")
@@ -6188,6 +6343,7 @@ def parity_history_diff_cmd(
         _emit_parity_cli_error(exc, json_out=json_out)
         return
 
+    _report_unreadable_history(diff, json_out=json_out)
     rendered = json.dumps(diff, indent=2, sort_keys=True) + "\n"
     if out:
         Path(out).write_text(rendered, encoding="utf-8")
@@ -6199,6 +6355,11 @@ def parity_history_diff_cmd(
         return
 
     print(f"diff: {diff['rev_a']['revision']} -> {diff['rev_b']['revision']}")
+    for side in ("rev_a", "rev_b"):
+        rec = diff[side]
+        source = _history_tags(rec)
+        if source or rec.get("report_note"):
+            print(f"  {side}{source}: {_one_line(rec.get('report_note') or '')}")
     if diff["has_regressions"]:
         print(f"regressions ({len(diff['regressions'])}):")
         for reg in diff["regressions"]:

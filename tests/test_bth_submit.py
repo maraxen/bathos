@@ -437,6 +437,7 @@ value = "float"
     assert "REPRODUCTION_PREREQUISITE_UNMET" in result.output or "no passing run" in result.output
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_submit_ac3_hard_gate_validation_stage_prerequisite_found(tmp_path: Path, monkeypatch):
     """AC-3: bth submit succeeds when validation stage prerequisite is found."""
     from bathos.catalog import write_run
@@ -632,6 +633,7 @@ value = "float"
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_submit_ac9_writes_submit_provenance_record(tmp_path: Path, monkeypatch):
     """AC-9 Part 1: bth submit writes submit-provenance Parquet record after successful submit."""
     monkeypatch.chdir(tmp_path)

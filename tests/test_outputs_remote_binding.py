@@ -487,7 +487,8 @@ def test_runner_remote_strict_output_binding_and_sidecar_cache(tmp_path: Path, m
     assert cached_sc.read_text(encoding="utf-8") == sc_text
 
     # Delete original sidecar to verify bundle export recovers from ~/.bth/sidecar-cache/<sha[:2]>/
-    run_id = json.loads(cli_ok.output)["run_id"]
+    # stdout only: the pushed-branch gate's stderr line (no_remote, this repo has no remote) is not JSON.
+    run_id = json.loads(cli_ok.stdout)["run_id"]
     sc.unlink()
     bundle_out = tmp_path / "cached.bthbundle"
     exp = export_run_bundle(run_id, bundle_out, catalog_dir=cat)

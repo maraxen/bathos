@@ -22,7 +22,8 @@ Every `[[use]]` declares one closed `parity_kind` (and therefore every cell refe
 - **Three-way verdicts for `association`:** `pass` when interval lower bound `>= threshold`; `fail` when upper bound `< threshold`; `inconclusive` otherwise (or `statistic_undefined` when `< min_n`, zero variance, or all-tied ranks). A correlation or rank statistic **must** declare `association` (`G10`) — correlation measures association, not agreement, and can never badge `BEHAVIOURAL` or `WITHIN-TOLERANCE`.
 - **Multiplicity (`holm` vs `none`):** Required on `distributional`, `association`, and `behavioural` corpus uses with `threshold < 1.0`, with a `judgement_id`. Applies across the record's cells of that use via `bathos.parity.grader_kinds.apply_holm_multiplicity_to_cells`.
 - **Non-float evidence (strings, `bool`, `int64`):** Only `bitwise` and `behavioural` apply. Declaring `within_tolerance`, `distributional`, `association`, or `approximate` on identifiers, flags, or `int64` counts fails `G10`.
-- **Rejections vs crashes:** Outcomes listed in `rejects_with` before results (exception names or exit codes) count as rejections; any unlisted exception, signal, or timeout is `crashed` and never agrees (even with a crash on the other side). Both sides rejecting agrees (rejection reasons are not compared).
+- **Rejections vs crashes:** Outcomes listed in `rejects_with` before results (exception names or exit codes) count as rejections; any unlisted exception, signal, or timeout is `crashed` and never agrees (even with a crash on the other side). Both sides rejecting agrees (rejection reasons are not compared). An exception is listed by its class name or full name, never by a base class.
+- **A recorded call that raised never disappears:** in every kind of use, a raise on either side that is not an agreed rejection fails the cell, whatever the other calls returned, and the result names the exception and the input. See "Disclosing a refusal".
 - **Corpus cells (`pooling_rule = "per_input"`):** Allowed only for `bitwise`, `within_tolerance`, and `behavioural`. Declares `corpus_sha256` (sorted unique 64-hex input digests stored before results) and `min_n >= 1`; per-use corpus lists must be pairwise disjoint. `bitwise` and `within_tolerance` require every input to agree (`threshold = 1.0`). `behavioural` may declare `threshold` in `(0, 1]` with `interval = "clopper_pearson"` when `< 1.0` (badge shows `tolerated failing inputs (f of T)`).
 - **Partial order ("never report weaker as stronger"):** The grader applies **one** implication only: `bitwise => within_tolerance`. All other pairs are non-implications. If evidence fails the declared kind (or a `bitwise` capture lacks full precision), the cell fails with `kind_shortfall` (`G10`).
 
@@ -72,12 +73,29 @@ precedent = { followed = ["seed_bland_altman_1986"], departure_reason = "" }
 ```
 <!-- example:end -->
 
+## Disclosing a refusal: the port refuses, the original does not
+
+A port may refuse, on purpose, an input the original answers. Disclose it; do not drop the input or the call.
+
+1. Give the refused inputs **their own cell** in `[[cell_plan]]`, with `discrepancy_id` naming the entry below. The other cells keep the inputs both sides answer.
+2. Before any result, register a `[[discrepancy]]` with `kind = "policy_difference"`, `we_follow = "neither"`, a `reason`, a `format_citation` (a source, version, section and sha256, or `none_found = true` with `searched`), a `reproduction_run_id`, an `our_test_run_id` (a run with a recorded actor or session, without which the cell gets `deviation_unevidenced`), `normal_cell_ids` (a passing cell) and a `judgement_id` (`resolve_discrepancy`, by someone other than the test runner). Late registration fails the cell.
+3. In the script, call both sides through `compared_call` on the same input and keep the port's raised record. `write_cell_evidence` still needs a port array for the cell: store a marker of the output's shape (for integer labels, all `-1`). Nothing compares it.
+4. The cell is graded `declared_deviation`, and the clause reads `PASSES EXCEPT DECLARED DEVIATIONS (n)`, never plain `PASSES`. The report names the exception and the input.
+
+**Raise your own exception class for a deliberate refusal** (for example `class UnsupportedInput(ValueError)`). Two `ValueError`s cannot be told apart, so a bug would read as your policy. The grader accepts whichever exception was recorded: a reviewer reads the reason against the named exception.
+
+**When a recorded raise fails an honest cell.** After a passing error such as a full disk, record a new run and supersede the old one: `bth supersede add run OLD run NEW "reason"`. A refusal counts as agreed only when both sides got the same input (same digest) and the reference is not sealed: call both through wrappers that take the same arrays, and leave out inputs that a sealed reference does not hold.
+
+In a `per_input` cell, an input stated as rejected with a listed exception instead counts as a failing input against `threshold`, and the result says "the port refused N of T inputs that the reference answered".
+
 ## Negative Controls for Uses (G23)
 
 Every `[[use]]` — including any `fallback_use` — must declare a `negative_control` proving the metric and evidence pipeline actually fire when broken:
 
 - **Planted defect in code path:** The defect sits inside the implementation's executed code path and runs through the **same** evidence script/pipeline, not a toy mock.
 - **Actor separation (G23):** The negative-control run must be executed by an actor **different from** the `choose_metric` judgement's actor.
+- **Recorded run (G23):** The control must cite a completed run of this project and carry the `compared_call` records that produced its arrays; under a sealed reference its reference arrays must equal the dump's members. Call records are written by the caller; they do not prove that the code ran. Full list: the **parity-report** skill, section 5.
+- **Which actors differ (G23):** set by `[parity] same_agent_rule` (default `session`).
 - **Clean detection (`n_crashed == 0`):** The mutant run must fail the cell's gating metric without crashing (no NaN, Inf, shape mismatch, or unhandled exception counted as detection).
 - **Ledger feedback:** A passing G23 negative control populates the metric-choice ledger's `discriminated` field (`WP15`).
 - **Behavioural uses:** Name a concrete decision function (e.g. top-k selection by score) and verify that the planted defect flips the decisions below threshold.

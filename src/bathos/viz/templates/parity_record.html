@@ -1,0 +1,132 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>Record <span class="mono">{{ record_id }}</span></h1>
+{% include "_parity_store.html" %}
+{% if error_rows %}
+<h2>Unreadable or conflicting files for this record</h2>
+<ul>
+  {% for r in error_rows %}
+  <li class="banner banner-bad"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file or "—" }}</span>: {{ row_note(r) }}{% if r.version %} (version {{ r.version }}){% endif %}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if imported_rows %}
+  <h2>Imported reports that are not used</h2>
+  <ul>
+    {% for r in imported_rows %}
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if unattributed %}
+<h2>Unreadable files that cannot be tied to a record</h2>
+<p>These files may or may not belong to this record. Their contents could not be read far enough to name a record.</p>
+<ul>
+  {% for r in unattributed %}
+  <li><span class="state-tag">ERROR</span> <span class="mono">{{ r.file or "—" }}</span>: {{ r.reason }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if view.status == "ok" %}
+  <p class="mono">Report version {{ view.version }} · file {{ view.file }} · declaration sha256 {{ view.record_sha256 }}</p>
+  {% if chosen and chosen.source == "imported" %}
+  <p class="banner" role="status">IMPORTED REPORT: this report came from a bundle; it was not graded in this store.</p>
+  {% endif %}
+  {% if chosen and chosen.conflict %}
+  <p class="banner banner-bad" role="alert">CONFLICT: {{ chosen.conflict }}. This page shows {{ view.file }}; do not rely on it.</p>
+  {% elif not tier.verified and tier.reason.startswith("older badge format") %}
+  <p class="banner banner-bad" role="alert">NOT VERIFIED, {{ tier.reason }}. Do not rely on the verdicts below until it is regraded.</p>
+  {% elif not tier.verified %}
+  <p class="banner banner-bad" role="alert">NOT VERIFIED: this report failed its integrity check. It was changed after it was written, or was written by a bathos version that formats badges differently (regrade it to tell which). Do not rely on the verdicts below.{% if tier.reason %} ({{ tier.reason }}){% endif %}</p>
+  {% elif chosen and chosen.stale %}
+  <p class="banner banner-bad" role="alert">{{ chosen.stale }}.</p>
+  {% elif chosen and chosen.declaration == "older" %}
+  <p class="banner" role="status">OLDER DECLARATION: {{ chosen.older_note }}</p>
+  {% elif superseded %}
+  <p class="banner" role="status">SUPERSEDED: this is report version {{ view.version }}. The {{ "newest readable" if latest_reason else "latest" }} version is {{ latest }}.{% if latest_reason %} Note: {{ latest_reason }}.{% endif %}</p>
+  {% elif latest_reason %}
+  <p class="banner banner-bad" role="status">NEWEST READABLE: report version {{ view.version }} is the newest readable version, not labelled LATEST because {{ latest_reason }}.</p>
+  {% else %}
+  <p class="banner" role="status">LATEST: report version {{ view.version }} is the newest version of this declaration.</p>
+  {% endif %}
+
+  {% if chosen and chosen.other_store %}<p class="banner" role="status">Note: {{ chosen.other_store }}.</p>{% endif %}
+  {% if chosen and tier.verified and not chosen.stale and not chosen.conflict %}
+  <p>Verdict: <strong>{{ chosen.overall or "—" }}</strong>{% if chosen.verdicts %} · cells: {{ chosen.verdicts }}{% endif %}</p>
+  {% endif %}
+
+  <h2>Verification</h2>
+  <ul>
+    <li>T0–T2 chain: {% if tier.verified and chosen and chosen.stale %}<strong>INTACT, BUT OUT OF DATE</strong>{% elif tier.verified %}<strong>VERIFIED IN-MEMORY</strong>{% else %}<strong>NOT VERIFIED</strong>{% if tier.reason %} ({{ tier.reason }}){% endif %}{% endif %}</li>
+    <li>T3 store and bundle members: <strong>NOT CHECKED</strong> on this page. Member status and reason come from the bundle manifest; no member bytes are served.</li>
+  </ul>
+
+  {% if versions|length > 1 %}
+  <h2>Versions</h2>
+  <ul>
+    {% for v in versions %}
+    <li><a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ view.record_sha256 }}&amp;report_version={{ v.version }}">version {{ v.version }}</a> · <span class="state-tag">{{ row_state(v) }}</span></li>
+    {% endfor %}
+  </ul>
+  {% for d in diff_pairs %}
+  <p><a href="{{ d.href }}">Compare version {{ d.a }} with version {{ d.b }}</a></p>
+  {% endfor %}
+  {% endif %}
+
+  <h2>Report</h2>
+  {% if has_body %}
+  <iframe title="Report for record {{ record_id }}" src="{{ frame_src }}" sandbox="allow-scripts"></iframe>
+  {% else %}
+  <p class="banner banner-bad" role="alert">The full report could not be rendered ({{ render_reason }}). Cells are listed without the verdict matrix.</p>
+  <table>
+    <thead><tr><th>Cell</th><th>Verdict</th></tr></thead>
+    <tbody>{% for c in fallback_cells %}<tr><td class="mono">{{ c.cell_id }}</td><td>{{ c.verdict }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+
+  <h2>Bundle members</h2>
+  {% if members.status == "ok" %}
+  <p>{% for k, v in members.counts|dictsort %}{{ k }}: {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <table>
+    <thead><tr><th>Section</th><th>Status</th><th>Reason</th></tr></thead>
+    <tbody>{% for m in members.members %}<tr><td>{{ m.section }}</td><td>{{ m.status }}</td><td>{{ m.reason or "" }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}
+  <p class="banner banner-bad">Bundle members not shown: {{ members.reason }}</p>
+  {% endif %}
+
+  <h2>Evidence runs</h2>
+  <p>As recorded when the report was built. Later changes to a run are not shown here.</p>
+  {% if evidence %}
+  <ul>
+    {% for e in evidence %}
+    <li>{% if e.loaded %}<a href="/runs/{{ e.run_id|urlencode }}">{{ e.run_id }}</a>{% else %}<span class="mono">{{ e.run_id }}</span>{% endif %} · status {{ e.status }} · outcome {{ e.outcome or "none" }} · {{ e.validity_state or "validity unknown" }}{% if e.git_dirty %} · uncommitted changes{% endif %}{% if e.check %} <span class="state-tag banner-bad">CHECK</span>{% endif %}{% if not e.loaded %} · not loaded by bth view{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>The report lists no evidence runs.</p>
+  {% endif %}
+{% else %}
+  {% if store_status == "ok" or store_status == "" %}
+  <p class="banner banner-bad" role="alert">{{ view.status|upper|replace("_", " ") }}: {{ view.reason or "no report is available for this record" }}</p>
+  {% endif %}
+  {% if rows %}
+  <h2>Store rows for this record</h2>
+  <table>
+    <thead><tr><th>State</th><th>Version</th><th>Declaration sha256</th><th>File</th><th>Reason</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td><span class="state-tag">{{ row_state(r) }}</span></td>
+        <td>{% if r.status in ["ok", "superseded"] %}<a href="/parity/records/{{ record_id|urlencode }}?record_sha256={{ r.record_sha256 }}&amp;report_version={{ r.version }}">version {{ r.version }}</a>{% else %}{{ r.version or "—" }}{% endif %}</td>
+        <td class="mono" title="{{ r.record_sha256 }}">{{ r.record_sha256[:12] or "—" }}</td>
+        <td class="mono">{{ r.file or "—" }}</td>
+        <td>{{ row_note(r) }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% endif %}
+<p><a href="/parity/records/{{ record_id|urlencode }}/history">History of this record</a> · <a href="/parity">All parity records</a></p>
+{% endblock %}

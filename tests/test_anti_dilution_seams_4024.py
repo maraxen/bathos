@@ -7,6 +7,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from bathos.catalog import init_catalog, read_runs
 from bathos.invariants.config import InvariantsConfig
 from bathos.invariants.seams import derive_seams, propose_orthogonal_axes
@@ -117,6 +119,9 @@ def test_anti_dilution_diagnostics_without_result_schema_boilerplate(tmp_path: P
     assert diag["component_nondegeneracy"]["active_head"] == "nondegenerate"
 
 
+@pytest.mark.usefixtures(
+    "no_remote_repo"
+)  # the sidecar stage is invalid, so it gates as validation (#4272)
 def test_runner_records_anti_dilution_and_linter_advises_on_composite_sidecar(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:

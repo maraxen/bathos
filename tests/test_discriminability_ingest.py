@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import subprocess
 from pathlib import Path
 
 import duckdb
@@ -325,6 +326,8 @@ def test_sidecar_claim_discriminates_decides_union_gate_at_conclude(
 
     project = tmp_path / "proj"
     project.mkdir()
+    # #4272: a campaign run is a finding, and a finding outside git is refused.
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
     (project / ".bth.toml").write_text('[project]\nslug = "proj"\n', encoding="utf-8")
     cat = tmp_path / "catalog"
     init_catalog(cat)

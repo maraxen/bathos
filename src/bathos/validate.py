@@ -13,6 +13,7 @@ from typing import Any
 
 import duckdb
 
+from bathos.runlog.fold_runs import FOLDED_RESULT_KEYS
 from bathos.sidecar import (
     BREAKDOWN_DIRECTIONS,
     CONTINUOUS_POPPER_METHODS,
@@ -3488,9 +3489,7 @@ def _extract_result_field(data: dict[str, Any], field_path: str) -> tuple[bool, 
     return False, None
 
 
-_FOLDED_RESULT_CONTROL_KEYS: frozenset[str] = frozenset(
-    {"epistemic_outcome", "deciding_check_for", "parity_regime", "ratchet", "reaped"}
-)
+_FOLDED_RESULT_CONTROL_KEYS: frozenset[str] = frozenset({*FOLDED_RESULT_KEYS, "reaped"})
 
 
 def read_run_result_metadata(

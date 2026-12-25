@@ -2516,7 +2516,8 @@ class TestRing1Findings5And6Report:
                     compared_calls=matching_both_sides({"scores": _oa_f6}),
                 )
         seed_passing_nc(
-            store_dir, cat_dir, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
+            store_dir, cat_dir, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx",
+            ref_arr=np.array([1.0, 2.0, 3.0], dtype=np.float32),
         )
         return repo, store_dir, cat_dir, decl_path
 
@@ -2773,8 +2774,9 @@ class TestRing1Findings5And6Report:
                 compared_calls=matching_both_sides({"scores": _oa_p1}),
             )
         seed_passing_nc(
-            store_dir1, cat1, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
-        )
+            store_dir1, cat1, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx",
+        ref_arr=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+    )
         compact(cat1)
         add_supersession_edge(
             "run", r_fail_dirty, "run", r_clean_c0, "retried failed dirty run", catalog_dir=cat1
@@ -2844,8 +2846,9 @@ class TestRing1Findings5And6Report:
                     compared_calls=matching_both_sides({"scores": _oa_p2}),
                 )
         seed_passing_nc(
-            store_dir2, cat2, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx"
-        )
+            store_dir2, cat2, "aminx-frustrampnn-score-v1", "score-main", project_slug="aminx",
+        ref_arr=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+    )
         compact(cat2)
         add_supersession_edge(
             "run",

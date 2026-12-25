@@ -44,8 +44,7 @@ bathos-campaigns. A confirmation campaign with no `[obligations]`/`[claim]` flag
    trigger an obligation that then downgrades itself
 
 Each of 2, 3, 5, and 7 is independently opt-in and prints a `WARNING:` with no verdict change when
-its flag is unset — the same "observe, then enforce" posture bathos-campaigns uses for the Union
-Gate's own `--force`.
+its flag is unset — the same "observe, then enforce" posture as the Union Gate.
 
 *(Adversarial review 260828 caught this table originally omitting steps 0 and 3 entirely —
 verified against `campaigns.py:760-1184`'s actual `conclude_campaign` execution order before
