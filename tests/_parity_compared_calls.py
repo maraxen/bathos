@@ -60,6 +60,7 @@ def seed_passing_nc(
     ours_arr: Any | None = None,
     ref_arr: Any | None = None,
     per_input: Mapping[str, Any] | None = None,
+    array_key: str = "scores",
 ) -> None:
     """Seed a terminal, discriminating negative-control run for G23."""
     from datetime import UTC, datetime, timedelta
@@ -118,11 +119,12 @@ def seed_passing_nc(
             run_id=rid,
             actor=actor,
             per_input=per_input,
+            compared_calls=matching_both_sides({"v": np.zeros(1)}, {"v": np.ones(1)}),
             n_crashed=0,
             defect_location="implementation",
         )
     else:
-        oa = ours_arr if ours_arr is not None else np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        oa = ours_arr if ours_arr is not None else np.array([7.0, 8.0, 9.0], dtype=np.float32)
         ra = ref_arr if ref_arr is not None else np.array([10.0, 20.0, 30.0], dtype=np.float32)
         write_negative_control_evidence(
             store=store,
@@ -130,9 +132,9 @@ def seed_passing_nc(
             use_id=use_id,
             run_id=rid,
             actor=actor,
-            ours_arrays={"scores": oa},
-            reference_arrays={"scores": ra},
-            compared_calls=matching_both_sides({"scores": oa}, {"scores": ra}),
+            ours_arrays=(om := dict(oa) if isinstance(oa, Mapping) else {array_key: oa}),
+            reference_arrays=(rm := dict(ra) if isinstance(ra, Mapping) else {array_key: ra}),
+            compared_calls=matching_both_sides(om, rm),
             n_crashed=0,
             defect_location="implementation",
         )

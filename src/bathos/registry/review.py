@@ -26,6 +26,7 @@ from bathos.parity.judgement import (
     JudgementRecord,
     MirrorFn,
     append_judgement,
+    independence_problem,
     parse_actor,
     parse_judgement,
     read_judgements,
@@ -689,7 +690,8 @@ def _classify_row(
                         judgement_ids=ids,
                         reason=str(exc),
                     )
-                if same_actor(actor, proposer_actor):
+                why_same = independence_problem(actor, proposer_actor)
+                if why_same:
                     return AliasRowReviewStatus(
                         ref=entry.ref,
                         row_sha256=row_sha,
@@ -697,7 +699,10 @@ def _classify_row(
                         status="same_actor",
                         latest_choice=latest.choice,
                         judgement_ids=ids,
-                        reason=f"judgement {rec.id} violates D5: reviewer and proposer are the same actor",
+                        reason=(
+                            f"judgement {rec.id} violates D5: reviewer and proposer are the same actor "
+                            f"({why_same})"
+                        ),
                     )
                 if chain_ok:
                     try:

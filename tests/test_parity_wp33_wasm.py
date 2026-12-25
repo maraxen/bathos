@@ -35,6 +35,7 @@ from bathos.registry.extractors.wasm_exports import WasmExportsExtractor
 from bathos.registry.models import ReferenceSurface, RegistrySnapshot
 from bathos.registry.store import save_registry
 from bathos.schema import Run
+from tests._parity_compared_calls import matching_both_sides
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -358,6 +359,7 @@ def _seed_store_for_decl(
         actor={"kind": "person", "name": "Independent Reviewer"},
         ours_arrays={"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)},
         reference_arrays={"scores": np.array([3.5, 5.5, 7.5], dtype=np.float64)},
+        compared_calls=matching_both_sides({"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)}, {"scores": np.array([3.5, 5.5, 7.5], dtype=np.float64)}),
     )
 
     jdg_path = tmp_path / f"{store_name}_judgements.jsonl"
