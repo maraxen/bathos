@@ -36,7 +36,6 @@ from typing import Any, NotRequired, TypedDict
 
 from bathos.errors import ParityStoreError
 from bathos.parity.history import (
-    _name_version,
     _parse_json_obj,
     _upgrade_if_needed,
     brought_by_import,
@@ -47,6 +46,7 @@ from bathos.parity.history import (
     query_parity_history,
     report_check,
     stale_result_note,
+    stored_result_files,
 )
 from bathos.parity.ledger import (
     LEDGER_DIRNAME,
@@ -774,11 +774,6 @@ def _build_index_uncached(
             )
     own_results.update(stored_results)
     result_files: dict[str, list[tuple[int, Path]]] = {}
-    stored_files = [
-        (_name_version(p.name), p)
-        for p in sorted((store.root / "results").glob("*.json"))
-        if not (is_imported_file(p, imp) or brought(p))
-    ]
     for rid in sorted(set(decl_paths) | set(result_paths) | {k[0] for _p, _r, k in entries}):
         _reports, found_results = local_record_files(
             rid, decl_paths.get(rid, []), result_paths.get(rid, [])
@@ -865,7 +860,8 @@ def _build_index_uncached(
                     report_obj = {}
                 row["stale"] = stale_result_note(
                     str(report_obj.get("result_sha256") or ""),
-                    result_files.get(key[0], []) + stored_files,
+                    result_files.get(key[0], [])
+                    + stored_result_files(store.root, key[0], brought),
                     key[0],
                     key[1],
                     result_cache,

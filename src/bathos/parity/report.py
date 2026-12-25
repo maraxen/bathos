@@ -4205,6 +4205,7 @@ def _show_stale_note(
         is_imported_file,
         local_record_files,
         stale_result_note,
+        stored_result_files,
     )
     from bathos.parity.store import ParityStoreUnavailableError
 
@@ -4236,11 +4237,7 @@ def _show_stale_note(
     results = [e for e in results if not is_imported_file(e[1], imported_root)]
     if store is not None:
         brought = brought_by_import(store.root)
-        results += [
-            (_name_version(p.name), p)
-            for p in sorted((store.root / "results").glob("*.json"))
-            if not (is_imported_file(p, imported_root) or brought(p))
-        ]
+        results += stored_result_files(store.root, rid, brought)
     return stale_result_note(
         str(report.get("result_sha256") or ""),
         results,

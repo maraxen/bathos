@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -1036,6 +1037,8 @@ def validate_arrays_for_kind(
 
 
 STORED_MASK_FLAG = "stored_mask_not_applied"
+# mask, masks, mask_1, x_mask, pad.mask; not masked_scores or mask_ratio.
+_MASK_NAME = re.compile(r"(^|[._-])masks?([._-]?\d+)?$", re.IGNORECASE)
 
 
 def stored_mask_keys(
@@ -1053,7 +1056,7 @@ def stored_mask_keys(
             key
             for amap in array_maps
             for key in amap
-            if key in named or key == "mask" or key.endswith("_mask")
+            if key in named or _MASK_NAME.search(key)
         }
     )
 
@@ -1062,7 +1065,8 @@ def stored_mask_text(keys: Sequence[str]) -> str:
     listed = ", ".join(f"`{k}`" for k in keys)
     return (
         f"stores a mask ({listed}). Built-in metrics do not apply masks and would count it as "
-        "data. Remove masked values before storing, or use a declared metric with `mask_key`."
+        "data. Remove masked values before storing, or use a declared metric with `mask_key`. "
+        "If it is not a mask, rename the array."
     )
 
 

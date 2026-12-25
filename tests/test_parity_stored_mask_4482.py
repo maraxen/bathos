@@ -164,7 +164,7 @@ def _assert_mask_refused(graded: Any, key: str = "samples_mask") -> None:
     assert reason == (
         f"`{cell['cell_id']}` stores a mask (`{key}`). Built-in metrics do not apply masks and "
         "would count it as data. Remove masked values before storing, or use a declared metric "
-        "with `mask_key`."
+        "with `mask_key`. If it is not a mask, rename the array."
     )
     assert not {"value", "ci_low", "ci_high", "mde", "n_ours", "n_ref"} & set(cell["metric_values"])
     assert [c["axes"]["result"]["value"] for c in graded.result["clauses"]] == ["INCONCLUSIVE"]
@@ -253,7 +253,7 @@ def test_no_mask_is_unchanged(tmp_path: Path) -> None:
     graded, decl_path, store, cat = _grade(
         tmp_path, [({"samples": _values()}, {"samples": _values()})]
     )
-    assert _cell(graded)["verdict"] == "pass"
+    assert _cell(graded)["verdict"] == "pass", _cell(graded)["flags"]
     assert FLAG not in json.dumps(graded.result)
 
 
@@ -298,7 +298,7 @@ def test_holm_keeps_the_family_size(tmp_path: Path) -> None:
     graded, *_ = _grade(tmp_path, [clean], multiplicity="holm", cells=cells, second=masked)
     by_axis = {c["axis_value"]: c for c in graded.result["cells"]}
     assert by_axis["b"]["verdict"] == "inconclusive"
-    assert by_axis["a"]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+    assert by_axis["a"]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025), by_axis["a"]["flags"]
 
 
 def test_verify_of_a_result_that_counted_the_mask_asks_for_a_regrade(
@@ -312,7 +312,7 @@ def test_verify_of_a_result_that_counted_the_mask_asks_for_a_regrade(
         for module in (grader, grader_kinds):
             old.setattr(module, "stored_mask_keys", lambda *_args: [])
         graded, decl_path, store, cat = _grade(tmp_path, [(_masked(1.0, mask), _masked(0.0, mask))])
-    assert _cell(graded)["verdict"] == "pass"
+    assert _cell(graded)["verdict"] == "pass", _cell(graded)["flags"]
 
     with pytest.raises(grader.ParityVerifyError, match="graded under an older rule.*Regrade"):
         grade_parity_record(
@@ -353,3 +353,52 @@ def test_result_from_before_the_scope_lines_still_verifies(
         decl_path, parity_store=store, catalog_dir=cat, verify=True, track_run=False
     )
     assert verified.verified
+
+
+@pytest.mark.parametrize("masked_first", [True, False])
+def test_one_sided_mask_in_one_run_and_another_mismatch_in_the_other(
+    tmp_path: Path, masked_first: bool
+) -> None:
+    one_sided = ({"samples": _values(), "samples_mask": _mask()}, {"samples": _values()})
+    mismatch = ({"samples": _values(), "extra": _values()}, {"samples": _values()})
+    runs = [one_sided, mismatch] if masked_first else [mismatch, one_sided]
+    graded, decl_path, store, cat = _grade(tmp_path, runs)
+
+    args = ["parity", "grade", str(decl_path), "--parity-store", str(store)]
+    args += ["--catalog-dir", str(cat), "--no-track"]
+    out = CyclopticRunner().invoke(app, args)
+    assert out.exit_code == 0, (out.output, out.exception)
+    cell = _cell(graded)
+    assert cell["verdict"] == "fail"
+    reason = cell["metric_values"]["reason"]
+    assert reason.startswith(f"`{cell['cell_id']}` stores a mask (`samples_mask`)")
+    assert f"STORED MASK [{cell['cell_id'][:12]}]: {reason}" in out.output
+    _path, report = build_parity_report(
+        graded.result_path, decl_path=decl_path, parity_store=store, catalog_dir=cat
+    )
+    section = render_report_markdown(report).split("## Stored masks")[1].split("\n## ")[0]
+    assert "stores a mask" in section
+
+
+def test_mask_on_both_sides_and_a_mismatched_run_names_the_cell(tmp_path: Path) -> None:
+    mask = _mask()
+    both = (_masked(0.0, mask), _masked(0.0, mask))
+    mismatch = ({"samples": _values(), "extra": _values()}, {"samples": _values()})
+    graded, *_ = _grade(tmp_path, [both, mismatch])
+    cell = _cell(graded)
+    assert cell["metric_values"]["reason"].startswith(f"`{cell['cell_id']}` stores a mask")
+
+
+@pytest.mark.parametrize("name", ["masks", "mask_1", "MASK", "pad.mask"])
+def test_other_mask_names(tmp_path: Path, name: str) -> None:
+    mask = _mask().astype(np.float32)
+    graded, *_ = _grade(tmp_path, [(_masked(1.0, mask, name), _masked(0.0, mask, name))])
+    _assert_mask_refused(graded, name)
+    assert "If it is not a mask, rename the array." in _cell(graded)["metric_values"]["reason"]
+
+
+def test_names_that_only_contain_the_word_are_not_masks() -> None:
+    from bathos.parity.grader_kinds import stored_mask_keys
+
+    names = ["masked_scores", "mask_ratio", "unmask", "samples"]
+    assert stored_mask_keys("distributional", {}, [dict.fromkeys(names)]) == []

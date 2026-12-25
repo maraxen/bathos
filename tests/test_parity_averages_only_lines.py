@@ -97,3 +97,13 @@ def test_other_kinds_get_no_line(tmp_path: Path) -> None:
     values = {"samples": masks._values()}
     graded, *_ = masks._grade(tmp_path, [(values, values)], kind="association")
     assert "what_this_run_can_and_cannot_establish" not in graded.result
+
+
+def test_a_side_with_one_value_was_not_compared() -> None:
+    from bathos.parity.grader import _distributional_scope_lines
+
+    use = {"id": "u1", "independent_unit": "sample", "parity_kind": "distributional"}
+    values = {"n_ours": 1, "n_ref": 1, "reason": "TOST requires at least 2 observations per side"}
+    cells = [{"cell_id": "a", "use_id": "u1", "declared_kind": "distributional", "metric_values": values}]
+    (line,) = _distributional_scope_lines(cells, {"u1": use}, {}, {})
+    assert "No values were compared" in line

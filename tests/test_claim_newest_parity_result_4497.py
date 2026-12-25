@@ -169,3 +169,154 @@ def test_older_declaration_pin_says_when_the_newer_one_fails(tmp_path, monkeypat
 
     assert vres.ok, _messages(vres)
     assert any("pins an older declaration" in info for info in vres.infos), vres.infos
+
+
+def _grade_to(fx: dict[str, Any], out: Path, as_of: str) -> None:
+    grade_parity_record(
+        fx["decl_path"],
+        parity_store=fx["store"],
+        catalog_dir=fx["cat"],
+        as_of=as_of,
+        output_path=out,
+        track_run=False,
+    )
+
+
+def _version(fx: dict[str, Any], number: int) -> Path:
+    return fx["repo"] / f"{fx['record_id']}.v{number}.parity.result.json"
+
+
+def test_date_only_as_of_is_read_as_utc(tmp_path, monkeypatch) -> None:
+    from bathos.parity.history import stale_result_note
+
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    first = Path(fx["graded"].result_path)
+    _grade_to(fx, first, "2026-12-05")
+    _grade_to(fx, _version(fx, 2), "2026-12-10T00:00:00Z")
+    _grade_to(fx, _version(fx, 3), "2026-12-12T00:00:00Z")
+
+    vres = _validate(fx)
+
+    assert vres.ok, _messages(vres)
+    newest = _version(fx, 3)
+    note = stale_result_note(
+        __import__("hashlib").sha256(newest.read_bytes()).hexdigest(),
+        [(1, first), (2, _version(fx, 2)), (3, newest)],
+        fx["record_id"],
+        "",
+        {},
+    )
+    assert note == ""
+
+
+def test_a_readable_newer_result_settles_an_unreadable_one(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    _grade_to(fx, _version(fx, 2), LATER)
+    _version(fx, 2).write_text("{not json", encoding="utf-8")
+    _grade_to(fx, _version(fx, 3), "2026-12-07T12:00:00Z")
+
+    vres = _validate(fx)
+
+    assert vres.ok, _messages(vres)
+
+
+def test_another_records_unreadable_file_does_not_block(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    (fx["store"] / "results").mkdir(exist_ok=True)
+    (fx["store"] / "results" / "other-record.json").write_text("{", encoding="utf-8")
+
+    vres = _validate(fx)
+
+    assert vres.ok, _messages(vres)
+
+
+def test_refusal_names_the_unreadable_file_and_what_to_do(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    broken = _regrade(fx, LATER)
+    broken.write_text("{not json", encoding="utf-8")
+
+    message = _messages(_validate(fx))
+
+    assert str(broken) in message
+    assert "Restore or remove" in message
+    broken.unlink()
+    assert _validate_again(fx).ok
+
+
+def _validate_again(fx: dict[str, Any]) -> Any:
+    from bathos.claim import _resolve_parity_record_bundle
+
+    bundle = _resolve_parity_record_bundle(
+        fx["record_ref"], parity_store=fx["store"], workspace_root=fx["repo"]
+    )
+    return type("R", (), {"ok": not bundle["result_problem"]})
+
+
+def test_unreadable_import_list_refuses(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    _set_result(_regrade(fx, LATER), "FAILS", LATER)
+    listing = fx["store"] / "import_provenance"
+    listing.mkdir(exist_ok=True)
+    (listing / "damaged.json").write_text("{", encoding="utf-8")
+
+    vres = _validate(fx)
+
+    assert not vres.ok
+    assert "damaged.json" in _messages(vres)
+
+
+def _graded_elsewhere(path: Path, store: str) -> None:
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    for meta in (obj["parity_store"], obj["grade_inputs"]["parity_store"]):
+        meta["path"] = store
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+
+
+def test_pass_from_another_store_does_not_cover_a_fail_here(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    _set_result(Path(fx["graded"].result_path), "FAILS", "2026-11-30T12:00:00Z")
+    newer = _regrade(fx, LATER)
+    _graded_elsewhere(newer, "/elsewhere/store-b")
+
+    vres = _validate(fx)
+
+    assert not vres.ok
+    message = _messages(vres)
+    for part in (str(newer), str(fx["graded"].result_path), "/elsewhere/store-b", str(fx["store"])):
+        assert part in message, message
+
+
+def test_pass_from_another_store_over_a_pass_here_validates(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    _set_result(Path(fx["graded"].result_path), "PASSES", "2026-11-30T12:00:00Z")
+    _graded_elsewhere(_regrade(fx, LATER), "/elsewhere/store-b")
+
+    vres = _validate(fx)
+
+    assert vres.ok, _messages(vres)
+
+
+def test_an_unreadable_version_1_still_blocks(tmp_path, monkeypatch) -> None:
+    """A plain grade rewrites version 1, so it may be newer than a regrade."""
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    _regrade(fx, LATER)
+    first = Path(fx["graded"].result_path)
+    first.write_text("{not json", encoding="utf-8")
+
+    vres = _validate(fx)
+
+    assert not vres.ok
+    assert str(first) in _messages(vres)
+
+
+def test_following_the_advice_for_a_result_without_a_usable_time(tmp_path, monkeypatch) -> None:
+    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    second = _regrade(fx, LATER)
+    _set_result(second, "PASSES", "2026-12-10T00:00:00")
+
+    message = _messages(_validate(fx))
+    assert f"move aside {second}" in message
+
+    second.rename(second.with_suffix(".aside"))
+    _grade_to(fx, _version(fx, 3), "2026-12-12T00:00:00Z")
+    assert _validate_again(fx).ok

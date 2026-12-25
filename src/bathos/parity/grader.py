@@ -4345,10 +4345,13 @@ def _evaluate_cell(
             )
             for key in _MASK_POLLUTED_VALUES:
                 base_row["metric_values"].pop(key, None)
-            base_row["metric_values"]["reason"] = f"`{cell_id}` {stored_mask_text(masks)}"
             for out in (raw_pairs_out, p_values_out):
                 if out is not None:
                     out.pop(cell_id, None)
+
+        # Every flagged cell says why, also one that a different fault keeps at fail.
+        if STORED_MASK_FLAG in flags:
+            base_row["metric_values"]["reason"] = f"`{cell_id}` {stored_mask_text(masks)}"
 
         base_row["achieved_kinds"] = achieved_kinds
         base_row["verdict"] = verdict
@@ -6796,8 +6799,15 @@ def _distributional_scope_lines(
             if unit
             else "No independent unit was declared."
         )
+        # An undefined procedure (one value a side, say) records n but compares nothing.
         counts = sorted(
-            {(mv["n_ours"], mv["n_ref"]) for mv in values if "n_ours" in mv and "n_ref" in mv}
+            {
+                (mv["n_ours"], mv["n_ref"])
+                for mv in values
+                if "n_ours" in mv
+                and "n_ref" in mv
+                and (mv.get("value") is not None or mv.get("ci_low") is not None)
+            }
         )
         if not counts:
             subject = "the built-in metric compares"
