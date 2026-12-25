@@ -5,7 +5,7 @@ status: draft
 task_id: 261224_parity-report-evidence-links
 date: '261224'
 backlog_ids: '7336, 7376, 7437, 7439, 7440, 7444, 7450'
-adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender dsp_1c47e21efc0945ce applied in draft 3; draft 4 dsp_1f30da110f0674c3'
+adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender dsp_1c47e21efc0945ce applied in draft 3; draft 4 dsp_1f30da110f0674c3; draft 5 dsp_e78ea1213e79acef, shared rules open'
 ---
 # Parity report: from a sentence to its evidence and code
 
@@ -98,7 +98,7 @@ could drop out. [V] The first row that fits decides:
 | 3 | A counted cell fails | Not supported |
 | 4 | A counted cell is inconclusive or contested | Inconclusive |
 | 5 | A hard rule of section 9 is broken, or an error the owner named went unnoticed in every check of the use | Not established, and which rule or error |
-| 6 | Anything is missing: cells not run, not covered or waived, declared deviations, stale results, or a hard rule the tool could not check | Supported, with gaps, and each gap named |
+| 6 | Anything is missing: cells not run, not covered or waived, declared deviations, stale results, a hard rule the tool could not check, or an error the owner named with outcome "gap" (section 9) | Supported, with gaps, and each gap named |
 | 7 | None of the above | Supported |
 
 An entry in the notes that names no declared use reads "Described only, no limit set". The grader's own words for
@@ -112,17 +112,18 @@ residues would have missed it"). There is no computed "narrow margin" label; its
 
 | Speed file | Reader sees |
 |---|---|
-| Has measured rows | The ratio, original ÷ port, computed from rows with the same size, batch, precision and hardware; one per release of the original it was compared with. Hardware, settings, precision and sizes beside it |
+| Has measured rows, whatever `claim` says | The ratio per size, original ÷ port, computed from rows with the same size, batch, precision and hardware; one per release of the original it was compared with. Hardware, settings, precision and sizes beside it |
+| Has measured rows, but no pair with the same conditions | "Speed: measured, no comparable pair", with the rows |
 | Has a claim and no run | "Speed: claimed, no run recorded" |
-| Says `none` | "Speed: not measured, none claimed" |
+| Says `none` and has no rows | "Speed: not measured, none claimed" |
 | Does not exist | "Speed: not recorded" |
 
 The port's own sentence appears only beside the ratio, as "claimed". Extrapolated values are printed as such and never enter
-the ratio. A set-up without accuracy evidence adds "accuracy not checked here".
+the ratio. Sizes that ran out of memory or failed are listed. A set-up without accuracy evidence adds "accuracy not checked here".
 
 **Tested range.** Per axis: the range needed by the use, the stated range, the tested range, the number of inputs, and
 the largest untested interval in the axis's own units. For a list of allowed values: the values not tested. For two axes:
-every tested pair that no other input reaches or exceeds on both. Only inputs whose unit finished count, duplicates once; refused, crashed and dropped
+every tested pair of values that no other tested pair reaches or exceeds on both. Only inputs whose unit finished count, duplicates once; refused, crashed and dropped
 inputs are listed. Outside the tested range reads "stated, not tested" (rule 8). A scope narrowed after the port's results
 says so. The table comes from the scope file (section 9).
 
@@ -241,7 +242,7 @@ original and port stand side by side on a wide screen.
 "Loaded" does not mean that these lines ran, and the page does not say so. **"Tested" belongs to the difference, not
 to a code block:** "Changing this cause changed the result" appears only with a linked attribution arm, and an arm
 names a difference, not a line. [V] In the mock's case the port ran in its own process
-and none of its files is among the 341 recorded modules [V], so its code can be `read` at most. A block from a
+and none of its files is among the recorded modules [V], so its code can be `read` at most. A block from a
 run with uncommitted changes carries a warning.
 
 **Link or excerpt.**
@@ -318,7 +319,7 @@ This is the master list for this spec and its companion. **The owner approved ru
 | 9 | Independent check | Mark: "Not independently checked" | Audits found the most faults, but a refusal cannot produce a good audit |
 | 10 | Consequence of each difference | Mark: "Consequence not stated" | |
 | 11 | Sample too small for its margin | Mark: "Descriptive only" | |
-| 12 | Environment and settings recorded | Mark | One flag changed speed 1,170-fold (epic, F6) |
+| 12 | Environment and settings recorded | Mark | One flag changed speed by orders of magnitude (epic, F6) |
 | 13 | Plots, breakdowns, extra measurements, wording | Free | |
 
 - **Rule 2 follows the owner's words:** a check "must catch the mildest planted error larger than the limit in
@@ -339,12 +340,14 @@ limit.
 A value has a **ratio** if its limit is above 0 and both sides are finite. Sizes use only these values. Every other value must
 match as the grader compares it: in a tolerance comparison NaN equals NaN, and −0 equals 0.
 
-A **check** is one metric, one limit and one output. For each cell of a check, the first row that fits decides:
+A **check** is one metric, one limit and one output. The table is read once for each planted error (`control_id`) and
+cell, and the first row that fits decides. Within a cell and within a check, "broken" beats "met", and "met" beats "could not
+be checked", so a gap in one planted error never hides a broken result of another.
 
 | | What happened | Rule 2 | Reader sees |
 |---|---|---|---|
-| 1 | A listed size file is missing or altered; an output has no finished run that lists its hash; the file's limit or alpha differs from the grade; one control has several planned sizes that count, on both sides of 1; or a behavioural use has stored arrays (until 4505 is fixed) | Could not be checked | Which one |
-| 2 | No value in the cell has a ratio: exact comparison, limit 0, or non-finite values | Values changed and caught: met, if both sizes are recorded. Changed but passed, or changed in the original and not in the port: broken. Nothing changed: could not be checked | The named fault, and how many values changed |
+| 1 | A listed size file is missing or altered; an output has no finished run that lists its hash; the file's limit or alpha differs from the grade; the same cell of one control has several planned sizes that count, on both sides of 1; or a behavioural use has stored arrays (until 4505 is fixed) | Could not be checked | Which one |
+| 2 | No value in the cell has a ratio: exact comparison, limit 0, or non-finite values | Values changed and caught: met, if both sizes are recorded, otherwise could not be checked. Changed but passed, or changed in the original and not in the port: broken. Nothing changed: could not be checked | The named fault, and how many values changed |
 | 3 | Planned above 1, or a value without a ratio changed in the original; but the port's graded output is identical with and without the error | Broken | "The planted error never reached the comparison" |
 | 4 | Compared above 1, or a value without a ratio differs from the original; but the check passes it | Broken | "Passed an error of 1.3 × the limit", or "3 values that must match differ, and the check passed" |
 | 5 | Either size is missing, or planned at 1 or below | Could not be checked | "No error near the limit is recorded", "The planned size (or: the compared size) is not recorded", or "No error near the limit was tried". First among the gaps |
@@ -360,19 +363,21 @@ A **check** is one metric, one limit and one output. For each cell of a check, t
 - **"Met" needs both sizes,** in row 2 as well. An empty `effect_over_limit` is not a missing size: it means that no value in
   the cell has a ratio, and `n_changed` and `verdict` decide. A size is missing only if no listed file holds the cell.
 - **Per check,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40 cells".
-- **Per use,** each check that the conclusion rests on needs its own met cell. A check without one is a gap and gets its own
+- **Per use,** each check that the conclusion rests on needs its own met cell. These are all checks in the use file, or without
+  one, all checks of the declaration for this use. A check without one is a gap and gets its own
   line: "Check B: no error near the limit is recorded". A broken check makes the use "Not established", even if another is met.
 - **All recorded attempts are listed.** Only planned sizes recorded before the compared one count, so sizing again afterwards
-  cannot turn a broken result into a gap. If several count, the first is used. Of several compared ones the last counts, but a
-  broken one stands until a later recorded run of the same control after a repair.
+  cannot turn a broken result into a gap. If several count, the first is used. Of several compared ones the last counts,
+  read with the planned ones before it, but a broken one stands until a later recorded run of the same control after a repair.
 - **A repair** means that the files of the port, the check or the harness changed. A new commit with the same files is none.
-- **A planned size recorded after the first grade** is a gap, "sized after the results". It counts, with that label, in two
-  cases: the record was graded before this format existed, or the check was repaired. Fault, scale, metric and limit must be
-  those of the stored control, and a compared entry must follow it. A broken result stays broken.
+  After a repair of the port or the harness, the earlier planned size still serves.
+- **A planned size recorded after the first grade** is a gap, "sized after the results". In two cases it counts and is no gap, but
+  keeps that label: the record was graded before this format existed, or the check was repaired. Fault, scale, metric and limit must be
+  those of the stored control, and a compared entry must follow it. Such a size never clears a broken result.
 - **Each planted error has a short reason:** how the mistake could really arise, why it would go unnoticed, which decision it
   changes. It shows beside the error.
 - **An error added to the final output** counts, and is printed as "tests the comparison only".
-- **Up to 2** in row 6 is a default that the owner can change.
+- **Up to 2** in row 7 is a default that the owner can change.
 - **What a check did not see gets its own line,** with the size: "Fault X moved this metric by 0.02 × the limit". It stays even
   if another error was caught. There is no cutoff for "near zero".
 - **An error the owner named** is judged separately; see "Errors the owner named" below.
@@ -401,9 +406,16 @@ Per check, the smallest attempt at or above `decision_scale` decides. Cells that
 
 | For the use | Reader sees |
 |---|---|
-| Unnoticed in every check | "Not established", whatever the table above says |
+| Unnoticed in every check | "Not established", whatever the rule 2 table says. A failing or inconclusive cell still comes first (section 3) |
 | Caught in some check at exactly `decision_scale` | Noticed: no gap from this error |
 | Anything else | "Supported, with gaps", and which: "masked by the port's own error", "caught only above the size that matters", or what is missing |
+
+**Versions of the use file.** The last version is read, with three limits, so that nothing disappears unseen:
+
+- A named error stays in force until the owner withdraws it, with its own `trace`. Entries are matched by `id`.
+- A changed `decision_scale` needs its own `trace` and prints "changed after results" if a grade came first. Without a `trace`
+  the old one holds.
+- A check removed after the first grade still counts.
 
 An empty list means that the owner was asked and named none. No use file gives the mark "use assumed by the agent", not a
 further gap.
@@ -421,11 +433,12 @@ writer refuses a name that exists; ids are read from the content, never from the
 | `<use_id>.<run_id>.scope.json` | `bathos.parity.tested_range.v1` | Tested range |
 | `<use_id>.<run_id>.speed.json` | `bathos.parity.speed.v1` | Speed claim, reasons and measured rows |
 
-**The companion spec's Appendix C defines every field** (final format, 25 December 2026, commit `889af22` of its repository).
+**The companion spec's Appendix C defines every field** (final format, 25 December 2026).
 This spec repeats only what the report reads. Every file holds `record_id`, `use_id`, `run_id` and `tool_version`. If the two
 specs differ on a field, the companion's wins and this one is corrected.
 
-The planned entry must come before the compared one and before the first grade, except in the two cases above. "Caught" is the
+The planned entry must come before the compared one and before the first grade, except that the two cases above may come after
+the first grade. "Caught" is the
 `verdict` in the compared file, not the negative control's. Export and `bth parity sync` copy named folders only, so both need
 this one added; otherwise another machine reads "file missing".
 
@@ -461,8 +474,8 @@ this one added; otherwise another machine reads "file missing".
 | File | Fields read |
 |---|---|
 | Use | `use_line`, `judgement_id`, `trace`; `checks[]`: `check_id`, `metric`, `limit`, `output`; `named_errors[]`: `id`, `error`, `fault`, `decision_scale`, `unit`, `size_from`, `trace`. A check of the declaration that is not listed is a gap |
-| Scope | `stage`, `plan_sha256`; `axes[]` with the needed and stated range; `inputs[]` with values and end state; `result[]` with the tested range, count, largest untested interval and values not tested; `pairs[]`. The last version is used. It adds "narrowed after results", or "stated after the results" if no version came before the first grade |
-| Speed | `claim`, `judgement_id` or `reasons_sha256`, `timing_run_id`, `results[]`; `cells[]` with side, `comparator`, size, conditions, times and `accuracy`; `extrapolated[]` |
+| Scope | `stage`, `plan_sha256`; `axes[]` with the needed and stated range; `inputs[]` with values and end state; `result[]` with the tested range, count, largest untested interval and values not tested; `pairs[]`. The last version is used. It adds "narrowed after results" if a version before the first grade stated more, or "stated after the results" if no version came before the first grade |
+| Speed | `claim`, `judgement_id` or `reasons_sha256`, `timing_run_id`, `results[]`; `cells[]` with side, `comparator`, size, conditions, times, `end_state` and `accuracy`; `extrapolated[]` |
 
 **What the tool can check today:**
 
