@@ -613,6 +613,7 @@ def test_synthetic_guard_blocks_mixed_flags_and_post_run_synthetic_true(
     assert real_run.outcome == "pass"
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_stat_005_confirmatory_fails_closed_while_exploratory_and_waived_preserve_behavior(
     tmp_path: Path, tmp_catalog: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ):

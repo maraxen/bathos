@@ -147,6 +147,7 @@ def test_sync_rsyncs_campaigns_with_update_not_ignore_existing(tmp_path: Path):
     assert any("engaging:~/projects/prolix/.bth/catalog/campaigns/" in str(a) for a in camp_cmd)
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_script_resolves_campaign_from_json_without_opening_db(tmp_catalog: Path, monkeypatch):
     import sys
 
@@ -187,6 +188,7 @@ def test_run_script_resolves_campaign_from_json_without_opening_db(tmp_catalog: 
     assert runs[0].campaign_id == campaign.id
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_run_script_opens_campaign_db_read_only_when_json_missing(tmp_catalog: Path, monkeypatch):
     import sys
 
