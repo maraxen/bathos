@@ -144,6 +144,26 @@ def qualify(value: str, qualifier: str) -> str:
     return f"{value}{qualifier}" if is_pass_value(value) else value
 
 
+# A reader that must not fail on a damaged file shows this, never a bare pass.
+UNAVAILABLE = " (headline not available)"
+
+
+def safe_qualifier(record: Mapping[str, Any]) -> str:
+    """:func:`headline_qualifier`, or :data:`UNAVAILABLE` for a record too damaged to count."""
+    try:
+        return headline_qualifier(record)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return UNAVAILABLE
+
+
+def safe_record_headline(record: Mapping[str, Any]) -> str:
+    """:func:`record_headline`, or ``"NO RESULT"`` with a note for a damaged record."""
+    try:
+        return record_headline(record)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return "NO RESULT" + UNAVAILABLE
+
+
 def record_headline(record: Mapping[str, Any]) -> str:
     """The one string for a whole record: its weakest clause value, qualified."""
     clauses = _clauses(record)

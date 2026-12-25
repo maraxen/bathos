@@ -96,15 +96,17 @@ bth blast-radius assess --instrument "aminx<0.5.6"
 bth blast-radius assess --instrument "aminx>=0.2.0,<0.5.6" --where "parity_regime.multichain = true"
 bth blast-radius assess --commit abc1234 --project myproject   # scope to one project
 bth blast-radius assess --commit abc1234 --no-flag             # report only, no ledger write
+bth blast-radius assess --commit abc1234 --save-unknown        # also record `unknown` runs
 ```
 
 Output is the full JSON report (`anchor_kind`, `anchor_value`, `changed_files`,
-`affected`, `unverifiable`, `unaffected_run_ids`) printed **before** any ledger
+`affected`, `unverifiable`, `unknown`, `unaffected_run_ids`) printed **before** any ledger
 write happens — report-then-flag is load-bearing, not incidental (it's the acceptance
 criterion that makes shadow-mode's "verdict logged, never applied" pattern trustworthy
 elsewhere in this feature too). Unless `--no-flag`, it then:
 
-1. Appends one `blast_radius_ledger` record per `affected`/`unverifiable` run
+1. Appends one `blast_radius_ledger` record per `affected`/`unverifiable` run. `unknown`
+   runs are recorded only with `--save-unknown`
 2. Propagates to campaign-level records (any campaign with ≥1 affected/unverifiable
    member run — more-severe-state-wins: `affected` beats `unverifiable`)
 3. Propagates to claim-level records (any campaign with a *registered* claim whose
@@ -119,6 +121,25 @@ Flagged 1 run(s) in blast_radius_ledger.
 Flagged 1 campaign(s).
 Flagged 1 claim(s), implicated clauses: [['H1', 'H2']]
 ```
+
+**`unknown` (`--commit` / `--commit-range`).** bathos cannot tell whether the run ran the
+changed code without the fix. Either a changed file that might be imported (anything without a
+documentation or image suffix) is not named by the run, or the run names a changed file but its
+commit neither predates nor contains the fix (a side branch). A clean run from a commit that
+contains the fix is `unaffected`. bathos records no imports.
+
+- **By default nothing is recorded.** The report lists `unknown_run_ids` and
+  `unknown_changed_files`, and `unknown_notice` (also printed last, on stderr) says so.
+  Verdicts, gates and parity cells do not change, and `blast-status` still says `clean`,
+  which means only that nothing was recorded.
+- **`--save-unknown` (MCP: `save_unknown=true`)** records them. The run is not hidden, but
+  reads as `unverifiable`: gates ask for `--ack-unverifiable` and passing parity cells turn
+  inconclusive. A recorded `unknown` does not weaken an `affected`/`unverifiable` flag, and
+  clearing that flag brings it back (`still_unknown` in the `clear` result); clear again to
+  clear the `unknown`. An `unverifiable` match behind an `affected` flag is kept the same way
+  (`still_unverifiable`).
+- Runs of another project whose commit is not in this repository are never recorded.
+- Shadow triggers and the post-commit hook record no `unknown` marks.
 
 **Gotcha — claim-level `entity_id` is a `campaign_id`, not a separate claim id.**
 There's no standalone claim identifier anywhere in bathos; a claim is always
@@ -140,6 +161,13 @@ bth blast-radius clear run <run_id> --anchor-kind instrument --anchor-value "ami
 # Clearing an instrument defect exemption (per-revision):
 bth blast-radius clear run <run_id> --anchor-kind dependency_range --anchor-value AMINX-2026-001@r1 --reason "predicate verified clean"
 ```
+
+One `clear` still clears every `affected` flag on the entity, including another commit's.
+The result lists them in `also_cleared` (and on stderr), each with the command that assesses it
+again. Read it: if your reason does not cover one, run that command.
+
+Superseded, void and archived runs are not assessed. They are listed in `not_assessed_run_ids`
+with a warning; do not report them as unaffected.
 
 Unlike **bathos-trust-ledger**'s `graduate_product`, clearing here is **not**
 attestation-gated — it requires only a non-empty `--reason` string.
@@ -166,7 +194,7 @@ was built to avoid.
 ## Querying state
 
 ```bash
-bth query blast-status run <run_id>          # clean | affected | unverifiable | cleared
+bth query blast-status run <run_id>          # clean | affected | unverifiable | unknown | cleared
 bth query blast-status campaign <campaign_id>
 bth query blast-status claim <campaign_id>    # entity_id is the campaign_id
 ```

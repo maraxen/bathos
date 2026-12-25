@@ -1,0 +1,13 @@
+{% if store_status == "not_configured" %}
+<article>
+  <h3>No parity store is configured</h3>
+  <p>{{ hint }}</p>
+  {% if store and store.trace %}
+  <details><summary>Resolution trace</summary>
+    <ul>{% for line in store.trace %}<li><code>{{ line }}</code></li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+</article>
+{% elif store_status == "error" %}
+<p class="banner banner-bad" role="alert">Error: {{ store_reason }}</p>
+{% endif %}

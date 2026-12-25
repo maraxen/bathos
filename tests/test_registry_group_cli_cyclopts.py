@@ -323,6 +323,7 @@ class TestBlastRadiusCyclopts:
 
     def test_clear_writes_record(self, tmp_catalog):
         init_catalog(tmp_catalog)
+        _catalogued("run-x", tmp_catalog)
         result = runner.invoke(
             app,
             [
@@ -359,6 +360,22 @@ def populated_catalog(tmp_catalog: Path) -> Path:
     write_run(r, tmp_catalog)
     return tmp_catalog
 
+
+
+def _catalogued(run_id: str, catalog_dir) -> None:
+    """`clear` and `blast-status` refuse a run id that is not in the catalog."""
+    write_run(
+        Run(
+            id=run_id,
+            project_slug="p",
+            command="x.py",
+            argv=["x.py"],
+            git_hash="a" * 40,
+            git_branch="main",
+            git_dirty=False,
+        ),
+        catalog_dir,
+    )
 
 def _first_run_id(catalog_dir: Path) -> str:
     import duckdb
@@ -454,6 +471,7 @@ class TestQueryCyclopts:
 
     def test_blast_status_defaults_clean(self, tmp_catalog):
         init_catalog(tmp_catalog)
+        _catalogued("run-x", tmp_catalog)
         result = runner.invoke(
             app,
             [

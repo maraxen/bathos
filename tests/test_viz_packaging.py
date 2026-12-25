@@ -12,6 +12,14 @@ def test_viz_templates_exist():
         "_runs.html",
         "_run_detail.html",
         "_campaign.html",
+        "parity_base.html",
+        "_parity_store.html",
+        "parity_list.html",
+        "parity_record.html",
+        "parity_history.html",
+        "parity_diff.html",
+        "parity_message.html",
+        "run_page.html",
     ]
     templates = importlib.resources.files("bathos.viz").joinpath("templates")
     for filename in template_files:
