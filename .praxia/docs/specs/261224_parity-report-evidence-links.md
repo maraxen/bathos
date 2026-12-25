@@ -5,13 +5,12 @@ status: draft
 task_id: 261224_parity-report-evidence-links
 date: '261224'
 backlog_ids: '7336, 7376, 7437, 7439, 7440, 7444, 7450'
-adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender dsp_1c47e21efc0945ce applied in draft 3'
+adversarial_review: 'challenger dsp_9b3b0ea7d4d1d898 and rule review dsp_7eabed8d14ed1bfe applied in draft 2; defender dsp_1c47e21efc0945ce applied in draft 3; draft 4 dsp_1f30da110f0674c3'
 ---
 # Parity report: from a sentence to its evidence and code
 
-**Draft 4.** Draft 3 passed three reviews and is on main (PR 295). Draft 4 adds what the companion spec settled:
-how rule 2 is judged, feature labels, speed and tested range. One review of these additions is applied. Section 11 lists
-what changed.
+**Draft 5.** Draft 4 is on main (PR 297). Draft 5 takes over the companion spec's final formats and the owner's later answers
+of 25 December. Section 11 lists what changed.
 
 ## 1. Summary
 
@@ -48,6 +47,10 @@ recording the owner's acceptance of a difference waits for a later version.
 cannot see an error the owner named reads "Not established"; a port made by one agent alone can pass, marked; the owner may
 state a limit without a measured basis, shown as such. The last two need a change to the grader, which is not part of this
 spec. Until then such a use reads as the grader decides.
+
+**Later answers of the owner, 25 December 2026, reported by the campaign's session:** an error the owner named but the port's
+own error masks is a gap; each check that the conclusion rests on needs its own caught error, otherwise a gap; an older record
+shows the gap until its planned size is recorded; each planted error gets a short reason.
 
 **Reported by the campaign's session as the owner's wish:** features beyond the original carry one of three labels, and every
 benchmark covers speed.
@@ -94,7 +97,7 @@ could drop out. [V] The first row that fits decides:
 | 2 | No counted cell of the use has a result, for example when every cell is waived or none ran | No result |
 | 3 | A counted cell fails | Not supported |
 | 4 | A counted cell is inconclusive or contested | Inconclusive |
-| 5 | A hard rule of section 9 is broken, or no check of the use can see an error the owner named | Not established, and which rule or error |
+| 5 | A hard rule of section 9 is broken, or an error the owner named went unnoticed in every check of the use | Not established, and which rule or error |
 | 6 | Anything is missing: cells not run, not covered or waived, declared deviations, stale results, or a hard rule the tool could not check | Supported, with gaps, and each gap named |
 | 7 | None of the above | Supported |
 
@@ -105,23 +108,33 @@ use's status, the page says which cells cause that.
 **Distances** use the metric's unit, and natural units where the notes give a conversion ("two more wrong
 residues would have missed it"). There is no computed "narrow margin" label; its cutoff would be arbitrary.
 
-**Speed.** One line per use: the measured speed with hardware, settings, precision and sizes, linked to its run; or
-"Speed: not measured, none claimed"; or "Speed: claimed, no run recorded". A set-up without accuracy evidence adds
-"accuracy not checked here". A missing speed does not lower the status.
+**Speed.** One line per use, linked to its run. None of these lowers the status.
+
+| Speed file | Reader sees |
+|---|---|
+| Has measured rows | The ratio, original ÷ port, computed from rows with the same size, batch, precision and hardware; one per release of the original it was compared with. Hardware, settings, precision and sizes beside it |
+| Has a claim and no run | "Speed: claimed, no run recorded" |
+| Says `none` | "Speed: not measured, none claimed" |
+| Does not exist | "Speed: not recorded" |
+
+The port's own sentence appears only beside the ratio, as "claimed". Extrapolated values are printed as such and never enter
+the ratio. A set-up without accuracy evidence adds "accuracy not checked here".
 
 **Tested range.** Per axis: the range needed by the use, the stated range, the tested range, the number of inputs, and
 the largest untested interval in the axis's own units. For a list of allowed values: the values not tested. For two axes:
-the largest pair tested together. Only inputs whose unit finished count, duplicates once; refused, crashed and dropped
+every tested pair that no other input reaches or exceeds on both. Only inputs whose unit finished count, duplicates once; refused, crashed and dropped
 inputs are listed. Outside the tested range reads "stated, not tested" (rule 8). A scope narrowed after the port's results
-says so. The table is stored under `design_evidence/`, keyed by the input's hash; its format is not defined yet.
+says so. The table comes from the scope file (section 9).
 
 **Features beyond the original**
 
 | Label | Shown when |
 |---|---|
-| Matches the original | Graded against the original, with no setting registered as `extension` or `divergence` |
+| Matches the original | Graded against the original and passed, with no setting registered as `extension` or `divergence` |
 | Same result, new route | A linked run that passed, on the same commit and weights, shows it equal to the graded result. Both limits are printed. A comparator of kind `chained_record` or `own_prior_version` only suggests this label |
 | New | The settings row says `extension`, or the notes name the feature. Never covered by the parity claim, and wins over a match. Without a linked run: "New, no evidence given" |
+
+That a cell must also pass to carry "Matches the original" is our reading; the owner has not confirmed it.
 
 A `divergence` gets no label; it is listed as a difference. The page says that the list may be incomplete, because a feature
 inside a function has no settings row.
@@ -185,7 +198,8 @@ the builder's version differs, the check says that instead of reporting an edit.
 
 **Sentence → Limit and reason → Checks → Run → Data → Code**
 
-The Checks step shows both the comparison and the planted error, with both its sizes against the limit (section 9).
+The Checks step shows both the comparison and the planted error, with both its sizes against the limit (section 9) and the
+reason for it: how the mistake could arise, why it would go unnoticed, which decision it changes.
 
 Two chains work in the mock: one for a failed limit, one for a dropped residue.
 
@@ -322,55 +336,116 @@ limit.
 - **Compared:** the port with the error against the **original**, as in the grade. Never against the unchanged port: a sound
   port's own error can cancel part of the planted one, and the check is then right to pass.
 
-The first row that fits decides:
+A value has a **ratio** if its limit is above 0 and both sides are finite. Sizes use only these values. Every other value must
+match as the grader compares it: in a tolerance comparison NaN equals NaN, and −0 equals 0.
+
+A **check** is one metric, one limit and one output. For each cell of a check, the first row that fits decides:
 
 | | What happened | Rule 2 | Reader sees |
 |---|---|---|---|
 | 1 | A listed size file is missing or altered; an output has no finished run that lists its hash; the file's limit or alpha differs from the grade; one control has several planned sizes that count, on both sides of 1; or a behavioural use has stored arrays (until 4505 is fixed) | Could not be checked | Which one |
-| 2 | No ratio exists: exact comparison, limit 0, or non-finite values | Values changed and caught: met. Changed but passed, or changed in the original and not in the port: broken. Nothing changed: could not be checked | The named fault, and how many values changed |
-| 3 | Planned above 1, and the port's graded output is identical with and without the error | Broken | "The planted error never reached the comparison" |
-| 4 | Compared above 1, and the check passes it | Broken | "Passed an error of 1.3 × the limit" |
+| 2 | No value in the cell has a ratio: exact comparison, limit 0, or non-finite values | Values changed and caught: met, if both sizes are recorded. Changed but passed, or changed in the original and not in the port: broken. Nothing changed: could not be checked | The named fault, and how many values changed |
+| 3 | Planned above 1, or a value without a ratio changed in the original; but the port's graded output is identical with and without the error | Broken | "The planted error never reached the comparison" |
+| 4 | Compared above 1, or a value without a ratio differs from the original; but the check passes it | Broken | "Passed an error of 1.3 × the limit", or "3 values that must match differ, and the check passed" |
 | 5 | Either size is missing, or planned at 1 or below | Could not be checked | "No error near the limit is recorded", "The planned size (or: the compared size) is not recorded", or "No error near the limit was tried". First among the gaps |
-| 6 | The check fails it, planned above 1 and up to 2 | Met | "Caught an error of 1.4 × the limit (1.6 in the compared outputs)" |
-| 7 | The check fails it, planned above 2 | Could not be checked | "Smallest error caught: 3 × the limit" |
-| 8 | Inconclusive | Could not be checked | "Too few samples at this size" |
-| 9 | Compared at 1 or below | Could not be checked | "Masked by the port's own error" if planned minus that error is at most 1; otherwise "Smaller in the port, cause unknown" |
+| 6 | The check fails it, compared at 1 or below, and a value without a ratio differs | Could not be checked | "Caught only at values that must match exactly" |
+| 7 | The check fails it, planned above 1 and up to 2 | Met | "Caught an error of 1.4 × the limit (1.6 in the compared outputs)" |
+| 8 | The check fails it, planned above 2 | Could not be checked | "Smallest error caught: 3 × the limit" |
+| 9 | Inconclusive | Could not be checked | "Too few samples at this size" |
+| 10 | Compared at 1 or below | Could not be checked | "Masked by the port's own error" if planned minus that error is at most 1; otherwise "Smaller in the port, cause unknown" |
 
-- **"Met" needs both sizes,** in row 2 as well. Older records have at most the compared one, so for them the rule is a gap, or
-  broken.
-- **Per check of a use,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40
-  cells". A check with no such cell is a gap.
-- **All recorded attempts are listed.** Only planned sizes recorded before the compared one count, so sizing
-  again afterwards cannot turn a broken result into a gap. If several count, the first is used. A later recorded run
-  replaces a broken one only after a repair: the port, the check or the harness has a different commit. Both stay listed.
+- **A cell that already fails without the planted error** (`unchanged_verdict` is `fail`) is never "met", in row 2 or 7. If no
+  row says "broken", it reads "could not be checked", because a failure there shows nothing. This is the companion's stricter
+  reading; the owner has not confirmed it.
+- **"Met" needs both sizes,** in row 2 as well. An empty `effect_over_limit` is not a missing size: it means that no value in
+  the cell has a ratio, and `n_changed` and `verdict` decide. A size is missing only if no listed file holds the cell.
+- **Per check,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40 cells".
+- **Per use,** each check that the conclusion rests on needs its own met cell. A check without one is a gap and gets its own
+  line: "Check B: no error near the limit is recorded". A broken check makes the use "Not established", even if another is met.
+- **All recorded attempts are listed.** Only planned sizes recorded before the compared one count, so sizing again afterwards
+  cannot turn a broken result into a gap. If several count, the first is used. Of several compared ones the last counts, but a
+  broken one stands until a later recorded run of the same control after a repair.
+- **A repair** means that the files of the port, the check or the harness changed. A new commit with the same files is none.
+- **A planned size recorded after the first grade** is a gap, "sized after the results". It counts, with that label, in two
+  cases: the record was graded before this format existed, or the check was repaired. Fault, scale, metric and limit must be
+  those of the stored control, and a compared entry must follow it. A broken result stays broken.
+- **Each planted error has a short reason:** how the mistake could really arise, why it would go unnoticed, which decision it
+  changes. It shows beside the error.
 - **An error added to the final output** counts, and is printed as "tests the comparison only".
 - **Up to 2** in row 6 is a default that the owner can change.
 - **What a check did not see gets its own line,** with the size: "Fault X moved this metric by 0.02 × the limit". It stays even
   if another error was caught. There is no cutoff for "near zero".
-- **An error the owner named** in the confirmed use line, planted at a size that would change the decision, while every
-  check of the use stays within its limit: the use reads "Not established".
+- **An error the owner named** is judged separately; see "Errors the owner named" below.
 - **Behavioural uses with stored arrays** are in row 1 because today any changed value counts as caught, whatever the
   threshold. [V]
 - **Further marks,** shown and never blocking: "use assumed by the agent", "public entry point not tested", "limit from another
-  processor", "limit stated without a measured basis". Each shows only where a record says so.
+  processor", "limit stated without a measured basis", "reason for this planted error not given". Each shows only where a record says so.
 
-**Source.** `<parity store>/design_evidence/<record_id>/<use_id>__<control_id>.<run_id>.size.json`, schema
-`bathos.parity.planted_error_size.v1`, written by a bathos command that does not exist yet. The pack builder reads it; the
-grader does not. Each file's hash is in the parity ledger. The planned entry must come before the compared one and
-before the first grade; otherwise a gap says "sized after the results". Files that are not listed do not count. "Caught"
-is the `verdict` in the compared file, not the negative control's. Export and `bth parity sync` copy named folders only, so
-both need this one added; otherwise another machine reads "file missing".
+**One function decides.** Per check it returns the outcome, the row that decided it, both sizes and "met in N of M cells"; per
+named error, its outcome; and the result for the whole use. The report only displays this. The function comes with the bathos
+commands that write the files, not with this spec.
+
+### Errors the owner named
+
+They are in the use file, each with `decision_scale`: the smallest scale of the planted fault that would change the decision.
+It is never a multiple of the limit, because a blind check gives a tiny multiple at any scale.
+
+Per check, the smallest attempt at or above `decision_scale` decides. Cells that fail without the error do not count.
+
+| Per check | When |
+|---|---|
+| Caught | The verdict is `fail` in at least one cell |
+| Masked | Not caught, and in at least one cell the planned size is above 1, the compared one at 1 or below, and planned minus the port's own error at 1 or below |
+| Unnoticed | `pass` in every cell, and not masked. If the compared size is missing, a planned size at 1 or below, with no change in values without a ratio, also counts |
+| Gap | Everything else: no attempt at that scale, inconclusive, a file missing or altered |
+
+| For the use | Reader sees |
+|---|---|
+| Unnoticed in every check | "Not established", whatever the table above says |
+| Caught in some check at exactly `decision_scale` | Noticed: no gap from this error |
+| Anything else | "Supported, with gaps", and which: "masked by the port's own error", "caught only above the size that matters", or what is missing |
+
+An empty list means that the owner was asked and named none. No use file gives the mark "use assumed by the agent", not a
+further gap.
+
+### Files that hold the evidence
+
+All are in `<parity store>/design_evidence/<record_id>/`, written by bathos commands that do not exist yet. The pack builder
+reads them; the grader does not. Each file's hash is in the parity ledger, and a file that is not listed does not count. The
+writer refuses a name that exists; ids are read from the content, never from the name.
+
+| File | Schema | Holds |
+|---|---|---|
+| `<use_id>.<run_id>.use.json` | `bathos.parity.confirmed_use.v1` | The confirmed use line, its checks, the errors the owner named |
+| `<use_id>__<check_id>__<control_id>.<size_kind>.<run_id>.size.json` | `bathos.parity.planted_error_size.v1` | One size of one planted error |
+| `<use_id>.<run_id>.scope.json` | `bathos.parity.tested_range.v1` | Tested range |
+| `<use_id>.<run_id>.speed.json` | `bathos.parity.speed.v1` | Speed claim, reasons and measured rows |
+
+**The companion spec's Appendix C defines every field** (final format, 25 December 2026, commit `889af22` of its repository).
+This spec repeats only what the report reads. Every file holds `record_id`, `use_id`, `run_id` and `tool_version`. If the two
+specs differ on a field, the companion's wins and this one is corrected.
+
+The planned entry must come before the compared one and before the first grade, except in the two cases above. "Caught" is the
+`verdict` in the compared file, not the negative control's. Export and `bth parity sync` copy named folders only, so both need
+this one added; otherwise another machine reads "file missing".
+
+**Size file**
 
 | Field | Content |
 |---|---|
-| `record_id`, `use_id`, `control_id`, `run_id`, `tool_version` | What it belongs to, and the run that computed it. Another scale of the same fault gets a new `control_id` |
+| `check_id`, `control_id` | What it belongs to. Another scale of the same fault gets a new `control_id` |
 | `size_kind` | `planned` or `compared` |
 | `measured_on` | `original`, or `port` where the original cannot be changed. For `compared` always `port` |
 | `fault`, `scale`, `metric`, `limit`; optional `planted_where` | As used |
+| `reason` | One short text. Empty: the mark "reason for this planted error not given" |
+| optional `named_error` | The `id` of an entry in the use file |
+| `code.port`, `code.check`, `code.harness` | Each with `repository`, `commit` and `files[]` (`path`, `sha256`). Code nodes link to these |
 | `reference_…`, `unchanged_…`, `changed_…`, each with `sha256` and `run_id` | The original's output, and the same side's output without and with the error, same seeds |
 | `declaration_sha256`, `alpha` | `compared` only. Alpha after correction for several cells |
-| `cells[]`: `cell_id`, `effect_over_limit`, `own_error_over_limit`, `n_changed`, `n_over_limit`, `n_values` | One row per named cell. `n_changed` counts changed against unchanged |
-| `cells[]`: `verdict` | `compared` only. The grader's own function on the changed outputs: `fail`, `pass` or `inconclusive` |
+| `cells[]`: `cell_id`, `effect_over_limit`, `own_error_over_limit`, `n_over_limit`, `n_values` | One row per named cell. The ratios and `n_over_limit` use only values with a ratio |
+| `cells[]`: `n_changed` | Values that differ between changed and unchanged, as the grader compares them |
+| `cells[]`: `n_no_ratio`, `n_no_ratio_differ` | Values without a ratio, and how many of them do not match the original |
+| `cells[]`: `verdict`, `unchanged_verdict` | `compared` only. The grader's own function on the changed and on the unchanged outputs: `fail`, `pass` or `inconclusive` |
 
 | Comparison | `effect_over_limit` |
 |---|---|
@@ -379,12 +454,15 @@ both need this one added; otherwise another machine reads "file missing".
 | Behavioural, and approximate with an agreement rate | Share of changed decisions ÷ allowed share |
 | Association | (1 − value) ÷ (1 − threshold) |
 | One-sided metric | Loss ÷ budget. An improvement is negative and is not a planted error |
-| Exact, limit 0, non-finite | Empty; `n_changed` counts |
+| Exact, limit 0, non-finite | Empty only if no value in the cell has a ratio; then `n_changed` and `verdict` count |
 
-**Open:** the companion spec may still add fields, so nothing should be built on this format before it says it is final. The
-size file has no field that says the owner named the fault, or at which size it would change the decision. Until
-it has one, the tool cannot apply that row. It shows the fault's own line and the gap "not recorded whether the owner named
-this error".
+**The other three files, as the report uses them**
+
+| File | Fields read |
+|---|---|
+| Use | `use_line`, `judgement_id`, `trace`; `checks[]`: `check_id`, `metric`, `limit`, `output`; `named_errors[]`: `id`, `error`, `fault`, `decision_scale`, `unit`, `size_from`, `trace`. A check of the declaration that is not listed is a gap |
+| Scope | `stage`, `plan_sha256`; `axes[]` with the needed and stated range; `inputs[]` with values and end state; `result[]` with the tested range, count, largest untested interval and values not tested; `pairs[]`. The last version is used. It adds "narrowed after results", or "stated after the results" if no version came before the first grade |
+| Speed | `claim`, `judgement_id` or `reasons_sha256`, `timing_run_id`, `results[]`; `cells[]` with side, `comparator`, size, conditions, times and `accuracy`; `extrapolated[]` |
 
 **What the tool can check today:**
 
@@ -409,10 +487,10 @@ close it.
 | 3 | Code and data nodes | Step 1 |
 | 4 | `--trace` and export | Steps 1 and 3 |
 | 5 | Rules in skills and refusal messages | The campaign's final regrade |
-| 6 | Sizes of planted errors, tested range, speed line | Step 2, the commands that record them, and a format for the range table and the speed record |
+| 6 | Sizes and reasons of planted errors, errors the owner named, tested range, speed line | Step 2, the commands that record them, and the function that decides rule 2 |
 
-Feature labels belong to step 2. Until step 6, the reader view prints what is not recorded; it never prints "none claimed"
-for a speed it has not looked for. No step but 5 touches what
+Feature labels belong to step 2. Until step 6, the reader view prints what is not recorded, and
+"Speed: not recorded". No step but 5 touches what
 agents are told, and none can change a verdict. Printing and PDF stay in backlog 7376. The explorer and the maraxiom
 page can read the pack later (7336).
 
@@ -429,7 +507,9 @@ page can read the pack later (7336).
    view is unchanged.
 7. With scripts off, every node is readable. With keyboard only, every step can be reached.
 8. Each row of the rule 2 table has a fixture, including a sound port whose own error masks the planted one. That port
-   never reads "Not established".
+   never reads "Not established", also not for an error the owner named. Further fixtures: a check that is blind to a named
+   error, one that catches it only at a larger scale, a use with one met check and one without, a cell that already fails, and
+   an older record before and after its planned size is recorded.
 9. A feature without a linked, passed run never reads "Same result, new route".
 
 **Trial before release.** A fresh agent does a real port with the new messages and skills; we record what it
@@ -467,6 +547,20 @@ the page alone. The owner judges both.
 | "Caught" from the stored control | From the size file's verdict | The control ignores the threshold for some uses (4505) and treats inconclusive as missed (4506) |
 | Nothing on blind checks | Own line; "Not established" for an error the owner named | The check cannot answer the owner's question |
 | Nothing on speed or extra features | Speed line, three labels | Asked by the owner for every port |
+
+**Draft 5,** from the companion's final formats and the owner's later answers:
+
+| Draft 4 | Now | Why |
+|---|---|---|
+| Size file only, "may still add fields" | Four files, final | The companion settled them |
+| A named error within the limit in every check: "Not established" | A gap if the port's own error masks it | Owner |
+| No field for a named error | Use file with `decision_scale`; the smallest attempt at or above it decides | A check could miss the size that matters and pass by catching a larger one |
+| A named error judged by its port run only | A planned size at 1 or below counts as unnoticed when the port run is missing | Leaving out the second run must not help |
+| Cells with some zero, NaN or infinite values not covered | Such values must match; one new gap | The ratio is undefined there. This adds a way to read "broken" |
+| A repair is a different commit | Changed files | An unrelated commit would have counted |
+| A late planned size is always a gap | Counts in two labelled cases | Older records could never close the gap |
+| No reason for a planted error | Shown beside it; missing is a mark | Owner |
+| Speed as a sentence | Ratio computed from measured rows, the sentence only as "claimed" | A typed claim can contradict the rows |
 
 Not taken: the challenger advised never embedding code. The owner asked for related code blocks, so excerpts stay,
 by explicit option.
