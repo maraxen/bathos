@@ -80,6 +80,7 @@ from bathos.parity.store import (
     validate_safe_store_segment,
 )
 from bathos.query import list_runs
+from bathos.run_clock import watching
 
 logger = logging.getLogger(__name__)
 
@@ -402,6 +403,7 @@ def _under_project_rule(fn: Callable[..., AmendResult]) -> Callable[..., AmendRe
     return amended
 
 
+@watching()
 @_under_project_rule
 def amend_parity_record(
     decl_path: Path | str,

@@ -17,6 +17,7 @@ doi:10.1525/collabra.117094; spec §3.17.7, §2.5 — no rule changes):
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -50,6 +51,7 @@ from bathos.parity.judgement import (
 )
 from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
 from bathos.parity.npy_stdlib import STRING_DTYPE, normalize_dtype_str
+from bathos.parity.run_order import order_context, precedes_results, precedes_runs, started_after
 from bathos.parity.schema import (
     DATA_TIER_RANK,
     STANDARD_POOL_CRITICAL_1_0_0,
@@ -1963,7 +1965,7 @@ def _evaluate_route_v_tolerance(
         b_run = _lookup_run(basis_rid, all_runs_by_id=all_runs_by_id, catalog_dir=catalog_dir)
         if b_run is None or b_run.status != "completed":
             return entry
-        if entry_ts is not None and _aware(b_run.timestamp) < entry_ts:
+        if entry_ts is not None and not started_after(b_run, entry_ts):
             return entry
         ok_ref, ref_reason = _is_reference_only_run(
             run=b_run,
@@ -2383,6 +2385,7 @@ def _evaluate_route_p_entry(
 
     conf_runs: list[Run] = []
     ref_reexec_rids: set[str] = set()
+    unknown_order_rids: set[str] = set()
     valid_ref_reexec = False
     for run in candidate_runs.values():
         if run.project_slug.strip().lower() != expected_slug_norm or run.status != "completed":
@@ -2390,7 +2393,12 @@ def _evaluate_route_p_entry(
         meta = _parse_meta(getattr(run, "metadata", None))
         conf_of = str(meta.get("confirmation_of", "")).strip()
         repro_obs = str(meta.get("reproduces_observation", "")).strip()
-        is_post_entry = entry_ts is None or _aware(run.timestamp) >= entry_ts
+        # Only a tagged run is asked: asking reports an order that cannot be established.
+        tagged = conf_of in candidates or repro_obs in valid_obs_runs
+        is_post_entry = tagged and (entry_ts is None or started_after(run, entry_ts))
+        if is_post_entry is None:
+            # Neither confirmation nor an outside use of held-out inputs: the note holds it.
+            unknown_order_rids.add(run.id)
         if conf_of in candidates and is_post_entry and "reproduced" not in meta and not repro_obs:
             conf_runs.append(run)
 
@@ -2437,7 +2445,7 @@ def _evaluate_route_p_entry(
                     valid_ref_reexec = True
 
     conf_rids = {r.id for r in conf_runs}
-    exempt_pool_rids = conf_rids | ref_reexec_rids
+    exempt_pool_rids = conf_rids | ref_reexec_rids | unknown_order_rids
 
     # Verify no pool input appeared among any non-confirmation recorded run
     for cid_m, mlist in manifests_by_cell.items():
@@ -2458,6 +2466,11 @@ def _evaluate_route_p_entry(
         rmeta = _parse_meta(getattr(run, "metadata", None))
         if _meta_pool_inputs(rmeta, pool_set):
             return entry, obs_states, reexec_states, None
+
+    if unknown_order_rids:
+        # Whether this entry is cleared cannot be told: see the cells below.
+        evidence = {**entry.evidence, "order_unknown_runs": sorted(unknown_order_rids)}
+        entry = dataclasses.replace(entry, evidence=evidence)
 
     if not conf_runs:
         return entry, obs_states, reexec_states, None
@@ -2668,7 +2681,7 @@ def _evaluate_route_r_entry(
             if (
                 r_obj is not None
                 and r_obj.status == "completed"
-                and (entry_ts is None or _aware(r_obj.timestamp) >= entry_ts)
+                and (entry_ts is None or started_after(r_obj, entry_ts))
             ):
                 has_post_change = True
                 break
@@ -2776,8 +2789,20 @@ def _post_results_discrepancies(
         anchored_pre_results = (
             created_at is not None
             and (not first_has_prior_runs or known_from_ok)
-            and (results_start is None or created_at < results_start)
-            and (cell_first_start is None or created_at < cell_first_start)
+            and precedes_results(created_at, results_start) is not False
+            and (
+                cell_first_start is None
+                or precedes_runs(
+                    created_at,
+                    [
+                        clock_runs_by_id[str(rid)]
+                        for cid in scope_cids
+                        for rid in (cells_map.get(cid, {}).get("evidence_run_ids") or ())
+                        if str(rid) in clock_runs_by_id
+                    ],
+                )
+                is not False
+            )
         )
         # Diagnostic bug_compatible (reproduces_defect) cells keeping verdict == 'fail'
         # backed by pre_ablation + [[attribution]] are NOT post-results deviation conversions (§4.2).
@@ -2897,7 +2922,7 @@ def _verify_nc_rerun_after_ts(
         )
         if run_obj is None or run_obj.status != "completed":
             return False, []
-        if entry_ts is not None and _aware(run_obj.timestamp) < entry_ts:
+        if entry_ts is not None and not started_after(run_obj, entry_ts):
             return False, []
         nc_rids.append(nc_rid)
     return True, nc_rids
@@ -3079,6 +3104,23 @@ def _evaluate_node_graph_entry(
     return entry
 
 
+def hold_unknown_deviation(cell: dict[str, Any]) -> None:
+    """A deviation neither confirmed nor refuted: no "after results" label, and no verdict
+    unless the cell fails for something else too."""
+    flags = [f for f in cell.get("flags", ()) if f != "deviation_declared_after_results"]
+    cell["flags"] = flags
+    from_the_deviation = {
+        "ordering_other_version",
+        "order_unknown",
+        "kind_shortfall",
+        "deviation_unevidenced",
+    }
+    if cell.get("verdict") != "fail" or not set(flags) - from_the_deviation:
+        cell["verdict"] = "inconclusive"
+        cell["achieved_kinds"] = []
+
+
+@order_context
 def evaluate_g26_record(
     *,
     declaration: Mapping[str, Any],
@@ -3163,7 +3205,7 @@ def evaluate_g26_record(
             if (
                 not first_has_prior_runs
                 and results_start is not None
-                and _aware(e.appended_at) < results_start
+                and precedes_results(_aware(e.appended_at), results_start) is not False
             ):
                 continue
             if store.has(e.declaration_sha256):
@@ -3463,11 +3505,14 @@ def evaluate_g26_record(
 
     withdrawn_devs: set[str] = set()
     cleared_devs: set[str] = set()
+    unknown_devs: set[str] = set()
     for ent in final_entries:
         if ent.kind == "deviation" and ent.entry_id.startswith("discrepancy:"):
             did = ent.entry_id.split(":", 1)[1]
             if ent.status == "cleared":
                 cleared_devs.add(did)
+            elif ent.evidence.get("order_unknown_runs"):
+                unknown_devs.add(did)
             else:
                 withdrawn_devs.add(did)
 
@@ -3481,6 +3526,8 @@ def evaluate_g26_record(
             flags = cell.setdefault("flags", [])
             if isinstance(flags, list) and "deviation_declared_after_results" not in flags:
                 flags.append("deviation_declared_after_results")
+        elif any(did in unknown_devs for did in dids):
+            hold_unknown_deviation(cell)
         elif all(did in cleared_devs for did in dids):
             flags = cell.get("flags")
             if (

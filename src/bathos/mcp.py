@@ -10730,8 +10730,12 @@ def doctor_tool(
     dry_run: bool = False,
     ignore_outputs: bool = False,
     project_root: str = "",
+    clock: bool = False,
 ) -> dict:
-    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`."""
+    """Inspect `.bth/` ignore hygiene and optionally repair `.git/info/exclude`.
+
+    ``--clock`` also samples the wall clock for 10 s and reports a step. Opt-in, because of the wait.
+    """
     import duckdb
 
     from bathos.doctor import run_doctor
@@ -10744,6 +10748,12 @@ def doctor_tool(
         ignore_outputs=ignore_outputs,
         project_root=root,
     )
+    if clock:
+        from bathos.run_clock import check_clock
+
+        result["clock"] = check_clock()
+        if not result["clock"]["steady"]:
+            result["ok"] = result["validation_ok"] = False
     try:
         missing = missing_supersessions(_get_catalog_dir(None))
     except (duckdb.Error, OSError) as exc:

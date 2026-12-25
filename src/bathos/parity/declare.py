@@ -53,6 +53,7 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
+from bathos.run_clock import watching
 
 logger = logging.getLogger(__name__)
 
@@ -551,6 +552,7 @@ def _anchor_declared_file_pinned_metrics(
                 )
 
 
+@watching()
 def declare_parity_record(
     decl_path: Path | str,
     *,

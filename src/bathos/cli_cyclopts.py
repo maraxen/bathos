@@ -4167,6 +4167,9 @@ def parity_grade_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
+    # On stderr, so that --json stays clean.
+    for reason in res.result.get("order_unknown") or ():
+        print(f"WARNING: {reason}", file=sys.stderr)
     from bathos.parity.grader import implementation_commit_notes
 
     for note in implementation_commit_notes(res.result or {}):

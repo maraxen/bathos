@@ -108,6 +108,8 @@ A control counts only when all of these hold. The result lists each one that doe
 - No call raised, unless its exception or exit status is listed in the use's `rejects_with`, and `--per-input` is used only where the use is behavioural or declares per-input results.
 - A call made under `bth run` is stamped with that run's id; a stamp naming another run is refused. A call without a stamp counts, and the report marks the control "not tied to a run".
 
+To replace a control, record the new run the same way. That clears an `order unknown` on the current control; for every other `order unknown`, follow the printed reason (run it again, or declare a new record version).
+
 Call records are written by the caller; they do not prove that the code ran. `session_id` and a `person` actor are likewise self-declared. A recorded control is never rewritten: to repair one, record it again from a new finished run. A result graded before this rule still verifies if its control counts under it.
 
 **Which actors differ:** `.bth.toml` `[parity] same_agent_rule` = `session` (default: if only one agent has a `dispatch_id`, both need a `session_id` and the two must differ), `require_dispatch_id` (stricter) or `dispatch_only` (looser: that mixed pair counts as different). The grade records the rule, the report shows it, and `--verify` fails if the project's rule has changed since.

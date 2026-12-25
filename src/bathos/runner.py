@@ -51,6 +51,13 @@ from bathos.prereg import (
     resolve_sidecar,
 )
 from bathos.progress import progress_path_for
+from bathos.run_clock import (
+    SAMPLE_INTERVAL_S,
+    ClockWatch,
+    boot_s,
+    merge_run_order,
+    run_order_facts,
+)
 from bathos.runlog.emit import (
     RunNotLaunchedError as RunLogNotLaunchedError,
 )
@@ -3795,6 +3802,8 @@ def _run_script_body(
     # and never fails the run. Reasons go to the event and, for parity-bound runs, to metadata.
     from bathos.prereg_status import DEFAULT_ANCHOR_TIMEOUT_S, evaluate_prereg
 
+    # debt 4439: watch the wall clock from before the launch stamps until the run is finished.
+    clock_watch = ClockWatch()
     prereg = evaluate_prereg(
         no_sidecar=no_sidecar,
         sidecar_path=bundle.path if sidecar is not None and bundle is not None else None,
@@ -3820,6 +3829,7 @@ def _run_script_body(
     ):
         initial_coverage_run_type = sidecar.calibrate.probe_kind
 
+    clock_watch.sample()
     run = Run(
         id=validated_run_id if validated_run_id is not None else (run_id_pre or str(uuid.uuid4())),
         project_slug=project_slug,
@@ -3887,6 +3897,8 @@ def _run_script_body(
         declaration_blob_sha256=prereg.declaration_blob_sha256,
         coverage_run_type=initial_coverage_run_type,
     )
+    stamp_offset = run.timestamp.timestamp() - boot_s()
+    clock_watch.sample()
     run_uuid_var.set(run.id)
     # Spec 261104 T7 (owner 261110): a sidecar's `[charter] purpose` becomes an at-work shadow label. Inert unless a
     # shadow log is configured; never fails the run (bearings/shadow.py).
@@ -4329,13 +4341,14 @@ def _run_script_body(
         heartbeat_stop = threading.Event()
 
         def emit_heartbeat():
-            wall_start = time.time()
+            next_beat_s = 60.0
             while not heartbeat_stop.is_set():
-                elapsed_wall = time.time() - wall_start
-                if elapsed_wall > 60:
-                    elapsed_ms = int((time.monotonic() - start) * 1000)
-                    event("run.heartbeat", pid=proc.pid, elapsed_ms=elapsed_ms)
-                heartbeat_stop.wait(60)
+                clock_watch.sample()
+                elapsed = time.monotonic() - start
+                if elapsed >= next_beat_s:
+                    event("run.heartbeat", pid=proc.pid, elapsed_ms=int(elapsed * 1000))
+                    next_beat_s += 60.0
+                heartbeat_stop.wait(SAMPLE_INTERVAL_S)
 
         heartbeat_thread = threading.Thread(target=emit_heartbeat, daemon=True)
         heartbeat_thread.start()
@@ -5003,6 +5016,18 @@ def _run_script_body(
     if sidecar is not None and (sidecar.parity_record or sidecar.parity_binding_error):
         # WP19: the script's result JSON replaces the Run's metadata; merge the anchor back in.
         metadata = _merge_prereg_anchor(metadata, prereg.as_metadata())
+    bound = sidecar is not None and bool(sidecar.parity_record or sidecar.parity_binding_error)
+    order_facts = run_order_facts(
+        clock_watch, prereg.order_witness() if bound else None, stamp_offset
+    )
+    if order_facts.get("stamp_jump_s"):
+        print(
+            f"warning: the wall clock stepped by {order_facts['stamp_jump_s']} s while run {run.id} "
+            "was recorded, so its order against other records may be unknown. Run "
+            "`bth doctor --clock`.",
+            file=sys.stderr,
+        )
+    metadata = merge_run_order(metadata, order_facts)
     if sidecar is not None and sidecar.parity_regime:
         metadata = _merge_parity_regime(metadata, dict(sidecar.parity_regime))
     if parity_scope_meta := _sidecar_parity_scope_dict(sidecar):
