@@ -644,6 +644,7 @@ since_iso = cfg.get("since_iso") or ""
 include_outputs = bool(cfg.get("include_outputs"))
 with_campaign = bool(cfg.get("with_campaign"))
 allow_missing_sidecar = bool(cfg.get("allow_missing_sidecar"))
+allow_missing_outputs = bool(cfg.get("allow_missing_outputs"))
 dry_run = bool(cfg.get("dry_run"))
 
 _ISO_TS_RE = re.compile(
@@ -749,6 +750,8 @@ try:
             cmd.append("--with-campaign")
         if allow_missing_sidecar:
             cmd.append("--allow-missing-sidecar")
+        if allow_missing_outputs:
+            cmd.append("--allow-missing-outputs")
         exp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         if exp.returncode != 0:
             raise RuntimeError((exp.stderr or exp.stdout or f"bundle export failed for {rid}").strip())
@@ -1256,6 +1259,7 @@ def selective_pull_runs(
     dry_run: bool = False,
     project_root: Path | None = None,
     worktree_root: str | Path | None = None,
+    allow_missing_outputs: bool = False,
 ) -> dict[str, Any]:
     """Selectively pull matching runs from ``remote_name`` via remote ``bth bundle export`` + ``pull_path``,
     falling back to ``sync_pull_mirror_unverified`` when the remote lacks ``bth bundle``."""
@@ -1275,6 +1279,7 @@ def selective_pull_runs(
         "include_outputs": include_outputs,
         "with_campaign": with_campaign,
         "allow_missing_sidecar": allow_missing_sidecar,
+        "allow_missing_outputs": allow_missing_outputs,
         "dry_run": dry_run,
     }
     remote_cmd = (

@@ -50,6 +50,7 @@ from bathos.output_tiers.reference import (
     PHASE_RUN_END,
     RUN_NOT_FOUND,
     OutputTierError,
+    file_metadata,
     reference_hashes,
 )
 from bathos.query import AmbiguousRunId, _escape_like, get_run, run_source
@@ -81,6 +82,9 @@ logger = logging.getLogger(__name__)
 
 BUNDLE_FORMAT = "bathos.bundle.v1"
 BUNDLE_VERSION = 1
+# Written only when a bundle carries outputs the run recorded no hash for (``extra_outputs``) or
+# leaves some out (``omitted_outputs``); an older bathos refuses it instead of dropping them.
+BUNDLE_VERSION_OUTPUT_LISTS = 2
 DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024 * 1024  # 512 MiB; 0 = unlimited
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_EVENTS_BYTES = 64 * 1024 * 1024
@@ -607,6 +611,13 @@ def _synthesize_legacy_closure(
             loaded = json.loads(run.output_metadata)
             if isinstance(loaded, list):
                 parsed_om = [x for x in loaded if isinstance(x, dict)]
+    if not parsed_om and run.output_paths:
+        # Not compacted yet: the same entries compaction would write.
+        root = worktree_root or main_root
+        parsed_om = [
+            {"path": p, **file_metadata(p if Path(p).is_absolute() else root / p)}
+            for p in run.output_paths
+        ]
     if parsed_om:
         oh_eid = str(uuid.uuid5(NAMESPACE_BATHOS, f"bundle-legacy:run.outputs_hashed:{run.id}"))
         events.append(
@@ -779,6 +790,97 @@ def _write_archive_atomic(out_path: Path, members: list[tuple[str, bytes]]) -> N
         raise
 
 
+def _declared_outputs(run_row: dict[str, Any], events: list[dict[str, Any]]) -> list[str]:
+    """Every output path the run names: its ``output_paths`` and what was hashed for it.
+
+    A hashed entry's ``relpath`` is preferred: the recorded path is relative to the directory the
+    script ran in, which need not be the worktree root.
+    """
+    named: dict[str, str] = {}
+    for ev in events:
+        if ev.get("kind") != "run.outputs_hashed":
+            continue
+        meta = (ev.get("data") or {}).get("output_metadata")
+        if isinstance(meta, str):
+            with contextlib.suppress(json.JSONDecodeError):
+                meta = json.loads(meta)
+        for entry in meta if isinstance(meta, list) else []:
+            if isinstance(entry, dict) and entry.get("path"):
+                path = str(entry["path"])
+                named[path] = str(entry.get("relpath") or path)
+    raw = run_row.get("output_paths") or []
+    if isinstance(raw, str):
+        with contextlib.suppress(json.JSONDecodeError):
+            raw = json.loads(raw)
+    for p in raw if isinstance(raw, list) else []:
+        if p:
+            named.setdefault(str(p), str(p))
+    return list(dict.fromkeys(named.values()))
+
+
+def _unrecorded_outputs(
+    declared: list[str], refs: dict[str, Any], roots: list[Path]
+) -> tuple[dict[str, Path], list[dict[str, str]]]:
+    """``(relpath -> file to add, outputs left out with the reason)`` for declared paths without a hash.
+
+    A folder is taken file by file. Symlinks are never followed.
+    """
+    extra: dict[str, Path] = {}
+    omitted: list[dict[str, str]] = []
+
+    def leave(path: str, reason: str) -> None:
+        omitted.append({"path": path, "reason": reason})
+
+    def take(rel: str, root: Path, shown: str) -> None:
+        if rel in refs:
+            return
+        try:
+            target = _ensure_symlink_free_path(root, rel)
+        except RunBundleUnsafePathError:
+            leave(shown, "is or passes through a symlink")
+            return
+        if not target.is_file():
+            leave(shown, "not a regular file")
+        elif not os.access(target, os.R_OK):
+            leave(shown, "not readable")
+        else:
+            extra[rel] = target
+
+    recorded = {*refs, *(e.path for e in refs.values())}
+    for raw in declared:
+        if raw in recorded:
+            continue
+        path = Path(raw)
+        for root in roots:
+            full = path if path.is_absolute() else root / path
+            if not (full.exists() or full.is_symlink()):
+                continue
+            try:
+                rel = Path(os.path.normpath(full)).relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if rel in refs:
+                break
+            if full.is_dir() and not full.is_symlink():
+                walked = sorted(
+                    Path(d) / n
+                    for d, dirs, files in os.walk(full)
+                    for n in (*files, *(x for x in dirs if os.path.islink(os.path.join(d, x))))
+                )
+                if not walked:
+                    leave(raw, "empty folder")
+                for child in walked:
+                    child_rel = Path(os.path.normpath(child)).relative_to(root).as_posix()
+                    take(child_rel, root, child_rel)
+            else:
+                take(rel, root, raw)
+            break
+        else:
+            outside = path.is_absolute() and path.exists()
+            leave(raw, "outside the run's worktree" if outside else "missing")
+    return extra, omitted
+
+
 def export_run_bundle(
     run_id: str,
     output_path: str | Path,
@@ -790,6 +892,7 @@ def export_run_bundle(
     allow_missing_sidecar: bool = False,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     catalog_dir: Path | None = None,
+    allow_missing_outputs: bool = False,
 ) -> dict[str, Any]:
     """Export a single run and its full causal closure into a verifiable `bathos.bundle.v1` archive."""
     cd = Path(catalog_dir) if catalog_dir is not None else default_catalog_dir()
@@ -863,6 +966,7 @@ def export_run_bundle(
     outputs_manifest: list[dict[str, Any]] = []
     blob_members: list[tuple[str, bytes]] = []
     total_output_bytes = 0
+    omitted: list[dict[str, str]] = []
     for relpath in sorted(refs):
         entry = refs[relpath]
         blob_included = False
@@ -889,7 +993,8 @@ def export_run_bundle(
                 if ep.is_file():
                     blob_file = ep
             if blob_file is None:
-                raise RunBundleInvalidError(f"Output blob missing for run {full_run_id}: {relpath}")
+                omitted.append({"path": relpath, "reason": "missing"})
+        if include_outputs and blob_file is not None:
             payload = blob_file.read_bytes()
             actual_sha = _sha256_bytes(payload)
             if actual_sha != entry.sha256:
@@ -915,6 +1020,34 @@ def export_run_bundle(
             }
         )
 
+    extra_manifest: list[dict[str, Any]] = []
+    if include_outputs:
+        roots = [Path(r) for r in (source_worktree_root, source_main_root) if r]
+        roots += [Path(e.worktree_root) for e in refs.values() if e.worktree_root]
+        extra, left_out = _unrecorded_outputs(
+            _declared_outputs(run_row, events), refs, list(dict.fromkeys(roots))
+        )
+        omitted += left_out
+        for relpath in sorted(extra):
+            payload = extra[relpath].read_bytes()
+            total_output_bytes += len(payload)
+            if max_output_bytes > 0 and total_output_bytes > max_output_bytes:
+                raise RunBundleInvalidError(
+                    f"Total output blob size ({total_output_bytes} bytes) exceeds "
+                    f"max_output_bytes ({max_output_bytes})"
+                )
+            blob_members.append((f"{OUTPUT_BLOB_PREFIX}{relpath}", payload))
+            extra_manifest.append(
+                {"relpath": relpath, "sha256": _sha256_bytes(payload), "size_bytes": len(payload)}
+            )
+        if omitted and not allow_missing_outputs:
+            listed = "; ".join(f"{o['path']} ({o['reason']})" for o in omitted)
+            raise RunBundleInvalidError(
+                f"{len(omitted)} output(s) of run {full_run_id} cannot be included: {listed}. "
+                "Nothing was written. Restore them, or pass --allow-missing-outputs to export "
+                "without them."
+            )
+
     # Optional git.bundle
     git_bundle_bytes: bytes | None = None
     git_hash = str(run_row.get("git_hash") or "")
@@ -934,7 +1067,9 @@ def export_run_bundle(
 
     manifest_body: dict[str, Any] = {
         "format": BUNDLE_FORMAT,
-        "bundle_version": BUNDLE_VERSION,
+        "bundle_version": BUNDLE_VERSION_OUTPUT_LISTS
+        if (extra_manifest or omitted)
+        else BUNDLE_VERSION,
         "source_mode": source_mode,
         "run_id": full_run_id,
         "project_slug": run_row.get("project_slug"),
@@ -954,6 +1089,9 @@ def export_run_bundle(
         "campaign_context": campaign_ctx,
         "git": git_meta,
     }
+    if extra_manifest or omitted:
+        manifest_body["extra_outputs"] = extra_manifest
+        manifest_body["omitted_outputs"] = omitted
     bundle_sha256 = _sha256_bytes(_canonical_bytes_strict(manifest_body))
     manifest = {**manifest_body, "bundle_sha256": bundle_sha256}
     manifest_bytes = json.dumps(
@@ -980,7 +1118,8 @@ def export_run_bundle(
         "events_count": len(events),
         "events_sha256": events_sha256,
         "sidecar_included": sidecar_bytes is not None,
-        "outputs_count": len(outputs_manifest),
+        "outputs_count": len(outputs_manifest) + len(extra_manifest),
+        "omitted_outputs": omitted,
         "include_outputs": include_outputs,
         "include_git": include_git,
         "source_mode": source_mode,
@@ -1198,7 +1337,11 @@ def _verify_bundle_in_memory(
     manifest = _loads_strict(members["manifest.json"])
     if not isinstance(manifest, dict):
         raise RunBundleInvalidError("manifest.json must be a JSON object")
-    if manifest.get("format") != BUNDLE_FORMAT or manifest.get("bundle_version") != BUNDLE_VERSION:
+    version = manifest.get("bundle_version")
+    if manifest.get("format") != BUNDLE_FORMAT or version not in (
+        BUNDLE_VERSION,
+        BUNDLE_VERSION_OUTPUT_LISTS,
+    ):
         raise RunBundleInvalidError(
             f"Unsupported bundle format/version: {manifest.get('format')!r} v{manifest.get('bundle_version')!r}"
         )
@@ -1381,18 +1524,35 @@ def _verify_bundle_in_memory(
         for k, v in members.items()
         if k.startswith(OUTPUT_BLOB_PREFIX)
     }
+    extra_refs: dict[str, tuple[str, int]] = {}
+    omitted_paths: set[str] = set()
+    if manifest.get("bundle_version") == BUNDLE_VERSION_OUTPUT_LISTS:
+        try:
+            for item in manifest.get("extra_outputs") or []:
+                extra_refs[str(item["relpath"])] = (str(item["sha256"]), int(item["size_bytes"]))
+            omitted_paths = {str(o["path"]) for o in manifest.get("omitted_outputs") or []}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RunBundleTamperedError(f"Invalid output list in manifest: {exc}") from exc
+    elif "extra_outputs" in manifest or "omitted_outputs" in manifest:
+        raise RunBundleTamperedError("Output lists need bundle_version 2")
+    if set(extra_refs) & set(expected_refs):
+        raise RunBundleTamperedError("manifest.extra_outputs repeats a recorded output")
     if include_outputs:
-        if set(blob_members) != set(expected_refs):
-            missing = sorted(set(expected_refs) - set(blob_members))
-            extra = sorted(set(blob_members) - set(expected_refs))
+        wanted = (set(expected_refs) - omitted_paths) | set(extra_refs)
+        if set(blob_members) != wanted:
+            missing = sorted(wanted - set(blob_members))
+            extra = sorted(set(blob_members) - wanted)
             raise RunBundleTamperedError(
                 f"Output blobs mismatch against reference_hashes: missing={missing}, extra={extra}"
             )
-        for rel, entry in expected_refs.items():
+        recorded = {rel: (e.sha256, e.size_bytes) for rel, e in expected_refs.items()}
+        for rel, (sha, size) in {**recorded, **extra_refs}.items():
+            if rel not in blob_members:
+                continue
             blob = blob_members[rel]
-            if _sha256_bytes(blob) != entry.sha256:
+            if _sha256_bytes(blob) != sha:
                 raise RunBundleTamperedError(f"Output blob SHA-256 mismatch for {rel!r}")
-            if entry.size_bytes is not None and len(blob) != entry.size_bytes:
+            if size is not None and len(blob) != size:
                 raise RunBundleTamperedError(f"Output blob size mismatch for {rel!r}")
     elif blob_members:
         raise RunBundleTamperedError(
@@ -1442,7 +1602,10 @@ def verify_run_bundle(
         "events_count": len(vb.events),
         "events_sha256": vb.manifest.get("events_sha256"),
         "sidecar_included": vb.sidecar_bytes is not None,
-        "outputs_count": len(vb.expected_refs),
+        "outputs_count": len(vb.output_blobs)
+        if vb.manifest.get("include_outputs")
+        else len(vb.expected_refs),
+        "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
         "include_outputs": bool(vb.manifest.get("include_outputs")),
         "include_git": bool(vb.manifest.get("include_git")),
         "source_mode": vb.manifest.get("source_mode"),
@@ -1767,7 +1930,7 @@ def _extract_outputs_safely(
     overwrite_outputs: bool,
     dry_run: bool,
 ) -> list[str]:
-    if not vb.expected_refs:
+    if not vb.expected_refs and not vb.output_blobs:
         return []
     if not vb.manifest.get("include_outputs"):
         raise RunBundleInvalidError(
@@ -1775,10 +1938,9 @@ def _extract_outputs_safely(
         )
 
     actions: list[tuple[Path, bytes]] = []
-    for relpath, entry in sorted(vb.expected_refs.items()):
+    for relpath, blob in sorted(vb.output_blobs.items()):
         _check_parent_dirs_no_symlink(dest_dir, relpath)
         target = dest_dir / relpath
-        blob = vb.output_blobs[relpath]
         if target.exists() or target.is_symlink():
             st = os.lstat(target)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -1786,7 +1948,7 @@ def _extract_outputs_safely(
                     f"Refusing to extract over symlink/non-regular file: {target}"
                 )
             existing_sha = _sha256_file(target)
-            if existing_sha == entry.sha256:
+            if existing_sha == _sha256_bytes(blob):
                 continue
             if not overwrite_outputs:
                 raise RunBundleTamperedError(
@@ -1947,6 +2109,7 @@ def import_run_bundle(
                 str(vb.local_worktree_root) if vb.local_worktree_root else None
             ),
             "extracted_outputs": [],
+            "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
         }
 
     extracted: list[str] = []
@@ -1986,6 +2149,7 @@ def import_run_bundle(
                         str(vb.local_worktree_root) if vb.local_worktree_root else None
                     ),
                     "extracted_outputs": extracted,
+                    "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
                 }
 
     # Cache verified sidecar bytes if not already matched in local checkout
@@ -2078,6 +2242,7 @@ def import_run_bundle(
         "local_sidecar_path": str(resolved_sidecar_path) if resolved_sidecar_path else None,
         "local_worktree_root": (str(vb.local_worktree_root) if vb.local_worktree_root else None),
         "extracted_outputs": extracted,
+        "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
     }
 
 

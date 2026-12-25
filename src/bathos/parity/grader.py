@@ -196,6 +196,7 @@ from bathos.parity.raised_calls import (
     refusal_details,
     unagreed_raises,
 )
+from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
 from bathos.parity.record_config import load_same_agent_rule
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -472,8 +473,8 @@ def _resolve_record_project_slug(
     if portable_context is not None and portable_context.project_slug.strip():
         return portable_context.project_slug.strip()
     if parity_store is not None and record_id is not None:
-        _, sr_receipt = _load_standalone_runs(parity_store, record_id=record_id)
-        if isinstance(sr_receipt, Mapping):
+        _, sr_receipts = _load_standalone_runs(parity_store, record_id=record_id)
+        for sr_receipt in sr_receipts[:1]:
             sr_runs = sr_receipt.get("runs") or ()
             if sr_runs and isinstance(sr_runs[0], Mapping):
                 sr_slug = str(sr_runs[0].get("project_slug") or "").strip()
@@ -528,38 +529,12 @@ def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
 
 def _load_standalone_runs(
     parity_store: ParityStore | None,
-    record_id: str | None = None,
-) -> tuple[dict[str, Run], dict[str, Any] | None]:
+    record_id: str,
+) -> tuple[dict[str, Run], list[dict[str, Any]]]:
     """Load synthetic standalone Run objects persisted by ``bth parity ingest``."""
     if parity_store is None:
-        return {}, None
-    sr_dir = parity_store.root / "standalone_runs"
-    if not sr_dir.is_dir():
-        return {}, None
-    receipts: list[dict[str, Any]] = []
-    primary_receipt: dict[str, Any] | None = None
-    if record_id is not None:
-        try:
-            safe_rid = validate_safe_store_segment(record_id, "record_id")
-            p = sr_dir / f"{safe_rid}.json"
-            if p.is_file():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    receipts.append(data)
-                    primary_receipt = data
-        except (OSError, ValueError):
-            pass
-    else:
-        for p in sorted(sr_dir.glob("*.json")):
-            if p.name.endswith(".declaration.toml"):
-                continue
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    receipts.append(data)
-            except (OSError, ValueError):
-                continue
-
+        return {}, []
+    receipts = read_receipts(parity_store.root, record_id)
     runs_out: dict[str, Run] = {}
     for rec in receipts:
         for row in rec.get("runs") or ():
@@ -595,7 +570,7 @@ def _load_standalone_runs(
                 ),
                 env_completeness=str(row.get("env_completeness") or "complete"),
             )
-    return runs_out, primary_receipt
+    return runs_out, receipts
 
 
 def _classify_run_with_standalone(
@@ -5125,6 +5100,7 @@ def _build_result_payload(
         if rid not in results_clock_run_ids:
             results_clock_run_ids.append(rid)
     unfiltered_manifest_run_ids = frozenset(str(m["run_id"]) for m in manifests if m.get("run_id"))
+    all_manifests = manifests
     if evidence_run_ids is not None:
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
@@ -5146,29 +5122,24 @@ def _build_result_payload(
         for rid in rids:
             if str(rid) not in results_clock_run_ids:
                 results_clock_run_ids.append(str(rid))
-    standalone_runs, standalone_receipt = _load_standalone_runs(store, record_id=record_id)
-    standalone_run_ids: set[str] = {
-        str(r["id"])
-        for r in ((standalone_receipt or {}).get("runs") or ())
-        if isinstance(r, Mapping) and r.get("id")
-    }
-    standalone_not_exposed: set[str] = {
-        str(cid) for cid in ((standalone_receipt or {}).get("not_exposed_cells") or ())
-    }
-    standalone_anchor = (
-        standalone_receipt.get("bundle_anchor") if isinstance(standalone_receipt, Mapping) else None
-    )
-    standalone_canon_sha = (
-        str(standalone_receipt["canonical_declaration_sha256"])
-        if isinstance(standalone_receipt, Mapping)
-        and standalone_receipt.get("canonical_declaration_sha256")
-        else None
-    )
+    standalone_runs, standalone_receipts = _load_standalone_runs(store, record_id=record_id)
+    standalone_by_run = receipts_by_run(standalone_receipts)
+    standalone_run_ids: set[str] = set(standalone_by_run)
     graded_decl_canon_sha = hashlib.sha256(
         json.dumps(
             dict(declaration), sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
     ).hexdigest()
+
+    # A cell is not exposed only if no ingested run has evidence for it. With several ingests, one
+    # made for another version of the declaration says nothing about this one.
+    standalone_not_exposed: set[str] = {
+        str(cid)
+        for receipt in standalone_receipts
+        if len(standalone_receipts) == 1
+        or receipt.get("canonical_declaration_sha256") == graded_decl_canon_sha
+        for cid in receipt.get("not_exposed_cells") or ()
+    } - {str(m["cell_id"]) for m in all_manifests if str(m.get("run_id")) in standalone_run_ids}
 
     clock_runs_by_id = (
         _load_runs_by_id(
@@ -5409,8 +5380,10 @@ def _build_result_payload(
                 run,
                 entries_by_sha,
                 standalone_run_ids=standalone_run_ids,
-                standalone_anchor=standalone_anchor,
-                standalone_canon_sha=standalone_canon_sha,
+                standalone_anchor=standalone_by_run.get(rid, {}).get("bundle_anchor"),
+                standalone_canon_sha=standalone_by_run.get(rid, {}).get(
+                    "canonical_declaration_sha256"
+                ),
                 graded_decl_canon_sha=graded_decl_canon_sha,
                 graded_decl_sha=decl_sha,
             )
@@ -6188,8 +6161,10 @@ def _build_result_payload(
                             run,
                             entries_by_sha,
                             standalone_run_ids=standalone_run_ids,
-                            standalone_anchor=standalone_anchor,
-                            standalone_canon_sha=standalone_canon_sha,
+                            standalone_anchor=standalone_by_run.get(rid, {}).get("bundle_anchor"),
+                            standalone_canon_sha=standalone_by_run.get(rid, {}).get(
+                                "canonical_declaration_sha256"
+                            ),
                             graded_decl_canon_sha=graded_decl_canon_sha,
                             graded_decl_sha=decl_sha,
                         )
@@ -6684,16 +6659,21 @@ def _build_result_payload(
         payload["discrepancy_adjudications"] = dict(g21_res["adjudications"])
     if isinstance(g21_res.get("attribution"), Mapping) and g21_res["attribution"].get("present"):
         payload["attribution"] = dict(g21_res["attribution"])
-    if standalone_receipt is not None and any(
-        rid in standalone_run_ids for rid in referenced_run_ids
-    ):
+    used_receipts = list(
+        {
+            id(standalone_by_run[rid]): standalone_by_run[rid]
+            for rid in referenced_run_ids
+            if rid in standalone_by_run
+        }.values()
+    )
+    if used_receipts:
         payload["provenance"] = "standalone"
-        payload["self_attested_ordering"] = bool(
-            standalone_receipt.get("self_attested_ordering", False)
+        payload["self_attested_ordering"] = any(
+            bool(r.get("self_attested_ordering", False)) for r in used_receipts
         )
-        establish_block = standalone_receipt.get("what_this_run_can_and_cannot_establish")
-        if isinstance(establish_block, Mapping):
-            payload["what_this_run_can_and_cannot_establish"] = dict(establish_block)
+        block = establish_block(used_receipts)
+        if block is not None:
+            payload["what_this_run_can_and_cannot_establish"] = block
     return payload
 
 

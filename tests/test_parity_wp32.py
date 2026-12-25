@@ -1168,7 +1168,7 @@ def test_nc_unanchored_self_attested_ordering_badge_and_tampered_anchor(tmp_path
     assert rec_audit_sa["breaks"] == []
 
     # Standalone receipt whose run precedes its own bundle anchor MUST fail closed with ORDER_VIOLATION.
-    sr_file = store.root / "standalone_runs" / "wp32-self-attested.json"
+    (sr_file,) = (store.root / "standalone_runs" / "wp32-self-attested").glob("*.json")
     orig_sr = json.loads(sr_file.read_text(encoding="utf-8"))
     forged_sr = copy.deepcopy(orig_sr)
     forged_sr["bundle_anchor"]["anchored_at"] = "2099-01-01T00:00:00+00:00"
