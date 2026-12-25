@@ -86,14 +86,18 @@ def unagreed_raises(
             and not {(side, sha), (other, sha)} & returned
         ):
             continue
-        if (other, sha) in returned:
+        if not is_sha256_hex(sha):
+            answer = "its input has no digest, so it cannot be matched to a call on the other side"
+        elif (other, sha) in returned:
             answer = f"the {_NAMES[other]} returned a result"
         elif (side, sha) in returned:
             answer = f"the {_NAMES[side]} also returned a result on it"
         elif sealed:
-            answer = "the sealed reference holds a result"
+            answer = "a sealed reference cannot show a refusal, so this is not an agreed rejection"
         elif any(str(d.get("side")) == other and d.get("input_sha256") == sha for d in raised):
-            answer = f"the {_NAMES[other]} raised too, and that is not a listed rejection on both sides"
+            answer = (
+                f"the {_NAMES[other]} raised too, and that is not a listed rejection on both sides"
+            )
         else:
             answer = f"no {_NAMES[other]} call is recorded for this input"
         out.append(
