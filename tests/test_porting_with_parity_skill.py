@@ -57,12 +57,25 @@ def test_other_skills_point_here() -> None:
         assert "**porting-with-parity**" in text
 
 
-def test_named_bth_commands_exist() -> None:
-    commands = set(re.findall(r"`bth (\w+) (\w+)", SKILL))
-    assert commands
-    for group, sub in commands:
-        result = CyclopticRunner().invoke(app, [group, sub, "--help"])
-        assert result.exit_code == 0, (group, sub)
+def test_named_bth_commands_and_flags_exist() -> None:
+    texts = [p.read_text(encoding="utf-8") for p in SKILL_DIR.rglob("*.md")]
+    texts.append((ROOT / "agent_assets/skills/parity-report/SKILL.md").read_text(encoding="utf-8"))
+    spans = [m for text in texts for m in re.findall(r"`(bth [^`]+)`", text)]
+    assert spans
+    helps: dict[tuple[str, ...], str] = {}
+    for span in spans:
+        words: list[str] = []
+        for word in span.split()[1:]:
+            if not re.fullmatch(r"[a-z][a-z-]*", word):
+                break
+            words.append(word)
+        key = tuple(words)
+        if key not in helps:
+            result = CyclopticRunner().invoke(app, [*words, "--help"])
+            assert result.exit_code == 0, span
+            helps[key] = result.output
+        for flag in re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", span):
+            assert re.search(rf"(?<![\w-]){flag}(?![\w-])", helps[key]), (span, flag)
 
 
 def test_rules_that_must_not_be_lost() -> None:
@@ -75,6 +88,32 @@ def test_rules_that_must_not_be_lost() -> None:
         "Never shorten work that will support a claim or a paper.",
         "which architectures and devices the reference's authors recommend or support",
         "NOT TESTED: <device>",
+        "Make no comparison with the reference before declaring",
+        "have someone other than whoever chose the metric plant a defect",
+        "or a resume that mixes in stale results, must not be able to pass",
+        "and the reference has been timed",
+        # the clean-room paragraph
+        "the implementer must not read the reference",
+        "generate the **deny policy**",
+        "**latch** the implementer session",
+        "**you or a person opens the sessions**, never the implementer",
+        "the implementer is a **top-level session**, not a subagent",
+        "every commit carries a `Session-Id:` **trailer**",
+        "**seal** every session",
+    ):
+        assert rule in flat, rule
+
+
+def test_rules_in_the_references_that_must_not_be_lost() -> None:
+    declaring = (SKILL_DIR / "references" / "declaring-a-port.md").read_text(encoding="utf-8")
+    assert "must not be the one who chose the metric" in " ".join(declaring.split())
+    order = (SKILL_DIR / "references" / "clean-room-order.md").read_text(encoding="utf-8")
+    flat = " ".join(order.split())
+    for rule in (
+        "**synthetic**",
+        "No live Claude Code hook has been exercised.",
+        "Do not test the hook with a denied call in the implementer session.",
+        "It does not show",
     ):
         assert rule in flat, rule
 

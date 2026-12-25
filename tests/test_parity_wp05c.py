@@ -190,7 +190,7 @@ def _seed_passing_nc(
     )
     if per_input is None:
         o_arr = (
-            ours_arr if ours_arr is not None else np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+            ours_arr if ours_arr is not None else np.array([7.0, 8.0, 9.0, 11.0], dtype=np.float32)
         )
         r_arr = (
             ref_arr if ref_arr is not None else np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
@@ -633,7 +633,7 @@ class TestG10KindChecksAndNCs:
                 ref_env_blob_sha256=env_sha2,
             )
         _seed_passing_nc(
-            store2, cat2, decl_path2, "g10-holm10-v1", "assoc-u", ours_arr=x_s, ref_arr=-x_s
+            store2, cat2, decl_path2, "g10-holm10-v1", "assoc-u", ours_arr=-x_s, ref_arr=x_s
         )
         g_holm = grade_parity_record(
             decl_path2, parity_store=store2, catalog_dir=cat2, track_run=False
@@ -1552,7 +1552,7 @@ class TestG11AndPrecisionAmplification:
                 {"scores": ours_ok}, None, store=store_dir, run_id="r-g11-ok"
             ),
         )
-        _seed_passing_nc(store_dir, cat, dp_ok, "g11-eps-ok-v1", "score-main")
+        _seed_passing_nc(store_dir, cat, dp_ok, "g11-eps-ok-v1", "score-main", ref_arr=out_32)
         g_ok = grade_parity_record(dp_ok, parity_store=store_dir, catalog_dir=cat, track_run=False)
         assert g_ok.result["cells"][0]["verdict"] == "pass"
 
@@ -1576,8 +1576,7 @@ class TestG11AndPrecisionAmplification:
             ),
         )
         _seed_passing_nc(
-            store_dir, cat, dp_bad_atol, "g11-bad-atol-v1", "score-main", nc_run_id="nc-ba"
-        )
+            store_dir, cat, dp_bad_atol, "g11-bad-atol-v1", "score-main", nc_run_id="nc-ba", ref_arr=out_32)
         with pytest.raises(ParityValidationError, match="G11_TOLERANCE_EXCEEDS_FLOOR"):
             grade_parity_record(
                 dp_bad_atol, parity_store=store_dir, catalog_dir=cat, track_run=False
@@ -1601,7 +1600,7 @@ class TestG11AndPrecisionAmplification:
                 {"scores": out_32}, None, store=store_dir, run_id="r-g11-t"
             ),
         )
-        _seed_passing_nc(store_dir, cat, dp_tier, "g11-tier-v1", "score-main", nc_run_id="nc-t")
+        _seed_passing_nc(store_dir, cat, dp_tier, "g11-tier-v1", "score-main", nc_run_id="nc-t", ref_arr=out_32)
         gt = grade_parity_record(dp_tier, parity_store=store_dir, catalog_dir=cat, track_run=False)
         assert gt.result["cells"][0]["verdict"] == "fail"
         assert "basis_insufficient" in gt.result["cells"][0]["flags"]
@@ -1624,7 +1623,7 @@ class TestG11AndPrecisionAmplification:
                 {"scores": out_32}, None, store=store_dir, run_id="r-g11-s"
             ),
         )
-        _seed_passing_nc(store_dir, cat, dp_shp, "g11-shape-v1", "score-main", nc_run_id="nc-s")
+        _seed_passing_nc(store_dir, cat, dp_shp, "g11-shape-v1", "score-main", nc_run_id="nc-s", ref_arr=out_32)
         gs = grade_parity_record(dp_shp, parity_store=store_dir, catalog_dir=cat, track_run=False)
         assert gs.result["cells"][0]["verdict"] == "fail"
         assert "basis_insufficient" in gs.result["cells"][0]["flags"]
@@ -1762,7 +1761,7 @@ class TestG11AndPrecisionAmplification:
                 {"scores": ours_big}, None, store=store_dir, run_id="r-pa-un"
             ),
         )
-        _seed_passing_nc(store_dir, cat, dp_un, "pa-unused-v1", "score-main", nc_run_id="nc-pa-un")
+        _seed_passing_nc(store_dir, cat, dp_un, "pa-unused-v1", "score-main", nc_run_id="nc-pa-un", ref_arr=out32_lo)
         g_un = grade_parity_record(dp_un, parity_store=store_dir, catalog_dir=cat, track_run=False)
         cell_u = g_un.result["cells"][0]
         assert cell_u["declared_kind"] == "within_tolerance"
@@ -1793,8 +1792,7 @@ class TestG11AndPrecisionAmplification:
             ),
         )
         _seed_passing_nc(
-            store_dir, cat, dp_nof64, "pa-nof64-v1", "score-main", nc_run_id="nc-pa-nf"
-        )
+            store_dir, cat, dp_nof64, "pa-nof64-v1", "score-main", nc_run_id="nc-pa-nf", ref_arr=out_32_hi)
         g_nf = grade_parity_record(
             dp_nof64, parity_store=store_dir, catalog_dir=cat, track_run=False
         )
@@ -1939,7 +1937,7 @@ class TestG12MetricRecomputationAndPlugins:
             },
             ref_env_blob_sha256=env_sha,
         )
-        _seed_passing_nc(store, cat, dp, "g12-plug-v1", "plug-u", ours_arr=x, ref_arr=-x)
+        _seed_passing_nc(store, cat, dp, "g12-plug-v1", "plug-u", ours_arr=-x, ref_arr=x)
         g = grade_parity_record(dp, parity_store=store, catalog_dir=cat, track_run=False)
         cell = g.result["cells"][0]
         assert cell["verdict"] == "pass"

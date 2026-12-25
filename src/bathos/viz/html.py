@@ -210,6 +210,7 @@ def render_html_report(
     catalog_dir: Path | None = None,
     total_run_count: int | None = None,
     workspace_root: Path | None = None,
+    parity_link: bool = False,
 ) -> str:
     """Render runs and campaigns to a static HTML report.
 
@@ -223,6 +224,7 @@ def render_html_report(
         catalog_state: State label for catalog ("warm" or "cool"), passed to template
         catalog_dir: Optional path to catalog directory for campaign aggregates
         total_run_count: Optional total run count to display (defaults to len(runs))
+        parity_link: Show a link to the read-only ``/parity`` pages in the navigation
 
     Returns:
         HTML string ready for writing to file
@@ -333,6 +335,7 @@ def render_html_report(
         runs=run_displays,
         campaigns=campaign_displays,
         total_run_count=total_run_count if total_run_count is not None else len(run_displays),
+        parity_link=parity_link,
     )
 
     return html

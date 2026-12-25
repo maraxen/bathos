@@ -1,0 +1,17 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>Run <span class="mono">{{ run.id }}</span></h1>
+{% for b in run.supersession_banners %}
+<p class="banner" role="status">{{ b.banner_text }}</p>
+{% endfor %}
+{% if run.verdict_metadata %}
+<p class="banner" role="status">{{ run.verdict_metadata|length }} verdict(s) apply to this run.</p>
+{% endif %}
+<dl>
+  {% for k, v in run|dictsort %}
+  {% if v is string or v is number or v is boolean or v is none %}
+  <dt class="mono">{{ k }}</dt><dd class="mono">{{ "—" if v is none else v }}</dd>
+  {% endif %}
+  {% endfor %}
+</dl>
+{% endblock %}

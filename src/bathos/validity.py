@@ -77,6 +77,18 @@ CREATE TABLE IF NOT EXISTS validity_cache (
 CREATE INDEX IF NOT EXISTS idx_validity_state ON validity_cache(validity_state);
 """
 
+# Written by `bathos.telemetry` into the same file; a cache rebuild carries its rows over.
+TELEMETRY_INDEX_DDL = """
+CREATE TABLE IF NOT EXISTS telemetry_index (
+    archive_path TEXT PRIMARY KEY,
+    start_time TEXT,
+    end_time TEXT,
+    event_count BIGINT,
+    sha256 TEXT,
+    rotated_at TEXT
+);
+"""
+
 VERSION_CACHE_DDL = """
 CREATE TABLE IF NOT EXISTS version_cache (
     main_root TEXT NOT NULL,
@@ -103,6 +115,11 @@ class ValidityResult:
     defect_id: str | None = None
     defect_revision: int | None = None
     estimand_marker: str | None = None  # e.g. "aminx:pre-AMINX-2026-002" | "aminx:unknown"
+
+
+# Part of the inputs hash: bump it whenever the rules below change a verdict, so that a
+# cache written by other rules is never taken for current.
+RESOLVER_VERSION = 2
 
 
 def validity_cache_db_path(catalog_dir: Path | str | None = None) -> Path:
@@ -132,6 +149,89 @@ def resolve_evidence_tier(stage_name: str | None, epistemic_class: str | None) -
     )
 
 
+def _run_columns(con: duckdb.DuckDBPyConnection) -> str:
+    """The `runs` columns validity reads, as a select list.
+
+    All but `output_metadata`, which is by far the largest (gigabytes across a real
+    catalog) and which nothing here reads unless a defect predicate names it.
+    """
+    return ", ".join(
+        f'"{d[0]}"'
+        for d in con.execute("SELECT * FROM runs LIMIT 0").description
+        if d[0] != "output_metadata"
+    )
+
+
+def _validity_db_state(
+    cd: Path, con: duckdb.DuckDBPyConnection | None
+) -> tuple[list[str], list[str], bool]:
+    """Fingerprint of the catalog tables that `resolve_validity` reads.
+
+    Returns ``(state, main_roots, has_slugless_run)``. Every query must run on the
+    views of a log-mode connection (no `rowid`), and none is allowed to fail quietly.
+    """
+    should_close = False
+    if con is None:
+        from bathos.index import connect_read
+
+        con = connect_read(cd, missing="empty", wire_validity=False)
+        should_close = True
+    try:
+        tables = {
+            r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+        }
+        # Run rows change in place (compact, reap, epistemic), and a defect predicate may
+        # name any column, so hash whole rows. Not `output_metadata`: it is gigabytes
+        # across a real catalog. In log mode a change to it is a new event of the run.
+        runs_sql = "SELECT count(*) FROM runs"
+        if "runs" in tables:
+            runs_sql = (
+                "SELECT count(*), sum(hash(t)::HUGEINT) FROM "
+                f"(SELECT {_run_columns(con)} FROM runs) AS t"  # noqa: S608 -- catalog columns
+            )
+        queries = (
+            # Of the events, only what `resolve_validity` reads: the checkouts, and every
+            # event of a run. An event of anything else (a bearings reading) must not make
+            # the next read-only query rewrite the cache.
+            (
+                "events",
+                "SELECT DISTINCT project, main_root FROM events "
+                "WHERE main_root IS NOT NULL ORDER BY 1, 2",
+            ),
+            (
+                "run_events",
+                "SELECT count(*), max(eid) FROM events WHERE kind LIKE 'run%' "
+                "OR entity_key IN (SELECT to_json([id])::VARCHAR FROM runs)",
+            ),
+            ("runs", runs_sql),
+            ("blast_radius_ledger", "SELECT count(*), max(amended_at) FROM blast_radius_ledger"),
+            ("archived_items", "SELECT count(*), max(recorded_at) FROM archived_items"),
+            ("supersession_edges", "SELECT count(*), max(declared_at) FROM supersession_edges"),
+        )
+        state = [
+            f"{name}:{con.execute(sql).fetchall()}"
+            for name, sql in queries
+            if (name if name != "run_events" else "events") in tables
+        ]
+        main_roots: list[str] = []
+        if "events" in tables:
+            main_roots = [
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT main_root FROM events WHERE main_root IS NOT NULL ORDER BY 1"
+                ).fetchall()
+            ]
+        has_slugless_run = "runs" not in tables or bool(
+            con.execute(
+                "SELECT 1 FROM runs WHERE coalesce(project_slug, '') = '' LIMIT 1"
+            ).fetchall()
+        )
+        return state, main_roots, has_slugless_run
+    finally:
+        if should_close:
+            con.close()
+
+
 def compute_validity_inputs_hash(
     catalog_dir: Path | str,
     con: duckdb.DuckDBPyConnection | None = None,
@@ -139,31 +239,50 @@ def compute_validity_inputs_hash(
 ) -> str:
     """Compute 64-char hex SHA256 over:
     (1) sorted instrument registries (canonical_path, sha256) + use_user_registry
-    (2) catalog state: log mode (events rowid/count, watermarks, runs count) or legacy warm mode
+    (2) catalog state: run rows, and in log mode the checkouts the events name
     (3) cool-tier run fragments (count, total_size, max_mtime)
     (4) ledger states: blast_radius, archived_items, supersession_edges.
+
+    Raises if the catalog cannot be read: a hash that silently left some input out
+    would let a stale cache match forever, which reads as "nothing is hidden".
     """
     cd = Path(catalog_dir)
     hasher = hashlib.sha256()
+    hasher.update(f"resolver:{RESOLVER_VERSION}".encode())
 
-    # 1. Collect candidate project roots
-    candidate_roots: list[Path] = []
+    # 1. Database state
+    db_state, main_roots, has_slugless_run = _validity_db_state(cd, con)
+    hasher.update(json.dumps(db_state).encode("utf-8"))
+
+    # 2. Collect candidate project roots: the ones `resolve_validity` can load for a run.
+    candidate_roots: list[Path] = [Path(r).resolve() for r in main_roots if Path(r).is_dir()]
 
     # 1a. Explicit workspace_root
     if workspace_root is not None and Path(workspace_root).is_dir():
         candidate_roots.append(Path(workspace_root).resolve())
 
+    # A caller's environment or cwd only decides the root of a run that has no project
+    # slug (`_find_run_main_root`). Hashing them otherwise would give every worktree
+    # sharing this catalog its own hash, and rebuild on each other's reads.
     # 1b. Environment override
     env_root = os.environ.get("BTH_WORKSPACE_ROOT")
-    if env_root and Path(env_root).is_dir():
+    if has_slugless_run and env_root and Path(env_root).is_dir():
         candidate_roots.append(Path(env_root).resolve())
 
-    # 1c. Upward traversal from cwd
+    # 1c. Upward traversal from cwd. `_find_run_main_root` takes the first live
+    # registered root before it looks at the cwd.
+    try:
+        registered = [r for r in list_registered_roots() if r.is_dir()]
+    except Exception as exc:
+        logger.debug("Could not list registered roots: %s", exc)
+        registered = []
+    needs_cwd_root = has_slugless_run and not registered
     cwd = Path.cwd()
-    for d in [cwd, *cwd.parents]:
-        if (d / ".bth").is_dir() or (d / ".bth.toml").is_file():
-            candidate_roots.append(d.resolve())
-            break
+    if needs_cwd_root:
+        for d in [cwd, *cwd.parents]:
+            if (d / ".bth").is_dir() or (d / ".bth.toml").is_file():
+                candidate_roots.append(d.resolve())
+                break
 
     # 1d. Upward traversal from catalog_dir
     cd_res = cd.resolve()
@@ -176,14 +295,15 @@ def compute_validity_inputs_hash(
             candidate_roots.append(d.resolve())
 
     # 1e. Workspace resolution via bathos.workspace
-    try:
-        from bathos.workspace import resolve_workspace
+    if needs_cwd_root:
+        try:
+            from bathos.workspace import resolve_workspace
 
-        ws_ctx = resolve_workspace(cwd)
-        if ws_ctx.fs_root.is_dir():
-            candidate_roots.append(ws_ctx.fs_root.resolve())
-    except Exception as exc:
-        logger.debug("Could not resolve workspace root for instrument registries: %s", exc)
+            ws_ctx = resolve_workspace(cwd)
+            if ws_ctx.fs_root.is_dir():
+                candidate_roots.append(ws_ctx.fs_root.resolve())
+        except Exception as exc:
+            logger.debug("Could not resolve workspace root for instrument registries: %s", exc)
 
     # 1f. Registered project roots
     try:
@@ -238,53 +358,6 @@ def compute_validity_inputs_hash(
     user_reg_flags = sorted(set(user_reg_flags))
     hasher.update(json.dumps(user_reg_flags).encode("utf-8"))
 
-    # 2. Database state
-    should_close_con = False
-    if con is None:
-        from bathos.index import connect_read
-
-        try:
-            con = connect_read(cd, missing="empty", wire_validity=False)
-            should_close_con = True
-        except Exception:
-            con = None
-
-    if con is not None:
-        try:
-            # Check log mode vs warm mode
-            tables = {
-                r[0]
-                for r in con.execute(
-                    "SELECT table_name FROM duckdb_tables()"
-                ).fetchall()
-            }
-
-            if "events" in tables:
-                ev_info = con.execute("SELECT count(*), max(rowid) FROM events").fetchone()
-                hasher.update(str(ev_info).encode("utf-8"))
-            if "ingest_watermarks" in tables:
-                wm_info = con.execute(
-                    "SELECT root_kind, root_id, path, byte_offset FROM ingest_watermarks ORDER BY 1,2,3"
-                ).fetchall()
-                hasher.update(str(wm_info).encode("utf-8"))
-            if "runs" in tables:
-                r_info = con.execute("SELECT count(*) FROM runs").fetchone()
-                hasher.update(str(r_info).encode("utf-8"))
-            if "blast_radius_ledger" in tables:
-                br_info = con.execute("SELECT count(*), max(amended_at) FROM blast_radius_ledger").fetchone()
-                hasher.update(str(br_info).encode("utf-8"))
-            if "archived_items" in tables:
-                ai_info = con.execute("SELECT count(*), max(recorded_at) FROM archived_items").fetchone()
-                hasher.update(str(ai_info).encode("utf-8"))
-            if "supersession_edges" in tables:
-                se_info = con.execute("SELECT count(*), max(declared_at) FROM supersession_edges").fetchone()
-                hasher.update(str(se_info).encode("utf-8"))
-        except Exception as exc:
-            logger.debug("Inputs hash DB query failed: %s", exc)
-        finally:
-            if should_close_con:
-                con.close()
-
     # 2b. Cool-tier run fragments (Spec §2.2.B.3: count, total size, max mtime)
     runs_dir = cd / "runs"
     if runs_dir.is_dir():
@@ -314,87 +387,195 @@ def compute_validity_inputs_hash(
     return hasher.hexdigest()
 
 
+def _cached_inputs_hash(cache_db: Path) -> str | None:
+    """The hash the cache file on disk was built from, or None if it has none."""
+    if not cache_db.is_file():
+        return None
+    try:
+        with duckdb.connect(str(cache_db), read_only=True) as read_con:
+            meta = read_con.execute(
+                "SELECT inputs_hash FROM validity_cache_meta WHERE singleton = 1"
+            ).fetchone()
+        return meta[0] if meta else None
+    except Exception as exc:
+        logger.debug("Could not read validity cache meta: %s", exc)
+        return None
+
+
+def _resolve_all_runs(
+    cd: Path,
+    con: duckdb.DuckDBPyConnection | None,
+    workspace_root: Path | None,
+) -> dict[str, ValidityResult]:
+    """Resolve the validity of every run in the catalog."""
+    should_close_con = False
+    if con is None:
+        from bathos.index import connect_read
+
+        con = connect_read(cd, missing="empty", wire_validity=False)
+        should_close_con = True
+
+    try:
+        tables = {
+            r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+        }
+        if "runs" not in tables:
+            from bathos.catalog import read_runs
+
+            run_ids = [r.id for r in read_runs(cd)]
+        else:
+            run_ids = [r[0] for r in con.execute("SELECT id FROM runs").fetchall()]
+        return resolve_validity(run_ids, cd, con=con, workspace_root=workspace_root)
+    finally:
+        if should_close_con:
+            con.close()
+
+
+def _write_validity_rows(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    validity_map: dict[str, ValidityResult],
+    inputs_hash: str,
+    cached_at: str,
+) -> None:
+    """Insert resolved results into `table`, which has the `VALIDITY_CACHE_DDL` columns."""
+    if not validity_map:
+        return
+    import pyarrow as pa
+
+    vals = list(validity_map.values())
+    text = pa.string()
+    columns = [
+        ("run_id", text, [v.run_id for v in vals]),
+        ("validity_state", text, [v.state for v in vals]),
+        ("reason", text, [v.reason for v in vals]),
+        ("replacement_id", text, [v.replacement_id for v in vals]),
+        ("version_source", text, [v.version_source for v in vals]),
+        ("evidence_tier", text, [v.evidence_tier for v in vals]),
+        ("defect_id", text, [v.defect_id for v in vals]),
+        ("defect_revision", pa.int64(), [v.defect_revision for v in vals]),
+        ("estimand_marker", text, [v.estimand_marker for v in vals]),
+        ("inputs_hash", text, [inputs_hash] * len(vals)),
+        ("cached_at", text, [cached_at] * len(vals)),
+    ]
+    tbl = pa.Table.from_arrays(
+        [pa.array(values, type=kind) for _, kind, values in columns],
+        names=[name for name, _, _ in columns],
+    )
+    con.register("_vc_insert", tbl)
+    try:
+        con.execute(f"INSERT INTO {table} SELECT * FROM _vc_insert")  # noqa: S608 -- internal constant
+    finally:
+        con.unregister("_vc_insert")
+
+
+def load_validity_into_temp_table(
+    con: duckdb.DuckDBPyConnection,
+    catalog_dir: Path | str,
+    workspace_root: Path | None = None,
+) -> None:
+    """Resolve every run now, into a temp table `validity_cache` on `con`.
+
+    For a reader whose cache file is stale and cannot (SLURM, `BTH_NO_INGEST`) or
+    should not be rewritten by it. Takes no lock and does not write the cache.
+    """
+    validity_map = _resolve_all_runs(Path(catalog_dir), con, workspace_root)
+    ddl = VALIDITY_CACHE_DDL.split(";")[0].replace(
+        "CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE"
+    )
+    con.execute(ddl)
+    _write_validity_rows(
+        con, "validity_cache", validity_map, "live", datetime.now(UTC).isoformat()
+    )
+
+
+def _carry_over_cache_tables(w_con: duckdb.DuckDBPyConnection, cache_db: Path) -> None:
+    """Keep the rows other modules store in the cache file across a rebuild."""
+    if not cache_db.is_file():
+        return
+    try:
+        escaped = str(cache_db).replace("'", "''")
+        w_con.execute(f"ATTACH '{escaped}' AS previous (READ_ONLY)")
+    except Exception as exc:
+        logger.warning("Could not carry over tables from %s: %s", cache_db, exc)
+        return
+    try:
+        present = {
+            r[0]
+            for r in w_con.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE database_name = 'previous'"
+            ).fetchall()
+        }
+        for table, ddl in (
+            ("version_cache", VERSION_CACHE_DDL),
+            ("telemetry_index", TELEMETRY_INDEX_DDL),
+        ):
+            if table in present:
+                w_con.execute(ddl)
+                w_con.execute(f"INSERT OR IGNORE INTO {table} SELECT * FROM previous.{table}")  # noqa: S608
+    finally:
+        w_con.execute("DETACH previous")
+
+
+# How long a reader waits for another process's rebuild before resolving in memory.
+_LOCK_WAIT_S = 10.0
+# (cache file, inputs hash) this process already waited for and gave up on. One command
+# reads validity more than once; only its first read should pay the wait.
+_gave_up_waiting: set[tuple[Path, str]] = set()
+
+
 def ensure_validity_cache(
     catalog_dir: Path | str,
     con: duckdb.DuckDBPyConnection | None = None,
     workspace_root: Path | None = None,
-) -> None:
-    """Ensure <catalog_dir>/validity_cache.db exists, matches inputs_hash, and covers all runs."""
+) -> str:
+    """Bring <catalog_dir>/validity_cache.db up to date, if this process may write it.
+
+    Returns the hash of the current inputs. The file on disk may NOT match it (under
+    SLURM or `BTH_NO_INGEST=1`, or when another process got there first), so a caller
+    that reads the file must compare its `validity_cache_meta.inputs_hash`.
+    """
     cd = Path(catalog_dir)
     cache_db = validity_cache_db_path(cd)
     lock_file = validity_cache_lock_path(cd)
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
 
     inputs_hash = compute_validity_inputs_hash(cd, con, workspace_root=workspace_root)
 
     # Fast read check without exclusive lock
-    if cache_db.is_file():
-        try:
-            read_con = duckdb.connect(str(cache_db), read_only=True)
-            meta = read_con.execute(
-                "SELECT inputs_hash FROM validity_cache_meta WHERE singleton = 1"
-            ).fetchone()
-            read_con.close()
-            if meta and meta[0] == inputs_hash:
-                return  # Cache is up to date
-        except Exception as exc:
-            logger.debug("Fast validity cache read check failed: %s", exc)
+    seen_hash = _cached_inputs_hash(cache_db)
+    if seen_hash == inputs_hash:
+        return inputs_hash
 
     # Shared-FS safety (#2297): under SLURM (or BTH_NO_INGEST=1), cluster nodes must
     # never acquire shared-FS locks or mutate validity_cache.db while concurrent jobs
     # may be reading/ATTACHing it.
     if os.environ.get("SLURM_JOB_ID") or os.environ.get("BTH_NO_INGEST") == "1":
-        return
+        return inputs_hash
 
     # Cache is missing or stale: acquire lock and populate
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o644)
+    tmp_cache_db: Path | None = None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        # Double check after taking lock
-        if cache_db.is_file():
+        wait_key = (cache_db, inputs_hash)
+        deadline = time.monotonic() + (0.0 if wait_key in _gave_up_waiting else _LOCK_WAIT_S)
+        while True:
             try:
-                read_con = duckdb.connect(str(cache_db), read_only=True)
-                meta = read_con.execute(
-                    "SELECT inputs_hash FROM validity_cache_meta WHERE singleton = 1"
-                ).fetchone()
-                read_con.close()
-                if meta and meta[0] == inputs_hash:
-                    return
-            except Exception as exc:
-                logger.debug("Locked validity cache read check failed: %s", exc)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    _gave_up_waiting.add(wait_key)
+                    logger.debug("Validity cache lock busy; %s is not rebuilt", cache_db)
+                    return inputs_hash
+                time.sleep(0.05)
+        # If the file changed while we waited, someone else built it. Theirs is either
+        # ours, or from a different view of the catalog that ours must not overwrite
+        # (readers would take turns rebuilding); the caller then resolves in memory.
+        if _cached_inputs_hash(cache_db) != seen_hash:
+            return inputs_hash
 
-        # Re-resolve and populate validity cache
-        # 1. Fetch runs
-        should_close_con = False
-        if con is None:
-            from bathos.index import connect_read
-
-            con = connect_read(cd, missing="empty", wire_validity=False)
-            should_close_con = True
-
-        try:
-            # Check if runs table exists
-            tables = {
-                r[0]
-                for r in con.execute(
-                    "SELECT table_name FROM duckdb_tables()"
-                ).fetchall()
-            }
-            if "runs" not in tables:
-                from bathos.catalog import read_runs
-
-                try:
-                    run_rows = [(r.id,) for r in read_runs(cd)]
-                except Exception:
-                    run_rows = []
-            else:
-                run_rows = con.execute("SELECT id FROM runs").fetchall()
-            run_ids = [r[0] for r in run_rows]
-            validity_map = resolve_validity(run_ids, cd, con=con, workspace_root=workspace_root)
-        finally:
-            if should_close_con:
-                con.close()
-                con = None
+        validity_map = _resolve_all_runs(cd, con, workspace_root)
 
         # Write to a sibling temporary DuckDB file and atomically replace cache_db
         # (#2297: never truncate/overwrite an attached DuckDB file in-place;
@@ -408,32 +589,11 @@ def ensure_validity_cache(
             w_con.execute(VALIDITY_CACHE_META_DDL)
             w_con.execute(VALIDITY_CACHE_DDL)
             w_con.execute(VERSION_CACHE_DDL)
+            _carry_over_cache_tables(w_con, cache_db)
 
             now_iso = datetime.now(UTC).isoformat()
             w_con.execute("BEGIN")
-            w_con.execute("DELETE FROM validity_cache")
-            if validity_map:
-                import pyarrow as pa
-
-                vals = list(validity_map.values())
-                n_vals = len(vals)
-                tbl = pa.Table.from_pydict(
-                    {
-                        "run_id": [v.run_id for v in vals],
-                        "validity_state": [v.state for v in vals],
-                        "reason": [v.reason for v in vals],
-                        "replacement_id": [v.replacement_id for v in vals],
-                        "version_source": [v.version_source for v in vals],
-                        "evidence_tier": [v.evidence_tier for v in vals],
-                        "defect_id": [v.defect_id for v in vals],
-                        "defect_revision": [v.defect_revision for v in vals],
-                        "estimand_marker": [v.estimand_marker for v in vals],
-                        "inputs_hash": [inputs_hash] * n_vals,
-                        "cached_at": [now_iso] * n_vals,
-                    }
-                )
-                w_con.register("_vc_insert", tbl)
-                w_con.execute("INSERT INTO validity_cache SELECT * FROM _vc_insert")
+            _write_validity_rows(w_con, "validity_cache", validity_map, inputs_hash, now_iso)
             w_con.execute(
                 "INSERT OR REPLACE INTO validity_cache_meta (singleton, inputs_hash, updated_at) "
                 "VALUES (1, ?, ?)",
@@ -448,9 +608,10 @@ def ensure_validity_cache(
             with contextlib.suppress(OSError):
                 tmp_wal.unlink()
         os.replace(tmp_cache_db, cache_db)
+        return inputs_hash
     finally:
         with contextlib.suppress(OSError):
-            if "tmp_cache_db" in locals() and tmp_cache_db.exists():
+            if tmp_cache_db is not None and tmp_cache_db.exists():
                 tmp_cache_db.unlink()
         with contextlib.suppress(Exception):
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -493,8 +654,9 @@ def _find_run_main_root(
             }
             if "events" in tables:
                 row = con.execute(
-                    "SELECT main_root FROM events WHERE entity_key = ? AND main_root IS NOT NULL LIMIT 1",
-                    [run_id],
+                    "SELECT main_root FROM events WHERE entity_key = ? AND main_root IS NOT NULL "
+                    "ORDER BY eid LIMIT 1",
+                    [json.dumps([run_id])],
                 ).fetchone()
                 if row and row[0]:
                     p = Path(row[0])
@@ -550,6 +712,65 @@ def _find_run_main_root(
                 return d
 
     return None
+
+
+def _registry_digests(root: Path) -> tuple[tuple[str, str], ...]:
+    """Name and sha256 of each defect registry file in the checkout at *root*."""
+    found = []
+    for path in sorted((root / ".bth" / "instruments").glob("*.toml")):
+        with contextlib.suppress(OSError):
+            found.append((path.name, hashlib.sha256(path.read_bytes()).hexdigest()))
+    return tuple(found)
+
+
+def _live_project_roots(con: duckdb.DuckDBPyConnection | None) -> dict[str, list[Path]]:
+    """Every live checkout of each project slug, in a fixed order.
+
+    A checkout with a defect registry sorts first, so the first one is what a run with
+    no recorded checkout of its own is checked against.
+    """
+    found: dict[str, set[Path]] = {}
+    if con is not None and con.execute(
+        "SELECT 1 FROM duckdb_tables() WHERE table_name = 'events' LIMIT 1"
+    ).fetchone():
+        for slug, root in con.execute(
+            "SELECT DISTINCT project, main_root FROM events "
+            "WHERE project IS NOT NULL AND main_root IS NOT NULL"
+        ).fetchall():
+            if slug and root and Path(root).is_dir():
+                found.setdefault(str(slug), set()).add(Path(root).resolve())
+    for root in list_registered_roots():
+        if root.is_dir() and (root / ".bth.toml").is_file():
+            with contextlib.suppress(Exception):
+                slug = tomllib.loads((root / ".bth.toml").read_text()).get("project", {}).get("slug")
+                if slug:
+                    found.setdefault(str(slug), set()).add(root.resolve())
+    return {
+        slug: sorted(roots, key=lambda r: (not _registry_digests(r), str(r)))
+        for slug, roots in found.items()
+    }
+
+
+def ignored_registry_notices(con: duckdb.DuckDBPyConnection | None) -> list[str]:
+    """One line for each project whose live checkouts hold different defect registries.
+
+    Read from the files on every call rather than stored with the cache, so a read served
+    from the cache says it too.
+    """
+    notices = []
+    for slug, roots in sorted(_live_project_roots(con).items()):
+        digests = {root: _registry_digests(root) for root in roots}
+        if len(set(digests.values())) < 2:
+            continue
+        listed = ", ".join(
+            f"{root} ({', '.join(n for n, _ in digests[root]) or 'no registry'})" for root in roots
+        )
+        notices.append(
+            f"project '{slug}' has checkouts with different defect registries: {listed}. "
+            "A run is checked only against the defect registry of the checkout it ran in "
+            f"(a run with no recorded checkout: {roots[0]}); the other registries are ignored for it."
+        )
+    return notices
 
 
 _DEFECT_STATE_PRIORITY: dict[str, int] = {
@@ -819,6 +1040,45 @@ def _is_external_pkg_absent(
     return False
 
 
+def _run_paths(run: dict[str, Any]) -> set[str]:
+    """Every path a run can be matched to an archived item by."""
+    cand_paths: set[str] = set()
+    s_path = run.get("sidecar_path")
+    if s_path:
+        cand_paths.add(s_path)
+    raw_outputs = run.get("output_paths")
+    if raw_outputs:
+        outs = json.loads(raw_outputs) if isinstance(raw_outputs, str) else raw_outputs
+        if isinstance(outs, (list, tuple, set)):
+            cand_paths.update(str(p) for p in outs)
+        elif isinstance(outs, str):
+            cand_paths.add(outs)
+    # Extract script path from command
+    cmd = run.get("command")
+    if cmd:
+        cmd_parts = cmd.split()
+        for part in cmd_parts:
+            if part.endswith((".py", ".sh", ".bash", ".slurm", ".rs", ".jl", ".r")):
+                cand_paths.add(part)
+                break
+        else:
+            if cmd_parts:
+                cand_paths.add(cmd_parts[0])
+    # Extract script path from argv
+    raw_argv = run.get("argv")
+    if raw_argv:
+        argvs = json.loads(raw_argv) if isinstance(raw_argv, str) else raw_argv
+        if isinstance(argvs, (list, tuple)):
+            for arg in argvs:
+                if isinstance(arg, str) and arg.endswith((".py", ".sh", ".bash", ".slurm", ".rs", ".jl", ".r")):
+                    cand_paths.add(arg)
+                    break
+            else:
+                if argvs and isinstance(argvs[0], str):
+                    cand_paths.add(argvs[0])
+    return cand_paths
+
+
 def resolve_validity(
     run_ids: list[str],
     catalog_dir: Path | str | None = None,
@@ -861,12 +1121,18 @@ def resolve_validity(
             ).fetchall()
         }
 
+        # The wanted ids go to duckdb as an arrow table: it tries to import pandas for every
+        # bound value, which took seconds when resolving a whole catalog.
+        import pyarrow as pa
+
+        con.register("_vr_ids", pa.table({"id": pa.array(list(run_ids), type=pa.string())}))
+
         # 1. Fetch runs
         runs_by_id: dict[str, dict[str, Any]] = {}
         if "runs" in tables:
             # Query runs
-            placeholders = ", ".join(["?"] * len(run_ids))
-            cur = con.execute(f"SELECT * FROM runs WHERE id IN ({placeholders})", run_ids)
+            keep = _run_columns(con)
+            cur = con.execute(f"SELECT {keep} FROM runs WHERE id IN (SELECT id FROM _vr_ids)")  # noqa: S608
             col_names = [desc[0] for desc in cur.description]
             for row in cur.fetchall():
                 d = dict(zip(col_names, row))
@@ -936,37 +1202,32 @@ def resolve_validity(
         # 3. Fetch supersession edges
         superseded_map: dict[str, str] = {}
         if "supersession_edges" in tables:
-            try:
-                cols = [c[1] for c in con.execute("PRAGMA table_info('supersession_edges')").fetchall()]
-                if "entity_type" in cols:
-                    rows = con.execute(
-                        "SELECT entity_id, superseded_by_id FROM supersession_edges WHERE entity_type = 'run'"
-                    ).fetchall()
-                else:
-                    rows = con.execute(
-                        "SELECT from_id, to_id FROM supersession_edges WHERE from_type = 'run'"
-                    ).fetchall()
-                for f_id, t_id in rows:
-                    superseded_map[f_id] = t_id
-            except Exception as exc:
-                logger.debug("Could not query supersession_edges in resolve_validity: %s", exc)
+            cols = [c[1] for c in con.execute("PRAGMA table_info('supersession_edges')").fetchall()]
+            if "entity_type" in cols:
+                rows = con.execute(
+                    "SELECT entity_id, superseded_by_id FROM supersession_edges "
+                    "WHERE entity_type = 'run' ORDER BY declared_at, superseded_by_id"
+                ).fetchall()
+            else:
+                order = "declared_at, to_id" if "declared_at" in cols else "to_id"
+                rows = con.execute(
+                    "SELECT from_id, to_id FROM supersession_edges "  # noqa: S608 -- internal constant
+                    f"WHERE from_type = 'run' ORDER BY {order}"
+                ).fetchall()
+            for f_id, t_id in rows:
+                superseded_map[f_id] = t_id
 
         # 4. Fetch blast radius records for these runs
         blast_records: dict[str, list[dict[str, Any]]] = {}
         if "blast_radius_ledger" in tables:
-            try:
-                placeholders = ", ".join(["?"] * len(run_ids))
-                cur = con.execute(
-                    f"SELECT * FROM blast_radius_ledger WHERE entity_type = 'run' AND entity_id IN ({placeholders}) "
-                    "ORDER BY amended_at ASC",
-                    run_ids,
-                )
-                br_cols = [desc[0] for desc in cur.description]
-                for row in cur.fetchall():
-                    d = dict(zip(br_cols, row))
-                    blast_records.setdefault(d["entity_id"], []).append(d)
-            except Exception as exc:
-                logger.debug("Could not query blast_radius_ledger in resolve_validity: %s", exc)
+            cur = con.execute(
+                "SELECT * FROM blast_radius_ledger WHERE entity_type = 'run' "
+                "AND entity_id IN (SELECT id FROM _vr_ids) ORDER BY amended_at ASC"
+            )
+            br_cols = [desc[0] for desc in cur.description]
+            for row in cur.fetchall():
+                d = dict(zip(br_cols, row))
+                blast_records.setdefault(d["entity_id"], []).append(d)
 
         # 5. Load instrument registries
         # Map main_roots (batched)
@@ -980,41 +1241,28 @@ def resolve_validity(
                 missing_root_ids.append(r_id)
 
         if missing_root_ids:
-            slug_to_root: dict[str, Path | None] = {}
-            # 1. Query distinct project -> main_root from events table once
-            if con is not None and "events" in tables:
-                with contextlib.suppress(Exception):
-                    proj_rows = con.execute(
-                        "SELECT DISTINCT project, main_root FROM events "
-                        "WHERE project IS NOT NULL AND main_root IS NOT NULL"
-                    ).fetchall()
-                    for proj_s, mr in proj_rows:
-                        if proj_s and mr and proj_s not in slug_to_root:
-                            p = Path(mr)
-                            if p.is_dir():
-                                slug_to_root[str(proj_s)] = p
+            # The run's own checkout: the earliest event about it whose root still exists.
+            if "events" in tables:
+                # `entity_key` is the event's entity list as JSON, not a bare id.
+                keys = [json.dumps([r]) for r in missing_root_ids]
+                con.register(
+                    "_vr_keys",
+                    pa.table(
+                        {
+                            "id": pa.array(missing_root_ids, type=pa.string()),
+                            "key": pa.array(keys, type=pa.string()),
+                        }
+                    ),
+                )
+                for ek, mr in con.execute(
+                    "SELECT k.id, e.main_root FROM events e "
+                    "JOIN _vr_keys k ON e.entity_key = k.key "
+                    "WHERE e.main_root IS NOT NULL ORDER BY e.eid"
+                ).fetchall():
+                    if ek not in main_root_cache and Path(mr).is_dir():
+                        main_root_cache[ek] = Path(mr)
 
-                    if len(missing_root_ids) <= 256:
-                        placeholders = ", ".join(["?"] * len(missing_root_ids))
-                        event_rows = con.execute(
-                            f"SELECT entity_key, main_root FROM events WHERE entity_key IN ({placeholders}) AND main_root IS NOT NULL",
-                            missing_root_ids,
-                        ).fetchall()
-                        for ek, mr in event_rows:
-                            if mr:
-                                p = Path(mr)
-                                if p.is_dir():
-                                    main_root_cache[ek] = p
-
-            # 2. Populate slug_to_root from registered roots once
-            reg_roots = list_registered_roots()
-            for root in reg_roots:
-                if root.is_dir() and (root / ".bth.toml").is_file():
-                    with contextlib.suppress(Exception):
-                        doc = tomllib.loads((root / ".bth.toml").read_text())
-                        s_val = doc.get("project", {}).get("slug")
-                        if s_val and str(s_val) not in slug_to_root:
-                            slug_to_root[str(s_val)] = root
+            slug_roots = _live_project_roots(con)
 
             fallback_no_slug_root: Path | None = None
             computed_fallback = False
@@ -1024,7 +1272,7 @@ def resolve_validity(
                     continue
                 p_slug = runs_by_id.get(r_id, {}).get("project_slug")
                 if p_slug:
-                    main_root_cache[r_id] = slug_to_root.get(str(p_slug))
+                    main_root_cache[r_id] = next(iter(slug_roots.get(str(p_slug), [])), None)
                 else:
                     if not computed_fallback:
                         fallback_no_slug_root = _find_run_main_root(
@@ -1038,9 +1286,26 @@ def resolve_validity(
             if m_root not in registries_by_root:
                 registries_by_root[m_root] = load_instrument_registries(m_root)
 
+        # A defect predicate may name the column left out above; a missing field would
+        # turn its `void` into `suspect`, so fetch it when one does.
+        if "runs" in tables and any(
+            entry.predicate and "output_metadata" in entry.predicate.condition
+            for registries in registries_by_root.values()
+            for registry in registries.values()
+            for entry in registry.entries
+        ):
+            for r_id, value in con.execute(
+                "SELECT id, output_metadata FROM runs WHERE id IN (SELECT id FROM _vr_ids)"
+            ).fetchall():
+                if r_id in runs_by_id:
+                    runs_by_id[r_id]["output_metadata"] = value
+
     finally:
         if should_close:
             con.close()
+
+    # Each archived item is checked against every run; parse its JSON columns once.
+    item_json = functools.lru_cache(maxsize=None)(json.loads)
 
     results: dict[str, ValidityResult] = {}
     for r_id in run_ids:
@@ -1055,6 +1320,7 @@ def resolve_validity(
         # Step 1: Check archived items
         archived_match = None
         run_proj = run.get("project_slug")
+        cand_paths: set[str] | None = None
         for item in archived_by_item_id.values():
             if item.get("event") != "archived":
                 continue
@@ -1062,7 +1328,7 @@ def resolve_validity(
             raw_rids = item.get("run_ids")
             if raw_rids:
                 try:
-                    rids = json.loads(raw_rids) if isinstance(raw_rids, str) else raw_rids
+                    rids = item_json(raw_rids) if isinstance(raw_rids, str) else raw_rids
                     if r_id in rids:
                         archived_match = item
                         break
@@ -1078,41 +1344,9 @@ def resolve_validity(
                 raw_paths = item.get("paths")
                 if raw_paths:
                     try:
-                        paths = set(json.loads(raw_paths) if isinstance(raw_paths, str) else raw_paths)
-                        cand_paths: set[str] = set()
-                        s_path = run.get("sidecar_path")
-                        if s_path:
-                            cand_paths.add(s_path)
-                        raw_outputs = run.get("output_paths")
-                        if raw_outputs:
-                            outs = json.loads(raw_outputs) if isinstance(raw_outputs, str) else raw_outputs
-                            if isinstance(outs, (list, tuple, set)):
-                                cand_paths.update(str(p) for p in outs)
-                            elif isinstance(outs, str):
-                                cand_paths.add(outs)
-                        # Extract script path from command
-                        cmd = run.get("command")
-                        if cmd:
-                            cmd_parts = cmd.split()
-                            for part in cmd_parts:
-                                if part.endswith((".py", ".sh", ".bash", ".slurm", ".rs", ".jl", ".r")):
-                                    cand_paths.add(part)
-                                    break
-                            else:
-                                if cmd_parts:
-                                    cand_paths.add(cmd_parts[0])
-                        # Extract script path from argv
-                        raw_argv = run.get("argv")
-                        if raw_argv:
-                            argvs = json.loads(raw_argv) if isinstance(raw_argv, str) else raw_argv
-                            if isinstance(argvs, (list, tuple)):
-                                for arg in argvs:
-                                    if isinstance(arg, str) and arg.endswith((".py", ".sh", ".bash", ".slurm", ".rs", ".jl", ".r")):
-                                        cand_paths.add(arg)
-                                        break
-                                else:
-                                    if argvs and isinstance(argvs[0], str):
-                                        cand_paths.add(argvs[0])
+                        paths = set(item_json(raw_paths) if isinstance(raw_paths, str) else raw_paths)
+                        if cand_paths is None:
+                            cand_paths = _run_paths(run)
                         if cand_paths & paths:
                             archived_match = item
                             break
@@ -1149,14 +1383,18 @@ def resolve_validity(
         exemptions: set[str] = set()
         br_state = None
         br_reason = None
+        br_unknown = None
         r_blast_records = blast_records.get(r_id, [])
         for rec in r_blast_records:
-            if rec.get("to_state") == "cleared":
+            if rec.get("to_state") == "unknown":
+                br_unknown = rec.get("match_reason") or "may import a changed file"
+            elif rec.get("to_state") == "cleared":
                 a_kind = rec.get("anchor_kind")
                 a_val = rec.get("anchor_value")
                 if a_kind == "dependency_range" and a_val:
                     exemptions.add(a_val)
                 else:
+                    br_unknown = None  # a dependency exemption says nothing about imports
                     br_state = "cleared"
                     br_reason = rec.get("reason")
             elif rec.get("to_state") in ("affected", "unverifiable"):
@@ -1345,7 +1583,21 @@ def resolve_validity(
             )
             continue
 
-        # Step 5: Default current
+        # Step 5: an `unknown` blast radius keeps a run from reading as current
+        if br_unknown is not None:
+            results[r_id] = ValidityResult(
+                run_id=r_id,
+                state="unverifiable",
+                reason=f"blast radius unknown: {br_unknown}",
+                replacement_id=None,
+                version_source=primary_version_source,
+                evidence_tier=evidence_tier,
+                is_hidden=False,
+                estimand_marker=estimand_marker,
+            )
+            continue
+
+        # Step 6: Default current
         results[r_id] = ValidityResult(
             run_id=r_id,
             state="current",

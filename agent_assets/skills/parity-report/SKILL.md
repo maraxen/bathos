@@ -89,7 +89,20 @@ bth parity audit --parity-store <store_dir> --json
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
-**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
+**Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs> --compared-calls <records.json>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
+
+A control counts only when all of these hold. The result lists each one that does not under `negative_control_problems`, with the reason.
+
+- `--run-id` (and `--nc-run-id`, if given) is a completed, unarchived catalog run of this project.
+- `--compared-calls` is a JSON array (or a file of it) of the records that produced the stored arrays. Make them with `from bathos.parity.compared_call import compared_call`: `with compared_call(side="ours") as cc: out = cc.call(port_fn, x)`, then dump `cc.records`. Side `ours` always; side `reference` too unless the reference is a sealed dump.
+- Under a sealed reference the control's reference arrays must **always** equal the dump's members, also when a reference call is recorded. They are paired by name, one cell at a time. Read them with `from bathos.parity.sealed_dump import load_sealed_dump_arrays` (it takes a `ParityStore`). A derived reference needs the whole member plus a slice spec, or its own sealed dump.
+- The port's arrays differ from the reference and from the port arrays that passed. A control recorded cell by cell (`cell_specs`) is compared with that cell; one that names no cell is compared with every passing cell of the use. So a defect that yields another cell's output (such as an ignored knob) has to be recorded cell by cell.
+- No call raised, unless its exception or exit status is listed in the use's `rejects_with`, and `--per-input` is used only where the use is behavioural or declares per-input results.
+- A call made under `bth run` is stamped with that run's id; a stamp naming another run is refused. A call without a stamp counts, and the report marks the control "not tied to a run".
+
+Call records are written by the caller; they do not prove that the code ran. `session_id` and a `person` actor are likewise self-declared. A recorded control is never rewritten: to repair one, record it again from a new finished run. A result graded before this rule still verifies if its control counts under it.
+
+**Which actors differ:** `.bth.toml` `[parity] same_agent_rule` = `session` (default: if only one agent has a `dispatch_id`, both need a `session_id` and the two must differ), `require_dispatch_id` (stricter) or `dispatch_only` (looser: that mixed pair counts as different). The grade records the rule, the report shows it, and `--verify` fails if the project's rule has changed since.
 
 ### 6. Grade and verify replay (`bth parity grade`)
 
@@ -147,11 +160,13 @@ bth parity audit result.parity.result.json \
 
 - Pass the **result JSON** (or `record_id`) as the positional target of `bth parity audit`, with `--report-path` for T0–T3 chain verification; passing a report file directly as target exits 2.
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
+  - Bundles from separately graded projects need one import store each, or one shared grading store.
+  - A store that imported with bathos 0.24.0 is not repaired by importing again: import into a new store.
 - Check `bth parity stale <record_id> --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json` and `bth parity readiness <record_id> --bar preprint|submission --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json --report-path report.parity.report.json` before citing a report.
 
 ### 8. Run an independent subagent review (before citing)
 
-After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room L1–L3 records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
+After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
 
 ## Reference Guides (Load on Demand)
 
@@ -160,4 +175,4 @@ After `report.parity.report.json` exists, for confirmatory, pre-publication, cla
 - **Setting a tolerance basis (`decomposition_floor`, `published_precision`, `owner_stated`) or `[rng]` strategy (`C-RNG0`, `injected_stream`)** → `references/parity-tolerances-and-rng.md`
 - **Splitting `[[component]]` seams (`C-NP`, first divergence), `[[waiver]]` rules, or `incompatibility` / `precision_amplification` classes** → `references/parity-components-waivers-incompat.md`
 - **Choosing `confirmatory` vs `exploratory` mode or amending a parity record after results (routes V/P/R, `[holdout]`)** → `references/parity-modes-and-amendments.md`
-- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, `L3`) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`
+- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, the transcript search) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`

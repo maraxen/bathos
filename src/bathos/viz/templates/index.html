@@ -118,7 +118,7 @@
       <a :class="{ active: currentView === 'runs' }"
          @click.prevent="currentView = 'runs'">Runs</a>
       <a :class="{ active: currentView === 'campaigns' }"
-         @click.prevent="currentView = 'campaigns'">Campaigns</a>
+         @click.prevent="currentView = 'campaigns'">Campaigns</a>{% if parity_link %}<a href="/parity">Parity records</a>{% endif %}
     </nav>
   </header>
 

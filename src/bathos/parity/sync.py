@@ -25,6 +25,7 @@ from typing import Any
 from bathos.cluster_catalog import _quote_remote_dest
 from bathos.config import ProjectConfig, find_project_config, load_project_config
 from bathos.errors import ParityLedgerForkError, ParityStoreError
+from bathos.parity.history import PROVENANCE_DIR
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     ParityLedgerEntry,
@@ -498,6 +499,10 @@ def sync_parity_store(
             pushed_dirs.append(subdir)
         else:
             skipped_push_dirs.append(subdir)
+    # The import list goes first: without it, a copy of the store would follow the exporter's
+    # paths named in imported declaration and ledger files. Most stores have none.
+    if (local_store.root / PROVENANCE_DIR).is_dir():
+        pushed_dirs.insert(0, PROVENANCE_DIR)
 
     if dry_run:
         return ParitySyncResult(

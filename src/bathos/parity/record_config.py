@@ -18,6 +18,64 @@ from bathos.config import find_project_config
 from bathos.errors import ParityRecordConfigError
 from bathos.parity.store import validate_safe_store_segment
 
+
+def load_same_agent_rule(start_dir: Path | str) -> tuple[str, Path | None]:
+    """``[parity] same_agent_rule`` of the nearest ``.bth.toml``, and that file (``None`` if there is none).
+
+    An unreadable file or an unknown value is refused, never read as the default.
+    """
+    from bathos.parity.judgement import SAME_AGENT_RULE_SESSION, SAME_AGENT_RULES
+
+    cfg_path = find_project_config(Path(start_dir).resolve())
+    if cfg_path is None:
+        return SAME_AGENT_RULE_SESSION, None
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ParityRecordConfigError(f"Cannot parse {cfg_path}: {exc}") from exc
+    parity_tbl = data.get("parity")
+    if parity_tbl is None:
+        return SAME_AGENT_RULE_SESSION, cfg_path
+    if not isinstance(parity_tbl, Mapping):
+        raise ParityRecordConfigError(f"{cfg_path}: [parity] must be a TOML table")
+    value = parity_tbl.get("same_agent_rule", SAME_AGENT_RULE_SESSION)
+    if value not in SAME_AGENT_RULES:
+        raise ParityRecordConfigError(
+            f"{cfg_path}: [parity] same_agent_rule must be one of {', '.join(SAME_AGENT_RULES)}; "
+            f"got {value!r}"
+        )
+    return value, cfg_path
+
+
+def same_agent_rule_warnings(start_dir: Path | str) -> list[str]:
+    """Settings that look like ``[parity] same_agent_rule`` but are not read."""
+    cfg_path = find_project_config(Path(start_dir).resolve())
+    if cfg_path is None:
+        return []
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []  # load_same_agent_rule refuses this file
+    parity = data.get("parity")
+    parity = parity if isinstance(parity, Mapping) else {}
+    records = parity.get("records")
+    tables: list[tuple[str, Mapping[str, Any]]] = [("", data), ("parity", parity)]
+    if isinstance(records, Mapping):
+        tables += [
+            (f"parity.records.{k}", v) for k, v in records.items() if isinstance(v, Mapping)
+        ]
+    found: list[str] = []
+    for table, keys in tables:
+        for key in keys:
+            alike = key.lower().replace("-", "_").startswith("same_agent")
+            if alike and not (table == "parity" and key == "same_agent_rule"):
+                where = f"[{table}] {key}" if table else key
+                found.append(
+                    f"{cfg_path}: {where} is ignored; the setting is [parity] same_agent_rule"
+                )
+    return found
+
+
 ALLOWED_RECORD_CONFIG_KEYS: frozenset[str] = frozenset(
     {"store", "catalog", "declaration", "project_root"}
 )

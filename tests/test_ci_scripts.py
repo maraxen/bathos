@@ -6,6 +6,7 @@ import http.server
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -522,3 +523,74 @@ def test_real_home_guard_includes_chair_token_path():
     from tests import real_home_guard
 
     assert "BTH_CHAIR_TOKEN_PATH" in real_home_guard.BTH_PATH_ENV_VARS
+
+
+# ---------------------------------------------------------------------------
+# update_test_durations.py tests (debt #4396)
+# ---------------------------------------------------------------------------
+
+_DURATIONS_SCRIPT = SCRIPTS_CI_DIR / "update_test_durations.py"
+
+
+def _update_durations(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(_DURATIONS_SCRIPT), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _durations_tree(tmp_path: Path) -> Path:
+    (tmp_path / "tests" / "nested").mkdir(parents=True)
+    for name in ("tests/test_a.py", "tests/nested/test_b.py", "tests/test_c.py"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    return tmp_path
+
+
+def test_durations_from_junit_sum_per_file(tmp_path: Path):
+    root = _durations_tree(tmp_path)
+    # xunit1 carries `file`; the default xunit2 only carries a dotted classname.
+    (root / "junit.xml").write_text(
+        "<testsuites><testsuite>"
+        '<testcase file="tests/test_a.py" classname="tests.test_a" name="x" time="1.5"/>'
+        '<testcase file="tests/test_a.py" classname="tests.test_a" name="y" time="2.0"/>'
+        '<testcase classname="tests.nested.test_b.TestThing" name="z" time="0.25"/>'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    res = _update_durations("junit.xml", "--output", "out.json", cwd=root)
+    assert res.returncode == 0, res.stderr
+    assert json.loads((root / "out.json").read_text()) == {
+        "tests/nested/test_b.py": 0.25,
+        "tests/test_a.py": 3.5,
+    }
+
+
+def test_durations_from_pytest_output_and_from_shard_json(tmp_path: Path):
+    root = _durations_tree(tmp_path)
+    (root / "pytest.log").write_text(
+        "===== slowest durations =====\n"
+        "2.00s call     tests/test_a.py::test_x[a b]\n"
+        "0.50s setup    tests/test_a.py::test_x[a b]\n"
+        "shard\tstep\t2026-01-01T00:00:00Z 4.00s call tests/nested/test_b.py::T::t\n"
+        "3 passed in 9.00s\n",
+        encoding="utf-8",
+    )
+    (root / "shard.json").write_text('{"tests/test_c.py": 7.0}', encoding="utf-8")
+    res = _update_durations("pytest.log", "shard.json", "--output", "out.json", cwd=root)
+    assert res.returncode == 0, res.stderr
+    out = json.loads((root / "out.json").read_text())
+    assert out == {"tests/nested/test_b.py": 4.0, "tests/test_a.py": 2.5, "tests/test_c.py": 7.0}
+    # What it writes is what the shard script reads.
+    assert shard_tests.load_durations(root / "out.json") == out
+
+
+def test_durations_refuse_input_without_timings(tmp_path: Path):
+    root = _durations_tree(tmp_path)
+    (root / "quiet.log").write_text("....\n3 passed in 9.00s\n", encoding="utf-8")
+    res = _update_durations("quiet.log", "--output", "out.json", cwd=root)
+    assert res.returncode == 1
+    assert "no per-test durations" in res.stderr
+    assert not (root / "out.json").exists()

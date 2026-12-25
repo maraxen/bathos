@@ -347,11 +347,15 @@ def policy_evidence_cmd(
     except POLICY_ERRORS as exc:
         _fail(exc, json_out=json_out)
         return
-    _emit(
-        payload,
-        json_out=json_out,
-        text=f"{session_id}: level_achieved={payload['level_achieved']} enforced={payload['enforced']}",
+    from bathos.parity.cleanroom_policy import L2_REASON_TEXT
+
+    text = (
+        f"{session_id}: level_achieved={payload['level_achieved'] or 'none'} "
+        f"enforced={payload['enforced']}"
     )
+    if not payload["level_achieved"]:
+        text += f": {L2_REASON_TEXT['no_declared_spec']}"
+    _emit(payload, json_out=json_out, text=text)
 
 
 @policy_app.command(name="exec")
@@ -366,7 +370,10 @@ def policy_exec_cmd(
     verify_egress: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Execute a command inside the ``bwrap`` OS-level read-deny layer (`L2-os`)."""
+    """Execute a command inside the ``bwrap`` OS-level read-deny layer.
+
+    No audit gives ``L2-os`` for it: nothing ties the sandbox to the implementer session.
+    """
     try:
         roots: list[str] = list(denied_root or ())
         if policy:
@@ -450,7 +457,10 @@ def canary_verify_cmd(
     parity_store: str = "",
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Verify canary invisibility from top-level shell and child process (rejects EACCES)."""
+    """Verify canary invisibility from top-level shell and child process (rejects EACCES).
+
+    It tests the sandbox it runs in or starts, not an implementer session's, so it gives no L2-os.
+    """
     try:
         payload = canary_verify_payload(
             manifest_path=manifest,
@@ -468,13 +478,39 @@ def canary_verify_cmd(
     _emit(
         payload,
         json_out=json_out,
-        text=f"canary passed={payload['passed']} top={payload['top_level_passed']} child={payload['child_process_passed']}",
+        text=f"canary passed={payload['passed']} top={payload['top_level_passed']} child={payload['child_process_passed']} "
+        "(tests its own sandbox, not the session's: no L2-os)",
     )
     if not payload["passed"]:
         raise SystemExit(1)
 
 
 # --------------------------------------------------------------------------- audit & spec-scan (WP25)
+
+
+def _audit_text(payload: dict[str, Any]) -> str:
+    """The level, the values audited, then each sentence that says what a lower label is missing."""
+    from bathos.parity.cleanroom_audit import SEARCH_IS_SEPARATE
+
+    cov = payload["hook_coverage"]
+    used = payload["inputs"]
+    policies = sorted({str(v) for v in used["policy_sha256_by_session"].values() if v})
+    lines = [
+        f"record={payload['record_id']} level: {payload['display_level']}",
+        SEARCH_IS_SEPARATE,
+        f"findings={payload['primary_finding_count']} denies={payload['deny_count']} "
+        f"({cov['decisions']} hook decisions for {cov['tool_calls']} tool calls, "
+        f"{cov['matched']} matched)",
+        *(f"beside the level: {n}" for n in payload["level_notices"]),
+        f"audited: base_commit={used['base_commit']} impl_paths={','.join(used['impl_paths'])} "
+        f"policy_sha256={','.join(policies)} spec_sha256={used['spec_sha256']} "
+        f"worktree={used['worktree']} upstream_checkout={used['upstream_checkout']}",
+    ]
+    lines.extend(
+        f"{f['code']}: {f['message']}" for f in payload["findings"] if not f["supplementary"]
+    )
+    lines.extend(f"note: {n}" for n in payload["notices"] if n not in payload["level_notices"])
+    return "\n".join(lines)
 
 
 @cleanroom_app.command(name="audit")
@@ -503,7 +539,11 @@ def audit_cmd(
     require_l3: bool = False,
     json_out: Annotated[bool, cyclopts.Parameter(name="--json")] = False,
 ) -> None:
-    """Audit a clean-room parity record across git, dispatch, and transcript collectors (WP25)."""
+    """Audit a clean-room parity record across git, dispatch, and transcript collectors (WP25).
+
+    ``--require-l3`` exits 1 unless the transcript search is clean. The search is separate from
+    the L levels.
+    """
     try:
         payload = audit_payload(
             record_id=record,
@@ -529,10 +569,7 @@ def audit_cmd(
     _emit(
         payload,
         json_out=json_out,
-        text=(
-            f"record={payload['record_id']} display_level={payload['display_level']} "
-            f"l3={payload['l3']} findings={payload['primary_finding_count']}"
-        ),
+        text=_audit_text(payload),
     )
     if require_l3 and not payload["l3"]:
         raise SystemExit(1)

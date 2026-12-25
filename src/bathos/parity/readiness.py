@@ -42,9 +42,14 @@ from bathos.parity.grader_env import (
     FLAG_STATIC_ENV_NOT_UNANIMOUS,
     PIN_FLAG_PREFIX,
 )
-from bathos.parity.grader_kinds import _nc_failed_gating_metric, _nc_path
+from bathos.parity.grader_kinds import (
+    _nc_failed_gating_metric,
+    _nc_path,
+    stored_control_problem,
+)
 from bathos.parity.grader_registry import VERIFIED_DRIFT_STATUSES, evaluate_registry_drift
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
+from bathos.parity.nc_checks import load_sealed_reference
 from bathos.parity.pins import assess_record_staleness
 from bathos.parity.record_audit import (
     AuditUsageError,
@@ -58,7 +63,11 @@ from bathos.parity.report import (
     validate_report_structure,
     verify_report_tier_chain_in_memory,
 )
-from bathos.parity.schema import APPLICABLE_G_CODES, DATA_TIER_RANK, STANDARD_POOL_CRITICAL_1_0_0
+from bathos.parity.schema import (
+    APPLICABLE_G_CODES,
+    DATA_TIER_RANK,
+    STANDARD_POOL_CRITICAL_1_0_0,
+)
 from bathos.parity.store import (
     ParityStore,
     atomic_write_bytes,
@@ -113,6 +122,13 @@ TABLE_COLUMNS: tuple[str, ...] = (
     "date_checked",
 )
 _ESCAPED_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")
+
+
+#: Why a stored Markdown report can read as stale, and the way out.
+_STALE_HINT = (
+    ". A clean-room report rendered by an older bathos differs in its level sentence: render it "
+    "again with `bth parity report render <report.json> --out <report.md>`"
+)
 
 
 def _criterion(
@@ -809,6 +825,7 @@ def _evaluate_c4(
         if uid and tid and str(tid).strip() in tols_by_id:
             tol_by_use.setdefault(uid, tols_by_id[str(tid).strip()])
 
+    sealed_refs = load_sealed_reference(store, declaration) or {}
     for uid in sorted(counted_uses):
         use_entry = uses_by_id.get(uid) or {}
         neg_list = use_entry.get("negative_controls")
@@ -863,10 +880,25 @@ def _evaluate_c4(
                 continue
             has_raw_evidence = nc_npz.is_file() or isinstance(nc_data.get("per_input"), Mapping)
             if uid in uses_by_id and has_raw_evidence:
-                if not _nc_failed_gating_metric(
+                call_problem = stored_control_problem(
                     nc_data,
                     nc_npz,
                     use=uses_by_id[uid],
+                    use_cells=[
+                        c
+                        for c in (result_obj.get("cells", ()) or ())
+                        if isinstance(c, Mapping) and str(c.get("use_id", "")).strip() == uid
+                    ],
+                    sealed=sealed_refs.get(uid),
+                )
+                if call_problem:
+                    issues.append(f"negative-control for use {nc_label!r}: {call_problem['detail']}")
+                elif not _nc_failed_gating_metric(
+                    nc_data,
+                    nc_npz,
+                    use=uses_by_id[uid],
+                    sealed_reference=sealed_refs.get(uid),
+                    calls_checked=True,
                     tol=tol_by_use.get(uid),
                     store=store,
                     record_id=record_id,
@@ -1096,7 +1128,9 @@ def _evaluate_c7(
             if not rp.is_file():
                 issues.append(f"rendered report missing at {rp}")
             elif rendered_md and rp.read_text(encoding="utf-8") != rendered_md:
-                issues.append(f"rendered report at {rp} is stale relative to report JSON")
+                issues.append(
+                    f"rendered report at {rp} is stale relative to report JSON{_STALE_HINT}"
+                )
         elif report_path is not None:
             cand_md = report_path.with_suffix(".md")
             if (
@@ -1104,7 +1138,9 @@ def _evaluate_c7(
                 and rendered_md
                 and cand_md.read_text(encoding="utf-8") != rendered_md
             ):
-                issues.append(f"rendered markdown at {cand_md} is stale relative to report JSON")
+                issues.append(
+                    f"rendered markdown at {cand_md} is stale relative to report JSON{_STALE_HINT}"
+                )
 
     met = len(issues) == 0
     return _criterion(

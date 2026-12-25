@@ -16,11 +16,12 @@ Implements Spec 261123 §3.17.1-§3.17.4, §10.2, and §12.2 WP04:
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,11 +49,13 @@ from bathos.parity.judgement import (
     JudgementError,
     JudgementNotFoundError,
     JudgementRecord,
+    independence_problem,
     judgement_root,
     load_judgement,
     parse_actor,
-    same_actor,
+    same_agent_rule_scope,
     superseded_by,
+    unrecorded_rule,
     verify_judgement_chain,
 )
 from bathos.parity.ledger import (
@@ -66,6 +69,7 @@ from bathos.parity.ledger import (
     read_entries,
     refresh_index,
 )
+from bathos.parity.provenance import check_spec_sha256_append_only, extract_spec_sha256_chain
 from bathos.parity.schema import AMENDMENT_PHASES, ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
@@ -234,9 +238,10 @@ def _load_amend_judgement(
             other = parse_actor(actor_dict)
         except (JudgementError, ValueError, TypeError) as exc:
             raise ParityAmendError(str(exc)) from exc
-        if same_actor(rec.actor, other):
+        why = independence_problem(rec.actor, other)
+        if why:
             raise ParityAmendError(
-                f"Judgement {rec.id!r} is by the same actor as the one it must differ from"
+                f"Judgement {rec.id!r} is by the same actor as the one it must differ from ({why})"
             )
 
     return rec
@@ -360,6 +365,22 @@ def _collect_prior_evidence_runs(
     return tuple(sorted(affected))
 
 
+def _refuse_replaced_spec_chain(
+    store: ParityStore, prev_decl_sha: str, data: Mapping[str, Any], label: str
+) -> None:
+    """Refuse an amendment that does not keep the declared ``spec_sha256`` chain as a prefix."""
+    if not store.has(prev_decl_sha):
+        return
+    prior = tomllib.loads(store.get_bytes(prev_decl_sha).decode("utf-8"))
+    issues = check_spec_sha256_append_only(
+        extract_spec_sha256_chain(prior),
+        extract_spec_sha256_chain(data),
+        prior_label=f"superseded declaration {label}",
+    )
+    if issues:
+        raise ParityValidationError(issues)
+
+
 def _has_declared_results_seen(data: Mapping[str, Any]) -> bool:
     if "results_seen" in data:
         return True
@@ -370,6 +391,18 @@ def _has_declared_results_seen(data: Mapping[str, Any]) -> bool:
     return isinstance(amendment, Mapping) and "results_seen" in amendment
 
 
+def _under_project_rule(fn: Callable[..., AmendResult]) -> Callable[..., AmendResult]:
+    """Check amend independence under the rule of the declaration's project (never a looser one)."""
+
+    @functools.wraps(fn)
+    def amended(decl_path: Path | str, **kwargs: Any) -> AmendResult:
+        with same_agent_rule_scope(unrecorded_rule(Path(decl_path).resolve().parent)):
+            return fn(decl_path, **kwargs)
+
+    return amended
+
+
+@_under_project_rule
 def amend_parity_record(
     decl_path: Path | str,
     *,
@@ -549,6 +582,8 @@ def amend_parity_record(
         )
 
     supersedes_ref = f"{record_id}@{prev_decl_sha[:12]}"
+
+    _refuse_replaced_spec_chain(store, prev_decl_sha, data, supersedes_ref)
 
     doc = tomlkit.parse(raw_bytes.decode("utf-8"))
     parity_tbl: Any = doc["parity"]

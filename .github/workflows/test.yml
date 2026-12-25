@@ -106,7 +106,23 @@ jobs:
         run: |
           set -euo pipefail
           files=$(python3 scripts/ci/shard_tests.py --shard ${{ matrix.shard }} --total 8)
-          uv run pytest -o addopts= -q $files
+          uv run pytest -o addopts= -o junit_family=xunit1 --junitxml=junit.xml -q $files
+      # Shard balance (debt #4396): shard_tests.py weighs files by
+      # scripts/ci/test_durations.json. That file is refreshed by hand from a green run:
+      #   gh run download <run-id> --pattern 'test-durations-*' --dir /tmp/durations
+      #   python3 scripts/ci/update_test_durations.py /tmp/durations/*/*.json
+      # then commit it. Without it the shards are split round-robin.
+      - name: Summarize per-file durations
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python3 scripts/ci/update_test_durations.py junit.xml --output durations-${{ matrix.shard }}.json
+      - name: Upload per-file durations
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-durations-${{ matrix.shard }}
+          path: durations-${{ matrix.shard }}.json
 
   test:
     name: test (3.13)

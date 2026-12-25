@@ -15,7 +15,7 @@ Keep one committed file per port, `PORT_PLAN.md`, copied from [references/port-p
 | 2. Reference analysis | Variants, invariants, components and hardware are listed |
 | 3. Target and docs review | Each relied-on behaviour has a source or a probe |
 | 4. Golden evidence | Fixtures are sealed, or the live harness repeats itself; metrics and tolerances are committed with reasons |
-| 5. Benchmark plan | The sidecar and the fairness case, for and against, are committed |
+| 5. Benchmark plan | The sidecar and the fairness case, for and against, are committed, and the reference has been timed |
 | 6. Port and compare | Declared before the first comparison; components pass in order, then the whole |
 | 7. Report | Agreement, speed and limits are reported together |
 
@@ -51,7 +51,13 @@ If there is no reference implementation, use the paper's equations, published va
 - **Invariants:** what must hold whatever the implementation: symmetries, conserved quantities, limits, shapes, ordering, determinism. These catch errors that both versions share.
 - **Components:** split the computation at points where you can capture a value on both sides. For each one, state whether it is **probed on its own** or **only covered as part of a larger comparison**, and why. Something covered only end to end can hide errors that cancel out.
 
-**Clean-room port:** the implementer must not read the reference, its analysis or reviews of either. Keep those in a verifier-only file outside the implementer's checkout, and pass on only a specification, inputs and outputs. `bth cleanroom session open` needs a declared record, so here the order changes: commit an interface stub with the port's options, build the registry from it, declare, open a session for each role, and only then implement. Follow **parity-report**.
+**Clean-room port:** the implementer must not read the reference, its analysis or reviews of either. Keep those in a verifier-only file outside the implementer's checkout, and pass on only a specification, inputs and outputs. The order changes, and none of the setup can be added later. Follow [references/clean-room-order.md](references/clean-room-order.md). Before the implementer starts:
+
+- generate the **deny policy**, declare its hash, and **latch** the implementer session;
+- **you or a person opens the sessions**, never the implementer;
+- the implementer is a **top-level session**, not a subagent.
+
+While it works, every commit carries a `Session-Id:` **trailer**. Afterwards, **seal** every session and run the audit. Its labels show that violations were looked for in the records it was given and none were found, not that the author was independent. The deny log is not tamper-evident.
 
 Do not fix bugs you find in the reference. Record them, and ask the user whether the port should reproduce or correct each one.
 
@@ -75,7 +81,7 @@ In either case:
 - Cover ordinary, boundary and awkward inputs for every variant from stage 2, at realistic sizes. Check that **each tolerance or exception is really exercised** by some input.
 - **Run the reference against itself first,** repeatedly and on each machine you will use. A tolerance tighter than its own variation will fail for reasons unrelated to the port. Handle randomness with a declared strategy, not a wider tolerance.
 - **Include at least one case whose answer is known independently,** such as an analytic result, a hand calculation or a published value. An error that affects every reference run the same way passes every comparison of the reference with itself.
-- **Test the script that makes the fixtures:** a partial, resumed, duplicated or smoke-test run must not be able to pass as a complete set.
+- **Test the script that makes the fixtures:** a partial, duplicated or smoke-test run, or a resume that mixes in stale results, must not be able to pass as a complete set.
 - Capture values for each component probed on its own, not only the final output.
 - Plant a deliberate defect in a copy of the reference and confirm that the harness catches it. This tests the harness only; it is not the negative control of stage 6.
 - Choose metrics and tolerances **before** the port produces any numbers, and record each as a judgement (`choose_metric`, `set_tolerance`; see **parity-report**). For a paper claim, base tolerances on a measured float32/float64 floor or a published precision; an owner-stated tolerance is not accepted at the submission bar. Do not invent the user's rulings.
@@ -101,6 +107,10 @@ State which components are timed separately and which only as part of the whole.
 - Optimise afterwards, one change at a time, with the comparison rerun after each. Then move the record to the final commit ([references/declaring-a-port.md](references/declaring-a-port.md)).
 - Never widen a tolerance, drop an input or change a metric to make a comparison pass. If one was wrong, use `bth parity amend` with a recorded judgement; after results, the change shows on the badge until cleared.
 - **Negative control:** before grading, have someone other than whoever chose the metric plant a defect in the port's executed path, and confirm that the same pipeline fails it without crashing. Each use needs a defect that can make **that** use fail (`bth parity nc record`; G23 in **parity-report**).
+  - A control counts only if it cites a completed run of this project and carries the `compared_call` records that produced the arrays it stores. Run the defective port as `with compared_call(side="ours") as cc: cc.call(port_fn, x)` (from `bathos.parity.compared_call`) and pass `cc.records`, a JSON array, as `--compared-calls`.
+  - Sealed reference: the control's reference arrays must always equal the dump's members (`bathos.parity.sealed_dump.load_sealed_dump_arrays`); no reference call is needed, and recording one does not lift this. A derived reference needs the whole member plus a slice spec, or its own sealed dump. Any other reference: record its call.
+  - Call records are written by the caller; they do not prove that the code ran.
+  - `bth parity grade` and the report name each control that did not count and why.
 - Run the comparison on the device and precision that will really be used, as well as on the convenient ones.
 - For a port to JAX, use **jax-port** (jaxlint plugin) for the code itself, and **xtrax-activation-parity** (xtrax plugin) to find the first diverging tensor, if they are installed. The declared tolerances override jax-port's presets; keep the pinned reference, and skip its vendoring step in a clean-room port.
 

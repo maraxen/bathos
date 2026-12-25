@@ -1,4 +1,5 @@
 {
+  "note": "compared_calls in this case were added by the implementer of the negative-control fix (debt 4440), not by the author named here; they await an independent sign-off",
   "case_id": "g23_neg_01_nc_discriminates_bitwise",
   "family": "PF3",
   "expected_positive": false,
@@ -79,7 +80,19 @@
             ],
             "dtype": "float32"
           }
-        }
+        },
+        "compared_calls": [
+          {
+            "side": "ours",
+            "outcome": "returned",
+            "output_sha256": "2e6054f20f052c054346e02660631ae776d17bee7254786aeb3506b91d67523b"
+          },
+          {
+            "side": "reference",
+            "outcome": "returned",
+            "output_sha256": "37e14f5479c4e4cdc22c3e8ca83720e37b5bc4b5c438be3531ffd18bebdd5283"
+          }
+        ]
       }
     }
   }
