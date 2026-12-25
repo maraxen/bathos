@@ -28,10 +28,11 @@ from bathos.errors import ParityRecordConfigError
 from bathos.parity.badge import (
     display_badge,
     format_reference_qualifier,
-    needs_headline,
+    pins_headline,
     render_t0,
     render_t1,
 )
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.headline import safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -573,7 +574,7 @@ def _synthesize_report_from_result(
     if isinstance(raw_cb, Mapping):
         body["chained_base"] = dict(raw_cb)
 
-    if needs_headline(body):
+    if pins_headline(body):
         body["headline"] = safe_record_headline(body)
 
     h2 = hashlib.sha256(canonical_report_bytes(body)).hexdigest()
@@ -1238,8 +1239,12 @@ def _collect_versions(
                     "schema_label": eff_meta["label"],
                     "upgraded": bool(eff_meta["upgraded"]),
                     "upgraded_from": eff_meta["upgraded_from"],
-                    "badge": _shown_badge(rep_obj, badge_obj),
-                    "headline": safe_record_headline(rep_obj or res_obj or {}),
+                    "badge": _shown_badge(
+                        shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj, badge_obj
+                    ),
+                    "headline": safe_record_headline(
+                        shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
+                    ),
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,

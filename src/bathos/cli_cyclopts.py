@@ -4021,11 +4021,15 @@ def parity_scaffold_cmd(
 
 def _with_headline(result: dict | None) -> dict | None:
     """*result* as printed: it gains ``headline`` when something is missing beside a pass."""
+    from bathos.parity.base_gaps import shown_with_base_gaps
     from bathos.parity.headline import headline_qualifier, record_headline
 
-    if result is None or not headline_qualifier(result):
+    if result is None:
         return result
-    return {**result, "headline": record_headline(result)}
+    view = shown_with_base_gaps(result)
+    if not headline_qualifier(view):
+        return result
+    return {**result, "headline": record_headline(view)}
 
 
 @parity_app.command(name="grade")
@@ -4047,6 +4051,7 @@ def parity_grade_cmd(
     """Grade a parity record declaration against stored ``cell_evidence.v1`` (WP05d)."""
     from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityStoreError
     from bathos.parity.badge import format_kind_set
+    from bathos.parity.base_gaps import shown_with_base_gaps
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
@@ -4131,8 +4136,9 @@ def parity_grade_cmd(
     elif verify:
         if res.environment_note:
             print(res.environment_note)
-        if headline_qualifier(res.result):
-            print(record_headline(res.result))
+        view = shown_with_base_gaps(res.result, parity_store)
+        if headline_qualifier(view):
+            print(record_headline(view))
         if reexecute and not res.verified:
             print(f"REEXECUTION MISMATCH: {res.result_path}")
             print("result_verified: false")

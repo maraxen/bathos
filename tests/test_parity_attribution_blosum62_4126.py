@@ -36,6 +36,7 @@ from bathos.parity.evidence import load_cell_evidence_for_record, write_cell_evi
 from bathos.parity.g21 import FLAG_ATTRIBUTION_UNVERIFIED
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_kinds import write_negative_control_evidence
+from bathos.parity.headline import counted_cells, headline_qualifier
 from bathos.parity.input_store import put_input_bytes
 from bathos.parity.judgement import append_judgement
 from bathos.parity.portable import export_portable_record, import_portable_record
@@ -1199,6 +1200,9 @@ active_causes = []
     assert len(attr_suite["newly_broken_by"]["fix_all"]) == 0
     assert g.result["discrepancy_adjudications"]["D_TRUNC"]["adjudication_status"] == "confirmed"
     assert g.result["discrepancy_adjudications"]["D_ASYM"]["adjudication_status"] == "confirmed"
+    # Ablation arms are not cells: they are neither counted by the headline nor missing from it.
+    assert counted_cells(g.result) == g.result["cells"]
+    assert headline_qualifier(g.result) == ""
 
     # R11 badges + validation
     _, rep_obj = build_parity_report(

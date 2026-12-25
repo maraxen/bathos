@@ -26,12 +26,13 @@ from bathos.parity.badge import (
     format_kind_set,
     format_prior_records_on_pair,
     lint_rendered_text,
-    needs_headline,
+    pins_headline,
     render_t0,
     render_t1,
     split_t1_groups,
     validate_badge,
 )
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
@@ -43,7 +44,7 @@ from bathos.parity.grader import (
 )
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.grader_registry import waiver_matches_cell
-from bathos.parity.headline import headline_qualifier, record_headline
+from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_qualifier, record_headline
 from bathos.parity.judgement import (
     LOOSER_SAME_AGENT_RULES,
     SAME_AGENT_RULE_SESSION,
@@ -824,7 +825,7 @@ def build_parity_report(
     }
 
     # `pinned_headline=False` rebuilds, for verification, a report made before the headline rule.
-    if pinned_headline is not False and needs_headline(report_body):
+    if pinned_headline is not False and pins_headline(report_body):
         report_body["headline"] = record_headline(report_body)
 
     h2 = hashlib.sha256(canonical_report_bytes(report_body)).hexdigest()
@@ -1385,7 +1386,7 @@ def _build_chained_lineage(
         )
         if base_axes is not None:
             # Lineage holds the five axes only; a report rebuilt for verification must match.
-            for key in ("not_run", "inputs_not_run", "port_refusals", "one_side_refusals"):
+            for key in BASE_HEADLINE_KEYS:
                 base_axes.pop(key, None)
         base_decl = _load_declaration_blob_by_prefix(store, base_id, base_sha12)
         raw_cur_impl = cur_decl.get("implementation")
@@ -2653,6 +2654,7 @@ def _overall_verdict_label(report: Mapping[str, Any]) -> str:
     passing = int(counts.get("passing") or 0)
     required = int(counts.get("required") or 0)
     counted = f"{passing}/{required} passing"
+    report = shown_with_base_gaps(report)
     if not headline_qualifier(report):
         return counted
     pending = any(
@@ -4410,8 +4412,11 @@ def show_parity_report(
         cells = [c for c in cells if str(c.get("verdict")) in _PROBLEM_VERDICTS]
     blocking, exceptions = _problem_cells(cells if (cell_id or only_problems) else report.get("cells") or ())
 
-    badge = report.get("badge") if isinstance(report.get("badge"), Mapping) else {}
-    shown_t0, shown_t1 = display_badge(report)
+    # A 0.24.0 chained report did not keep its base's counts: read them for what is shown.
+    view = shown_with_base_gaps(report, parity_store, root)  # for text only, never hashed
+    raw_badge = report.get("badge")
+    badge: Mapping[str, Any] = raw_badge if isinstance(raw_badge, Mapping) else {}
+    shown_t0, shown_t1 = display_badge(view)
     banner = _l3_verification_banner(
         t3_manifest=t3_manifest,
         store_verified=store_verified,
@@ -4430,7 +4435,7 @@ def show_parity_report(
     }
     if layer_key in {"L0", "L1", "L2", "L3", "all"}:
         slice_out["l0"] = {
-            "overall_verdict": _overall_verdict_label(report),
+            "overall_verdict": _overall_verdict_label(view),
             "evidence_level": report.get("evidence_level"),
             "integrity": banner,
             "standard_version": report.get("standard_version"),

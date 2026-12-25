@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.badge import display_badge
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.headline import headline_qualifier, qualify, record_headline
 
 REPORT_DIFF_SCHEMA_VERSION = "parity_report_diff.v1"
@@ -87,7 +88,8 @@ def _report_meta(report: Mapping[str, Any]) -> dict[str, Any]:
             "t1_sha256": badge.get("t1_sha256"),
             "t2_sha256": badge.get("t2_sha256"),
         }
-    headline = {"headline": record_headline(report)} if headline_qualifier(report) else {}
+    view = shown_with_base_gaps(report)
+    headline = {"headline": record_headline(view)} if headline_qualifier(view) else {}
     return {
         **headline,
         "record_id": report.get("record_id"),
@@ -393,7 +395,10 @@ def diff_parity_reports(report_a: Mapping[str, Any], report_b: Mapping[str, Any]
     clause_axis_changes = _diff_clauses(
         report_a.get("clauses") or (),
         report_b.get("clauses") or (),
-        missing=(headline_qualifier(report_a), headline_qualifier(report_b)),
+        missing=(
+            headline_qualifier(shown_with_base_gaps(report_a)),
+            headline_qualifier(shown_with_base_gaps(report_b)),
+        ),
     )
     shared_stages_changes = _diff_shared_stages(report_a, report_b)
 

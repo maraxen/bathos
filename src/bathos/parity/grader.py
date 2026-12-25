@@ -41,9 +41,11 @@ from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
 from bathos.parity.axes import (
     ACTIVE_G_CODES,
+    cell_is_counted,
     compute_axes_and_clauses,
     extract_chained_base_axes,
 )
+from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
@@ -152,6 +154,7 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
+from bathos.parity.headline import BASE_HEADLINE_KEYS
 from bathos.parity.judgement import (
     SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
@@ -3521,10 +3524,14 @@ def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> 
     for cell in replayed.get("cells") or ():
         if str(cell.get("cell_id")) not in held:
             cell.pop("port_refused_inputs", None)
+    marked = {str(c.get("cell_id")) for c in stored.get("cells") or () if "counted" in c}
+    for cell in replayed.get("cells") or ():
+        if str(cell.get("cell_id")) not in marked:
+            cell.pop("counted", None)
     base = replayed.get("grade_inputs", {}).get("chained_base")
     old = (stored.get("grade_inputs") or {}).get("chained_base") or {}
     if isinstance(base, dict):
-        for key in ("not_run", "inputs_not_run", "port_refusals", "one_side_refusals"):
+        for key in BASE_HEADLINE_KEYS:
             if key not in old:
                 base.pop(key, None)
 
@@ -5820,7 +5827,9 @@ def _build_result_payload(
     if primary_ref.get("kind") == "chained_record":
         base_res_info = resolve_chained_base_result(primary_ref, store.root, env_cache)
         if base_res_info["status"] == "ok" and isinstance(base_res_info.get("result"), Mapping):
-            chained_base_axes = extract_chained_base_axes(base_res_info["result"])
+            chained_base_axes = extract_chained_base_axes(
+                with_base_gaps(base_res_info["result"], store.root)
+            )
         else:
             chained_base_axes = {"status": str(base_res_info["status"])}
             if base_res_info["status"] == "unresolved":
@@ -6008,6 +6017,17 @@ def _build_result_payload(
         registered_exploratory_cell_ids=registered_exp_cids,
         chained_base=chained_base_axes,
     )
+    # The headline counts what the clauses count: mark the cells they leave out.
+    for cell in evaluated_cells:
+        if not cell_is_counted(
+            cell,
+            badge_min_tier=str(
+                declaration.get("parity", {}).get("badge_min_tier", "production_shape")
+            ),
+            registered_exploratory=registered_exp_cids,
+            has_registered_declaration=registered_sha is not None,
+        ):
+            cell["counted"] = False
     if all_superseded_runs:
         cell_counts["superseded_runs"] = len(all_superseded_runs)
     unprobed_k = len(unprobed_assumption_ids(declaration))

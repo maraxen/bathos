@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from bathos.parity.axes import ACTIVE_G_CODES, dual_display_is_superseded_not_rerun
-from bathos.parity.headline import headline_qualifier, qualify, record_headline
+from bathos.parity.headline import base_unknown, headline_qualifier, qualify, record_headline
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -275,6 +275,17 @@ def needs_headline(report_body: Mapping[str, Any]) -> bool:
     )
 
 
+def pins_headline(report_body: Mapping[str, Any]) -> bool:
+    """Whether a new report stores a headline.
+
+    Not when all that is missing is what an old chained base did not keep: the store may tell, and
+    a stored "unknown" would outlive that. :func:`display_badge` still never shows it as complete.
+    """
+    if not needs_headline(report_body):
+        return False
+    return not base_unknown(report_body) or needs_headline({**report_body, "chained_base": {}})
+
+
 def display_badge(report: Mapping[str, Any]) -> tuple[str, str]:
     """``(T0, T1)`` as a person should read them.
 
@@ -285,9 +296,12 @@ def display_badge(report: Mapping[str, Any]) -> tuple[str, str]:
     badge = report.get("badge")
     badge = badge if isinstance(badge, Mapping) else {}
     stored = str(badge.get("t0") or ""), str(badge.get("t1") or "")
-    if "headline" in report or not needs_headline(report):
+    from bathos.parity.base_gaps import shown_with_base_gaps
+
+    view = shown_with_base_gaps(report)
+    if "headline" in view or not needs_headline(view):
         return stored
-    body = {k: v for k, v in report.items() if k != "badge"}
+    body = {k: v for k, v in view.items() if k != "badge"}
     body["headline"] = record_headline(body)
     t0 = render_t0(body, str(badge.get("t1_sha256") or ""))
     t1 = render_t1(body, str(badge.get("t2_sha256") or ""))

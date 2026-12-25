@@ -58,10 +58,21 @@ def _seeds(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _two_cell_record(
-    tmp_path: Path, *, run_cells: tuple[int, ...] = (0,), silent_run: bool = False
+    tmp_path: Path,
+    *,
+    run_cells: tuple[int, ...] = (0,),
+    silent_run: bool = False,
+    instrumentation: str = "instrumented",
+    not_exposed: bool = False,
 ) -> dict[str, Any]:
     """Two required cells; only those in *run_cells* have a run and evidence."""
-    ws = _wp44._setup_two_cell_workspace(tmp_path, record_id="headline-v1")
+    ws = _wp44._setup_two_cell_workspace(
+        tmp_path, record_id="headline-v1", instrumentation=instrumentation
+    )
+    if not_exposed:  # the second cell, the file's last [[cell_plan]]
+        raw = ws["decl_path"].read_text(encoding="utf-8") + "not_exposed = true\n"
+        ws["decl_path"].write_text(raw, encoding="utf-8")
+        ws["decl"] = tomllib.loads(raw)
     decl_path, store, cat = ws["decl_path"], ws["store"], ws["cat"]
     _wp44._record_deviation_judgements(store, _wp44._JDG_AUTH_SET, _wp44._JDG_RESOLVE_POL)
     cids = [_wp44._cell_id(ws["decl"], 0), _wp44._cell_id(ws["decl"], 1)]
@@ -273,7 +284,7 @@ def _record(value: str, *, not_run: int = 0, not_covered: int = 0, **extra: Any)
         ),
         (
             _record("PASSES", grade_inputs={"chained_base": {"coverage": "partial"}}),
-            "PASSES (PARTIAL: base is partial)",
+            "PASSES (base coverage unknown: regrade)",
         ),
         (
             _record("PASSES", grade_inputs={"chained_base": {"coverage": "partial", "not_run": 0}}),
@@ -341,9 +352,9 @@ def test_a_chained_record_says_what_its_base_never_ran(tmp_path: Path) -> None:
     base = extract_chained_base_axes(ws["graded"].result)
     assert base["not_run"] == 1
     child = _record("PASSES", grade_inputs={"chained_base": base})
-    assert record_headline(child) == "PASSES (PARTIAL: 1 not run in base)"
+    assert record_headline(child) == "PASSES (PARTIAL: 1 not run in base headline-v1)"
     reference = {"kind": "chained_record", "id": "b", "identity": {"base_record": "b@0"}}
-    assert "(PASSES (PARTIAL: 1 not run in base) (partial))" in format_reference_qualifier([reference], chained_base=base, headline=True)
+    assert "(PASSES (PARTIAL: 1 not run in base headline-v1) (partial))" in format_reference_qualifier([reference], chained_base=base, headline=True)
 
 
 def test_inputs_no_run_wrote_a_result_for_are_named(tmp_path: Path) -> None:
