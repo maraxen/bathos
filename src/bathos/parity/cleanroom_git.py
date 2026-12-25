@@ -23,7 +23,9 @@ __all__ = [
     "empty_tree_sha256",
     "head_commit",
     "impl_tree_sha256",
+    "is_ancestor",
     "missing_paths",
+    "resolve_commit",
     "refs_snapshot",
     "safe_text",
     "scrubbed_git_env",
@@ -197,6 +199,38 @@ def missing_paths(repo: Path, commit: str, paths: Sequence[str]) -> tuple[str, .
     entry_paths = [entry[3] for entry in _ls_tree_entries(repo, commit, paths)]
     missing = {p for p in paths if not any(_under(e, [p]) for e in entry_paths)}
     return tuple(sorted(missing))
+
+
+def commits_in_history(wt: Path, commit: str, paths: Sequence[str]) -> tuple[str, ...]:
+    """Commits reachable from *commit* that changed *paths*, newest first."""
+    wt = _require_repo(wt)
+    out = _run(
+        wt, ["log", "--format=%H", _resolve(wt, commit), "--", *paths], pre=["--literal-pathspecs"]
+    )
+    return tuple(out.decode("ascii").split())
+
+
+def commits_touching(worktree: Path, base: str, tip: str, paths: Sequence[str]) -> tuple[str, ...]:
+    """Commits in ``base..tip`` that touch ``paths``, newest first. Paths are taken literally."""
+    worktree = _require_repo(worktree)
+    span = f"{_resolve(worktree, base)}..{_resolve(worktree, tip)}"
+    out = _run(worktree, ["log", "--format=%H", span, "--", *paths], pre=["--literal-pathspecs"])
+    return tuple(out.decode("ascii").split())
+
+
+def resolve_commit(worktree: Path, commit: str) -> str:
+    """The full sha of *commit* in ``worktree``."""
+    return _resolve(_require_repo(worktree), commit)
+
+
+def is_ancestor(worktree: Path, commit: str, descendant: str) -> bool:
+    """Whether *commit* is in the history of *descendant*."""
+    worktree = _require_repo(worktree)
+    proc = _git(
+        worktree,
+        ["merge-base", "--is-ancestor", _resolve(worktree, commit), _resolve(worktree, descendant)],
+    )
+    return proc.returncode == 0
 
 
 def head_commit(worktree: Path) -> str:

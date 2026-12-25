@@ -546,6 +546,16 @@ def policy_evidence_payload(
         store,
         session_id=session_id,
     )
+    from bathos.parity.cleanroom_audit import record_lacks_spec
+
+    if not bundle["record_id"] or record_lacks_spec(store, bundle["record_id"]):
+        bundle = {
+            **bundle,
+            "level_achieved": None,
+            "enforced": False,
+            "proves": [],
+            "reasons": [*bundle["reasons"], "no_declared_spec"],
+        }
     return {"ok": True, **bundle}
 
 
@@ -652,12 +662,10 @@ def audit_payload(
     transcript_paths: Sequence[str] = (),
     transcript_archive_dir: str = "",
     base_commit: str = "",
-    commit_judgements: Mapping[str, Mapping[str, Any]] | None = None,
-    spec_adjudications: Sequence[Mapping[str, Any]] = (),
     persist: bool = True,
     start_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the WP25 clean-room trace audit (L3), derived read log, and scans."""
+    """Run the WP25 clean-room trace audit (transcript search), derived read log, and scans."""
     from bathos.parity.cleanroom_audit import audit_cleanroom_record
 
     eff_start = (
@@ -684,8 +692,6 @@ def audit_payload(
         transcript_paths=transcript_paths,
         transcript_archive_dir=transcript_archive_dir or None,
         base_commit=base_commit,
-        commit_judgements=commit_judgements,
-        spec_adjudications=spec_adjudications,
         persist=persist,
     )
     return {"ok": True, **result}

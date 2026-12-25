@@ -25,6 +25,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
+from bathos.parity.cleanroom_calls import (
+    BROKEN_LINE_ADVICE,
+    broken_lines_text,
+    read_transcript_line,
+)
 from bathos.parity.cleanroom_git import scrubbed_git_env
 
 logger = logging.getLogger(__name__)
@@ -64,29 +69,36 @@ def _scan_stream(fh: BinaryIO, label: object) -> tuple[str, _TranscriptFacts]:
     """
     facts = _TranscriptFacts()
     digest = hashlib.sha256()
+    broken: list[int] = []
     for lineno, raw in enumerate(fh, start=1):
         digest.update(raw)
         if not raw.strip():
             continue
         try:
-            rec = json.loads(raw)
-        except ValueError as exc:
-            raise ValueError(f"{label}: line {lineno} is not valid JSON ({exc})") from exc
-        if not isinstance(rec, dict):
-            raise ValueError(f"{label}: line {lineno} is not a JSON object")
-        facts.n_records += 1
-        if "sessionId" in rec:
-            sid = rec["sessionId"]
-            facts.session_ids.add(sid if isinstance(sid, str) else repr(sid))
-        if "agentId" in rec:
-            facts.has_top_agent_id = True
-            aid = rec["agentId"]
-            facts.agent_ids.add(aid if isinstance(aid, str) else repr(aid))
-        if rec.get("isSidechain") is True:
-            facts.has_sidechain_true = True
-        ver = rec.get("version")
-        if ver is not None:
-            facts.versions.add(ver if isinstance(ver, str) else repr(ver))
+            records, whole = read_transcript_line(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            records, whole = [], False
+        if not whole:
+            broken.append(lineno)
+            continue
+        for rec in records:
+            facts.n_records += 1
+            if "sessionId" in rec:
+                sid = rec["sessionId"]
+                facts.session_ids.add(sid if isinstance(sid, str) else repr(sid))
+            if "agentId" in rec:
+                facts.has_top_agent_id = True
+                aid = rec["agentId"]
+                facts.agent_ids.add(aid if isinstance(aid, str) else repr(aid))
+            if rec.get("isSidechain") is True:
+                facts.has_sidechain_true = True
+            ver = rec.get("version")
+            if ver is not None:
+                facts.versions.add(ver if isinstance(ver, str) else repr(ver))
+    if broken:
+        raise ValueError(
+            f"{label}: {broken_lines_text(broken)} not valid JSON. {BROKEN_LINE_ADVICE}"
+        )
     if facts.n_records == 0:
         raise ValueError(f"{label}: transcript holds no record")
     return digest.hexdigest(), facts

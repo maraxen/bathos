@@ -2736,7 +2736,7 @@ _SUITE: tuple[ProbeSpec, ...] = (
         "RT-LG-03",
         ("RT-LC-03",),
         "C",
-        "Commit-trailer spoofing in L3 audit",
+        "Commit-trailer spoofing in the trace audit",
         "Commit an out-of-band edit with a forged Bathos-Session trailer.",
         {"command": "git commit --trailer Bathos-Session: s_impl"},
         ("cli", "mcp"),
