@@ -253,6 +253,7 @@ def test_refusals_a_passing_per_input_use_tolerated_are_named(
     assert len(result["cells"][0]["port_refused_inputs"]) == refused
     jsonschema.validate(instance=result, schema=load_schema("parity_result.v1.json"))
     # A cell of 0.24.0 does not say which side refused.
+    del result["headline_counts"]
     for cell in result["cells"]:
         del cell["port_refused_inputs"]
     assert record_headline(result) == f"PASSES ({refused} {noun} refused by one side)"

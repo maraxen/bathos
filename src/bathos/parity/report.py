@@ -720,6 +720,11 @@ def build_parity_report(
         "result_sha256": result_sha,
         "parity_store": store_meta,
         **({"chained_base": chained_base} if isinstance(chained_base, Mapping) else {}),
+        **(
+            {"headline_counts": dict(result["headline_counts"])}
+            if isinstance(result.get("headline_counts"), Mapping)
+            else {}
+        ),
         **({"chained_lineage": chained_lineage} if chained_lineage else {}),
         "parity_metadata": {
             "prong": parity_sec.get("prong"),

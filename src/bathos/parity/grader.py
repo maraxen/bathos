@@ -86,7 +86,7 @@ from bathos.parity.g21 import (
     evaluate_g21_record,
     is_bug_compatible_cell,
 )
-from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.gate_ladder import load_parity_gate_stages, mode_state_source
 from bathos.parity.grader_checks import (
     apply_default_supplementary_checks,
     apply_manifest_checks_to_eval,
@@ -157,7 +157,7 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
-from bathos.parity.headline import BASE_HEADLINE_KEYS
+from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_counts
 from bathos.parity.judgement import (
     SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
@@ -3626,6 +3626,39 @@ def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> 
                 base.pop(key, None)
 
 
+def _drop_headline_counts(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
+    """Drop ``headline_counts`` where the stored result, or its dual display, holds none."""
+    if "headline_counts" not in stored:
+        replayed.pop("headline_counts", None)
+    dual = replayed.get("dual_display_result")
+    if isinstance(dual, dict) and "headline_counts" not in (
+        stored.get("dual_display_result") or {}
+    ):
+        replayed["dual_display_result"] = {k: v for k, v in dual.items() if k != "headline_counts"}
+
+
+def _named_differences(
+    replayed: Mapping[str, Any], stored: Mapping[str, Any], stage_source: Callable[[], str]
+) -> list[str]:
+    """Why a regenerated result can differ although no evidence did: what was read around it."""
+    named: list[str] = []
+    old = {g.get("code"): g.get("stage") for g in stored.get("gates") or ()}
+    changed = [
+        f"{g.get('code')} {old.get(g.get('code'))} stored, {g.get('stage')} now"
+        for g in replayed.get("gates") or ()
+        if old.get(g.get("code")) != g.get("stage")
+    ]
+    if changed:
+        named.append(f"gate stages differ ({'; '.join(changed)}), read from {stage_source()}")
+    base_now = (replayed.get("grade_inputs") or {}).get("chained_base")
+    if base_now != (stored.get("grade_inputs") or {}).get("chained_base"):
+        named.append(
+            "what the store shows of the chained base changed since this result was graded "
+            "(a result removed or added); regrade the record"
+        )
+    return named
+
+
 def _evaluate_cell(
     *,
     declaration: Mapping[str, Any],
@@ -6657,6 +6690,17 @@ def _build_result_payload(
             if mode_str == "confirmatory" or as_registered_confirmatory:
                 # The as-registered result is held by every note, of either scope.
                 apply_order_problems(first_cells, order_notes(cleared_run_ids))
+            # The headline of this evaluation counts its own cells, under its own tiers.
+            for c in first_cells:
+                if not cell_is_counted(
+                    c,
+                    badge_min_tier=str(
+                        dual_decl.get("parity", {}).get("badge_min_tier", "production_shape")
+                    ),
+                    registered_exploratory=None,
+                    has_registered_declaration=(dual_basis == "registered"),
+                ):
+                    c["counted"] = False
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6735,6 +6779,7 @@ def _build_result_payload(
                 "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
+                "headline_counts": headline_counts(first_cells),
             }
             if baseline_sup:
                 dual_display_result["runs_superseded"] = True
@@ -6899,6 +6944,7 @@ def _build_result_payload(
         "dirty_evidence_run_ids": dirty_evidence_run_ids,
         **({"implementation_weights": verified_weights} if verified_weights is not None else {}),
         "cells": evaluated_cells,
+        "headline_counts": headline_counts(evaluated_cells),
         "components": components_list,
         "consistency_flags": consistency_flags,
         "first_divergence": first_divergence,
@@ -7792,6 +7838,8 @@ def grade_parity_record(
                 recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
                 reexec_meta_out=reexec_meta if reexecute else None,
             )
+        # A result stored without the headline's counts is not rewritten to hold them.
+        _drop_headline_counts(replayed, existing_obj)
         added_problems: list[dict[str, str]] = []
         if predates_rule:
             # Compare with what such a result holds: none of the keys added since.
@@ -7853,6 +7901,12 @@ def grade_parity_record(
                 # Content differs. The cause is content, so the error is the plain verify error; any
                 # environment difference is named only as a secondary line (spec §3.11, revision 11).
                 message = f"Result verification failed: regenerated bytes differ from {out_p}"
+                for named in _named_differences(
+                    replayed,
+                    existing_obj,
+                    lambda: mode_state_source(mode_state_dir, start_dir=dpath.parent),
+                ):
+                    message += f"\n{named}"
                 if env_diffs:
                     listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
                     message += f"\nSecondary, not the cause: environment also differs ({listed})"

@@ -10,7 +10,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from bathos.parity.axes import ACTIVE_G_CODES, dual_display_is_superseded_not_rerun
-from bathos.parity.headline import base_unknown, headline_qualifier, qualify, record_headline
+from bathos.parity.headline import (
+    base_unknown,
+    headline_qualifier,
+    is_pass_value,
+    qualify,
+    record_headline,
+)
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -271,7 +277,12 @@ def needs_headline(report_body: Mapping[str, Any]) -> bool:
     dual = report_body.get("dual_display_result")
     return bool(headline_qualifier(report_body)) or bool(
         isinstance(dual, Mapping)
-        and headline_qualifier(report_body, clauses=dual.get("clauses") or ())
+        and not dual_display_is_superseded_not_rerun(dual)
+        and any(
+            is_pass_value(((c.get("axes") or {}).get("result") or {}).get("value", ""))
+            for c in dual.get("clauses") or ()
+        )
+        and headline_qualifier(report_body, dual=dual)
     )
 
 
@@ -329,7 +340,7 @@ def _render_dual_display(
         include_knobs_not_computed_in_axes=False,
         force_inline_for_segment=True,
         qualifier=(
-            headline_qualifier(report_body, clauses=dual.get("clauses") or ())
+            headline_qualifier(report_body, dual=dual)
             if report_body is not None and "headline" in report_body
             else ""
         ),

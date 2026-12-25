@@ -12,7 +12,13 @@ from bathos.parity.grader_registry import (
     waiver_matches_cell,
     waiver_target_keys_for_declaration,
 )
-from bathos.parity.headline import base_gaps, cells_not_run, inputs_not_run, port_refusals
+from bathos.parity.headline import (
+    base_gaps,
+    cells_not_run,
+    coverage_unknown,
+    inputs_not_run,
+    port_refusals,
+)
 from bathos.parity.schema import (
     ALL_G_CODES,
     APPLICABLE_G_CODES,
@@ -713,6 +719,8 @@ def _missing_from_base(base_result: Mapping[str, Any]) -> dict[str, Any]:
     refused, one_side = port_refusals(base_result)
     not_run = cells_not_run(base_result)
     own = {"not_run": not_run, "inputs_not_run": inputs_not_run(base_result)}
+    if coverage_unknown(base_result):
+        own["unknown"] = True
     gaps = [{"record_id": base_result.get("record_id"), **{k: v for k, v in own.items() if v}}]
     gaps = [g for g in gaps if len(g) > 1] + [dict(g) for g in base_gaps(base_result)]
     counts = {"gaps": gaps, "port_refusals": refused, "one_side_refusals": one_side}

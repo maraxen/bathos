@@ -26,16 +26,22 @@ from bathos.claim import (
 )
 from bathos.cli_cyclopts import app
 from bathos.compact import compact
+from bathos.parity import grader_checks
+from bathos.parity.axes import extract_chained_base_axes
 from bathos.parity.badge import display_badge
 from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
-from bathos.parity.grader import compute_cell_id, grade_parity_record, serialize_result
+from bathos.parity.grader import (
+    _named_differences,
+    compute_cell_id,
+    grade_parity_record,
+    serialize_result,
+)
 from bathos.parity.headline import (
     BASE_HEADLINE_KEYS,
-    counted_cells,
-    headline_qualifier,
+    headline_counts,
     is_partial,
     partial_reason,
     record_headline,
@@ -156,9 +162,11 @@ def _as_0_24_0(graded: Any) -> Any:
     result["grade_inputs"].pop("same_agent_rule", None)  # 0.24.0 had no such key
     for key in ("negative_controls_untied", "raised_calls", "negative_control_problems"):
         result.pop(key, None)
-    base = result["grade_inputs"]["chained_base"]
+    base = result["grade_inputs"].get("chained_base", {})
     for key in BASE_HEADLINE_KEYS:
         base.pop(key, None)
+    result.pop("headline_counts", None)
+    (result.get("dual_display_result") or {}).pop("headline_counts", None)
     for cell in result["cells"]:
         cell.pop("counted", None)
         cell.pop("port_refused_inputs", None)
@@ -182,8 +190,9 @@ def test_an_old_link_over_a_missing_base_stays_unknown(tmp_path: Path) -> None:
         hashlib.sha256(ws["graded"].result_path.read_bytes()).hexdigest() + "*"
     ):
         blob.unlink()
-    head = "PASSES (base headline-v1 coverage unknown: regrade)"
-    assert record_headline(with_base_gaps(middle.result, ws["store"])) == head
+    assert record_headline(with_base_gaps(middle.result, ws["store"])) == (
+        "PASSES (base headline-v1 coverage unknown: restore its base result, then regrade)"
+    )
     regraded = grade_parity_record(
         ws["repo"] / "link-1.parity.bth.toml",
         parity_store=ws["store"],
@@ -191,7 +200,10 @@ def test_an_old_link_over_a_missing_base_stays_unknown(tmp_path: Path) -> None:
         track_run=False,
         as_of=_as_of(),
     )
-    assert record_headline(regraded.result) == head
+    # A regrade does not clear it while the base result is absent, so the text still says so.
+    assert record_headline(regraded.result) == (
+        "PASSES (base headline-v1 coverage unknown: restore its base result, then regrade)"
+    )
     assert is_partial(regraded.result)
     assert partial_reason(regraded.result) == "has unknown base coverage"
 
@@ -209,6 +221,10 @@ def test_an_old_chained_record_is_read_against_its_stored_base(
     assert record_headline(old.result) == f"PASSES (base {name} coverage unknown: regrade)"
     head = "PASSES" if complete else f"PASSES (PARTIAL: 1 not run in base {name})"
     assert record_headline(with_base_gaps(old.result, ws["store"])) == head
+    # Regrading cannot clear it while the store cannot show the base: the text says so.
+    assert record_headline(with_base_gaps(old.result, tmp_path / "no-store")) == (
+        f"PASSES (base {name} coverage unknown: restore its base result, then regrade)"
+    )
     outcome = _claim_outcome(ws, "link-0", old)
     assert any("partial" in r for r in outcome["flag_reasons"]) is not complete, outcome
     path, report = build_parity_report(  # as 0.24.0 built it: no pinned headline
@@ -236,8 +252,8 @@ def _not_covered_record(tmp_path: Path) -> dict[str, Any]:
 
 
 def _two_per_input_cells(
-    tmp_path: Path, *, second: str, omit: int = 0, refused: int = 0
-) -> dict[str, Any]:
+    tmp_path: Path, *, second: str, omit: int = 0, refused: int = 0, keep: bool = False
+) -> Any:
     """A clean required cell, and a second one that misses inputs or has them refused.
 
     *second*: ``exploratory`` (registered so), ``below-tier``, ``waived``, ``superseded`` (run again, later,
@@ -264,6 +280,8 @@ def _two_per_input_cells(
         first_tier = "toy"
         raw = raw.replace('badge_min_tier = "smoke"', 'badge_min_tier = "toy"')
         raw = raw.replace('data_tier = "smoke"', 'data_tier = "toy"')
+    elif second == "exploratory-toy":  # a registered exploratory cell above badge_min_tier
+        tier = "toy"
     extra = (
         '[[cell_plan]]\nuse_id = "u1"\ncomponent_id = "root"\nknob_setting = { k = 1 }\n'
         f'axis_value = {{ len = 8 }}\ndata_tier = "{tier}"\npairing = "live"\n'
@@ -271,7 +289,8 @@ def _two_per_input_cells(
     )
     flag = "exploratory = true\n"
     raw = raw.replace(
-        "[environment]", extra + (flag if second == "exploratory" else "") + "\n[environment]"
+        "[environment]",
+        extra + (flag if second.startswith("exploratory") else "") + "\n[environment]",
     )
     if second == "waived":
         cid = compute_cell_id("root", "u1", {"k": 1}, {"len": 8}, tier, "live")
@@ -348,7 +367,7 @@ def _two_per_input_cells(
     graded = grade_parity_record(
         decl, parity_store=store, catalog_dir=cat, track_run=False, as_of=_as_of()
     )
-    return graded.result
+    return graded if keep else graded.result
 
 
 @pytest.mark.parametrize("gap", ["omit", "refused"])
@@ -431,7 +450,7 @@ def test_refusals_in_a_declared_deviation_cell_are_named(tmp_path: Path) -> None
     assert not is_partial(result)
     for cell in result["cells"]:
         cell.pop("counted", None)
-    assert counted_cells(result) == result["cells"]
+    assert result["headline_counts"]["counted_cells"] == [c["cell_id"] for c in result["cells"]]
 
 
 @pytest.mark.parametrize("old_middle", [False, True], ids=["new", "over-an-old-link"])
@@ -498,18 +517,223 @@ def test_no_surface_calls_a_complete_old_chain_unknown(
         assert "coverage unknown" not in text, text[:600]
 
 
-def test_a_dual_display_counts_the_cells_its_own_clauses_count() -> None:
-    """The result as first declared counted a cell the amended one leaves out."""
-    per_input = {"sha": {"status": "missing"}}
-    cells = [
-        {"cell_id": "a", "data_tier": "toy", "verdict": "pass"},
-        {"cell_id": "b", "data_tier": "smoke", "verdict": "pass", "counted": False,
-         "per_input_results": per_input},
-    ]
+def _amended_corpus(
+    tmp_path: Path, *, first_omit: int = 0, second_omit: int = 0, kind: str = "omit"
+) -> tuple[Any, Path, Path]:
+    """One per-input cell run on 40 inputs, then amended to the first 38 of them and run again.
 
-    def clauses(required: int) -> list[dict[str, Any]]:
-        return [{"required": required, "axes": {"result": {"value": "PASSES"}, "coverage": {}}}]
+    *kind* ``refused``: the port refused the two inputs the amendment drops. ``removed-cell``: the
+    amendment drops no input but a second cell, which missed two.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _calls._wp59._init_git_repo(repo)
+    store, cat = tmp_path / "store", tmp_path / "cat"
+    init_catalog(cat)
+    decl = repo / "dual.parity.bth.toml"
+    other = sorted(hashlib.sha256(f"other-{i}".encode()).hexdigest() for i in range(40))
+    removed = kind == "removed-cell"
+    graded = None
+    for attempt, corpus, omit in (
+        (0, _calls.CORPUS, first_omit),
+        (1, _calls.CORPUS if removed else _calls.CORPUS[:38], second_omit),
+    ):
+        csha = store_corpus_list(ParityStore(store), corpus)
+        raw = _calls._wp59._base_decl_toml(
+            record_id="dual-v1", parity_kind="behavioural", pooling_rule="per_input",
+            corpus_sha256=csha, rejects_with=["ValueError"],
+        ).replace("threshold = 1.0", 'threshold = 0.8\nmin_n = 30\nmultiplicity = "none"')
+        cells = [(4, corpus, csha, omit)]
+        if removed and not attempt:
+            csha2 = store_corpus_list(ParityStore(store), other)
+            extra = (
+                '[[cell_plan]]\nuse_id = "u1"\ncomponent_id = "root"\nknob_setting = { k = 1 }\n'
+                'axis_value = { len = 8 }\ndata_tier = "smoke"\npairing = "live"\n'
+                f'pooling_rule = "per_input"\ncorpus_sha256 = "{csha2}"\n'
+            )
+            raw = raw.replace("[environment]", extra + "\n[environment]")
+            cells.append((8, other, csha2, 2))
+        decl.write_text(raw, encoding="utf-8")
+        set_ledger_clock(LEDGER_CLOCK + timedelta(minutes=10 * attempt))
+        declare_parity_record(decl, parity_store=store)
+        for length, inputs, list_sha, gaps in cells:
+            per_input, calls = {}, []
+            for i, sha in enumerate(inputs[: len(inputs) - gaps]):
+                labels = np.array([i, i + 1], dtype=np.int64)
+                ok = {"accepted": True, "arrays": {"y": labels}}
+                ours, ref = matching_both_sides({"y": labels}, {"y": labels})
+                ours, ref = {**ours, "input_sha256": sha}, {**ref, "input_sha256": sha}
+                per_input[sha] = {"ours": ok, "reference": ok}
+                if kind == "refused" and i >= 38:
+                    per_input[sha]["ours"] = {
+                        "accepted": False, "crashed": False, "reason": "ValueError"
+                    }
+                    ours = {
+                        **_calls._raised_call("ours"),
+                        "input_sha256": sha,
+                        "exception": "ValueError",
+                    }
+                calls += [ours, ref]
+            run_id = f"r-{length}-{attempt}"
+            write_run(
+                _wp44._make_run(
+                    decl, run_id, project_slug="repo",
+                    timestamp=LEDGER_CLOCK + timedelta(minutes=10 * attempt + 5),
+                ),
+                cat,
+            )
+            write_cell_evidence(
+                store=store, record_id="dual-v1",
+                cell_id=compute_cell_id("root", "u1", {"k": 1}, {"len": length}, "smoke", "live"),
+                run_id=run_id, per_input=per_input, corpus_sha256=list_sha,
+                input_sha256={"ours": inputs, "reference": inputs}, compared_calls=calls,
+            )
+        if not attempt:
+            seed_passing_nc(store, cat, "dual-v1", "u1", project_slug="repo")
+        graded = grade_parity_record(
+            decl, parity_store=store, catalog_dir=cat, track_run=False, as_of=_as_of()
+        )
+    return graded, store, cat
 
-    record = {"clauses": clauses(1), "cells": cells}
-    assert headline_qualifier(record) == ""
-    assert headline_qualifier(record, clauses=clauses(2)) == " (PARTIAL: 1 input not run)"
+
+def _segments(text: str) -> tuple[str, str]:
+    now, _, registered = text.partition("as registered:")
+    assert registered, text
+    return now, registered
+
+
+@pytest.mark.parametrize(
+    ("args", "was", "is_"),
+    [
+        ({"first_omit": 2}, "PARTIAL: 2 inputs not run", ""),
+        ({"second_omit": 2}, "", "PARTIAL: 2 inputs not run"),
+        ({"kind": "refused"}, "2 inputs refused by the port", ""),
+        ({"kind": "removed-cell"}, "PARTIAL: 2 inputs not run", ""),
+    ],
+    ids=["was-missed", "is-missed", "was-refused", "removed-cell"],
+)
+def test_each_side_of_a_dual_display_counts_its_own_gaps(
+    tmp_path: Path, args: dict[str, Any], was: str, is_: str
+) -> None:
+    graded, store, cat = _amended_corpus(tmp_path, **args)
+    path, report = build_parity_report(graded.result_path, parity_store=store, catalog_dir=cat)
+    for badge in (report["badge"]["t0"], report["badge"]["t1"]):
+        now, registered = _segments(badge)
+        for text, expected in ((now, is_), (registered, was)):
+            if expected:
+                assert expected in text, badge
+            else:
+                assert "PARTIAL" not in text and "refused" not in text, badge
+        assert "unknown" not in badge
+    info = verify_parity_report(path, parity_store=store, catalog_dir=cat)
+    assert info["verified"] and info["result_verified"], info
+
+
+@pytest.mark.parametrize("shape", ["0.24.0", "without-counts"])
+def test_an_old_dual_display_says_its_coverage_is_unknown(tmp_path: Path, shape: str) -> None:
+    graded, store, cat = _amended_corpus(tmp_path, first_omit=2)
+    if shape == "0.24.0":
+        old = _as_0_24_0(graded)
+    else:  # graded by this version before it stored the counts: marks, and no counts
+        result = json.loads(graded.result_path.read_text(encoding="utf-8"))
+        del result["headline_counts"], result["dual_display_result"]["headline_counts"]
+        graded.result_path.write_bytes(serialize_result(result))
+        old = graded
+    path, report = build_parity_report(
+        old.result_path, parity_store=store, catalog_dir=cat, pinned_headline=False
+    )
+    now, registered = _segments(display_badge(report)[0])
+    assert "(coverage unknown: regrade)" in registered, registered
+    assert "unknown" not in now and "PARTIAL" not in now, now
+    assert not is_partial(report)
+    if shape == "without-counts":  # a result of 0.24.0 is refused on its implementation revision
+        info = verify_parity_report(path, parity_store=store, catalog_dir=cat)
+        assert info["verified"] and info["result_verified"], info
+        path, report = build_parity_report(  # as this version builds it: the text is pinned
+            old.result_path, parity_store=store, catalog_dir=cat
+        )
+        assert "coverage unknown: regrade" in _segments(report["badge"]["t0"])[1]
+        assert verify_parity_report(path, parity_store=store, catalog_dir=cat)["verified"]
+
+
+def test_a_base_that_reads_two_ways_is_unknown_not_guessed() -> None:
+    cell = {"data_tier": "smoke", "verdict": "pass", "cell_id": "a"}
+    other = {**cell, "cell_id": "b", "data_tier": "toy",
+             "exploratory": True, "per_input_results": {"sha": {"status": "missing"}}}
+    axes = {"result": {"value": "PASSES"}, "coverage": {"value": "full"},
+            "assurance": {"value": "gated"}, "freshness": {"value": "current"},
+            "registration": {"value": "prospective", "has_registered_declaration": True}}
+    base = {"record_id": "base-v1", "cells": [cell, other],
+            "clauses": [{"required": 1, "axes": axes}]}
+    assert record_headline(base) == "PASSES (coverage unknown: regrade)"
+    assert is_partial(base) and partial_reason(base) == "has unknown coverage"
+    above = {"chained_base": extract_chained_base_axes(base), "clauses": base["clauses"]}
+    assert record_headline(above) == "PASSES (base base-v1 coverage unknown: regrade)"
+    assert partial_reason(above) == "has unknown base coverage"
+    # A link that is partly unknown and partly known to be short is partial.
+    mixed = {"chained_base": {"not_run": 0, "gaps": [{"unknown": True, "not_run": 1}]}}
+    assert partial_reason(mixed) == "is partial"
+
+
+def test_an_old_complete_record_with_a_bigger_exploratory_cell_reads_complete(
+    tmp_path: Path,
+) -> None:
+    graded = _two_per_input_cells(tmp_path, second="exploratory-toy", omit=2, keep=True)
+    assert record_headline(graded.result) == "PASSES"
+    old = _as_0_24_0(graded)
+    store, cat = tmp_path / "store", tmp_path / "cat"
+    path, report = build_parity_report(
+        old.result_path, parity_store=store, catalog_dir=cat, pinned_headline=False
+    )
+    assert record_headline(report) == "PASSES", report["cells"]
+    shown = show_parity_report(
+        path, parity_store=store, catalog_dir=cat, layer="all", project_root=tmp_path
+    )
+    assert "PARTIAL" not in shown["l0"]["overall_verdict"] + shown["hashes"]["t0"], shown["l0"]
+    assert record_headline(with_base_gaps(old.result, store)) == "PASSES"
+    # With nothing to say which tiers were counted, the two readings differ: not a guess.
+    assert record_headline(old.result) == "PASSES (coverage unknown: regrade)"
+
+
+def test_a_verify_mismatch_names_the_stages_and_the_base_that_moved() -> None:
+    stored = {"gates": [{"code": "G03", "stage": "shadow"}], "grade_inputs": {}}
+    assert _named_differences(stored, stored, lambda: "unused") == []
+    now = {
+        "gates": [{"code": "G03", "stage": "advisory"}],
+        "grade_inputs": {"chained_base": {"not_run": 1}},
+    }
+    stages, base = _named_differences(now, stored, lambda: "/some/mode_state")
+    assert stages == "gate stages differ (G03 shadow stored, advisory now), read from /some/mode_state"
+    assert "chained base changed" in base and "regrade" in base
+
+
+def test_reexecution_recounts_the_cells_whose_verdict_it_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cell = {"cell_id": "a", "verdict": "pass", "port_refused_inputs": ["x"]}
+    monkeypatch.setattr(grader_checks, "_active_cell_manifests", lambda *_a: [{"run_id": "r"}])
+    monkeypatch.setattr(grader_checks, "_run_subprocess_for_evidence", lambda **_kw: [])
+    monkeypatch.setattr(grader_checks, "compute_axes_and_clauses", lambda **_kw: ([], [], {}))
+    payload, matched = grader_checks.run_reexecution(
+        declaration={"parity": {"record_id": "r-v1"}},
+        decl_path=tmp_path / "d.toml",
+        replayed_payload={"cells": [cell], "headline_counts": headline_counts([cell])},
+        manifests_by_cell={},
+        runs_by_id={"r": SimpleNamespace()},
+        active_g_codes=(),
+        gate_stages={},
+        baseline_sha=None,
+        decl_sha="s",
+        has_registered_declaration=False,
+        knobs_uncovered=None,
+        knobs_non_excluded=None,
+        knobs_covered=None,
+        knobs_excluded=None,
+        knobs_extension=None,
+        refused_waivers=(),
+        force_amended=False,
+        chained_base=None,
+    )
+    assert not matched and payload["cells"][0]["verdict"] == "inconclusive"
+    # A cell that no longer passes tolerates no refusal.
+    assert payload["headline_counts"]["port_refusals"] == 0

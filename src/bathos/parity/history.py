@@ -579,6 +579,8 @@ def _synthesize_report_from_result(
     raw_cb = gi.get("chained_base")
     if isinstance(raw_cb, Mapping):
         body["chained_base"] = dict(raw_cb)
+    if isinstance(result_obj.get("headline_counts"), Mapping):
+        body["headline_counts"] = dict(result_obj["headline_counts"])
 
     if pins_headline(body):
         body["headline"] = safe_record_headline(body)
