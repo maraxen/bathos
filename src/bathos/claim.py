@@ -18,6 +18,7 @@ from typing import Any
 import duckdb
 
 from bathos.errors import LaunderingTripwireError
+from bathos.schema import lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
 
@@ -834,6 +835,47 @@ def _extract_unprobed_load_bearing_assumptions(
     return out
 
 
+def _chained_base_not_run(
+    declaration: Mapping[str, Any], store: Any
+) -> list[tuple[str, int | None]]:
+    """Each base down a ``chained_record`` chain that has required cells never run.
+
+    Returns ``(base_record, count)`` pairs. ``count`` is None when the base result cannot be
+    resolved or counted, which a claim must treat as unknown. An empty list means every base
+    in the chain ran all its required cells.
+    """
+    from bathos.parity.grader_env import resolve_chained_base_result
+    from bathos.parity.not_run import required_not_run
+    from bathos.parity.schema import resolve_authoritative_reference
+
+    found: list[tuple[str, int | None]] = []
+    seen: set[str] = set()
+    decl: Mapping[str, Any] = declaration
+    while decl.get("reference"):
+        ref_entry = resolve_authoritative_reference(decl)
+        if ref_entry.get("kind") != "chained_record":
+            break
+        name = str((ref_entry.get("identity") or {}).get("base_record") or "?")
+        info = resolve_chained_base_result(ref_entry, store.root)
+        base = info.get("result")
+        if info.get("status") != "ok" or not isinstance(base, Mapping):
+            found.append((name, None))
+            break
+        sha = str(base.get("record_sha256") or "")
+        if not sha or not store.has(sha):
+            found.append((name, None))
+            break
+        if sha in seen:
+            break
+        seen.add(sha)
+        decl = tomllib.loads(store.get_bytes(sha).decode("utf-8"))
+        tier = str((decl.get("parity") or {}).get("badge_min_tier") or "production_shape")
+        count, _src = required_not_run(base, badge_min_tier=tier)
+        if count != 0:
+            found.append((name, count))
+    return found
+
+
 def _evaluate_parity_record_for_claim(
     bundle: Mapping[str, Any],
     *,
@@ -845,6 +887,7 @@ def _evaluate_parity_record_for_claim(
     bar: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate mode, C11/AMENDED, graded badge clauses, staleness, decision_scope, and regime."""
+    from bathos.parity.not_run import required_not_run
     from bathos.parity.pins import assess_record_staleness
     from bathos.parity.readiness import VALID_BARS, _evaluate_c11
 
@@ -914,6 +957,38 @@ def _evaluate_parity_record_for_claim(
     if not clause_results or any(not _clause_is_passing(rv) for rv in clause_results):
         flag_reasons.append(
             f"Parity record '{ref}' badge clauses do not pass: {clause_results or ['NO RESULT']}"
+        )
+
+    # A record with required cells that never ran answers only part of its question, whatever
+    # the clause result says. Stored grades keep the verdict; claims and campaigns refuse it here.
+    raw_decl_min_tier = parity_sec.get("badge_min_tier")
+    not_run_count, _not_run_src = required_not_run(
+        result_obj,
+        badge_min_tier=str(raw_decl_min_tier) if raw_decl_min_tier else "production_shape",
+        has_registered_declaration=has_reg_decl,
+    )
+    if not_run_count is None:
+        flag_reasons.append(
+            f"Parity record '{ref}' is undetermined: the graded result has no coverage count of "
+            "required cells that never ran and no cells to count them from, so a claim cannot "
+            "rest on it. Grade it again with `bth parity grade <declaration> --json` and register "
+            "the new result with `bth parity register <declaration>`"
+        )
+    elif not_run_count > 0:
+        flag_reasons.append(
+            f"Parity record '{ref}' has {not_run_count} required cell(s) that never ran, so a claim "
+            "or campaign cannot rest on it. To see them, run `bth parity grade <declaration> --json` "
+            'and look for cells with verdict "not_run". To clear it, run the missing cells, grade '
+            "again with `bth parity grade <declaration>`, and register the new result with "
+            "`bth parity register <declaration>`"
+        )
+
+    for base_ref, base_count in _chained_base_not_run(declaration, store):
+        flag_reasons.append(
+            f"Parity record '{ref}' is chained to '{base_ref}', which has "
+            f"{'an unknown number of' if base_count is None else base_count} required cell(s) that "
+            "never ran, so a claim or campaign cannot rest on it. Complete the base record, then "
+            "declare a new record chained to its new result"
         )
 
     is_stale = any(
@@ -1975,6 +2050,20 @@ def validate_claim(
                         )
                     )
 
+                failed_reason = lookup_run_failed_reason(db, str(resolved_run_id))
+                if failed_reason:
+                    errors.append(
+                        ValidationError(
+                            _cl(
+                                f"reference_parity run {resolved_run_id} is not counted: "
+                                f"{failed_reason}"
+                            )
+                        )
+                    )
+                    if asserts_independence:
+                        _refuse_without_parity_run(confound)
+                    continue
+
                 meta = _parse_metadata_dict(metadata_raw)
                 scope_err = _check_parity_scope_comparison_kind(meta, str(resolved_run_id))
                 if scope_err is not None:
@@ -3003,6 +3092,8 @@ def differential_confound_check(
                 _NON_VERDICT_OUTCOMES - {"", "unknown"}
             ):
                 continue
+            if lookup_run_failed_reason(db, run_id, runs_tbl):
+                continue
             try:
                 disc_list = json.loads(disc_json)
             except (json.JSONDecodeError, TypeError):
@@ -3035,6 +3126,60 @@ class UnionGateResult:
     exploratory_excluded_runs: list[str]
     laundering_tripwires: list[dict[str, Any]]
     shadow_emitted: bool = False
+    #: ``{"run_id", "reason"}`` for each member run that claims to discriminate but failed.
+    not_counted_runs: list[dict[str, str]] = field(default_factory=list)
+    #: ``{"clause_id", "run_id", "outcome", "override", "pass_labels"}`` per contradicting run.
+    contradicting_runs: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _stored_sidecar_path(rec: Mapping[str, Any], workspace_root: Path | None) -> Path | None:
+    if not rec.get("sidecar_path"):
+        return None
+    path = Path(rec["sidecar_path"])
+    return Path(workspace_root) / path if workspace_root and not path.is_absolute() else path
+
+
+def _contradiction(clause_id: str, run_id: str, rec: Mapping[str, Any]) -> dict[str, Any]:
+    from bathos.sidecar import pass_direction_labels
+
+    sidecar = rec.get("sidecar")
+    override = str(rec.get("override") or "none")
+    if sidecar is None:
+        declaration = "unavailable"
+    else:
+        declaration = "recorded" if rec.get("sidecar_sha256") else "unrecorded"
+    return {
+        "declaration": declaration,
+        "clause_id": clause_id,
+        "run_id": run_id,
+        "outcome": rec["outcome"],
+        "override": "" if override == "none" else override,
+        "pass_labels": sorted(pass_direction_labels(sidecar)) if sidecar else [],
+    }
+
+
+def describe_contradiction(item: Mapping[str, Any], clause: str) -> str:
+    """One line naming the run behind a contradicted clause, and what to do if its label is wrong."""
+    text = (
+        f"{clause} is contradicted by run {item['run_id'][:8]}: outcome {item['outcome']!r} "
+        "is not a pass label"
+    )
+    if item["override"]:
+        text += f" (set by a post-mortem verdict_override={item['override']!r})"
+    if item["declaration"] == "unavailable":
+        return text + ". Its sidecar declaration is not available, so the label rules decide."
+    text += " of its sidecar"
+    if not item["override"]:
+        if item["declaration"] == "unrecorded":
+            return text + ". The run recorded no sidecar sha256, so the file as it is now decides."
+        return text + ". The sidecar it ran with decides; later edits to the file do not count."
+    if not item["pass_labels"]:
+        return text + ". Its sidecar declares no pass label, so this run cannot support the clause."
+    return (
+        f"{text}. If the run supports the clause, set verdict_override to one of "
+        f"{item['pass_labels']} in its post-mortem, run `bth postmortem validate <file>` and "
+        "`bth compact`, then conclude again."
+    )
 
 
 _EXPLICIT_FAILURE_OUTCOMES = frozenset(
@@ -3086,6 +3231,8 @@ def _fetch_member_run_records(
             "sidecar_path",
             "sidecar_sha256",
             "timestamp",
+            "exit_code",
+            "postmortem_verdict_override",
         )
         if not cols or c in cols
     ]
@@ -3118,6 +3265,8 @@ def _fetch_member_run_records(
             "sidecar_path": str(d.get("sidecar_path") or "").strip(),
             "sidecar_sha256": str(d.get("sidecar_sha256") or "").strip(),
             "timestamp": d.get("timestamp"),
+            "exit_code": d.get("exit_code"),
+            "override": d.get("postmortem_verdict_override"),
         }
 
     try:
@@ -3205,19 +3354,48 @@ def _fetch_member_run_records(
                             "sidecar_path": str(getattr(r, "sidecar_path", "") or "").strip(),
                             "sidecar_sha256": str(getattr(r, "sidecar_sha256", "") or "").strip(),
                             "timestamp": getattr(r, "timestamp", None),
+                            "exit_code": getattr(r, "exit_code", None),
+                            "override": getattr(r, "postmortem_verdict_override", None),
                         }
     return records
 
 
-def _is_run_failure_verdict(outcome: str, sidecar: Any | None) -> bool:
-    """Return True if *outcome* represents a failure verdict (§7.1)."""
-    from bathos.sidecar import NEUTRAL_OUTCOME_LABELS, is_failure_outcome
+def _rec_ran_cleanly(rec: Mapping[str, Any]) -> bool:
+    """True for a member run that completed and did not record a non-zero exit code."""
+    return (
+        rec.get("status") == "completed"
+        and run_failed_reason(rec.get("status"), rec.get("exit_code")) is None
+    )
+
+
+def _is_run_failure_verdict(
+    outcome: str,
+    sidecar: Any | None,
+    *,
+    declaration_recorded: bool = False,
+    changed_path: str | Path | None = None,
+) -> bool:
+    """Return True if *outcome* represents a failure verdict (§7.1).
+
+    The pass-direction rule decides, so a ``fail`` branch counts whether or not it declares
+    ``is_residual``.
+    """
+    from bathos.sidecar import (
+        NEUTRAL_OUTCOME_LABELS,
+        changed_file_refuses,
+        is_pass_direction_name,
+        pass_direction_labels,
+    )
 
     out = str(outcome or "").strip()
     if not out or out in NEUTRAL_OUTCOME_LABELS:
         return False
     if sidecar is not None and getattr(sidecar, "outcomes", None):
-        return is_failure_outcome(sidecar, out)
+        return out not in pass_direction_labels(sidecar)
+    if declaration_recorded and sidecar is None:
+        return not is_pass_direction_name(out) or bool(
+            changed_path and changed_file_refuses(changed_path, out)
+        )
     return out.lower() in _EXPLICIT_FAILURE_OUTCOMES
 
 
@@ -3452,7 +3630,7 @@ def run_union_gate_detailed(
         for rid, rec in member_records.items()
         if rec["claim_discriminates"] is not None
         and rec["outcome"] not in non_verdict_explicit
-        and rec.get("status") == "completed"
+        and _rec_ran_cleanly(rec)
     }
 
     legacy_uncovered: list[str] = []
@@ -3486,6 +3664,7 @@ def run_union_gate_detailed(
     uncovered_clauses: list[str] = []
     covered_clauses: list[str] = []
     contradicted_clauses: list[str] = []
+    contradicting_runs: list[dict[str, Any]] = []
     clause_verdicts: dict[str, str] = {}
     exploratory_excluded_runs: list[str] = []
     exploratory_excluded_seen: set[str] = set()
@@ -3506,7 +3685,7 @@ def run_union_gate_detailed(
                 dlist = rec["claim_discriminates"] or []
                 if not all(h_id in dlist for h_id in hypothesis_ids):
                     continue
-                if rec.get("status") != "completed":
+                if not _rec_ran_cleanly(rec):
                     extra_excl.add(rid)
                     continue
                 if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
@@ -3521,9 +3700,15 @@ def run_union_gate_detailed(
                 if rec["outcome"] in non_verdict_explicit:
                     extra_excl.add(rid)
                     continue
-                if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
+                if _is_run_failure_verdict(
+                    rec["outcome"],
+                    rec.get("sidecar"),
+                    declaration_recorded=bool(rec["sidecar_sha256"]),
+                    changed_path=_stored_sidecar_path(rec, workspace_root),
+                ):
                     extra_excl.add(rid)
                     pos_contradicted = True
+                    contradicting_runs.append(_contradiction(clause_id, rid, rec))
             clause_pos_status = {
                 c["id"]: c["status"]
                 for c in differential_confound_check(
@@ -3554,7 +3739,7 @@ def run_union_gate_detailed(
             dlist = rec["claim_discriminates"] or []
             if not all(h_id in dlist for h_id in hypothesis_ids):
                 continue
-            if rec.get("status") != "completed":
+            if not _rec_ran_cleanly(rec):
                 continue
             if not clause_is_exploratory and rec["epistemic_class"] != "confirmatory":
                 if rec["epistemic_class"] == "exploratory" and rid not in exploratory_excluded_seen:
@@ -3563,8 +3748,14 @@ def run_union_gate_detailed(
                 continue
             if rec["outcome"] in non_verdict_explicit:
                 continue
-            if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
+            if _is_run_failure_verdict(
+                    rec["outcome"],
+                    rec.get("sidecar"),
+                    declaration_recorded=bool(rec["sidecar_sha256"]),
+                    changed_path=_stored_sidecar_path(rec, workspace_root),
+                ):
                 has_contradiction = True
+                contradicting_runs.append(_contradiction(clause_id, rid, rec))
                 continue
             has_valid_cover = True
 
@@ -3615,13 +3806,21 @@ def run_union_gate_detailed(
             tripwires=laundering_tripwires,
         )
 
+    not_counted_runs = []
+    for rid, rec in member_records.items():
+        reason = run_failed_reason(rec.get("status"), rec.get("exit_code"), rec.get("override"))
+        if reason and rec["claim_discriminates"]:
+            not_counted_runs.append({"run_id": rid, "reason": reason})
+
     return UnionGateResult(
+        not_counted_runs=sorted(not_counted_runs, key=lambda item: item["run_id"]),
         verdict=verdict,
         legacy_verdict=legacy_verdict,
         uncovered_clauses=uncovered_clauses,
         legacy_uncovered_clauses=legacy_uncovered,
         covered_clauses=covered_clauses,
         contradicted_clauses=contradicted_clauses,
+        contradicting_runs=sorted(contradicting_runs, key=lambda i: (i["clause_id"], i["run_id"])),
         clause_verdicts=clause_verdicts,
         exploratory_excluded_runs=exploratory_excluded_runs,
         laundering_tripwires=laundering_tripwires,
@@ -3867,6 +4066,10 @@ def _attest_parity_impl(
                 reason=v.reason,
                 replacement_id=v.replacement_id,
             )
+
+        failed_reason = lookup_run_failed_reason(db, str(resolved_run_id))
+        if failed_reason:
+            raise ValueError(f"Parity run '{clean_run_id}' is not evidence: {failed_reason}")
 
         # Validate outcome is pass or partial
         if outcome not in ("pass", "partial"):
@@ -4285,7 +4488,14 @@ def parity_confound_check(
                 parity_type = parity_run_type_col or ""
 
                 # Infer status from outcome and parity_type
-                if not is_hidden and parity_type == "literature_parity":
+                failed_reason = lookup_run_failed_reason(db, str(resolved_run_id))
+                if failed_reason:
+                    confound_info["status"] = "uncontrolled"
+                    confound_info["flagged"] = True
+                    confound_info["flag_reasons"] = [
+                        f"parity run {resolved_run_id} is not counted: {failed_reason}"
+                    ]
+                elif not is_hidden and parity_type == "literature_parity":
                     if outcome == "pass":
                         confound_info["status"] = "controlled"
                     elif outcome == "partial":
@@ -4426,7 +4636,11 @@ def _resolve_member_sidecar(
     catalog_dir: Path | None,
 ):
     """Resolve a run's Sidecar via workspace-relative path, frozen snapshot, or SHA-matched suffix."""
-    from bathos.sidecar import parse_sidecar, resolve_sidecar_for_run
+    from bathos.sidecar import (
+        parse_sidecar,
+        resolve_sidecar_for_run,
+        warn_declaration_unavailable,
+    )
 
     candidate: str | Path | None = sidecar_path or None
     if sidecar_path:
@@ -4440,8 +4654,11 @@ def _resolve_member_sidecar(
         sidecar_sha256=sidecar_sha256,
         run_id=run_id,
         db=db,
+        warn=False,  # other places are searched below
     )
     if sc is not None:
+        if not sidecar_sha256 and sidecar_path:
+            warn_declaration_unavailable(run_id, catalog_dir)
         return sc
 
     # Legacy cluster runs recorded an absolute remote path (debt #2225). When no frozen
@@ -4480,6 +4697,8 @@ def _resolve_member_sidecar(
         )
         if local_sc is not None:
             return parse_sidecar(local_sc)
+    if sidecar_path or sidecar_sha256:
+        warn_declaration_unavailable(run_id, catalog_dir)
     return None
 
 
@@ -4770,10 +4989,25 @@ def citation_contradicted(
     return "consistent" if covers else "indeterminate"
 
 
+def _finished_without_override(db, run_id: str) -> bool:
+    """True when the run finished and no post-mortem ``verdict_override`` rewrote its outcome."""
+    if lookup_run_failed_reason(db, run_id):
+        return False
+    try:
+        row = db.execute(
+            "SELECT postmortem_verdict_override FROM runs WHERE id = ?", [run_id]
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - older tables lack the column
+        return True
+    return not row or str(row[0] or "none") == "none"
+
+
 def contradicted_citations(
     db, campaign_id: str, claim, workspace_root=None, catalog_dir=None
 ) -> dict:
     """Apply :func:`citation_contradicted` across a campaign's member runs.
+
+    A failed, crashed or overridden run is skipped: it contradicts nothing.
 
     Returns ``{"contradicted": [...], "indeterminate": [...], "evaluable": int,
     "supports_seen": int}``.
@@ -4782,7 +5016,7 @@ def contradicted_citations(
     distinguishable from one that fired and found nothing. An empty `discriminability` map
     makes every citation indeterminate, and that must not look like a clean bill of health.
     """
-    from bathos.sidecar import derive_pass_labels
+    from bathos.sidecar import pass_direction_labels
 
     cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
     try:
@@ -4837,7 +5071,7 @@ def contradicted_citations(
             )
         except Exception:
             continue
-        if sc is None or sc.review is None:
+        if sc is None or sc.review is None or not _finished_without_override(db, run_id):
             continue
         run_labels = _extract_run_labels(
             outcome=outcome or "",
@@ -4847,7 +5081,7 @@ def contradicted_citations(
             tags=tags,
             metadata=metadata,
         )
-        pass_labels = derive_pass_labels(sc)
+        pass_labels = pass_direction_labels(sc)
         for entry in sc.review.literature:
             if entry.disposition != "supports" or not entry.bears_on:
                 continue
@@ -4967,8 +5201,10 @@ def check_decision_scope(
     tested_by_axis: dict[str, set[str]] = {}
     label_hashes: dict[str, set[str]] = {}
 
-    for _run_id, outcome, metadata_json in rows:
+    for run_id, outcome, metadata_json in rows:
         if (outcome or "") in _NON_VERDICT_OUTCOMES:
+            continue
+        if lookup_run_failed_reason(db, run_id, runs_tbl):
             continue
         try:
             meta = json.loads(metadata_json or "{}")

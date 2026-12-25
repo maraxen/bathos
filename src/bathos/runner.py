@@ -38,12 +38,14 @@ from bathos.git_pin import (
 from bathos.git_pin import repo_root as git_repo_root
 from bathos.lock_config import LockConfigError, resolve_lock_settings, select_lock_repo
 from bathos.lock_ref import write_lock_ref
+from bathos.passthrough_hints import passthrough_warnings
 from bathos.prereg import (
     AgentMode,
     GateErrorCode,
     SidecarBundle,
     _gate_failure_payload,
     _stem_has_prior_runs,
+    drift_only_under_other_project,
     gate_check,
     resolve_agent_mode,
     resolve_sidecar,
@@ -70,17 +72,18 @@ from bathos.sidecar import (
     SidecarError,
     SidecarKind,
     breakdown_summary_columns,
-    derive_pass_labels,
     effective_label,
     evaluate_invariants,
     evaluate_outcome,
     evaluate_sanity_assertions,
     evaluate_stage_outcomes,
     is_in_enforced_dir,
+    is_pass_direction_outcome,
     label_names_nonresidual_outcome,
     missing_breakdown_columns,
     missing_result_schema_fields,
     parse_sidecar,
+    pass_direction_labels,
     resolve_epistemic_class,
     single_row_projection,
     uncovered_aggregate_message,
@@ -810,6 +813,32 @@ def _result_schema_complete(meta: object, sidecar: Sidecar) -> bool:
     if not schema_keys:
         return False
     return all(k in meta for k in schema_keys)
+
+
+def _error_outcome_for_failed_run(
+    prior_outcome: str, prior_reason: str | None, cause: str
+) -> tuple[str, str]:
+    """Outcome for a run that a post-evaluation step turned into a failure (exit code != 0).
+
+    The stored outcome becomes ``error`` whatever the evaluated label was, so a failed run never
+    keeps an outcome. The reason names the cause and the label that would otherwise have been
+    recorded, so the evaluated fact is kept. Consequence: a run whose label was ``fail`` (or any
+    other non-pass label) and whose outputs are then refused is stored as ``error``, with
+    ``fail`` in the reason.
+    """
+    if prior_outcome == "error":
+        return "error", f"{cause}; {prior_reason}" if prior_reason else cause
+    reason = f"{cause}; run would otherwise have recorded outcome {prior_outcome!r}"
+    if prior_reason:
+        reason += f" ({prior_reason})"
+    return "error", reason
+
+
+def _tentative_for_failed_run(sidecar: Sidecar | None, tentative: str | None) -> str | None:
+    """A failed run keeps no pass-direction label, not even a tentative one."""
+    if tentative == "pass" or (sidecar and tentative in pass_direction_labels(sidecar)):
+        return None
+    return tentative
 
 
 def _evaluate_sidecar_outcome(
@@ -1990,6 +2019,14 @@ def run_script(
     (run.started) and held through its last (run.finished) -- so a
     long-running script can never straddle a cut-over mid-process."""
     init_telemetry()
+    # Passthrough args go to the script unchanged; warn (never reject) on a mistyped bth option (#4299).
+    for mistake in passthrough_warnings(argv):
+        _advise(
+            "run.passthrough_mistake",
+            mistake.message(),
+            token=mistake.token,
+            option=mistake.option,
+        )
     effective_cwd = Path.cwd() if cwd is None else cwd
     if on_remote:
         if pristine:
@@ -2884,6 +2921,7 @@ def _run_script_body(
             git_hash=git.hash,
             allow_stale=allow_stale,
             enforce_stat005=is_confirmatory_campaign,
+            project_slug=project_slug,
         )
         if not gate_result.ok:
             # Serialize error payload to dict for JSON output
@@ -2893,6 +2931,16 @@ def _run_script_body(
             print(json.dumps(payload_dict), file=sys.stderr)
             return 1
         requires_waiver_reason = gate_result.waiver_reason
+        if catalog_dir and drift_only_under_other_project(
+            script_path, catalog_dir, bundle.sha256, project_slug
+        ):
+            _advise(
+                "sidecar_drift.not_enforced",
+                f"sidecar drift not enforced: project {project_slug!r} has no earlier run of "
+                f"{script_path}, but the catalog has one with a different sidecar under another "
+                "project name. If the project was renamed or --project-slug changed, check the "
+                "sidecar edit.",
+            )
 
     # Epistemic class (spec §3.1) and agent session are fixed at run start and never rewritten:
     # editing the sidecar afterwards must not change what this run was recorded as.
@@ -3340,6 +3388,7 @@ def _run_script_body(
         cwd=cwd,
         git=git,
         lock_sha256=dependency_lock_sha256,
+        script_path=script_path,
         settings=env_settings,
         deadline=env_deadline,
         allow_off=epistemic_class == "exploratory",
@@ -4468,6 +4517,7 @@ def _run_script_body(
     # per-run BTH_RESULTS_PATH temp file is inherently fresh (unique per run id); a fallback
     # file is trusted here only if its mtime is >= the wall-clock timestamp captured right
     # before this run's subprocess was spawned).
+    crash_reminder_label: str | None = None
     pre_epistemic_dict = _parse_result_dict(metadata) if exit_code == 0 else {}
     has_epistemic_emission = exit_code == 0 and "epistemic_outcome" in pre_epistemic_dict
 
@@ -4491,7 +4541,7 @@ def _run_script_body(
                 # Like the legacy guard ("never a pass on a failed process"), a crash keeps no
                 # pass-direction label, not even a tentative one.
                 if candidate_outcome not in ("error", "unknown") and (
-                    candidate_outcome not in derive_pass_labels(sidecar)
+                    candidate_outcome not in pass_direction_labels(sidecar)
                 ):
                     tentative_outcome = candidate_outcome
                 elif candidate_outcome == "error" and candidate_reason:
@@ -4511,12 +4561,23 @@ def _run_script_body(
                 candidate_outcome, candidate_reason = _evaluate_sidecar_outcome(
                     sidecar, metadata, resolved_mode
                 )
-                if candidate_outcome == "pass":
-                    # Never a pass on a failed process -- record the honest fact that the
-                    # process crashed *and* that outcome evaluation would otherwise have
-                    # called it a pass, so this can never be mistaken for a genuine pass.
+                candidate_spec = sidecar.outcomes.get(candidate_outcome)
+                if candidate_outcome == "pass" or (
+                    candidate_spec is not None
+                    and is_pass_direction_outcome(sidecar, candidate_outcome, candidate_spec)
+                ):
+                    # Post-mortem reminders stay keyed as before: only a literal "pass"
+                    # became "error" for them.
+                    crash_reminder_label = (
+                        "error" if candidate_outcome == "pass" else candidate_outcome
+                    )
+                    # Never a pass-direction label on a failed process -- any label the
+                    # pass-direction rule (bathos.sidecar.is_pass_direction_outcome) accepts,
+                    # not only the literal "pass". The reason records the exit code and the
+                    # label that evaluation produced, so the crash and the verdict are both kept.
                     outcome_error_reason = (
-                        f"exit_code={exit_code}; outcomes evaluated to pass despite non-zero exit"
+                        f"exit_code={exit_code}; outcomes evaluated to {candidate_outcome} "
+                        "despite non-zero exit"
                     )
                 elif candidate_outcome == "error":
                     # Outcome evaluation itself failed (e.g. a malformed condition) --
@@ -4889,7 +4950,7 @@ def _run_script_body(
             from bathos.sidecar import evaluate_adversarial_check_detailed
 
             adversarial_check_result, adversarial_check_error = evaluate_adversarial_check_detailed(
-                sidecar, outcome, json.loads(metadata) if metadata else {}
+                sidecar, crash_reminder_label or outcome, json.loads(metadata) if metadata else {}
             )
         except (json.JSONDecodeError, TypeError):
             adversarial_check_result = None
@@ -5112,26 +5173,26 @@ def _run_script_body(
             # outcome_failed obligation opens whatever the tentative label or invalid_measurement
             # (spec §3.2, C5).
             if epistemic_class not in ("exploratory", "calibrating") and is_failure_outcome(
-                sidecar, outcome
+                sidecar, crash_reminder_label or outcome
             ):
                 maybe_open(
                     ws_root,
                     "run",
                     run.id,
                     "outcome_failed",
-                    detail=f"outcome={outcome!r}",
+                    detail=f"outcome={(crash_reminder_label or outcome)!r}",
                 )
             # Trigger 3 (§5.3): the stricter bar failed on a run that otherwise landed on
             # this branch — the outcome is not to be believed at face value.
             if adversarial_check_result == "fired":
-                spec = sidecar.outcomes.get(outcome)
+                spec = sidecar.outcomes.get(crash_reminder_label or outcome)
                 maybe_open(
                     ws_root,
                     "run",
                     run.id,
                     "adversarial_check_fired",
                     detail=(
-                        f"outcome={outcome!r} but adversarial_check failed: "
+                        f"outcome={(crash_reminder_label or outcome)!r} but adversarial_check failed: "
                         f"{getattr(spec, 'adversarial_check', '') or ''}"
                     ),
                 )
@@ -5271,6 +5332,14 @@ def _run_script_body(
                     exit_code = 1
                 run.exit_code = exit_code
                 run.status = "failed"
+                run.outcome, run.outcome_error_reason = _error_outcome_for_failed_run(
+                    run.outcome,
+                    run.outcome_error_reason,
+                    f"exit_code={exit_code}; remote_outputs_undeclared: output roots refused "
+                    f"({outputs_payload['refused']}: {outputs_payload.get('refused_detail')})",
+                )
+                outcome, outcome_error_reason = run.outcome, run.outcome_error_reason
+                run.tentative_outcome = _tentative_for_failed_run(sidecar, run.tentative_outcome)
             else:
                 print(
                     f"warning: output roots refused ({outputs_payload['refused']}: "
@@ -5294,6 +5363,17 @@ def _run_script_body(
             print(f"Error: {e}", file=sys.stderr)
             if exit_code == 0:
                 exit_code = 1
+            # The record is written from `run`, not from these locals: set its exit code and
+            # status too, or the stored run stays "completed" with exit 0.
+            run.exit_code = exit_code
+            run.status = "failed"
+            run.outcome, run.outcome_error_reason = _error_outcome_for_failed_run(
+                run.outcome,
+                run.outcome_error_reason,
+                f"exit_code={exit_code}; run log not launched: {e}",
+            )
+            outcome, outcome_error_reason = run.outcome, run.outcome_error_reason
+            run.tentative_outcome = _tentative_for_failed_run(sidecar, run.tentative_outcome)
 
         finish_outcome = emit_event(
             kind="run.finished",

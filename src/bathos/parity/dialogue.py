@@ -1275,6 +1275,9 @@ def run_parity_dialogue(
             "record_id": result.record_id,
             "declaration_sha256": result.declaration_sha256,
             "head_commit": result.head_commit,
+            "current_head_commit": result.current_head_commit,
+            "head_commit_recorded": result.head_commit_recorded,
+            "head_commit_note": result.head_commit_note,
         }
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0

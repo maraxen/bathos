@@ -22,6 +22,7 @@ import io
 import json
 import logging
 import re
+import shlex
 import subprocess
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -1582,6 +1583,25 @@ def _first_declaration_judged_entries(
 # ---------------------------------------------------------------------------
 
 
+_GIT_TIMEOUT_S = 60
+
+
+def _git_or_refuse(command: list[str], *, text: bool = False) -> subprocess.CompletedProcess:
+    """Run one git command; a timeout refuses the grade and names the command that was slow."""
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=text, timeout=_GIT_TIMEOUT_S, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        from bathos.parity.grader import ParityGradeError
+
+        raise ParityGradeError(
+            f"{shlex.join(command)} did not finish within {_GIT_TIMEOUT_S} s, so the "
+            "implementation's tracked files could not be listed. Run the command yourself to see "
+            "why it is slow, then grade again."
+        ) from exc
+
+
 def _collect_impl_file_hashes(
     *,
     declaration: Mapping[str, Any],
@@ -1599,21 +1619,12 @@ def _collect_impl_file_hashes(
     # 1. Tracked files in implementation checkout
     if decl_path is not None:
         try:
-            top = subprocess.run(
-                ["git", "-C", str(decl_path.parent), "rev-parse", "--show-toplevel"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
+            top = _git_or_refuse(
+                ["git", "-C", str(decl_path.parent), "rev-parse", "--show-toplevel"], text=True
             )
             if top.returncode == 0 and top.stdout.strip():
                 repo_root = Path(top.stdout.strip()).resolve()
-                ls = subprocess.run(
-                    ["git", "-C", str(repo_root), "ls-files", "-z"],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
+                ls = _git_or_refuse(["git", "-C", str(repo_root), "ls-files", "-z"])
                 if ls.returncode == 0:
                     for raw_rel in ls.stdout.split(b"\x00"):
                         if not raw_rel:

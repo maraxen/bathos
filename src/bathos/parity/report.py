@@ -63,6 +63,8 @@ from bathos.parity.schema import (
     compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
+    implementation_revision_block,
+    measured_revision_token,
     parse_base_record_ref,
     resolve_authoritative_reference,
     revision11_missing_fields,
@@ -623,7 +625,8 @@ def build_parity_report(
     raw_impl_rev = str(
         result.get("grade_inputs", {}).get("target_revisions", {}).get("implementation", "0" * 40)
     )
-    impl_rev = raw_impl_rev
+    impl_rev_block = implementation_revision_block(result)
+    impl_rev = raw_impl_rev if impl_rev_block is None else measured_revision_token(impl_rev_block)
 
     opt = dict(optional_sections or {})
     cells_sorted = sorted(result.get("cells", []), key=lambda c: str(c["cell_id"]))
@@ -751,6 +754,7 @@ def build_parity_report(
             if implementation_weights is not None
             else {}
         ),
+        **({"implementation_revision": dict(impl_rev_block)} if impl_rev_block is not None else {}),
         "tool": {
             "name": impl_sec.get("name"),
             "repo": impl_sec.get("repo"),
@@ -1307,6 +1311,12 @@ def _md_cell(val: Any) -> str:
 def _impl_rev_from_result(res_obj: Mapping[str, Any] | None) -> str | None:
     if not isinstance(res_obj, Mapping):
         return None
+    block = implementation_revision_block(res_obj)
+    if block is not None:
+        # A dirty tree's base commit does not identify its code, so it takes part in no comparison.
+        if block.get("status") not in ("observed", "stated"):
+            return None
+        return str(block["commit"])
     gi = res_obj.get("grade_inputs")
     if not isinstance(gi, Mapping):
         return None
@@ -1315,6 +1325,13 @@ def _impl_rev_from_result(res_obj: Mapping[str, Any] | None) -> str | None:
         return None
     rev = trevs.get("implementation")
     return str(rev).strip() if isinstance(rev, str) and rev.strip() else None
+
+
+def _lineage_revision(impl_sec: Mapping[str, Any], res_obj: Mapping[str, Any] | None) -> str | None:
+    """A measured revision, when the result records one, outranks the declared one."""
+    if res_obj is not None and implementation_revision_block(res_obj) is not None:
+        return _impl_rev_from_result(res_obj)
+    return str(impl_sec.get("revision") or "").strip() or _impl_rev_from_result(res_obj)
 
 
 def _build_chained_lineage(
@@ -1380,12 +1397,10 @@ def _build_chained_lineage(
         raw_base_impl = base_decl.get("implementation") if isinstance(base_decl, Mapping) else None
         base_impl: Mapping[str, Any] = raw_base_impl if isinstance(raw_base_impl, Mapping) else {}
         cur_repo = str(cur_impl.get("repo") or "").strip() or None
-        cur_rev = str(cur_impl.get("revision") or "").strip() or _impl_rev_from_result(cur_res)
+        cur_rev = _lineage_revision(cur_impl, cur_res)
         base_repo = str(base_impl.get("repo") or "").strip() or None
         base_res_map = base_res_obj if isinstance(base_res_obj, Mapping) else None
-        base_rev = str(base_impl.get("revision") or "").strip() or _impl_rev_from_result(
-            base_res_map
-        )
+        base_rev = _lineage_revision(base_impl, base_res_map)
         if cur_repo and base_repo and cur_rev and base_rev:
             if cur_repo == base_repo and cur_rev == base_rev:
                 agr = "agree"

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.breakdown_gate import _git_show_sidecar, _run_started_declaration
+from bathos.schema import run_failed_reason
 from bathos.sidecar import (
     PremiseSpec,
     Sidecar,
@@ -166,6 +167,7 @@ class _RunMeta:
     project_slug: str = ""
     status: str = ""
     outcome: str = ""
+    exit_code: int | None = None
 
 
 def _sha256(data: bytes) -> str:
@@ -213,7 +215,7 @@ def _fetch_run_meta(
     if db is not None:
         try:
             cur = db.execute(
-                "SELECT id, parent_run_id, sidecar_path, sidecar_sha256, project_slug, status, outcome "
+                "SELECT id, parent_run_id, sidecar_path, sidecar_sha256, project_slug, status, outcome, exit_code "
                 "FROM runs WHERE id = ?",
                 [run_id],
             )
@@ -227,6 +229,7 @@ def _fetch_run_meta(
                     project_slug=str(row[4] or ""),
                     status=str(row[5] or ""),
                     outcome=str(row[6] or ""),
+                    exit_code=row[7],
                 )
         except Exception as exc:
             logger.debug("Warm run metadata lookup failed for %s: %s", run_id, exc)
@@ -251,6 +254,7 @@ def _fetch_run_meta(
                     project_slug=getattr(run_obj, "project_slug", "") or "",
                     status=getattr(run_obj, "status", "") or "",
                     outcome=getattr(run_obj, "outcome", "") or "",
+                    exit_code=getattr(run_obj, "exit_code", None),
                 )
         except AmbiguousRunId:
             return None
@@ -268,6 +272,7 @@ def _fetch_run_meta(
                         project_slug=getattr(r, "project_slug", "") or "",
                         status=getattr(r, "status", "") or "",
                         outcome=getattr(r, "outcome", "") or "",
+                        exit_code=getattr(r, "exit_code", None),
                     )
         except Exception as exc:
             logger.debug("Cool read_runs metadata lookup failed for %s: %s", run_id, exc)
@@ -276,7 +281,7 @@ def _fetch_run_meta(
     if db is not None and len(run_id) >= 4:
         try:
             rows = db.execute(
-                "SELECT id, parent_run_id, sidecar_path, sidecar_sha256, project_slug, status, outcome "
+                "SELECT id, parent_run_id, sidecar_path, sidecar_sha256, project_slug, status, outcome, exit_code "
                 "FROM runs WHERE id LIKE ?",
                 [f"{run_id}%"],
             ).fetchall()
@@ -290,6 +295,7 @@ def _fetch_run_meta(
                     project_slug=str(row[4] or ""),
                     status=str(row[5] or ""),
                     outcome=str(row[6] or ""),
+                    exit_code=row[7],
                 )
         except Exception as exc:
             logger.debug("Prefix run metadata lookup failed for %s: %s", run_id, exc)
@@ -1313,6 +1319,13 @@ def _validate_sensitivity_run(
                 f"premise {premise.id!r} sensitivity_check run {sens_meta.id} has non-terminal "
                 f"status={sens_meta.status!r}"
             ),
+        )
+    failed_reason = run_failed_reason(sens_meta.status, sens_meta.exit_code)
+    if failed_reason:
+        return SensitivityFailure(
+            run_id=member_run_id,
+            premise_id=premise.id,
+            reason=f"premise {premise.id!r} sensitivity_check run {sens_meta.id}: {failed_reason}",
         )
     if sens_meta.outcome != "pass":
         return SensitivityFailure(

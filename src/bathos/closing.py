@@ -50,7 +50,8 @@ from bathos.query import get_run, list_runs
 from bathos.runlog.emit import RunNotLaunchedError
 from bathos.runlog.mode import is_log_mode
 from bathos.runner import run_script, run_uuid_var
-from bathos.schema import Run
+from bathos.schema import Run, run_failed_reason
+from bathos.sidecar import NON_PASS_OUTCOME_LABELS, NON_PASS_OUTCOME_SUFFIXES
 from bathos.workspace import resolve_workspace
 
 logger = logging.getLogger(__name__)
@@ -557,6 +558,25 @@ def _resolve_campaign_ids(
 # ---------------------------------------------------------------------------
 
 
+def _failed_run_refusal(run: Run) -> str | None:
+    """Why a failed run cannot satisfy a ``[[run]]`` group, else None.
+
+    A group may expect a refusal or a failure verdict, so a failed run still counts when its label
+    is a plain non-pass one and no post-mortem override produced it.
+    """
+    reason = run_failed_reason(run.status, run.exit_code, run.postmortem_verdict_override)
+    if reason is None:
+        return None
+    label = str(run.outcome or "").lower()
+    plain_non_pass = (
+        label in NON_PASS_OUTCOME_LABELS
+        or label.endswith(NON_PASS_OUTCOME_SUFFIXES)
+        or label in ("invalid_measurement", "invariant_fail")
+    )
+    overridden = str(run.postmortem_verdict_override or "none") != "none"
+    return None if plain_non_pass and not overridden else reason
+
+
 def _run_matches_group(
     run: Run,
     group: ClosingRunGroup,
@@ -588,6 +608,8 @@ def _run_matches_group(
         if not run.campaign_id or run.campaign_id not in allowed_campaigns:
             return False
     if run.outcome not in group.outcomes:
+        return False
+    if _failed_run_refusal(run):
         return False
     if group.sidecar:
         target_norm = _normalize_sidecar_ref(group.sidecar, project_root)
@@ -849,6 +871,7 @@ def verify_closing(
                 top_errors.append(
                     f"Run '{run.id}' (outcome={run.outcome!r}, sidecar={run.sidecar_path!r}) "
                     "matches no [[run]] group"
+                    + (f": {refusal}" if (refusal := _failed_run_refusal(run)) else "")
                 )
                 top_codes.append(BathosErrorCode.CLOSING_VERIFICATION_FAILED.value)
             else:

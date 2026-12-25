@@ -333,6 +333,9 @@ def test_bth_submit_enforces_requires_pass_sha256_pins(tmp_path, monkeypatch):
             git_branch="main",
             git_dirty=False,
             outcome="pass",
+            # a run that passed has finished; the Run default is status="running"
+            status="completed",
+            exit_code=0,
             sidecar_sha256=good_sc_sha,
             script_sha256=good_sr_sha,
         ),

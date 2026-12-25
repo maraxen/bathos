@@ -18,6 +18,7 @@ from uuid import uuid4
 import duckdb
 
 from bathos.index import connect_read
+from bathos.schema import capped_evalue_sql, lookup_run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS, NEUTRAL_OUTCOME_LABELS, compute_evalue
 from bathos.telemetry import event
 
@@ -1345,6 +1346,7 @@ def _add_run_to_campaign_impl(
                     resolved_sidecar,
                     run_outcome or "unknown",
                     result_values=result_values,
+                    run_failed=lookup_run_failed_reason(db, run_id) is not None,
                 )
             )
             sidecar_stopping_threshold = resolved_sidecar.popper_stopping_threshold
@@ -1361,7 +1363,12 @@ def _add_run_to_campaign_impl(
             run_outcome is None or run_outcome == "error" or run_outcome in NEUTRAL_OUTCOME_LABELS
         )
         if not is_neutral_outcome:
-            if campaign_threshold is None and sidecar_stopping_threshold is not None:
+            if (
+                campaign_threshold is None
+                and sidecar_stopping_threshold is not None
+                # A failed run is no evidence, so it does not set the campaign's threshold.
+                and lookup_run_failed_reason(db, run_id) is None
+            ):
                 # Lock threshold from this sidecar (AC-25: campaign.threshold_set)
                 def _threshold_legacy_write() -> None:
                     db.execute(
@@ -1596,6 +1603,7 @@ def link_cool_runs_to_campaigns(
                             sidecar,
                             run.outcome or "unknown",
                             result_values=result_values,
+                            run_failed=lookup_run_failed_reason(db, run.id) is not None,
                         )
                     )
                     sidecar_stopping_threshold = sidecar.popper_stopping_threshold
@@ -1628,6 +1636,7 @@ def link_cool_runs_to_campaigns(
                 not is_neutral_outcome
                 and pending_threshold is None
                 and sidecar_stopping_threshold is not None
+                and lookup_run_failed_reason(db, run.id) is None
             ):
                 lock_threshold = sidecar_stopping_threshold
                 pending_threshold = sidecar_stopping_threshold
@@ -1674,8 +1683,8 @@ def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> 
     )
     rows = db.execute(
         f"""
-        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
-            ELSE LN(cr.evalue) END)
+        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN({capped_evalue_sql()}), 0)
+            ELSE LN({capped_evalue_sql()}) END)
             FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
@@ -2490,7 +2499,8 @@ def _conclude_campaign_impl(
             msg = (
                 f"Cannot conclude campaign {full_id[:8]}: governing claim has untested/non-tested "
                 f"assumption(s): {'; '.join(details)}. Mark status = 'tested', add a waiver reason "
-                "on the assumption, or pass --force-verdict to record an override."
+                "on the assumption. The command line has no bypass; only Python "
+                "conclude_campaign(..., force_verdict=True) records an override."
             )
             if campaign_mode == "exploration":
                 print(f"WARNING: {msg}")
@@ -2514,8 +2524,9 @@ def _conclude_campaign_impl(
                     )
                 msg = (
                     f"Cannot conclude campaign {full_id[:8]}: claim decision_scope is not a subset "
-                    f"of tested scope ({'; '.join(scope_parts)}). Run the missing levels or pass "
-                    "--force-verdict to record an override."
+                    f"of tested scope ({'; '.join(scope_parts)}). Run the missing levels. The "
+                    "command line has no bypass; only Python "
+                    "conclude_campaign(..., force_verdict=True) records an override."
                 )
                 if campaign_mode == "exploration":
                     print(f"WARNING: {msg}")
@@ -2597,6 +2608,9 @@ def _conclude_campaign_impl(
                     detail = ""
                     if regime_status == "scope-differs" and mismatches:
                         detail = f" (regime_status={regime_status}: {'; '.join(mismatches)})"
+                    flag_reasons = confound.get("flag_reasons") or []
+                    if flag_reasons and not detail:
+                        detail = f" ({'; '.join(str(r) for r in flag_reasons)})"
                     print(
                         f"WARNING: Parity confound '{confound['label']}' is uncontrolled{detail} "
                         "(exploration mode, no downgrade)"
@@ -2745,7 +2759,11 @@ def _conclude_campaign_impl(
                 )
 
         # Run Union Gate (which may also downgrade if clauses are uncovered)
-        from bathos.claim import format_clause_list, run_union_gate_detailed
+        from bathos.claim import (
+            describe_contradiction,
+            format_clause_list,
+            run_union_gate_detailed,
+        )
 
         ug_res = run_union_gate_detailed(
             db, full_id, claim, workspace_root=workspace_root, catalog_dir=catalog_dir
@@ -2756,6 +2774,14 @@ def _conclude_campaign_impl(
         if ug_res.contradicted_clauses:
             print(
                 f"Union Gate: contradicted clause(s): {format_clause_list(claim, ug_res.contradicted_clauses)}"
+            )
+        for item in ug_res.contradicting_runs:
+            (clause_ref,) = format_clause_list(claim, [item["clause_id"]])
+            print(f"Union Gate: {describe_contradiction(item, clause_ref)}")
+        for excluded_run in ug_res.not_counted_runs:
+            print(
+                f"Union Gate: run {excluded_run['run_id'][:8]} is not counted: "
+                f"{excluded_run['reason']}"
             )
         if ug_res.laundering_tripwires:
             print(
@@ -2843,6 +2869,8 @@ def _conclude_campaign_impl(
             clause_verdicts=ug_res.clause_verdicts,
             exploratory_excluded_runs=ug_res.exploratory_excluded_runs,
             laundering_tripwires=ug_res.laundering_tripwires,
+            not_counted_runs=ug_res.not_counted_runs,
+            contradicting_runs=ug_res.contradicting_runs,
         )
     else:
         from bathos.premises import check_campaign_premise_sensitivity
@@ -3570,8 +3598,8 @@ def review_campaign(
                     AND NOT list_contains($1, cr.run_id)) AS n_effective,
                 COUNT(*) FILTER (WHERE r.outcome IN ({excluded})
                     OR list_contains($1, cr.run_id)) AS n_excluded,
-                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
-                    ELSE LN(cr.evalue) END)
+                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN({capped_evalue_sql()}), 0)
+                    ELSE LN({capped_evalue_sql()}) END)
                     FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id
@@ -4104,6 +4132,8 @@ def emit_claim_coverage_report(
     clause_verdicts: dict[str, str] | None = None,
     exploratory_excluded_runs: list[str] | None = None,
     laundering_tripwires: list[dict] | None = None,
+    not_counted_runs: list[dict] | None = None,
+    contradicting_runs: list[dict] | None = None,
 ) -> None:
     """Emit a claim-coverage JSON report to the catalog sidecar directory.
 
@@ -4158,6 +4188,10 @@ def emit_claim_coverage_report(
         payload["exploratory_excluded_runs"] = list(exploratory_excluded_runs)
     if laundering_tripwires is not None:
         payload["laundering_tripwires"] = list(laundering_tripwires)
+    if not_counted_runs:
+        payload["not_counted_runs"] = list(not_counted_runs)
+    if contradicting_runs:
+        payload["contradicting_runs"] = list(contradicting_runs)
 
     # Write to sidecar directory with atomic write-then-rename
     catalog_path = Path(catalog_dir)

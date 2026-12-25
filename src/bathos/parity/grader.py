@@ -21,6 +21,8 @@ import json
 import logging
 import math
 import os
+import re
+import shlex
 import tomllib
 import zipfile
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -211,6 +213,7 @@ from bathos.parity.schema import (
     compute_cell_id,
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
+    implementation_revision_record,
     is_sha256_hex,
     parse_decision_function_spec,
     parse_use_metric_spec,
@@ -5727,6 +5730,8 @@ def _build_result_payload(
     # A run that G03 or G05 dropped is not evidence for this version, so it is not counted as cited (k).
     not_evidence = {rid for rid, o in ordering_by_run.items() if o.flags or o.cited_sha != decl_sha}
     cited_by_counted = _runs_cited_by_counted_cells(evaluated_cells, declaration) - not_evidence
+    # A run named for a cell that stored nothing from our side measured no commit of ours.
+    runs_with_evidence = {str(m.get("run_id", "")) for m in manifests}
     for rid in referenced_run_ids:
         run = runs_by_id.get(rid)
         run_env_sha = getattr(run, "env_blob_sha256", None) if run is not None else None
@@ -5773,6 +5778,16 @@ def _build_result_payload(
         }
         if rid in standalone_run_ids:
             er_entry["provenance"] = "standalone"
+        if rid not in runs_with_evidence:
+            er_entry["no_cell_evidence"] = True
+        impl_checkout = _implementation_checkout(
+            run,
+            store,
+            str((declaration.get("implementation") or {}).get("name") or ""),
+            _load_loaded_files_for_run(store, rid, loaded_files_cache),
+        )
+        if impl_checkout is not None:
+            er_entry["implementation_checkout"] = impl_checkout
         if env_fields.get("bathos_commit") is not None:
             er_entry["bathos_commit"] = env_fields["bathos_commit"]
         if env_fields.get("bathos_version") is not None:
@@ -6572,6 +6587,11 @@ def _build_result_payload(
         grade_inputs["route_p_ref_reexec_states"] = dict(
             sorted(g26.route_p_ref_reexec_states.items())
         )
+    grade_inputs["implementation_revision"] = implementation_revision_record(
+        evidence_runs_summary,
+        impl_rev,
+        str(declaration.get("parity", {}).get("instrumentation") or "instrumented"),
+    )
     # Sub-rules of codes that are still pending (not in the active set) that this grader applied.
     grade_inputs["partially_applied"] = {
         code: list(rules) for code, rules in PARTIALLY_APPLIED.items()
@@ -6756,6 +6776,137 @@ def _extract_bathos_provenance(
                     version = raw_v.strip()
 
     return commit, version
+
+
+def _import_check(found: Any, loaded: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    """How the import of one editable package was confirmed, or why it was not.
+
+    Returns ``(check, reason)``. ``check`` is ``"loaded_files"`` when every module of the package
+    that the run loaded is a tracked file of the checkout with the same bytes, ``"static"`` when the
+    run has no usable loaded-files list and only what ``import`` would find was checked, and None
+    when the commit is not confirmed.
+    """
+    if not isinstance(found, Mapping) or found.get("ok") is not True:
+        why = found.get("reason") if isinstance(found, Mapping) else None
+        return None, str(why or "the run did not record which files it would import")
+    # Before the loaded-files comparison, which cannot see a library opened with ``ctypes``.
+    native = found.get("native") or ()
+    if native:
+        return None, f"the package folder holds a compiled library git does not track: {native[0]}"
+    tops = set(found.get("tops") or ())
+    tracked = found.get("modules") or {}
+    rows: list[Mapping[str, Any]] = []
+    if isinstance(loaded, Mapping) and loaded.get("coverage") != "none":
+        rows = [
+            m
+            for m in loaded.get("modules") or ()
+            if isinstance(m, Mapping) and str(m.get("module", "")).split(".")[0] in tops
+        ]
+        if not rows:
+            return None, "the loaded-files record lists no module of the package"
+    complete = bool(rows)
+    for row in rows:
+        module, digest = str(row.get("module", "")), str(row.get("sha256", ""))
+        if not is_sha256_hex(digest):
+            complete = False
+        elif tracked.get(module) != digest:
+            return None, f"the run loaded module {module} from a file that is not in this commit"
+    if complete:
+        return "loaded_files", None
+    untracked = found.get("untracked") or ()
+    if untracked:
+        return None, f"the package folder holds files git does not track, such as {untracked[0]}"
+    return "static", None
+
+
+def _commit_remedy(reason: str) -> str:
+    """What to do about an unconfirmed commit, by the kind of reason ``_import_check`` gave."""
+    if "git does not track" in reason or "not in this commit" in reason:
+        return (
+            "Commit that file, rerun and regrade. If it is only a generated file such as "
+            "_version.py, you can instead keep the result with this caveat."
+        )
+    if "not imported from" in reason or "lists no module" in reason:
+        return "Make the run import the package from its checkout, then rerun and regrade."
+    return "Rerun with the current bathos and regrade."
+
+
+def implementation_commit_notes(result: Mapping[str, Any]) -> list[str]:
+    """Why a counted run's implementation commit was not confirmed, and what to do about it."""
+    notes = []
+    for entry in result.get("evidence_runs") or ():
+        own = entry.get("implementation_checkout") if isinstance(entry, Mapping) else None
+        if not isinstance(own, Mapping) or own.get("imported") or not own.get("reason"):
+            continue
+        if not entry.get("cited_by_counted_cell"):
+            continue
+        notes.append(
+            f"implementation commit not confirmed for run {str(entry.get('run_id', ''))[:8]}: "
+            f"{own['reason']}. {_commit_remedy(str(own['reason']))}"
+        )
+    return notes
+
+
+def _implementation_checkout(
+    run: Any, store: ParityStore, impl_name: str, loaded: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """The implementation's own editable checkout, when the run's env blob holds one.
+
+    ``bth run`` records the run script's checkout as ``git_hash``. The env blob lists the editable
+    packages in other repositories than the working folder's (``editable_siblings``) and in that
+    repository (``editable_in_checkout``). ``imported`` is true only when the files the run would
+    import, or did import, are tracked files of the one checkout named.
+    """
+    raw = getattr(run, "env_blob_inline", None)
+    sha = str(getattr(run, "env_blob_sha256", None) or "")
+    try:
+        if not raw and is_sha256_hex(sha) and store.has(sha):
+            raw = store.get_bytes(sha).decode("utf-8")
+        blob = json.loads(raw) if raw else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+    def _name(value: Any) -> str:
+        return re.sub(r"[-_.]+", "-", str(value)).lower()
+
+    matches: list[Mapping[str, Any]] = []
+    for group_name, key in (
+        ("editable_siblings", "siblings"),
+        ("editable_in_checkout", "packages"),
+    ):
+        group = blob.get(group_name) if isinstance(blob, Mapping) else None
+        if isinstance(group, Mapping):
+            matches += [
+                entry
+                for entry in group.get(key) or ()
+                if isinstance(entry, Mapping) and _name(entry.get("package")) == _name(impl_name)
+            ]
+    if not matches:
+        return None
+    first = matches[0]
+    commit = first.get("commit")
+    dirty = True if any(s.get("dirty") is True for s in matches) else first.get("dirty")
+    checkouts = blob.get("checkouts") if isinstance(blob, Mapping) else None
+    script = checkouts.get("script") if isinstance(checkouts, Mapping) else None
+    if (
+        isinstance(script, Mapping)
+        and script.get("git_root") == first.get("git_root")
+        and commit == getattr(run, "git_hash", None)
+        and isinstance(getattr(run, "git_dirty", None), bool)
+    ):
+        # The run's own flag for this same checkout leaves out what bathos writes into it.
+        dirty = run.git_dirty
+    checks = [_import_check(s.get("checkout_import"), loaded) for s in matches]
+    reasons = [reason for check, reason in checks if check is None]
+    if len({(str(s.get("git_root")), str(s.get("commit"))) for s in matches}) != 1:
+        reasons.append("the package is installed from more than one checkout")
+    out: dict[str, Any] = {"commit": commit, "dirty": dirty, "imported": not reasons}
+    if reasons:
+        out["reason"] = reasons[0]
+    else:
+        static = any(check == "static" for check, _ in checks)
+        out["import_check"] = "static" if static else "loaded_files"
+    return out
 
 
 def _run_env_fields(run: Any, store: ParityStore) -> dict[str, Any]:
@@ -7175,24 +7326,51 @@ def grade_parity_record(
         # reproduced by this one, so the failure names both versions before the byte comparison.
         recorded_grader = existing_obj.get("grader_version")
         running_grader = _package_version()
+
+        def regrade_how() -> str:
+            if portable_context is not None:
+                return (
+                    "An imported bundle cannot be regraded here: ask its exporter to grade and "
+                    "export it again."
+                )
+            store_args = ""
+            if parity_store is not None:
+                store_args += f" --parity-store {shlex.quote(str(parity_store))}"
+            if catalog_dir is not None:
+                store_args += f" --catalog-dir {shlex.quote(str(catalog_dir))}"
+            decl_arg, result_arg = shlex.quote(str(dpath)), shlex.quote(str(out_p))
+            return (
+                f"Grade it again with `bth parity grade {decl_arg} --out {result_arg}{store_args}`, "
+                f"rebuild the report with `bth parity report build {result_arg} --decl-path "
+                f"{decl_arg}{store_args}`, and register the new result with `bth parity register "
+                f"{decl_arg} --result-path {result_arg}{store_args}`."
+            )
+
         if recorded_grader != running_grader:
             raise ParityVerifyError(
                 f"recorded under grader {recorded_grader!r}, this is grader {running_grader!r}: "
-                "a different grader must reproduce the bytes or fail (spec §3.11); "
-                f"regenerated bytes differ from {out_p}"
+                "a different grader must reproduce the bytes or fail (spec §3.11). " + regrade_how()
             )
         # Same grader, but the result predates the revision 11 fields: say so first, and name the fields.
         pre_rev11 = revision11_missing_fields(existing_obj)
         if pre_rev11:
             raise ParityVerifyError(
                 "this result predates the dirty-run fields (revision 11) and was graded by an earlier build "
-                f"of grader {running_grader!r}; regrade it (missing: {', '.join(pre_rev11)}); "
-                f"regenerated bytes differ from {out_p}"
+                f"of grader {running_grader!r}; regrade it (missing: {', '.join(pre_rev11)}). "
+                + regrade_how()
             )
         recorded_inputs = existing_obj.get("grade_inputs")
         if not isinstance(recorded_inputs, Mapping) or not recorded_inputs.get("as_of"):
             raise ParityVerifyError(f"Result JSON at {out_p} missing grade_inputs.as_of")
         replay_as_of = str(recorded_inputs["as_of"])
+        # This grader always records which commit was measured, so a result without the field was
+        # either edited or written by an earlier build. Replaying it without the field would let
+        # the report name the declared commit again.
+        if "implementation_revision" not in recorded_inputs:
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} has no grade_inputs.implementation_revision, so it was "
+                "edited or written by an earlier build. " + regrade_how()
+            )
         # The store path and layer are recorded twice; a result whose copies disagree is refused.
         if recorded_inputs.get("parity_store") != existing_obj.get("parity_store"):
             raise ParityVerifyError(
