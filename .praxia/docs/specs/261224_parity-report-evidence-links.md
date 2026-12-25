@@ -44,11 +44,13 @@ comes first.
 "consequence stated" are marks, not hard rules; code shows as links, with excerpts opt-in per repository;
 recording the owner's acceptance of a difference waits for a later version.
 
-**Also 25 December 2026, reported by the campaign's session** and confirmed by the owner when this draft is merged:
-rule 2 is broken only if the check demonstrably failed; a use whose checks cannot see an error the owner named reads
-"Not established"; features beyond the original carry one of three labels; every benchmark covers speed; a port made by one
-agent alone can pass, marked; the owner may state a limit without a measured basis, shown as such. The last two need a
-change to the grader, which is not part of this spec. Until then such a use reads as the grader decides.
+**Also decided by the owner, 25 December 2026:** rule 2 is broken only if the check demonstrably failed; a use whose checks
+cannot see an error the owner named reads "Not established"; a port made by one agent alone can pass, marked; the owner may
+state a limit without a measured basis, shown as such. The last two need a change to the grader, which is not part of this
+spec. Until then such a use reads as the grader decides.
+
+**Reported by the campaign's session as the owner's wish:** features beyond the original carry one of three labels, and every
+benchmark covers speed.
 
 **Not here:** evidence design up to the run of the original (the campaign's companion spec), grading,
 other reports. Nothing in steps 1 to 4 changes the report schema, a verdict, the register or a limit.
@@ -324,7 +326,7 @@ The first row that fits decides:
 
 | | What happened | Rule 2 | Reader sees |
 |---|---|---|---|
-| 1 | A listed size file is missing or altered; an output has no finished run that lists its hash; the file's limit or alpha differs from the grade; one control was sized several times, on both sides of 1; or a behavioural use has stored arrays (until 4505 is fixed) | Could not be checked | Which one |
+| 1 | A listed size file is missing or altered; an output has no finished run that lists its hash; the file's limit or alpha differs from the grade; one control has several planned sizes that count, on both sides of 1; or a behavioural use has stored arrays (until 4505 is fixed) | Could not be checked | Which one |
 | 2 | No ratio exists: exact comparison, limit 0, or non-finite values | Values changed and caught: met. Changed but passed, or changed in the original and not in the port: broken. Nothing changed: could not be checked | The named fault, and how many values changed |
 | 3 | Planned above 1, and the port's graded output is identical with and without the error | Broken | "The planted error never reached the comparison" |
 | 4 | Compared above 1, and the check passes it | Broken | "Passed an error of 1.3 × the limit" |
@@ -338,8 +340,9 @@ The first row that fits decides:
   broken.
 - **Per check of a use,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40
   cells". A check with no such cell is a gap.
-- **All recorded attempts are listed.** If one control was sized several times, the first entry counts. A later recorded run
-  replaces a broken one only after a repair: the port or the check has a different commit. Both stay listed.
+- **All recorded attempts are listed.** Only planned sizes recorded before the compared one count, so sizing
+  again afterwards cannot turn a broken result into a gap. If several count, the first is used. A later recorded run
+  replaces a broken one only after a repair: the port, the check or the harness has a different commit. Both stay listed.
 - **An error added to the final output** counts, and is printed as "tests the comparison only".
 - **Up to 2** in row 6 is a default that the owner can change.
 - **What a check did not see gets its own line,** with the size: "Fault X moved this metric by 0.02 × the limit". It stays even
@@ -378,7 +381,8 @@ both need this one added; otherwise another machine reads "file missing".
 | One-sided metric | Loss ÷ budget. An improvement is negative and is not a planted error |
 | Exact, limit 0, non-finite | Empty; `n_changed` counts |
 
-**Open:** the size file has no field that says the owner named the fault, or at which size it would change the decision. Until
+**Open:** the companion spec may still add fields, so nothing should be built on this format before it says it is final. The
+size file has no field that says the owner named the fault, or at which size it would change the decision. Until
 it has one, the tool cannot apply that row. It shows the fault's own line and the gap "not recorded whether the owner named
 this error".
 
