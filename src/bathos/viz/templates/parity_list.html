@@ -1,0 +1,49 @@
+{% extends "parity_base.html" %}
+{% block body %}
+<h1>Parity records</h1>
+{% include "_parity_store.html" %}
+{% if store_status == "ok" %}
+  {% if listing.total > max_listed %}
+  <p class="banner" role="status">This store has more than {{ max_listed }} report rows ({{ listing.total }} in total). The first {{ listing.shown }} are listed below.</p>
+  {% endif %}
+  {% if listing.records %}
+  <table>
+    <thead><tr><th>State</th><th>Record</th><th>Version</th><th>Verdict</th><th>Declaration sha256</th><th>Tool</th><th>Schema</th><th>File</th><th>Reason</th></tr></thead>
+    <tbody>
+    {% for r in listing.records %}
+      <tr>
+        <td><span class="state-tag">{{ row_state(r) }}</span></td>
+        <td>
+          {% if r.status in ["ok", "superseded"] %}
+          <a href="/parity/records/{{ r.record_id|urlencode }}?record_sha256={{ r.record_sha256 }}&amp;report_version={{ r.version }}">{{ r.record_id }}</a>
+          · <a href="/parity/records/{{ r.record_id|urlencode }}/history">history</a>
+          {% elif r.record_id %}
+          <a href="/parity/records/{{ r.record_id|urlencode }}/history">{{ r.record_id }}</a>
+          {% else %}
+          —
+          {% endif %}
+        </td>
+        <td>{{ r.version or "—" }}</td>
+        <td>
+          {% if row_state(r) in ["LATEST", "NEWEST READABLE", "SUPERSEDED", "OLDER DECLARATION"] %}
+          {{ r.overall or "—" }}{% if r.verdicts %}<br>cells: {{ r.verdicts }}{% endif %}
+          {% elif r.status in ["ok", "superseded", "conflict"] %}
+          do not rely on it (see State)
+          {% else %}
+          —
+          {% endif %}
+        </td>
+        <td class="mono" title="{{ r.record_sha256 }}">{{ r.record_sha256[:12] or "—" }}</td>
+        <td>{{ r.tool or "—" }}</td>
+        <td>{{ r.schema_status or "—" }}</td>
+        <td class="mono">{{ r.file or "—" }}</td>
+        <td>{{ row_note(r) }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No parity records were found in this store.</p>
+  {% endif %}
+{% endif %}
+{% endblock %}

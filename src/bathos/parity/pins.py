@@ -108,7 +108,7 @@ _IMPORT_TO_DIST = {
     "yaml": "pyyaml",
 }
 
-_ACTIVE_BLAST_STATES = frozenset({"affected", "unverifiable"})
+_ACTIVE_BLAST_STATES = frozenset({"affected", "unverifiable", "unknown"})
 _SKIPPED_BLAST_VERDICTS = frozenset({"waived", "not_covered"})
 _ACTIVE_CELL_VERDICTS = frozenset({"pass", "fail", "inconclusive", "contested"})
 _AUX_CELL_SCALAR_KEYS = (
@@ -3170,6 +3170,8 @@ def fold_active_blast_anchors(records: Sequence[BlastRadiusRecord]) -> list[Blas
         if kind == "dependency_range":
             continue
         state = (rec.to_state or "").strip()
+        if state == "unknown" and (kind, val) in active_by_anchor:
+            continue
         if state in _ACTIVE_BLAST_STATES:
             active_by_anchor[(kind, val)] = rec
         elif state == "cleared":
@@ -3394,7 +3396,7 @@ def query_cell_blast_radius_flags(
         recs = records_by_run.get(rid)
         if recs:
             for rec in fold_active_blast_anchors(recs):
-                if rec.to_state == "unverifiable" and not allow_unverifiable:
+                if rec.to_state in ("unverifiable", "unknown") and not allow_unverifiable:
                     continue
                 if rec.to_state == "affected":
                     saw_affected_hidden = True

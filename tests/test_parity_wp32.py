@@ -57,6 +57,7 @@ from bathos.parity.schema import (
     validate_result_schema_layer,
 )
 from bathos.parity.store import ParityStore, atomic_write_json
+from tests._parity_compared_calls import matching_both_sides
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER_PKG_DIR = REPO_ROOT / "packages" / "bathos-parity-runner"
@@ -281,6 +282,7 @@ def _seed_registry_and_nc(
             actor={"kind": "person", "name": "Independent Reviewer"},
             ours_arrays={"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)},
             reference_arrays={"scores": np.array([2.0, 4.0, 6.0], dtype=np.float64)},
+            compared_calls=matching_both_sides({"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)}, {"scores": np.array([2.0, 4.0, 6.0], dtype=np.float64)}),
         )
 
 
@@ -1798,6 +1800,7 @@ output_format = "csv"
         actor={"kind": "person", "name": "Independent Reviewer"},
         ours_arrays={"tokens": BathosStringArray(shape=(3,), values=("alpha", "BETA", "gamma"))},
         reference_arrays={"tokens": BathosStringArray(shape=(3,), values=tuple(expected_vals))},
+        compared_calls=matching_both_sides({"tokens": BathosStringArray(shape=(3,), values=("alpha", "BETA", "gamma"))}, {"tokens": BathosStringArray(shape=(3,), values=tuple(expected_vals))}),
     )
 
     jdg_path = _write_judgements_jsonl(tmp_path / "judgements.jsonl", _default_judgements())

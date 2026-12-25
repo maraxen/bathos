@@ -886,22 +886,74 @@ def _get_project_slug(
 # ============================================================================
 
 
-def _get_hidden_count(cat_dir: Path) -> int:
+def _get_hidden_count(cat_dir: Path) -> tuple[int | None, str | None]:
+    """``(count, None)``, or ``(None, why)`` when validity could not be computed."""
     try:
-        from bathos.index import connect_read
+        from bathos.index import connect_read, validity_unavailable_reason
 
         con = connect_read(cat_dir, read_only=True)
-        tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
-        if "validity_cache" in tables:
+        try:
+            reason = validity_unavailable_reason(con)
+            if reason:
+                return None, reason
+            tables = {
+                r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+            }
+            if "validity_cache" not in tables:
+                return 0, None
             row = con.execute(
                 "SELECT count(*) FROM validity_cache WHERE validity_state IN ('void', 'affected', 'superseded', 'archived')"
             ).fetchone()
+            return int(row[0]) if row else 0, None
+        finally:
             con.close()
-            return int(row[0]) if row else 0
-        con.close()
     except Exception as exc:
-        logger.debug("Could not count hidden runs in %s: %s", cat_dir, exc)
-    return 0
+        logger.warning("Could not count hidden runs in %s: %s", cat_dir, exc)
+        return None, f"validity could not be computed: {exc}"
+
+
+def _listing_validity(runs: list, cat_dir: Path, include_superseded: bool) -> dict:
+    """Validity of the listed runs; empty only when the caller asked for everything anyway."""
+    from bathos.validity import resolve_validity
+
+    try:
+        return resolve_validity([r.id for r in runs], cat_dir)
+    except Exception as exc:
+        if not include_superseded:
+            raise
+        logger.warning("validity could not be computed: %s", exc)
+        return {}
+
+
+def _hidden_fields(cat_dir: Path, include_superseded: bool) -> dict:
+    """`hidden_count` and, when there is something to say, `notice`."""
+    hidden_count, unavailable = _get_hidden_count(cat_dir)
+    res: dict = {"hidden_count": hidden_count}
+    if unavailable:
+        res["notice"] = f"{unavailable}; nothing was checked for superseded, void or archived runs"
+    elif hidden_count and not include_superseded:
+        res["notice"] = (
+            f"{hidden_count} superseded/void/affected/archived results hidden — --include-superseded to show"
+        )
+    ignored = _ignored_registry_notices(cat_dir)
+    if ignored:
+        res["notice"] = " ".join(filter(None, [res.get("notice"), *ignored]))
+    return res
+
+
+def _ignored_registry_notices(cat_dir: Path) -> list[str]:
+    try:
+        from bathos.index import connect_read
+        from bathos.validity import ignored_registry_notices
+
+        con = connect_read(cat_dir, wire_validity=False)
+        try:
+            return ignored_registry_notices(con)
+        finally:
+            con.close()
+    except Exception as exc:
+        logger.warning("Could not compare defect registries in %s: %s", cat_dir, exc)
+        return []
 
 
 @cisternal.tool(registry="bathos-cli", name="list_runs", cli_name="ls")
@@ -930,7 +982,7 @@ def list_runs_tool(
         more matching runs exist than were returned)
     """
     from bathos.cli_common import parse_since
-    from bathos.validity import compute_distance_from_present, resolve_validity
+    from bathos.validity import compute_distance_from_present
 
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
     if project or since or status:
@@ -947,7 +999,9 @@ def list_runs_tool(
     truncated = len(runs) > limit
     runs = runs[:limit]
 
-    v_map = resolve_validity([r.id for r in runs], cat_dir)
+    v_map = _listing_validity(runs, cat_dir, include_superseded)
+    hidden = _hidden_fields(cat_dir, include_superseded)
+    unchecked = "unknown" if hidden["hidden_count"] is None else "current"
     runs_json = [
         {
             "id": r.id,
@@ -962,27 +1016,19 @@ def list_runs_tool(
             "version_source": v_map[r.id].version_source
             if r.id in v_map
             else (r.toolchain_version_source or "unknown"),
-            "validity_state": v_map[r.id].state if r.id in v_map else "current",
+            "validity_state": v_map[r.id].state if r.id in v_map else unchecked,
             "estimand_marker": v_map[r.id].estimand_marker if r.id in v_map else None,
             "distance": compute_distance_from_present(r, v_map[r.id]) if r.id in v_map else None,
         }
         for r in runs
     ]
-    hidden_count = _get_hidden_count(cat_dir)
-    notice = (
-        f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
-        if (hidden_count > 0 and not include_superseded)
-        else None
-    )
     res = {
         "runs": runs_json,
         "count": len(runs_json),
         "limit": limit,
         "truncated": truncated,
-        "hidden_count": hidden_count,
+        **hidden,
     }
-    if notice:
-        res["notice"] = notice
     return res
 
 
@@ -1029,7 +1075,7 @@ def find_runs_tool(
     """
     from bathos.cli_common import parse_since
     from bathos.query import _filter_runs_by_output_file
-    from bathos.validity import compute_distance_from_present, resolve_validity
+    from bathos.validity import compute_distance_from_present
 
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=project_root or None)
     runs = find_runs(
@@ -1043,7 +1089,9 @@ def find_runs_tool(
     )
     if output_file:
         runs = _filter_runs_by_output_file(runs, pattern=output_file)
-    v_map = resolve_validity([r.id for r in runs], cat_dir)
+    v_map = _listing_validity(runs, cat_dir, include_superseded)
+    hidden = _hidden_fields(cat_dir, include_superseded)
+    unchecked = "unknown" if hidden["hidden_count"] is None else "current"
     runs_json = [
         {
             "id": r.id,
@@ -1059,22 +1107,20 @@ def find_runs_tool(
             "version_source": v_map[r.id].version_source
             if r.id in v_map
             else (r.toolchain_version_source or "unknown"),
-            "validity_state": v_map[r.id].state if r.id in v_map else "current",
+            "validity_state": v_map[r.id].state if r.id in v_map else unchecked,
             "estimand_marker": v_map[r.id].estimand_marker if r.id in v_map else None,
             "distance": compute_distance_from_present(r, v_map[r.id]) if r.id in v_map else None,
         }
         for r in runs
     ]
-    hidden_count = _get_hidden_count(cat_dir)
-    notice = (
-        f"{hidden_count} superseded/void/archived results hidden — --include-superseded to show"
-        if (hidden_count > 0 and not include_superseded)
-        else None
-    )
-    res = {"runs": runs_json, "count": len(runs_json), "hidden_count": hidden_count}
-    if notice:
-        res["notice"] = notice
-    return res
+    return {"runs": runs_json, "count": len(runs_json), **hidden}
+
+
+def _has_successor(run_id: str, cat_dir: Path) -> bool:
+    """Whether a `supersede add` edge replaces the run (banners cover decision docs only)."""
+    from bathos.supersession import get_superseded_by
+
+    return bool(get_superseded_by("run", run_id, cat_dir))
 
 
 @cisternal.tool(registry="bathos-cli", name="get_run", cli_name="show")
@@ -1208,7 +1254,7 @@ def get_run_tool(
             superseded_claims = _collect_claims_from_banners(supersession_banners)
     run_dict["supersession_banners"] = supersession_banners
     run_dict["superseded_claims"] = superseded_claims
-    run_dict["is_superseded"] = bool(supersession_banners)
+    run_dict["is_superseded"] = bool(supersession_banners) or _has_successor(run.id, cat_dir)
     if getattr(run, "epistemic_class", None) == "calibrating":
         try:
             from bathos.calibration_probe import summarize_calibration_probe
@@ -1218,6 +1264,23 @@ def get_run_tool(
             ).to_dict()
         except Exception as exc:
             logger.debug("Could not summarize calibration probe for run %s: %s", run.id, exc)
+    # #4272: a run the gate did not check says so here, from the stored record (no new field).
+    gate_rec = None
+    try:
+        import json as _json
+
+        _meta = (
+            run.metadata if isinstance(run.metadata, dict) else _json.loads(run.metadata or "{}")
+        )
+        gate_rec = _meta.get("pushed_gate") if isinstance(_meta, dict) else None
+    except (TypeError, ValueError, AttributeError):
+        gate_rec = None
+    if isinstance(gate_rec, dict):
+        from bathos.pushed_gate import gate_state_line
+
+        note = gate_state_line(gate_rec)
+        if note:
+            run_dict["pushed_gate"] = note
     return run_dict
 
 
@@ -1342,11 +1405,18 @@ def run_sql_tool(
     except RuntimeError as e:
         return {"error": str(e)}
     rows_json = [list(row) for row in rows]
-    hidden_count = _get_hidden_count(cat_dir)
-    res = {"rows": rows_json, "count": len(rows_json), "hidden_count": hidden_count, "notice": None}
+    hidden_count, unavailable = _get_hidden_count(cat_dir)
+    res: dict = {
+        "rows": rows_json,
+        "count": len(rows_json),
+        "hidden_count": hidden_count,
+        "notice": None,
+    }
     from bathos.query import _RAW_RUNS_RE
 
-    if _RAW_RUNS_RE.search(sql) and hidden_count > 0 and not (include_superseded or allow_hidden):
+    if unavailable:
+        res["notice"] = f"{unavailable}; nothing was checked for superseded, void or archived runs"
+    elif _RAW_RUNS_RE.search(sql) and hidden_count and not (include_superseded or allow_hidden):
         res["notice"] = (
             f"Query targets unmuted history via table 'runs' ({hidden_count} void/affected/superseded/archived runs present). "
             "Query 'runs_current' for current results, or pass --include-superseded (alias: --allow-hidden) to suppress this notice."
@@ -3064,6 +3134,7 @@ def blast_radius_assess_tool(
     import_closure: str = "",
     parity_store: str = "",
     where: str | None = None,
+    save_unknown: bool = False,
 ) -> dict:
     """Assess which runs a bug/fix implicates (backlog #4551/#4552, #2686, #2683, #3833; real).
 
@@ -3082,7 +3153,10 @@ def blast_radius_assess_tool(
         project: Optional project_slug filter (empty = whole catalog).
         flag: If True (default), also durably record affected/unverifiable runs
             in the blast_radius_ledger (AC-6), and propagate to campaign/claim
-            records (AC-7/AC-8).
+            records (AC-7/AC-8). `unknown` runs are NOT recorded by this.
+        save_unknown: If True, also record `unknown` runs (commit/commit_range
+            anchors). Each then reads as `unverifiable`: gates require
+            `--ack-unverifiable` and passing parity cells turn inconclusive.
         sidecar: Non-code anchor (#2686): sidecar path, `<path>#<clause>`, or
             sidecar sha256 (prefix or full).
         input_artifact: Non-code anchor (#2686): input artifact path, digest, or
@@ -3104,7 +3178,10 @@ def blast_radius_assess_tool(
 
     Returns:
         Dict with anchor_kind/anchor_value/changed_files/affected/unverifiable/
-        unverifiable_run_ids/unverifiable_count/unaffected_run_ids/warnings,
+        unverifiable_run_ids/unverifiable_count/unknown/unknown_run_ids/
+        unknown_count/unknown_changed_files/unrecorded_run_ids/unaffected_run_ids/warnings,
+        not_assessed_run_ids (hidden runs: superseded, void or archived),
+        plus unknown_notice/unknown_saved when any run is unknown,
         plus flagged_count/campaign_flagged_count/claim_flagged_count if flag=True.
         Or {"error": ...} if the anchor arguments are malformed.
     """
@@ -3142,6 +3219,9 @@ def blast_radius_assess_tool(
             )
         }
 
+    if save_unknown and not flag:
+        return {"error": "save_unknown writes to the ledger, so it cannot be used with flag=False"}
+
     proj_root = _require_project_root(project_root)
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=proj_root)
     file_list = [f.strip() for f in files.split(",") if f.strip()] or None
@@ -3172,18 +3252,141 @@ def blast_radius_assess_tool(
     result = dataclasses.asdict(report)
     result["unverifiable_run_ids"] = report.unverifiable_run_ids
     result["unverifiable_count"] = report.unverifiable_count
+    result["unknown_run_ids"] = report.unknown_run_ids
+    result["unknown_count"] = report.unknown_count
+    unknown_written = 0
     if flag:
         from bathos.runlog.emit import unit_of_work
 
         # One unit of work across flag + both propagations: the mode is read once.
         with unit_of_work(Path(cat_dir)):
-            records = flag_blast_radius(report, cat_dir)
+            records = flag_blast_radius(report, cat_dir, save_unknown=save_unknown)
+            unknown_written = sum(r.to_state == "unknown" for r in records)
             result["flagged_count"] = len(records)
-            campaign_records = propagate_to_campaigns(report, cat_dir)
+            campaign_records = propagate_to_campaigns(report, cat_dir, save_unknown=save_unknown)
             result["campaign_flagged_count"] = len(campaign_records)
-            claim_records = propagate_to_claims(report, cat_dir, workspace_root=proj_root)
+            claim_records = propagate_to_claims(
+                report, cat_dir, workspace_root=proj_root, save_unknown=save_unknown
+            )
             result["claim_flagged_count"] = len(claim_records)
+    if report.unknown:
+        # First in the payload, so it is read before any bucket.
+        saveable = len(set(report.unknown_run_ids) - set(report.unrecorded_run_ids))
+        result = {
+            "unknown_notice": _unknown_notice(
+                report, saved=save_unknown, flag=flag, written=unknown_written
+            ),
+            # True when the runs are on record, not merely when saving was asked for.
+            "unknown_saved": save_unknown and saveable > 0,
+            **result,
+        }
     return result
+
+
+def _unknown_notice(report, *, saved: bool, flag: bool, written: int) -> str:
+    """What an assessment with `unknown` runs did about them, and what to do next."""
+    import shlex
+
+    n = report.unknown_count
+    files = ", ".join(report.unknown_changed_files[:5])
+    if len(report.unknown_changed_files) > 5:
+        files += f" and {len(report.unknown_changed_files) - 5} more"
+    effect = (
+        "each reads as unverifiable, gates require --ack-unverifiable, and passing parity "
+        "cells turn inconclusive"
+    )
+    if not saved:
+        rerun = "rerun with --save-unknown (MCP: save_unknown=true)"
+        if not flag:
+            rerun += " and without --no-flag (MCP: flag=true)"
+        return (
+            f"{n} UNKNOWN run(s) NOT SAVED. They may have run {files} without the fix. They are "
+            "not cleared, but nothing was recorded for them: verdicts, gates and parity cells "
+            "do not change. NEXT: check whether the runs in unknown_run_ids use those files. To "
+            f"make them count, {rerun}: then {effect}."
+        )
+    skipped = len(set(report.unknown_run_ids) & set(report.unrecorded_run_ids))
+    already = n - skipped - written
+    notice = (
+        f"{written} UNKNOWN run(s) SAVED. The {n} UNKNOWN run(s) may have run {files} without "
+        "the fix."
+    )
+    if already:
+        notice += f" {already} more were already on record for this anchor; nothing new was written."
+    if written or already:
+        notice += (
+            f" On the saved runs, unless already affected, {effect}. NEXT: check whether the "
+            "runs in unknown_run_ids use those files, and clear each one that does not: "
+            f"bth blast-radius clear run <run_id> --anchor-kind {report.anchor_kind} "
+            f"--anchor-value {shlex.quote(report.anchor_value)} --reason <why>."
+        )
+    if skipped:
+        notice += f" {skipped} of them belong to another project and were not saved."
+    return notice
+
+
+def _also_cleared(record, marked: dict, after) -> list[dict]:
+    """The marks *record* removed without naming them, each with how to assess it again."""
+    import shlex
+
+    from bathos.blast_radius import open_marks
+
+    if record.anchor_kind == "dependency_range":
+        return []
+    # Only an exact anchor counts as named; what the caller meant is not guessed.
+    named = (record.anchor_kind, record.anchor_value)
+    left = open_marks(after)
+    out = []
+    for anchor, mark in marked.items():
+        kind, value = anchor
+        if anchor == named or anchor in left:
+            continue
+        if kind == "dependency":
+            flag = "--dependency"
+        elif kind == "instrument" and value and value.endswith("]") and " [where: " in value:
+            spec, _, where = value[:-1].partition(" [where: ")
+            flag = f"--instrument {shlex.quote(spec)} --where {shlex.quote(where)}"
+        elif kind in (
+            "commit", "commit_range", "file", "sidecar", "input_artifact", "instrument",
+            "reference", "registry", "tolerance_basis", "package", "import_closure",
+        ):  # fmt: skip
+            option = "files" if kind == "file" else kind.replace("_", "-")
+            flag = f"--{option} {shlex.quote(value or '')}"
+        else:
+            flag = f"with the same {kind} anchor"
+        if mark.to_state == "unknown":
+            flag += " --save-unknown"
+        out.append(
+            {
+                "anchor_kind": kind,
+                "anchor_value": value,
+                "state": mark.to_state,
+                "assess_again": f"bth blast-radius assess {flag}",
+            }
+        )
+    return out
+
+
+def _resolve_blast_entity(cat_dir: Path, entity_type: str, entity_id: str) -> str:
+    """The full run id for a unique prefix. `ValueError` if it matches no run or several.
+
+    A run no longer in the catalog is still found by its full id while it carries a mark.
+    Other entity types are returned as given.
+    """
+    from bathos.blast_radius import entity_history, open_marks
+    from bathos.query import AmbiguousRunId, lookup_run
+
+    if entity_type != "run":
+        return entity_id
+    try:
+        run = lookup_run(entity_id, cat_dir)
+    except AmbiguousRunId as exc:
+        raise ValueError(str(exc)) from exc
+    if run is not None:
+        return run.id
+    if open_marks(entity_history(cat_dir, entity_type, entity_id)):
+        return entity_id
+    raise ValueError(f"no run matches id {entity_id!r}")
 
 
 @cisternal.tool(
@@ -3214,14 +3417,27 @@ def blast_radius_clear_tool(
 
     Returns:
         Dict with the appended ledger record, or {"error": ...} if reason is empty.
+        Has `still_unknown` or `still_unverifiable` if a saved match for another anchor
+        remains, and `also_cleared` (anchor, state, command to assess it again) listing
+        every mark removed that `anchor_kind` and `anchor_value` did not name.
     """
     import dataclasses
 
-    from bathos.blast_radius import clear_blast_radius_flag
+    from bathos.blast_radius import (
+        clear_blast_radius_flag,
+        entity_history,
+        latest_ledger_record,
+        open_marks,
+    )
 
     if not entity_type or not entity_id:
         return {"error": "entity_type and entity_id are required"}
     cat_dir = _get_catalog_dir(catalog_dir or None)
+    try:
+        entity_id = _resolve_blast_entity(cat_dir, entity_type, entity_id)
+    except ValueError as e:
+        return {"error": str(e)}
+    marked = open_marks(entity_history(cat_dir, entity_type, entity_id))
     try:
         record = clear_blast_radius_flag(
             cat_dir,
@@ -3233,7 +3449,17 @@ def blast_radius_clear_tool(
         )
     except ValueError as e:
         return {"error": str(e)}
-    return dataclasses.asdict(record)
+    result = dataclasses.asdict(record)
+    also = _also_cleared(record, marked, entity_history(cat_dir, entity_type, entity_id))
+    if also:
+        result["also_cleared"] = also
+    latest = latest_ledger_record(cat_dir, entity_type, entity_id)
+    if latest is not None and latest.to_state in ("unknown", "unverifiable"):
+        result[f"still_{latest.to_state}"] = (
+            f"{entity_type} {entity_id} is still {latest.to_state} for {latest.anchor_kind} "
+            f"{latest.anchor_value}. If that does not apply either, clear it again."
+        )
+    return result
 
 
 @cisternal.tool(
@@ -3256,7 +3482,8 @@ def get_blast_radius_status_tool(
 
     Returns:
         Dict with entity_type, entity_id, and status
-        (clean/affected/unverifiable/cleared).
+        (clean/affected/unverifiable/unknown/cleared). `clean` means nothing was
+        recorded. `unknown` with an `error` key means the ledger could not be read.
     """
     import duckdb
 
@@ -3266,7 +3493,10 @@ def get_blast_radius_status_tool(
         return {"error": "entity_type and entity_id are required"}
     cat_dir = _get_catalog_dir(catalog_dir or None)
     try:
+        entity_id = _resolve_blast_entity(cat_dir, entity_type, entity_id)
         status = fold_blast_radius_state(cat_dir, entity_type, entity_id)
+    except ValueError as exc:
+        return {"entity_type": entity_type, "entity_id": entity_id, "error": str(exc)}
     except (duckdb.Error, OSError) as exc:
         return {
             "entity_type": entity_type,
@@ -5203,6 +5433,7 @@ def run_tool(
     pristine_root: str = "",
     pristine_share: list[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
 ) -> dict:
     """Run a script and record provenance.
 
@@ -5262,7 +5493,12 @@ def run_tool(
                 "error_code": BathosErrorCode.INVALID_PARAM.value,
                 "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.INVALID_PARAM],
             }
-        from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError
+        from bathos.errors import (
+            PushedGateConfigError,
+            RemoteLaunchError,
+            RemoteOutputsUndeclaredError,
+            UnpushedRunCodeError,
+        )
         from bathos.remote_run import launch_remote_run
 
         cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws_root)
@@ -5291,7 +5527,31 @@ def run_tool(
                 remote_worktree=remote_worktree or None,
                 push_bundle=push_bundle,
                 remote_bth=remote_bth or None,
+                deciding_check_for=deciding_check_for,
+                allow_unpushed_reason=allow_unpushed_reason,
             )
+        except UnpushedRunCodeError as exc:
+            # The pushed-branch gate refused before any stub or SSH call (#4272, FR-11).
+            from bathos.pushed_gate import refusal_payload, short_refusal, surface_var
+
+            payload = exc.payload or {}
+            if "pushed_gate" in payload:  # word the hint for this caller
+                payload = refusal_payload(
+                    payload["pushed_gate"], surface=surface_var.get() or "mcp"
+                )
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": BathosErrorCode.UNPUSHED_RUN_CODE.value,
+                **short_refusal(payload),
+            }
+        except PushedGateConfigError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_code": BathosErrorCode.INVALID_PARAM.value,
+                "resolution_hint": exc.hint,
+            }
         except RemoteOutputsUndeclaredError as exc:
             return {
                 "ok": False,
@@ -5318,7 +5578,7 @@ def run_tool(
             "import_method": remote_res["import_method"],
             "import_status": remote_res.get("import_status"),
             "bundle_sha256": remote_res.get("bundle_sha256"),
-            "warnings": [],
+            "warnings": list(remote_res.get("advisories") or []),
         }
         if remote_res.get("outcome"):
             response["outcome"] = remote_res["outcome"]
@@ -5402,6 +5662,8 @@ def run_tool(
         extra_run_kwargs["pristine_share"] = list(pristine_share)
     if heldout_fast_path:
         extra_run_kwargs["heldout_fast_path"] = True
+    if allow_unpushed_reason:
+        extra_run_kwargs["allow_unpushed_reason"] = allow_unpushed_reason
     try:
         exit_code = run_script(
             argv=argv,
@@ -5484,15 +5746,29 @@ def run_tool(
             BathosErrorCode.EPISTEMIC_SCOPE_BLOCKED.value,
             BathosErrorCode.CAPABILITY_SKEW.value,
             BathosErrorCode.DIRTY_WORKING_TREE.value,
+            BathosErrorCode.UNPUSHED_RUN_CODE.value,
         }
+        cfg_adv = next(
+            (a for a in advisories if a.get("code") == "pushed_gate_config_invalid"), None
+        )
         ep_adv = next((a for a in advisories if a.get("code") in refusal_codes), None)
-        if ep_adv is not None:
+        if cfg_adv is not None:
+            # #4272: a malformed [run.pushed] table is invalid_param, not a gate refusal code.
+            response["ok"] = False
+            response["error_code"] = BathosErrorCode.INVALID_PARAM.value
+            response["error"] = cfg_adv.get("error", "")
+            response["resolution_hint"] = cfg_adv.get("resolution_hint", "")
+        elif ep_adv is not None:
             response["ok"] = False
             response["error_code"] = ep_adv["code"]
             response["error"] = ep_adv.get("message", "Gate refused run")
             response["resolution_hint"] = ep_adv.get("resolution_hint", "")
             if "cleanliness" in ep_adv:
                 response["cleanliness"] = ep_adv["cleanliness"]
+            if "refusal" in ep_adv:
+                # #4272: one short object; the hint is not repeated under `warnings`.
+                response.update(ep_adv["refusal"])
+                response["warnings"] = [a for a in advisories if a is not ep_adv]
         elif outcome_pair is not None and outcome_pair[1]:
             with contextlib.suppress(Exception):
                 parsed_reason = json.loads(outcome_pair[1])
@@ -5507,7 +5783,9 @@ def run_tool(
                     with contextlib.suppress(ValueError):
                         response["resolution_hint"] = RESOLUTION_HINTS.get(BathosErrorCode(ec), "")
 
-    if interpreter_warning:
+    # Nothing ran when the pushed gate refused, so say nothing about the interpreter (#4272).
+    refused_unrun = response.get("error_code") == BathosErrorCode.UNPUSHED_RUN_CODE.value
+    if interpreter_warning and not refused_unrun:
         response["warning"] = interpreter_warning
     if run_id and os.environ.get("SLURM_JOB_ID", "").strip():
         response["ingest_skipped"] = True
@@ -5552,6 +5830,7 @@ def run_cli_tool(
     bth_pristine_root: str = "",
     bth_pristine_share: list[str] | None = None,
     heldout_fast_path: bool = False,
+    bth_allow_unpushed_reason: str = "",
 ) -> dict:
     """CLI-facing wrapper over run_tool: propagates the run script's own exit
     code as the `bth run` process's exit code (matching the shipped Typer
@@ -5571,39 +5850,46 @@ def run_cli_tool(
     "exit_code"-in-any-result convention in render_or_exit would silently
     break `bth show` on any failed run.
     """
-    result = run_tool(
-        script_path=script_path,
-        args=list(args),
-        project_slug=project_slug,
-        catalog_dir=catalog_dir,
-        output_paths=output_paths,
-        tags=tags,
-        agent_mode=agent_mode,
-        derived_from=derived_from,
-        campaign_id=campaign_id,
-        no_sidecar=no_sidecar,
-        sidecar=sidecar,
-        allow_stale=allow_stale,
-        component_id=component_id,
-        component_sidecar_sha256=component_sidecar_sha256,
-        seed=bth_seed,
-        from_observation=from_observation,
-        allow_unbound_outputs=bth_allow_unbound_outputs,
-        on_remote=bth_on_remote,
-        remote_worktree=bth_remote_worktree,
-        push_bundle=bth_push_bundle,
-        remote_bth=bth_remote_bth,
-        coverage_validation=coverage_validation,
-        deciding_check_for=deciding_check_for,
-        inputs=inputs,
-        project_root=bth_project_root or None,
-        require_clean=bth_require_clean,
-        allow_dirty_reason=bth_allow_dirty_reason,
-        pristine=bth_pristine,
-        pristine_root=bth_pristine_root,
-        pristine_share=bth_pristine_share,
-        heldout_fast_path=heldout_fast_path,
-    )
+    from bathos.pushed_gate import surface_var
+
+    surface_token = surface_var.set("cli")
+    try:
+        result = run_tool(
+            script_path=script_path,
+            args=list(args),
+            project_slug=project_slug,
+            catalog_dir=catalog_dir,
+            output_paths=output_paths,
+            tags=tags,
+            agent_mode=agent_mode,
+            derived_from=derived_from,
+            campaign_id=campaign_id,
+            no_sidecar=no_sidecar,
+            sidecar=sidecar,
+            allow_stale=allow_stale,
+            component_id=component_id,
+            component_sidecar_sha256=component_sidecar_sha256,
+            seed=bth_seed,
+            from_observation=from_observation,
+            allow_unbound_outputs=bth_allow_unbound_outputs,
+            on_remote=bth_on_remote,
+            remote_worktree=bth_remote_worktree,
+            push_bundle=bth_push_bundle,
+            remote_bth=bth_remote_bth,
+            coverage_validation=coverage_validation,
+            deciding_check_for=deciding_check_for,
+            inputs=inputs,
+            project_root=bth_project_root or None,
+            require_clean=bth_require_clean,
+            allow_dirty_reason=bth_allow_dirty_reason,
+            pristine=bth_pristine,
+            pristine_root=bth_pristine_root,
+            pristine_share=bth_pristine_share,
+            heldout_fast_path=heldout_fast_path,
+            allow_unpushed_reason=bth_allow_unpushed_reason,
+        )
+    finally:
+        surface_var.reset(surface_token)
     print(json.dumps(result, indent=2, default=str))
     raise SystemExit(1 if result.get("error") else result.get("exit_code", 0))
 
@@ -6920,6 +7206,7 @@ async def mcp_blast_radius_assess_tool(
     import_closure: str = "",
     parity_store: str = "",
     where: str | None = None,
+    save_unknown: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Assess which runs a bug/fix implicates, then flag + propagate to
@@ -6927,7 +7214,11 @@ async def mcp_blast_radius_assess_tool(
 
     Requires token= (~/.bth/mcp_token) except over stdio (debt #619, #2841) — gated because
     flag=True by default performs a durable ledger write (security-audit finding,
-    PR #54: this was previously the only mutating tool in this file without the gate)."""
+    PR #54: this was previously the only mutating tool in this file without the gate).
+
+    `unknown` runs are reported (`unknown_notice`) and not recorded unless save_unknown=True;
+    recorded, they read as unverifiable, gates need an acknowledgement and passing parity
+    cells turn inconclusive."""
     return blast_radius_assess_tool(
         catalog_dir=catalog_dir,
         project_root=project_root,
@@ -6947,6 +7238,7 @@ async def mcp_blast_radius_assess_tool(
         import_closure=import_closure,
         parity_store=parity_store,
         where=where,
+        save_unknown=save_unknown,
     )
 
 
@@ -7580,6 +7872,7 @@ async def mcp_run_tool(
     pristine_root: str = "",
     pristine_share: list[str] | None = None,
     heldout_fast_path: bool = False,
+    allow_unpushed_reason: str = "",
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Run a script and record provenance.
@@ -7613,6 +7906,7 @@ async def mcp_run_tool(
         pristine_root=pristine_root,
         pristine_share=pristine_share,
         heldout_fast_path=heldout_fast_path,
+        allow_unpushed_reason=allow_unpushed_reason,
     )
 
 
@@ -9798,8 +10092,15 @@ def campaign_add_tool(
         return {"error": "campaign_id parameter is required"}
 
     cat_dir = _get_catalog_dir(catalog_dir or None)
-    from bathos.campaigns import connect_catalog_db, prepare_catalog_for_conclude
+    # Read before the catalog is opened for writing (#4272).
+    from bathos.campaigns import (
+        campaign_add_warnings,
+        connect_catalog_db,
+        prepare_catalog_for_conclude,
+    )
     from bathos.runlog.emit import unit_of_work
+
+    warnings = campaign_add_warnings(run_id, cat_dir) or campaign_add_warnings(campaign_id, cat_dir)
 
     # One unit of work, so the mode is read once for the whole add (#2843).
     with unit_of_work(cat_dir) as log_mode:
@@ -9823,6 +10124,7 @@ def campaign_add_tool(
                 "run_id": run_id,
                 "campaign_id": campaign_id,
                 "message": f"Added run {run_id} to campaign {campaign_id}",
+                "warnings": warnings,
             }
         except BreakdownRefused as e:
             return _breakdown_refusal_result(e)
@@ -9840,6 +10142,7 @@ def campaign_add_tool(
                             "run_id": campaign_id,
                             "campaign_id": run_id,
                             "message": f"Added run {campaign_id} to campaign {run_id}",
+                            "warnings": warnings,
                         }
                     except BreakdownRefused as e2:
                         return _breakdown_refusal_result(e2)
@@ -10391,10 +10694,13 @@ def doctor_tool(
 
     ``--clock`` also samples the wall clock for 10 s and reports a step. Opt-in, because of the wait.
     """
+    import duckdb
+
     from bathos.doctor import run_doctor
+    from bathos.runlog.migrate import missing_supersessions
 
     root = _resolve_project_root(project_root or None)
-    report = run_doctor(
+    result = run_doctor(
         fix_ignores=fix_ignores,
         dry_run=dry_run,
         ignore_outputs=ignore_outputs,
@@ -10403,10 +10709,22 @@ def doctor_tool(
     if clock:
         from bathos.run_clock import check_clock
 
-        report["clock"] = check_clock()
-        if not report["clock"]["steady"]:
-            report["ok"] = report["validation_ok"] = False
-    return report
+        result["clock"] = check_clock()
+        if not result["clock"]["steady"]:
+            result["ok"] = result["validation_ok"] = False
+    try:
+        missing = missing_supersessions(_get_catalog_dir(None))
+    except (duckdb.Error, OSError) as exc:
+        result["supersession_warning"] = f"could not check for supersessions lost at cut-over: {exc}"
+        return result
+    if missing:
+        result["missing_supersessions"] = missing
+        result["supersession_warning"] = (
+            f"{missing} supersession(s) declared before `bth migrate --to-log` are not in the run "
+            "log, so the runs they replace are listed again. Restore them with: "
+            "bth migrate --import-legacy (--dry-run previews it)."
+        )
+    return result
 
 
 @cisternal.tool(registry="bathos", name="doctor")
@@ -14109,6 +14427,9 @@ def closing_dry_run_tool(
     ws = _require_project_root(_coalesce_root(project_root, worktree_root))
     wt = _normalize_root_arg(worktree_root) or ws
     cat_dir = _get_catalog_dir(catalog_dir or None, project_root=ws)
+    # #4272: collect runner advisories, or a gate refusal prints JSON into the protocol stream.
+    advisories: list[dict] = []
+    advisories_token = run_advisories_var.set(advisories)
     try:
         res = run_closing_dry_run(
             spec_path,
@@ -14138,6 +14459,8 @@ def closing_dry_run_tool(
             "error": str(exc),
             "resolution_hint": RESOLUTION_HINTS.get(code, ""),
         }
+    finally:
+        run_advisories_var.reset(advisories_token)
 
     out = res.to_dict()
     if not res.ok:
@@ -14148,6 +14471,15 @@ def closing_dry_run_tool(
         out["error_code"] = err_code
         out["error"] = "; ".join(res.errors) or "1-unit closing dry-run failed"
         out["resolution_hint"] = hint
+        refused = next(
+            (a["refusal"] for a in advisories if a.get("code") == "unpushed_run_code"), None
+        )
+        if refused is not None:
+            out.update(refused)
+            # This tool takes no one-off reason, so do not name one.
+            out["resolution_hint"] = "\n".join(
+                ln for ln in refused["resolution_hint"].splitlines() if "One-off" not in ln
+            )
         return out
 
     if not json_output:

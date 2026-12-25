@@ -390,7 +390,7 @@ ranges = [{ type = "ECOSYSTEM", events = [{ introduced = "0.1.0" }, { fixed = "0
     # 3. MCP list_runs_tool reports hidden_count and notice
     mcp_res = list_runs_tool(catalog_dir=str(cat_dir), limit=5)
     assert mcp_res["hidden_count"] == 5
-    assert "5 superseded/void/archived results hidden" in (mcp_res["notice"] or "")
+    assert "5 superseded/void/affected/archived results hidden" in (mcp_res["notice"] or "")
     assert len(mcp_res["runs"]) == 2
 
     # 4. find_runs excludes void runs by default

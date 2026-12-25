@@ -187,6 +187,7 @@ def _run(tmp_catalog: Path, campaign_id: str | None) -> int:
     )
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_completion_evaluates_triggers_for_campaign_runs(tmp_catalog: Path, monkeypatch):
     camp = _campaign_catalog(tmp_catalog)
     seen: list[dict] = []
@@ -204,6 +205,7 @@ def test_runner_completion_evaluates_triggers_for_campaign_runs(tmp_catalog: Pat
     assert seen[0]["proposed_tasks"] is None
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_completion_array_task_feeds_scale_up_and_escalates(tmp_catalog: Path, monkeypatch):
     camp = _campaign_catalog(tmp_catalog)
     monkeypatch.setenv("SLURM_ARRAY_TASK_COUNT", "40")
@@ -217,6 +219,7 @@ def test_runner_completion_array_task_feeds_scale_up_and_escalates(tmp_catalog: 
     assert "scale_up" in state.active_triggers
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_completion_trigger_failure_never_changes_exit_code(tmp_catalog: Path, monkeypatch):
     camp = _campaign_catalog(tmp_catalog)
 

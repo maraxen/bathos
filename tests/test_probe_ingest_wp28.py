@@ -272,6 +272,7 @@ def test_probe_stack_entry_point_discovery_and_plugin_validation(
         ingest_probe_records(out_dir)
 
 
+@pytest.mark.usefixtures("no_remote_repo")
 def test_runner_bth_output_dir_ingests_and_links_probe_records(
     tmp_catalog: Path,
     tmp_path: Path,

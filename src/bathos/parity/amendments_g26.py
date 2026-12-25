@@ -44,8 +44,8 @@ from bathos.parity.grader_kinds import (
 )
 from bathos.parity.judgement import (
     JudgementError,
+    independence_problem,
     parse_actor,
-    same_actor,
     validate_recorded_judgement_without_actor_check,
 )
 from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
@@ -2904,7 +2904,7 @@ def _verify_nc_rerun_after_ts(
                 nc_actor = parse_actor(nc_obj.get("actor"))
             except JudgementError:
                 return False, []
-            if same_actor(amend_actor, nc_actor):
+            if independence_problem(amend_actor, nc_actor):
                 return False, []
         run_obj = _lookup_run(
             nc_rid, all_runs_by_id={**clock_runs_by_id, **all_runs_by_id}, catalog_dir=catalog_dir
@@ -3077,7 +3077,7 @@ def _evaluate_node_graph_entry(
                 )
             except JudgementError:
                 continue
-            if any(same_actor(jdg.actor, ia) for ia in impl_actors):
+            if any(independence_problem(jdg.actor, ia) for ia in impl_actors):
                 continue
             return AmendmentEntry(
                 entry_id=entry.entry_id,

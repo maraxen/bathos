@@ -16,11 +16,12 @@ Implements Spec 261123 §3.17.1-§3.17.4, §10.2, and §12.2 WP04:
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,11 +49,13 @@ from bathos.parity.judgement import (
     JudgementError,
     JudgementNotFoundError,
     JudgementRecord,
+    independence_problem,
     judgement_root,
     load_judgement,
     parse_actor,
-    same_actor,
+    same_agent_rule_scope,
     superseded_by,
+    unrecorded_rule,
     verify_judgement_chain,
 )
 from bathos.parity.ledger import (
@@ -236,9 +239,10 @@ def _load_amend_judgement(
             other = parse_actor(actor_dict)
         except (JudgementError, ValueError, TypeError) as exc:
             raise ParityAmendError(str(exc)) from exc
-        if same_actor(rec.actor, other):
+        why = independence_problem(rec.actor, other)
+        if why:
             raise ParityAmendError(
-                f"Judgement {rec.id!r} is by the same actor as the one it must differ from"
+                f"Judgement {rec.id!r} is by the same actor as the one it must differ from ({why})"
             )
 
     return rec
@@ -388,7 +392,19 @@ def _has_declared_results_seen(data: Mapping[str, Any]) -> bool:
     return isinstance(amendment, Mapping) and "results_seen" in amendment
 
 
+def _under_project_rule(fn: Callable[..., AmendResult]) -> Callable[..., AmendResult]:
+    """Check amend independence under the rule of the declaration's project (never a looser one)."""
+
+    @functools.wraps(fn)
+    def amended(decl_path: Path | str, **kwargs: Any) -> AmendResult:
+        with same_agent_rule_scope(unrecorded_rule(Path(decl_path).resolve().parent)):
+            return fn(decl_path, **kwargs)
+
+    return amended
+
+
 @watching()
+@_under_project_rule
 def amend_parity_record(
     decl_path: Path | str,
     *,

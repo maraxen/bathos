@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import sys
 import time
 from collections.abc import Iterable
 from contextlib import suppress
@@ -18,7 +19,7 @@ import duckdb
 import pyarrow.parquet as pq
 
 from bathos.catalog import read_runs
-from bathos.index import catalog_readable, connect_read
+from bathos.index import catalog_readable, connect_read, validity_unavailable_reason
 from bathos.schema import Run
 from bathos.telemetry import event
 
@@ -323,6 +324,25 @@ def list_runs(
     )
 
 
+def hidden_run_ids(catalog_dir: Path, project: str | None = None) -> set[str]:
+    """Ids `list_runs` leaves out unless `include_superseded` (superseded, void, affected,
+    archived), without loading the runs."""
+    if _resolve_backend(catalog_dir) == "cool":
+        every = _cool_list_runs(catalog_dir, project=project, limit=sys.maxsize, include_superseded=True)
+        shown = _cool_list_runs(catalog_dir, project=project, limit=sys.maxsize)
+        return {r.id for r in every} - {r.id for r in shown}
+    sql = "SELECT id FROM runs WHERE id NOT IN (SELECT id FROM runs_current)"
+    params = []
+    if project:
+        sql += " AND project_slug = ?"
+        params.append(project)
+    con = connect_read(catalog_dir)
+    try:
+        return {r[0] for r in con.execute(sql, params).fetchall()}
+    finally:
+        con.close()
+
+
 def _index_list_runs(
     catalog_dir: Path,
     project: str | None = None,
@@ -574,7 +594,8 @@ def get_run(
         if v and v.is_hidden:
             exc_cls = HIDDEN_STATE_TO_EXCEPTION.get(v.state, ResultHiddenError)
             raise exc_cls(
-                f"Result {run.id} is hidden ({v.state}): {v.reason or ''}",
+                f"Result {run.id} is hidden ({v.state}): {v.reason or ''} "
+                "(`bth show --include-superseded` shows it)",
                 run_id=run.id,
                 state=v.state,
                 defect_id=v.defect_id,
@@ -987,6 +1008,14 @@ def run_sql(
     if catalog_dir is not None and _RAW_RUNS_RE.search(sql) and not (include_superseded or allow_hidden):
         try:
             chk_con = _open(True)
+            unavailable = validity_unavailable_reason(chk_con)
+            if unavailable:
+                import sys
+
+                print(
+                    f"Notice: {unavailable}; 'runs' was not checked for hidden results.",
+                    file=sys.stderr,
+                )
             tables = {
                 r[0]
                 for r in chk_con.execute(

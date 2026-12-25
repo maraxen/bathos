@@ -629,6 +629,67 @@ def create_campaign(
     return campaign
 
 
+def campaign_add_warnings_for_run(run) -> list[str]:
+    """One warning when a run's stored gate record does not say its code was pushed (#4272).
+    Advisory only: the add is never refused for it."""
+    import json as _json
+
+    meta = run.get("metadata") if isinstance(run, dict) else getattr(run, "metadata", None)
+    if isinstance(meta, str):
+        try:
+            meta = _json.loads(meta) if meta else {}
+        except ValueError:
+            meta = {}
+    gate = meta.get("pushed_gate") if isinstance(meta, dict) else None
+    if not isinstance(gate, dict) or gate.get("status") == "passed":
+        return []
+    run_id = run.get("id", "") if isinstance(run, dict) else getattr(run, "id", "")
+    return [
+        f"warning: run {str(run_id)[:8]}: not verified as pushed "
+        f"(gate status {gate.get('status')}); the campaign add was kept"
+    ]
+
+
+def campaign_add_warnings(run_id: str, catalog_dir: Path, db=None) -> list[str]:
+    """`campaign_add_warnings_for_run` for a stored run, looked up as `bth show` does (index in
+    log mode), or on ``db`` when the caller holds the warm catalog open. Never raises."""
+    from bathos.query import get_run
+
+    try:
+        if db is not None:
+            row = db.execute("SELECT metadata FROM runs WHERE id = ?", [run_id]).fetchone()
+            if row:
+                found = {"id": run_id, "metadata": row[0]}
+                if warned := campaign_add_warnings_for_run(found):
+                    return warned
+                return _no_record_warning(row[0], run_id)
+        run = get_run(run_id, Path(catalog_dir), allow_cool_fallback=True)
+    except Exception:  # noqa: BLE001 - advisory only; the add must not fail for it
+        return []
+    if run is None:
+        return []
+    return campaign_add_warnings_for_run(run) or _no_record_warning(run.metadata, run_id)
+
+
+def _no_record_warning(meta, run_id: str) -> list[str]:
+    """A stored run with no gate record was never checked: say so rather than stay silent."""
+    stored = _json_or_empty(meta) if isinstance(meta, str) else (meta or {})
+    if "pushed_gate" in stored:
+        return []
+    return [
+        f"warning: run {run_id[:8]}: no pushed-branch record, so nothing was checked; "
+        "the campaign add was kept"
+    ]
+
+
+def _json_or_empty(text: str) -> dict:
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def add_run_to_campaign(
     db,
     campaign_id: str,
@@ -686,6 +747,11 @@ def add_run_to_campaign(
             _add_run_to_campaign_impl(db, campaign_id, run_id, catalog_dir, cwd=cwd)
             # A connection the caller still holds open is the only one DuckDB lets us read on.
             hook_db = db
+    if catalog_dir is not None:
+        import sys as _sys
+
+        for line in campaign_add_warnings(run_id, catalog_dir, db=hook_db):
+            print(line, file=_sys.stderr)
     run_stepback_triggers_nonblocking(
         campaign_id,
         catalog_dir,
@@ -738,7 +804,8 @@ def run_stepback_triggers_nonblocking(
         print(
             f"WARNING: step-back triggers fired on campaign {str(res.get('campaign_id', campaign_id))[:8]}"
             f" ({', '.join(res.get('active_triggers') or []) or 'no named trigger'}): "
-            f"advisory raised to Level {level}. Review with `bth stepback review`.",
+            f"advisory raised to Level {level}. Review with "
+            f"`bth stepback review --campaign-id {res.get('campaign_id', campaign_id)}`.",
             file=sys.stderr,
         )
     return res
@@ -1589,6 +1656,17 @@ def link_cool_runs_to_campaigns(
             )
 
 
+def _superseded_run_ids(db) -> list[str]:
+    """Ids of superseded runs. Their e-values are not evidence: the successor's are."""
+    for sql in (
+        "SELECT entity_id FROM supersession_edges WHERE entity_type = 'run'",
+        "SELECT from_id FROM supersession_edges WHERE from_type = 'run'",
+    ):
+        with suppress(duckdb.Error):
+            return [r[0] for r in db.execute(sql).fetchall()]
+    return []
+
+
 def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> bool:
     """Return True if all scripts in the campaign have E_n >= stopping_threshold."""
     excluded = ", ".join(
@@ -1596,13 +1674,15 @@ def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> 
     )
     rows = db.execute(
         f"""
-        SELECT EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded})))
+        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
+            ELSE LN(cr.evalue) END)
+            FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
         WHERE cr.campaign_id = ?
         GROUP BY COALESCE(NULLIF(r.script_sha256, ''), r.sidecar_path, '_ungrouped')
     """,
-        [campaign_id],
+        [_superseded_run_ids(db), campaign_id],
     ).fetchall()
     if not rows:
         return False
@@ -3486,16 +3566,20 @@ def review_campaign(
                     f"""
             SELECT
                 COALESCE(NULLIF(r.script_sha256, ''), r.sidecar_path, '_ungrouped') AS script_key,
-                COUNT(*) FILTER (WHERE r.outcome NOT IN ({excluded})) AS n_effective,
-                COUNT(*) FILTER (WHERE r.outcome IN ({excluded})) AS n_excluded,
-                EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
+                COUNT(*) FILTER (WHERE r.outcome NOT IN ({excluded})
+                    AND NOT list_contains($1, cr.run_id)) AS n_effective,
+                COUNT(*) FILTER (WHERE r.outcome IN ({excluded})
+                    OR list_contains($1, cr.run_id)) AS n_excluded,
+                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
+                    ELSE LN(cr.evalue) END)
+                    FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id
-            WHERE cr.campaign_id = ? AND cr.evalue IS NOT NULL
+            WHERE cr.campaign_id = $2 AND cr.evalue IS NOT NULL
             GROUP BY script_key
             ORDER BY script_key
         """,
-                    [campaign_id],
+                    [_superseded_run_ids(db), campaign_id],
                 ).fetchall()
             except duckdb.Error:
                 script_rows = []

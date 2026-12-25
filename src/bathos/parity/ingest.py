@@ -582,7 +582,11 @@ def ingest_parity_bundle(
         if ev_ours_arrays:
             expected_ours = expected_output_digests(ev_ours_arrays)
             for c in calls:
-                if c.get("side") == "ours" and c.get("output_sha256") not in expected_ours:
+                if (
+                    c.get("outcome") != "raised"
+                    and c.get("side") == "ours"
+                    and c.get("output_sha256") not in expected_ours
+                ):
                     if len(ev_ours_arrays) == 1:
                         raise ParityIngestError(
                             f"cell {cell_id!r} ours compared_calls output_sha256 {c.get('output_sha256')!r} "
@@ -592,7 +596,11 @@ def ingest_parity_bundle(
         if ev_ref_arrays:
             expected_ref = expected_output_digests(ev_ref_arrays)
             for c in calls:
-                if c.get("side") == "reference" and c.get("output_sha256") not in expected_ref:
+                if (
+                    c.get("outcome") != "raised"
+                    and c.get("side") == "reference"
+                    and c.get("output_sha256") not in expected_ref
+                ):
                     if len(ev_ref_arrays) == 1:
                         raise ParityIngestError(
                             f"cell {cell_id!r} reference compared_calls output_sha256 {c.get('output_sha256')!r} "

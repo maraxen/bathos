@@ -107,6 +107,10 @@ State which components are timed separately and which only as part of the whole.
 - Optimise afterwards, one change at a time, with the comparison rerun after each. Then move the record to the final commit ([references/declaring-a-port.md](references/declaring-a-port.md)).
 - Never widen a tolerance, drop an input or change a metric to make a comparison pass. If one was wrong, use `bth parity amend` with a recorded judgement; after results, the change shows on the badge until cleared.
 - **Negative control:** before grading, have someone other than whoever chose the metric plant a defect in the port's executed path, and confirm that the same pipeline fails it without crashing. Each use needs a defect that can make **that** use fail (`bth parity nc record`; G23 in **parity-report**).
+  - A control counts only if it cites a completed run of this project and carries the `compared_call` records that produced the arrays it stores. Run the defective port as `with compared_call(side="ours") as cc: cc.call(port_fn, x)` (from `bathos.parity.compared_call`) and pass `cc.records`, a JSON array, as `--compared-calls`.
+  - Sealed reference: the control's reference arrays must always equal the dump's members (`bathos.parity.sealed_dump.load_sealed_dump_arrays`); no reference call is needed, and recording one does not lift this. A derived reference needs the whole member plus a slice spec, or its own sealed dump. Any other reference: record its call.
+  - Call records are written by the caller; they do not prove that the code ran.
+  - `bth parity grade` and the report name each control that did not count and why.
 - Run the comparison on the device and precision that will really be used, as well as on the convenient ones.
 - For a port to JAX, use **jax-port** (jaxlint plugin) for the code itself, and **xtrax-activation-parity** (xtrax plugin) to find the first diverging tensor, if they are installed. The declared tolerances override jax-port's presets; keep the pinned reference, and skip its vendoring step in a clean-room port.
 

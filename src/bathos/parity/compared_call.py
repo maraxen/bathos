@@ -1021,6 +1021,7 @@ class CompareCallSession:
             "input_sha256": _safe(lambda: digest_value({"args": list(args), "kwargs": dict(kwargs)})),
             "call_count": self._counts[key],
             "pid": os.getpid(),
+            **_run_stamp(),
             "code_key": _code_key_from_providers(entry, args, kwargs, package, frameworks=self.frameworks),
         }
         rng_session: Any = None
@@ -1107,6 +1108,7 @@ class CompareCallSession:
             "input_sha256": input_sha256,
             "call_count": self._counts[name],
             "pid": os.getpid(),
+            **_run_stamp(),
             "code_key": _build_executable_code_key(exe_path, file_sha, code_key),
         }
         if exit_status == 0:
@@ -1163,8 +1165,15 @@ class CompareCallSession:
                     "schema": COMPARED_CALL_SCHEMA,
                     "side": self.side,
                     "outcome": f"failed:{type(recording_error).__name__}",
+                    **_run_stamp(),
                 }
             )
+
+
+def _run_stamp() -> dict[str, str]:
+    """The ``bth run`` this call was made in. Absent outside one. The caller can write anything here."""
+    run_id = os.environ.get("BTH_CHILD_RUN_ID", "").strip()
+    return {"bth_run_id": run_id} if run_id else {}
 
 
 def _validate_declaration(side: str, frameworks: Sequence[str] | None) -> tuple[str, tuple[str, ...] | None]:

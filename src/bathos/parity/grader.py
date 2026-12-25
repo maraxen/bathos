@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import hashlib
 import io
 import json
@@ -35,7 +36,7 @@ import numpy as np
 from bathos.archived_items import read_archived_item_fragments
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityReexecuteError, ParityVerifyError
+from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
@@ -152,7 +153,13 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
-from bathos.parity.judgement import judgement_root
+from bathos.parity.judgement import (
+    SAME_AGENT_RULE_DISPATCH_ONLY,
+    SAME_AGENT_RULES,
+    active_same_agent_rule,
+    judgement_root,
+    same_agent_rule_scope,
+)
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     ParityLedgerError,
@@ -172,6 +179,7 @@ from bathos.parity.metrics import (
     compare_within_tolerance,
     get_backend_identity,
 )
+from bathos.parity.nc_checks import load_sealed_reference
 from bathos.parity.npy_stdlib import (
     BF16_DTYPE,
     RAW_VOID_BF16_DTYPE,
@@ -182,6 +190,13 @@ from bathos.parity.npy_stdlib import (
 )
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
+from bathos.parity.raised_calls import (
+    agreed_only_details,
+    raise_details,
+    refusal_details,
+    unagreed_raises,
+)
+from bathos.parity.record_config import load_same_agent_rule
 from bathos.parity.run_order import (
     BEFORE,
     UNKNOWN,
@@ -432,6 +447,16 @@ def _package_version() -> str:
     if not ver:
         raise RuntimeError("bathos.__version__ is empty")
     return ver
+
+
+def _run_can_carry_control(run: Any, expected_project_slug: str, validity: Any) -> bool:
+    """A negative control may cite a completed run of this project that is not archived."""
+    return (
+        run is not None
+        and run.status == "completed"
+        and run.project_slug.strip().lower() == expected_project_slug.strip().lower()
+        and (validity is None or validity.state != "archived")
+    )
 
 
 def _resolve_record_project_slug(
@@ -3614,6 +3639,7 @@ def _evaluate_cell(
     target_repo_roots: Sequence[str | Path] = (),
     reference_repo_roots: Sequence[str | Path] = (),
     parity_mode: str = "confirmatory",
+    raised_calls_out: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -4376,6 +4402,37 @@ def _evaluate_cell(
         base_row["achieved_kinds"] = achieved_kinds
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+
+    # A recorded call that raised never disappears, whatever the other calls and runs returned.
+    if base_row["verdict"] not in ("waived", "not_covered"):
+        raised_by_manifest = [
+            unagreed_raises(m, effective_use, sealed=ref_kind == "sealed_dump")
+            for m in usable_manifests
+        ]
+        raised_items = [item for items in raised_by_manifest for item in items]
+        if raised_items and (base_row["verdict"] != "fail" or _holm_could_pass(base_row)):
+            base_row["verdict"] = "fail"
+            base_row["achieved_kinds"] = []
+            base_row["flags"] = [*base_row["flags"], "crashed"]
+            bad = {
+                m.get("manifest_sha256")
+                for m, items in zip(usable_manifests, raised_by_manifest, strict=True)
+                if items
+            }
+            for run_verdict in base_row["run_verdicts"]:
+                if run_verdict["manifest_sha256"] in bad and run_verdict["verdict"] != "fail":
+                    run_verdict["verdict"] = "fail"
+                    run_verdict["flags"] = [*run_verdict["flags"], "crashed"]
+        if raised_calls_out is not None:
+            details = raise_details(raised_items)
+            for m, items in zip(usable_manifests, raised_by_manifest, strict=True):
+                if not items:
+                    details += agreed_only_details(m)
+            if pooling_rule == "per_input":
+                details += refusal_details(
+                    usable_manifests, base_row.get("per_input_results") or {}
+                )
+            raised_calls_out.extend({"cell_id": cell_id, "detail": d} for d in details)
 
     # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
     # survived G03/G05. Confirmatory records only. Only a pass becomes inconclusive; any other verdict
@@ -5583,6 +5640,7 @@ def _build_result_payload(
     evidence_script_refs_by_cell: dict[str, tuple[list[Path], list[str]]] = {}
     cell_ev_levels: dict[str, tuple[str, ...]] = {}
     skipped_cids_local: set[str] = set()
+    raised_calls: list[dict[str, str]] = []
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
@@ -5657,6 +5715,7 @@ def _build_result_payload(
                 target_repo_roots=target_repo_roots,
                 reference_repo_roots=reference_repo_roots,
                 parity_mode=parity_mode_str,
+                raised_calls_out=raised_calls,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -5779,7 +5838,7 @@ def _build_result_payload(
         {
             rid
             for rid, r in {**runs_by_id, **nc_runs_by_id}.items()
-            if r is not None and r.status == "completed"
+            if _run_can_carry_control(r, expected_project_slug, validity_by_id.get(rid))
         }
         if (catalog_dir is not None or portable_context is not None)
         else None
@@ -5972,6 +6031,8 @@ def _build_result_payload(
         decl_path=decl_path,
         grade_context=grade_context,
     )
+    nc_problems: list[dict[str, str]] = []
+    nc_untied: list[dict[str, str]] = []
     check_g23_use_discrimination(
         store,
         record_id=record_id,
@@ -5991,6 +6052,10 @@ def _build_result_payload(
         evidence_script_shas=all_ev_shas,
         parity_mode=parity_mode_str,
         pinned_nc_run_ids_by_use=pinned_nc_for_main,
+        sealed_references=load_sealed_reference(store, declaration),
+        problems_out=nc_problems,
+        port_arrays_by_cell=raw_pairs_by_cell_id,
+        untied_out=nc_untied,
     )
     knob_cov = evaluate_knob_coverage(
         store,
@@ -6446,7 +6511,9 @@ def _build_result_payload(
                     r_obj = loaded_extra_nc.get(rid) or standalone_runs.get(rid)
                     if r_obj is not None:
                         nc_runs_by_id[rid] = r_obj
-                        if terminal_run_ids is not None and r_obj.status == "completed":
+                        if terminal_run_ids is not None and _run_can_carry_control(
+                            r_obj, expected_project_slug, validity_by_id.get(rid)
+                        ):
                             terminal_run_ids.add(rid)
                     nc_lf = _load_loaded_files_for_run(store, rid, loaded_files_cache)
                     if nc_lf is not None:
@@ -6492,6 +6559,8 @@ def _build_result_payload(
                 evidence_script_shas=first_ev_shas,
                 parity_mode=dual_mode_eff,
                 pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
+                sealed_references=load_sealed_reference(store, dual_decl),
+                port_arrays_by_cell=first_raw_pairs,
             )
             _apply_precision_qualification_and_reconcile_holm(
                 evaluated_cells=first_cells,
@@ -6639,6 +6708,7 @@ def _build_result_payload(
         str(cid): [str(r) for r in rids] for cid, rids in sorted(declared_cell_runs.items()) if rids
     }
     grade_inputs = {
+        "same_agent_rule": active_same_agent_rule(),
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
         "drift_run_id": registry_check.drift_run_id,
@@ -6785,6 +6855,12 @@ def _build_result_payload(
         scope = "" if mode_str == "confirmatory" else "as_registered"
         if order_unknown := order_notes(cleared_run_ids, scope=scope):
             payload["order_unknown"] = order_unknown
+    if raised_calls:
+        payload["raised_calls"] = raised_calls
+    if nc_problems:
+        payload["negative_control_problems"] = nc_problems
+    if nc_untied:
+        payload["negative_controls_untied"] = nc_untied
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:
@@ -7153,6 +7229,50 @@ def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) ->
     return value
 
 
+def _holm_could_pass(row: Mapping[str, Any]) -> bool:
+    """A fail for a shortfall alone, with no crash counted: Holm re-decides such a cell."""
+    counts = row.get("input_counts") or {}
+    return set(row["flags"]) <= {"kind_shortfall"} and not counts.get("crashed")
+
+
+def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
+    """Name the grading rules added since 0.24.0 that changed an old result's cells."""
+    old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
+    reasons: dict[str, None] = {}
+    for cell in replayed.get("cells") or ():
+        before = old.get(cell.get("cell_id"))
+        if before is None:
+            continue
+        was, now = set(before.get("flags") or ()), set(cell.get("flags") or ())
+        if "crashed" in now - was:
+            reasons["a call that raised now fails its cell"] = None
+        if "use_not_discriminated" in was ^ now:
+            reasons[
+                "the rules for a negative control changed (it needs a finished run, recorded "
+                "calls, the sealed reference and port arrays unlike any that passed)"
+            ] = None
+    if stored.get("dual_display_result") != replayed.get("dual_display_result"):
+        reasons["a newer rule changed the result under the first declaration"] = None
+    return "; ".join(reasons)
+
+
+def _under_same_agent_rule(fn: Callable[..., GradeResult]) -> Callable[..., GradeResult]:
+    """Run a grade under the ``[parity] same_agent_rule`` of the declaration's project."""
+
+    @functools.wraps(fn)
+    def graded(decl_path: Path | str, **kwargs: Any) -> GradeResult:
+        try:
+            rule, _cfg = load_same_agent_rule(Path(decl_path).resolve().parent)
+        except ParityRecordConfigError as exc:
+            # The same refusal the grade gives for any project config it cannot use.
+            raise ParityDeclareError(f"Failed to read project config: {exc}") from exc
+        with same_agent_rule_scope(rule):
+            return fn(decl_path, **kwargs)
+
+    return graded
+
+
+@_under_same_agent_rule
 def grade_parity_record(
     decl_path: Path | str,
     *,
@@ -7369,6 +7489,33 @@ def grade_parity_record(
                 parsed_m[str(uk)] = [str(r) for r in rids]
             return parsed_m
 
+        # The same-agent rule is content. A project that now says otherwise must regrade. An imported
+        # bundle, or a declaration with no .bth.toml above it, replays the recorded rule.
+        # A result with no recorded rule predates it, and was graded with what is now dispatch_only.
+        # Only grader 0.24.0 and earlier wrote such results; on a later one the key was removed.
+        predates_rule = "same_agent_rule" not in recorded_inputs
+        from packaging.version import Version
+
+        if predates_rule and Version(str(existing_obj.get("grader_version"))) > Version("0.24.0"):
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} is missing grade_inputs.same_agent_rule"
+            )
+        recorded_rule = recorded_inputs.get("same_agent_rule", SAME_AGENT_RULE_DISPATCH_ONLY)
+        if recorded_rule not in SAME_AGENT_RULES:
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} has invalid grade_inputs.same_agent_rule"
+            )
+        current_rule, rule_cfg = load_same_agent_rule(dpath.parent)
+        if (
+            not predates_rule
+            and portable_context is None
+            and rule_cfg is not None
+            and current_rule != recorded_rule
+        ):
+            raise ParityVerifyError(
+                f"result was graded with same_agent_rule={recorded_rule!r} and {rule_cfg} now gives "
+                f"{current_rule!r}: regrade the record; regenerated bytes differ from {out_p}"
+            )
         replay_nc_run_ids_by_use = _opt_nc_map("nc_run_ids_by_use")
         replay_first_nc_run_ids_by_use = _opt_nc_map("first_nc_run_ids_by_use")
         skipped_cells_list: list[str] = []
@@ -7382,49 +7529,70 @@ def grade_parity_record(
                 if isinstance(s, str) and s.strip()
             )
         reexec_meta: dict[str, Any] = {}
-        replayed = _build_result_payload(
-            declaration=declaration,
-            decl_path=dpath,
-            decl_sha=decl_sha,
-            impl_rev=impl_rev,
-            baseline_sha=baseline_sha,
-            first_decl=first_decl,
-            store=store,
-            store_res=store_res,
-            catalog_dir=cat_dir,
-            evidence_run_ids=replay_ev_runs,
-            declared_cell_runs=replay_cell_runs,
-            expected_project_slug=expected_project_slug,
-            as_of=replay_as_of,
-            gate_stages=replay_gate_stages,
-            comparison_backend=replay_backend,
-            overlay_hooks=overlay_hooks,
-            context_hooks=context_hooks,
-            ledger_mark=replay_ledger_mark,
-            judgement_mark=replay_judgement_mark,
-            replay=True,
-            recorded_mark_hash=replay_mark_hash,
-            recorded_judgement_hash=replay_judgement_hash,
-            portable_context=portable_context,
-            withheld_shas=eff_withheld_shas,
-            stored_result=existing_obj,
-            skipped_cells_out=skipped_cells_list,
-            recorded_drift_run_id=replay_drift_run_id,
-            recorded_drift_sha256=replay_drift_sha256,
-            recorded_proving_run_id=replay_proving_run_id,
-            recorded_proving_sha256=replay_proving_sha256,
-            recorded_first_drift_run_id=replay_first_drift_run_id,
-            recorded_first_drift_sha256=replay_first_drift_sha256,
-            recorded_first_proving_run_id=replay_first_proving_run_id,
-            recorded_first_proving_sha256=replay_first_proving_sha256,
-            recorded_discrepancies_sha256=replay_disc_sha,
-            recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
-            has_recorded_registered_discrepancies_key=has_reg_disc_pin,
-            recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
-            recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
-            reexec_meta_out=reexec_meta if reexecute else None,
-        )
+        with same_agent_rule_scope(recorded_rule):
+            replayed = _build_result_payload(
+                declaration=declaration,
+                decl_path=dpath,
+                decl_sha=decl_sha,
+                impl_rev=impl_rev,
+                baseline_sha=baseline_sha,
+                first_decl=first_decl,
+                store=store,
+                store_res=store_res,
+                catalog_dir=cat_dir,
+                evidence_run_ids=replay_ev_runs,
+                declared_cell_runs=replay_cell_runs,
+                expected_project_slug=expected_project_slug,
+                as_of=replay_as_of,
+                gate_stages=replay_gate_stages,
+                comparison_backend=replay_backend,
+                overlay_hooks=overlay_hooks,
+                context_hooks=context_hooks,
+                ledger_mark=replay_ledger_mark,
+                judgement_mark=replay_judgement_mark,
+                replay=True,
+                recorded_mark_hash=replay_mark_hash,
+                recorded_judgement_hash=replay_judgement_hash,
+                portable_context=portable_context,
+                withheld_shas=eff_withheld_shas,
+                stored_result=existing_obj,
+                skipped_cells_out=skipped_cells_list,
+                recorded_drift_run_id=replay_drift_run_id,
+                recorded_drift_sha256=replay_drift_sha256,
+                recorded_proving_run_id=replay_proving_run_id,
+                recorded_proving_sha256=replay_proving_sha256,
+                recorded_first_drift_run_id=replay_first_drift_run_id,
+                recorded_first_drift_sha256=replay_first_drift_sha256,
+                recorded_first_proving_run_id=replay_first_proving_run_id,
+                recorded_first_proving_sha256=replay_first_proving_sha256,
+                recorded_discrepancies_sha256=replay_disc_sha,
+                recorded_registered_discrepancies_sha256=replay_reg_disc_sha,
+                has_recorded_registered_discrepancies_key=has_reg_disc_pin,
+                recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
+                recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
+                reexec_meta_out=reexec_meta if reexecute else None,
+            )
+        added_problems: list[dict[str, str]] = []
+        if predates_rule:
+            # Compare with what such a result holds: none of the keys added since.
+            added_problems = replayed.pop("negative_control_problems", [])
+            replayed.pop("negative_controls_untied", None)
+            replayed.pop("raised_calls", None)
+            replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
+        if added_problems and replayed_bytes != existing_bytes:
+            why = "; ".join(f"{p['use_id']}: {p['detail']}" for p in added_problems)
+            raise ParityVerifyError(
+                f"result at {out_p} was graded before a negative control needed a finished run, "
+                "recorded calls and the sealed reference; under today's rule its control does not "
+                f"count ({why}). Record the control again from a new finished run and regrade"
+            )
+        if predates_rule and replayed_bytes != existing_bytes:
+            why = _rule_changes_since(existing_obj, replayed)
+            if why:
+                raise ParityVerifyError(
+                    f"result at {out_p} was graded under an older rule: {why}. Regrade the record"
+                )
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []
         if replayed_bytes != existing_bytes:
@@ -7519,11 +7687,13 @@ def grade_parity_record(
     if any(bool(m.get("requires_scipy")) for m in fresh_decl_metrics.values()):
         fresh_backend["scipy_version"] = _get_scipy_version()
 
+    from bathos.parity.history import brought_by_import  # history imports this module's users
+
     baseline_stored_result: Mapping[str, Any] | None = None
     try:
         safe_rid = validate_safe_store_segment(record_id, "record_id")
         res_file = store.root / "results" / f"{safe_rid}.json"
-        if res_file.is_file():
+        if res_file.is_file() and not brought_by_import(store.root)(res_file):
             loaded_res = json.loads(res_file.read_text(encoding="utf-8"))
             if isinstance(loaded_res, Mapping):
                 baseline_stored_result = loaded_res

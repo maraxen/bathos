@@ -42,6 +42,7 @@ import stat
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +51,7 @@ from typing import Any
 import pyarrow as pa
 
 from bathos import env_capture as _env
+from bathos.errors import ParityRecordConfigError
 from bathos.parity.ledger import (
     ChainVerdict,
     ParityLedgerEntry,
@@ -337,8 +339,91 @@ def _validated_actor(actor: Any) -> JudgementActor:
     raise JudgementInvalidError("the actor to compare with is required (not_actor)")
 
 
+#: ``.bth.toml [parity] same_agent_rule`` values (owner decision 2026-12-23). ``session`` is the default.
+SAME_AGENT_RULE_SESSION = "session"
+SAME_AGENT_RULE_REQUIRE_DISPATCH = "require_dispatch_id"
+SAME_AGENT_RULE_DISPATCH_ONLY = "dispatch_only"
+SAME_AGENT_RULES = (
+    SAME_AGENT_RULE_SESSION,
+    SAME_AGENT_RULE_REQUIRE_DISPATCH,
+    SAME_AGENT_RULE_DISPATCH_ONLY,
+)
+#: Values that accept as independent some pair the default does not.
+LOOSER_SAME_AGENT_RULES = frozenset({SAME_AGENT_RULE_DISPATCH_ONLY})
+
+_SAME_AGENT_RULE: ContextVar[str | None] = ContextVar("bathos_same_agent_rule", default=None)
+
+
+@contextmanager
+def same_agent_rule_scope(rule: str) -> Iterator[None]:
+    """Use *rule* for every independence check made inside the block."""
+    token = _SAME_AGENT_RULE.set(rule)
+    try:
+        yield
+    finally:
+        _SAME_AGENT_RULE.reset(token)
+
+
+def unrecorded_rule(start_dir: Path) -> str:
+    """The rule for a check whose outcome records no rule: the configured one, never a looser one.
+
+    Only a grade records and shows the rule, so only a grade may apply one looser than the default.
+    """
+    from bathos.parity.record_config import load_same_agent_rule
+
+    try:
+        rule = load_same_agent_rule(start_dir)[0]
+    except ParityRecordConfigError as exc:
+        raise JudgementInvalidError(str(exc)) from exc
+    return SAME_AGENT_RULE_SESSION if rule in LOOSER_SAME_AGENT_RULES else rule
+
+
+def active_same_agent_rule() -> str:
+    """The rule in force: the enclosing scope's, else :func:`unrecorded_rule` of the working directory."""
+    scoped = _SAME_AGENT_RULE.get()
+    return scoped if scoped is not None else unrecorded_rule(Path.cwd())
+
+
+def independence_problem(a: JudgementActor, b: JudgementActor, rule: str | None = None) -> str | None:
+    """Why *a* is not shown to be an actor other than *b*, or ``None`` when it is (debt 4441).
+
+    Persons, two agents that both have a ``dispatch_id``, and two agents that both lack one keep
+    :func:`same_actor`. When only one agent has a ``dispatch_id``, ``session`` (default) compares the
+    sessions and needs both of them, ``dispatch_only`` counts the two as different, and
+    ``require_dispatch_id`` refuses any agent pair with a missing ``dispatch_id``.
+    """
+    rule = rule or active_same_agent_rule()
+    if a.kind != b.kind:
+        return None
+    if a.kind == "person":
+        return f"both are the person {a.name!r}" if same_actor(a, b) else None
+    a_dispatch, b_dispatch = a.dispatch_id.strip(), b.dispatch_id.strip()
+    if a_dispatch and b_dispatch:
+        return f"both have dispatch_id {a_dispatch!r}" if a_dispatch == b_dispatch else None
+    if rule == SAME_AGENT_RULE_REQUIRE_DISPATCH:
+        missing = " and ".join(repr(x.name) for x in (a, b) if not x.dispatch_id.strip())
+        return f"same_agent_rule={rule!r} needs a dispatch_id and {missing} has none"
+    a_session, b_session = a.session_id.strip(), b.session_id.strip()
+    if not a_dispatch and not b_dispatch:
+        return f"both have session_id {a_session!r}" if same_actor(a, b) else None
+    if rule == SAME_AGENT_RULE_DISPATCH_ONLY:
+        return None
+    lacking = a if not a_dispatch else b
+    if a_session and b_session:
+        if a_session != b_session:
+            return None
+        return f"{lacking.name!r} has no dispatch_id and both have session_id {a_session!r}"
+    unsessioned = " and ".join(repr(x.name) for x in (a, b) if not x.session_id.strip())
+    return (
+        f"the records cannot show that they differ: {lacking.name!r} has no dispatch_id and "
+        f"{unsessioned} has no session_id"
+    )
+
+
 def same_actor(a: JudgementActor, b: JudgementActor) -> bool:
-    """Actor identity for every "an actor other than" rule (spec §10.2, owner decision 2026-11-30).
+    """Whether the records name one actor (spec §10.2, owner decision 2026-11-30).
+
+    "An actor other than" rules use :func:`independence_problem`, which is stricter.
 
     Two agents are the same when they share a non-empty ``dispatch_id`` (compared exactly, after
     stripping), or when neither has a ``dispatch_id`` and they share a ``session_id``. Two persons
@@ -654,8 +739,11 @@ def validate_judgement_for_step(
     _check_step(rec, step)
     mine = _validated_actor(rec.actor)
     other = _validated_actor(not_actor)
-    if same_actor(mine, other):
-        raise JudgementInvalidError(f"judgement {rec.id} is by the same actor as the one it must differ from")
+    why = independence_problem(mine, other)
+    if why:
+        raise JudgementInvalidError(
+            f"judgement {rec.id} is by the same actor as the one it must differ from ({why})"
+        )
     return rec
 
 
@@ -909,8 +997,11 @@ def validate_recorded_judgement(
         )
     _check_step(rec, step)
     other = _validated_actor(not_actor)
-    if same_actor(rec.actor, other):
-        raise JudgementInvalidError(f"judgement {rec.id} is by the same actor as the one it must differ from")
+    why = independence_problem(rec.actor, other)
+    if why:
+        raise JudgementInvalidError(
+            f"judgement {rec.id} is by the same actor as the one it must differ from ({why})"
+        )
     return rec
 
 

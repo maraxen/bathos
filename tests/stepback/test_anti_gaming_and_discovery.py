@@ -613,7 +613,11 @@ def test_session_start_cap_hook_emits_holds_and_clamps_oversized_cache(env: Surf
             input=json.dumps({"cwd": env.ws}),
             capture_output=True,
             text=True,
-            env={"PATH": "/usr/bin:/bin", "BTH_WORKSPACE_ROOT": env.ws},
+            env={
+                "PATH": "/usr/bin:/bin",
+                "BTH_WORKSPACE_ROOT": env.ws,
+                "BTH_CATALOG_DIR": str(env.catalog_dir),
+            },
             check=False,
         )
         assert proc.returncode == 0, proc.stderr

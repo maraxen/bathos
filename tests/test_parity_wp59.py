@@ -504,7 +504,7 @@ class TestMetricsAndG10:
                 {"txt": sa_empty_str, "flags": b_arr, "ids": i64_arr},
             ),
         )
-        seed_passing_nc(store_dir, cat_dir, "bw-nonfloat-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "bw-nonfloat-v1", "u1", project_slug="repo")
         g_bw = grade_parity_record(
             decl_bw, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
         )
@@ -715,7 +715,7 @@ class TestCorpusAndPerInput:
         files_after = store.usage_stats()[0]
         # A103: O(1) store files added (2 packed .npz bundles + 1 manifest blob + 1 index JSON = 4 files)
         assert files_after - files_before <= 5
-        seed_passing_nc(store_dir, cat_dir, "corpus-100-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "corpus-100-v1", "u1", project_slug="repo")
         assert validate_cell_evidence(manifest, store=store, corpus_sha256=csha) == []
 
         ce_schema = load_schema("cell_evidence.v1.json")
@@ -881,7 +881,7 @@ class TestCorpusAndPerInput:
             input_sha256={"ours": c_list[:2], "reference": c_list[:2]},
             compared_calls=sub_calls,
         )
-        seed_passing_nc(store_dir, cat_dir, "corpus-sub-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "corpus-sub-v1", "u1", project_slug="repo")
         g_sub = grade_parity_record(
             decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
         )

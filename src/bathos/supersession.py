@@ -10,6 +10,7 @@ Spec 261106 Phase 2 (D5):
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
@@ -106,6 +107,46 @@ def _entity_exists(
     return False
 
 
+def _full_run_id(run_id: str, catalog_dir: Path) -> str:
+    """The run's full id for an id or prefix. Edges are matched to runs by exact id."""
+    from bathos.query import get_run
+
+    # An ambiguous prefix raises: storing it would hide nothing.
+    run = get_run(run_id, catalog_dir, allow_cool_fallback=True, include_superseded=True)
+    return run.id if run is not None else run_id
+
+
+def _owning_project_root(run_id: str, catalog_dir: Path) -> Path | None:
+    """The main checkout of the project that recorded this run, if it is still there.
+
+    Only the run's own events are trusted: a guessed root would write into another
+    project's log.
+    """
+    from bathos.config import load_project_config
+
+    con = connect_read(catalog_dir, missing="empty", wire_validity=False)
+    try:
+        tables = {r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+        if not {"events", "runs"} <= tables:
+            return None
+        # `events.entity_key` is the JSON list of the event's entity ids.
+        rows = con.execute(
+            "SELECT DISTINCT e.main_root, r.project_slug FROM events e, runs r "
+            "WHERE r.id = ? AND e.entity_key = ? AND e.main_root IS NOT NULL",
+            [run_id, json.dumps([run_id], separators=(",", ":"))],
+        ).fetchall()
+    finally:
+        con.close()
+    for main_root, slug in rows:
+        root = Path(main_root)
+        try:
+            if slug and load_project_config(root / ".bth.toml").slug == slug:
+                return root
+        except Exception as exc:
+            logger.debug("Not a usable project root for run %s: %s (%s)", run_id, root, exc)
+    return None
+
+
 def _check_cycle_dfs(
     con: duckdb.DuckDBPyConnection,
     entity_type: str,
@@ -193,6 +234,11 @@ def add_supersession_edge(
         except Exception as exc:
             logger.debug("Could not resolve finding id for successor %s: %s", superseded_by_id, exc)
 
+    if entity_type == "run":
+        entity_id = _full_run_id(entity_id, cd)
+    if superseded_by_type == "run":
+        superseded_by_id = _full_run_id(superseded_by_id, cd)
+
     # Target existence check
     if not _entity_exists(entity_type, entity_id, cd, ws_root):
         raise SupersededTargetNotFoundError(
@@ -266,13 +312,16 @@ def add_supersession_edge(
         finally:
             conn.close()
 
-    with unit_of_work(cd):
+    with unit_of_work(cd) as log_mode:
+        # The event belongs in the log of the project that owns the superseded run;
+        # `cwd=cd` resolves to the `unaffiliated` log.
+        owner = _owning_project_root(entity_id, cd) if log_mode and entity_type == "run" else None
         emit_or_legacy(
             kind="supersession.declared",
             entity=[edge_id],
             data=edge.to_dict(),
             legacy_write=_write_legacy,
-            cwd=cd,
+            cwd=owner or cd,
         )
 
     return edge

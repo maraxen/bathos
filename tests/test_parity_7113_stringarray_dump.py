@@ -581,7 +581,15 @@ class TestPerInputSealedDumpScoping:
             reference_dump_keys=ref_members,
             compared_calls=_per_input_ours_calls({k: {"atom_types": sa_by_inp[k]} for k in corpus}),
         )
-        seed_passing_nc(store_dir, cat_dir, "gaff2-pass-v1", "u1")
+        wrong = StringArray.from_sequence(["xx", "xx", "xx", "xx"])
+        seed_passing_nc(
+            store_dir,
+            cat_dir,
+            "gaff2-pass-v1",
+            "u1",
+            ours_arr={k: wrong for k in ref_members},
+            ref_arr={f"{k}/atom_types": sa_by_inp[k] for k in corpus},
+        )
         graded_pass = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         cell_pass = graded_pass.result["cells"][0]
         assert cell_pass["verdict"] == "pass", cell_pass
@@ -629,7 +637,7 @@ class TestPerInputSealedDumpScoping:
                 {inp_1: {"atom_types": sa_by_inp[inp_1]}, inp_2: {"atom_types": bad_sa_2}}
             ),
         )
-        seed_passing_nc(store_dir, cat_dir, "gaff2-fail-v1", "u1", nc_run_id="nc-gaff2-fail")
+        seed_passing_nc(store_dir, cat_dir, "gaff2-fail-v1", "u1", nc_run_id="nc-gaff2-fail", per_input={"a": {"agreed": False}})
         graded_fail = grade_parity_record(decl_fail, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         cell_fail = graded_fail.result["cells"][0]
         assert cell_fail["verdict"] == "fail", cell_fail
@@ -672,7 +680,14 @@ class TestPerInputSealedDumpScoping:
             reference_dump_keys={"atom_types": "{input_sha256}/atom_types"},
             compared_calls=_per_input_ours_calls({k: {"atom_types": sa_by_inp[k]} for k in corpus}),
         )
-        seed_passing_nc(store_dir, cat_dir, "gaff2-tmpl-v1", "u1")
+        seed_passing_nc(
+            store_dir,
+            cat_dir,
+            "gaff2-tmpl-v1",
+            "u1",
+            ours_arr={"atom_types": StringArray.from_sequence(["xx", "xx", "xx", "xx"])},
+            ref_arr={"atom_types": sa_by_inp[corpus[1]]},
+        )
         graded = grade_parity_record(decl_tmpl, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         assert graded.result["cells"][0]["verdict"] == "pass", graded.result["cells"][0]
         assert graded.result["cells"][0]["achieved_kinds"] == ["bitwise"]
@@ -713,7 +728,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_sha256=exact_dump.dump_sha256,
             compared_calls=_per_input_ours_calls({k: {"atom_types": sa_by_inp[k]} for k in corpus}),
         )
-        seed_passing_nc(store_dir, cat_dir, "gaff2-auto-sha-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "gaff2-auto-sha-v1", "u1", per_input={"a": {"agreed": False}})
         graded_auto = grade_parity_record(decl_auto, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         assert graded_auto.result["cells"][0]["verdict"] == "pass", graded_auto.result["cells"][0]
 
@@ -751,7 +766,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_sha256=partial_dump.dump_sha256,
             compared_calls=_per_input_ours_calls({k: {"atom_types": sa_by_inp[k]} for k in corpus}),
         )
-        seed_passing_nc(store_dir, cat_dir, "gaff2-partial-sha-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "gaff2-partial-sha-v1", "u1", per_input={"a": {"agreed": False}})
         graded_partial = grade_parity_record(
             decl_partial, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
         )
@@ -805,7 +820,7 @@ class TestPerInputSealedDumpScoping:
             },
             compared_calls=calls_ok,
         )
-        seed_passing_nc(store_dir, cat_dir, "nc-map-mismatch-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "nc-map-mismatch-v1", "u1", per_input={"a": {"agreed": False}})
         g_mm = grade_parity_record(decl_mm, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         assert g_mm.result["cells"][0]["verdict"] == "fail"
         assert g_mm.result["cells"][0]["flags"] == ["fixture_mismatch"]
@@ -837,7 +852,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_sha256=dump_sha,
             compared_calls=calls_ok,
         )
-        seed_passing_nc(store_dir, cat_dir, "nc-miss-member-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "nc-miss-member-v1", "u1", per_input={"a": {"agreed": False}})
         g_miss = grade_parity_record(decl_miss, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         assert g_miss.result["cells"][0]["verdict"] == "fail"
         assert g_miss.result["cells"][0]["flags"] == ["fixture_mismatch"]
@@ -866,7 +881,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_sha256=dump_sha,
             compared_calls=calls_ok,
         )
-        seed_passing_nc(store_dir, cat_dir, "nc-nomap-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "nc-nomap-v1", "u1", per_input={"a": {"agreed": False}})
         g_nomap = grade_parity_record(decl_nomap, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         assert g_nomap.result["cells"][0]["verdict"] == "fail"
         assert g_nomap.result["cells"][0]["flags"] == ["fixture_mismatch"]
@@ -896,7 +911,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_keys=ref_members,
             compared_calls=calls_ok,
         )
-        seed_passing_nc(store_dir, cat_dir, "nc-shamm-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "nc-shamm-v1", "u1", per_input={"a": {"agreed": False}})
         g_shamm = grade_parity_record(decl_shamm, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         assert g_shamm.result["cells"][0]["verdict"] == "fail"
         assert g_shamm.result["cells"][0]["flags"] == ["fixture_mismatch"]
@@ -927,7 +942,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_keys=ref_members,
             compared_calls=calls_ok,
         )
-        seed_passing_nc(store_dir, cat_dir, "nc-wt-g10-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "nc-wt-g10-v1", "u1", per_input={"a": {"agreed": False}})
         with pytest.raises(ParityValidationError, match="G10_NON_FLOAT_KIND"):
             grade_parity_record(decl_wt, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
 
@@ -1005,7 +1020,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_keys={"atom_types": "{input_sha256}/atom_types"},
             compared_calls=[call_1, call_1_ref, call_2, call_2_ref],
         )
-        seed_passing_nc(store_dir, cat_dir, "nc-fake-both-rej-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "nc-fake-both-rej-v1", "u1", per_input={"a": {"agreed": False}})
         graded = grade_parity_record(decl_path, parity_store=store_dir, catalog_dir=cat_dir, track_run=False)
         cell = graded.result["cells"][0]
         assert cell["verdict"] == "fail", cell
@@ -1057,7 +1072,7 @@ class TestPerInputSealedDumpScoping:
             reference_dump_sha256=partial_dump.dump_sha256,
             compared_calls=[call_1, call_1_ref, call_2, call_2_ref],
         )
-        seed_passing_nc(store_dir, cat_dir, "ok-both-rej-v1", "u1")
+        seed_passing_nc(store_dir, cat_dir, "ok-both-rej-v1", "u1", per_input={"a": {"agreed": False}})
         graded_ok = grade_parity_record(
             decl_ok_rej, parity_store=store_dir, catalog_dir=cat_dir, track_run=False
         )
