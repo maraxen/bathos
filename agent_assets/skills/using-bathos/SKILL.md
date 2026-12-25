@@ -1156,6 +1156,6 @@ Device mismatches and silent CPU fallbacks invalidate benchmarks and cause hard-
 - **Setting a tolerance basis (`decomposition_floor`, `published_precision`, `owner_stated`) or `[rng]` strategy (`C-RNG0`, `injected_stream`)** → `references/parity-tolerances-and-rng.md`
 - **Splitting `[[component]]` seams (`C-NP`, first divergence), `[[waiver]]` rules, or `incompatibility` / `precision_amplification` classes** → `references/parity-components-waivers-incompat.md`
 - **Choosing `confirmatory` vs `exploratory` mode or amending a parity record after results (routes V/P/R, `[holdout]`)** → `references/parity-modes-and-amendments.md`
-- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, `L3`) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`
+- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, the transcript search) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`
 - **AGENTS.md** (bathos repo): bathos architecture, schema versions, backlog
 - **Global rules**: `~/.claude/rules/ephemeral_scripts.md` — inline vs tracked scripts (the synthetic-ground-truth rule formerly in `~/.claude/rules/BATHOS.md` is folded into **Discipline** above)

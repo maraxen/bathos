@@ -2004,12 +2004,24 @@ def _format_audit_summary(val: Any) -> str:
     return str(val)
 
 
+def _level_achieved_text(prov: Mapping[str, Any]) -> str:
+    """The level as rendered. ``_build_provenance_section`` reads it from the result, where the
+    grader does not write it; the clean-room audit is a separate record that no report pins."""
+    level = prov.get("level_achieved", "not computed")
+    if level == "not computed" and prov.get("clean_room"):
+        return (
+            "not in this report (`bth cleanroom audit` with this record's id computes it, and "
+            "states the transcript search beside it; the search is separate from the L levels)"
+        )
+    return str(level)
+
+
 def _format_provenance_summary(val: Any) -> str:
     if isinstance(val, Mapping):
         mods = val.get("modules") or []
         return (
             f"clean_room={val.get('clean_room')}, level_claimed={val.get('level_claimed')}, "
-            f"level_achieved={val.get('level_achieved', 'not computed')}, modules={len(mods)}"
+            f"level_achieved={_level_achieved_text(val)}, modules={len(mods)}"
         )
     return str(val)
 
@@ -3144,7 +3156,7 @@ def render_report_markdown(
         l2_lines.append(
             f"- **Clean-room:** {prov_obj.get('clean_room')}, "
             f"level_claimed={prov_obj.get('level_claimed')}, "
-            f"level_achieved={prov_obj.get('level_achieved', 'not computed')}"
+            f"level_achieved={_level_achieved_text(prov_obj)}"
         )
         for mod in prov_obj.get("modules") or ():
             if isinstance(mod, Mapping):
@@ -3528,7 +3540,7 @@ def render_report_html(
         prov_html = (
             f"<p>Clean-room={_e(prov_obj.get('clean_room'))}, "
             f"level_claimed={_e(prov_obj.get('level_claimed'))}, "
-            f"level_achieved={_e(prov_obj.get('level_achieved', 'not computed'))}</p>"
+            f"level_achieved={_e(_level_achieved_text(prov_obj))}</p>"
             f"<ul>{prov_items}</ul>"
         )
     else:
