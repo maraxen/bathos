@@ -36,7 +36,11 @@ It adds:
 
 **Decided by the owner, 24 December 2026:** the first screen of the mock works; the spec must cover how
 things are linked and interactive for seeing the chain of evidence and related code; the parity report
-comes first. Everything else is a proposal.
+comes first.
+
+**Decided by the owner, 25 December 2026:** the six hard rules in section 9; "independently checked" and
+"consequence stated" are marks, not hard rules; code shows as links, with excerpts opt-in per repository;
+recording the owner's acceptance of a difference waits for a later version.
 
 **Not here:** evidence design up to the run of the original (the campaign's companion spec), grading,
 other reports. Nothing in steps 1 to 4 changes the report schema, a verdict, the register or a limit.
@@ -252,7 +256,8 @@ no long run. Elsewhere they check that the command parses. Several messages in P
 A new required field must name the field it replaces, or the fault it catches. A hard rule that stops honest work
 twice without a real catch is reviewed.
 
-This is the master list for this spec and its companion. **The owner approves the final list.**
+This is the master list for this spec and its companion. **The owner approved rules 1 to 6, 9 and 10 on 25 December
+2026.** A change to them goes back to the owner.
 
 | # | Rule | Kind | Real case |
 |---|---|---|---|
@@ -272,8 +277,7 @@ This is the master list for this spec and its companion. **The owner approves th
 
 - **Rule 2 follows the owner's words:** a check "must catch the mildest planted error larger than the limit in
   some subset of variants". How to size the error is the companion spec's subject.
-- **Rules 9 and 10 are softer than in the campaign strategy,** which lists both as holding for every port. That is
-  for the owner to decide.
+- **Rules 9 and 10 are marks by the owner's decision.** The campaign strategy draft lists both as holding for every port.
 - The status uses these rules only in the reader view. It cannot change a grade.
 
 **What the tool can check today:**
@@ -294,7 +298,7 @@ close it.
 
 | Step | Contents | Needs |
 |---|---|---|
-| 1 | Notes, pack builder, `pack check`; answer, difference, judgement, cell and run nodes | 0.24.1 with PR 282; owner's approval of rules 1 to 7 |
+| 1 | Notes, pack builder, `pack check`; answer, difference, judgement, cell and run nodes | 0.24.1 with PR 282 |
 | 2 | Reader view and trace panel | Step 1 |
 | 3 | Code and data nodes | Step 1 |
 | 4 | `--trace` and export | Steps 1 and 3 |
@@ -345,10 +349,3 @@ the page alone. The owner judges both.
 
 Not taken: the challenger advised never embedding code. The owner asked for related code blocks, so excerpts stay,
 by explicit option.
-
-## 12. Questions for the owner
-
-1. Is the rule list in section 9 right? In particular, may "independently checked" and "consequence stated" be
-   marks and not hard rules?
-2. Should excerpts of code be opt-in per repository, with links as the default?
-3. May the owner's acceptance of a difference wait for a later version?
