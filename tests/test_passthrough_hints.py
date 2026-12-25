@@ -351,8 +351,10 @@ def test_cli_run_with_correct_campaign_id_is_unchanged(tmp_path, tmp_catalog, mo
     monkeypatch.setenv("BTH_CATALOG_DIR", str(tmp_catalog))
     monkeypatch.setattr(sys, "argv", ["bth", "run", str(script), "--campaign-id", campaign.id])
 
+    # The folder is no git repository, so the pushed-code check needs a reason.
+    allow = ["--bth-allow-unpushed-reason", "test"]
     res = CyclopticRunner().invoke(
-        app, ["run", str(script), "--campaign-id", campaign.id, "--no-sidecar"]
+        app, ["run", str(script), "--campaign-id", campaign.id, "--no-sidecar", *allow]
     )
     assert res.exit_code == 0
     assert "passes" not in res.stderr
