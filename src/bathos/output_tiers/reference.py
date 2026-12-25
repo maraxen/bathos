@@ -433,6 +433,32 @@ def run_end_payload(
     return {"phase": PHASE_RUN_END, "output_metadata": entries}
 
 
+def with_run_end(entry: dict[str, Any], recorded: Any) -> dict[str, Any]:
+    """*entry* carrying the facts *recorded* took at the run's end, if it has any.
+
+    A legacy catalog re-reads ``output_metadata`` at every compaction. ``run_end`` is the part that is
+    never re-read, so a later change to the file can be told from what the run left.
+    """
+    kept = recorded.get("run_end") if isinstance(recorded, dict) else None
+    if not isinstance(kept, dict):
+        return entry
+    out = {**entry, "run_end": kept}
+    if kept.get("relpath"):
+        out["relpath"] = kept["relpath"]
+    return out
+
+
+def legacy_run_end_metadata(
+    output_paths: Iterable[str], *, fs_root: Path, cwd: Path
+) -> list[dict[str, Any]]:
+    """``output_metadata`` for a legacy catalog's run record, taken as the run ends."""
+    out: list[dict[str, Any]] = []
+    for e in run_end_payload(output_paths, [], fs_root=fs_root, cwd=cwd)["output_metadata"]:
+        facts = {k: v for k, v in e.items() if k not in ("path", "phase")}
+        out.append({"path": e["path"], **facts, "run_end": facts})
+    return out
+
+
 # --- reference precedence -----------------------------------------------------------------------
 
 

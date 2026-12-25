@@ -3490,9 +3490,7 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
     """Drop from *replayed* what a headline reads and a result of an older version does not hold."""
-    held = {
-        str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c
-    }
+    held = {str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c}
     for cell in replayed.get("cells") or ():
         if str(cell.get("cell_id")) not in held:
             cell.pop("port_refused_inputs", None)
@@ -3595,6 +3593,7 @@ def _evaluate_cell(
     saw_failed_run_status = False
     saw_terminal_without_evidence = False
     saw_unknown_run = False
+    lost_runs: list[str] = []  # cell evidence whose run is in neither the catalog nor a receipt
     saw_wrong_project = False
     evidence_run_ids: list[str] = []
 
@@ -3639,6 +3638,7 @@ def _evaluate_cell(
             continue
         if run is None:
             saw_unknown_run = True
+            lost_runs.append(rid)
             continue
         if run.project_slug.strip().lower() != expected_slug_norm:
             saw_wrong_project = True
@@ -3778,7 +3778,7 @@ def _evaluate_cell(
     if is_waived:
         base_row["verdict"] = "waived"
         base_row["flags"] = list(extra_flags)
-    elif bool(plan_cell.get("not_exposed", False)):
+    elif bool(plan_cell.get("not_exposed", False)) and not lost_runs:
         base_row["verdict"] = "not_covered"
         if instrumentation == "black_box":
             base_row["flags"] = [FLAG_NOT_EXPOSED, *extra_flags]
@@ -4406,6 +4406,18 @@ def _evaluate_cell(
             for fl in tier_flags:
                 if fl not in base_row["flags"]:
                     base_row["flags"].append(fl)
+
+    # A cell with evidence that cannot be read is not one without evidence: the lost result may have
+    # failed. Neither leaving it out nor passing on the rest is known to be right.
+    if lost_runs and base_row["verdict"] != "waived":
+        if base_row["verdict"] in ("pass", "not_run", "not_covered"):
+            base_row["verdict"] = "inconclusive"
+        named = ", ".join(sorted(set(lost_runs)))
+        base_row["reason"] = (
+            f"evidence of run {named} is in the store but the run is in neither the catalog nor "
+            "a readable receipt: ingest its bundle again (bth parity ingest), or, for a run from "
+            "a catalog, grade with the catalog that holds it"
+        )
 
     if cell_ev_levels_out is not None:
         cell_ev_levels_out[cell_id] = tuple(str(ev["evidence_level"]) for ev in per_run_evals)
@@ -5131,7 +5143,7 @@ def _build_result_payload(
         ).encode("utf-8")
     ).hexdigest()
 
-    # A cell is not exposed only if no ingested run has evidence for it. With several ingests, one
+    # A cell is not exposed only if nothing in the store is evidence for it. With several ingests, one
     # made for another version of the declaration says nothing about this one.
     standalone_not_exposed: set[str] = {
         str(cid)
@@ -5139,7 +5151,7 @@ def _build_result_payload(
         if len(standalone_receipts) == 1
         or receipt.get("canonical_declaration_sha256") == graded_decl_canon_sha
         for cid in receipt.get("not_exposed_cells") or ()
-    } - {str(m["cell_id"]) for m in all_manifests if str(m.get("run_id")) in standalone_run_ids}
+    } - {str(m["cell_id"]) for m in all_manifests}
 
     clock_runs_by_id = (
         _load_runs_by_id(

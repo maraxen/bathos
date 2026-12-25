@@ -16,6 +16,7 @@ from pathlib import Path
 import duckdb
 
 from bathos.catalog import CorruptFragment, iter_run_fragments, read_runs_report
+from bathos.output_tiers.reference import with_run_end
 from bathos.schema import CURRENT_SCHEMA_VERSION, Run
 from bathos.telemetry import event
 from bathos.walk import iter_project_files
@@ -910,7 +911,9 @@ def _ingest_anchor_fragments(con: duckdb.DuckDBPyConnection, catalog_dir: Path) 
     return len(records)
 
 
-def _ingest_stepback_fragments(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> tuple[int, int]:
+def _ingest_stepback_fragments(
+    con: duckdb.DuckDBPyConnection, catalog_dir: Path
+) -> tuple[int, int]:
     """Re-derive warm stepback_reviews and stepback_escalations from cool fragments.
 
     Spec 261027 Section 8.2 & 8.3.
@@ -1122,7 +1125,9 @@ def compact(
                 event("catalog.duckdb_lock_wait", waited_ms=int(waited_ms), db_path=str(db_path))
 
             # Initialize schema meta table if it doesn't exist
-            con.execute("CREATE TABLE IF NOT EXISTS _schema_meta (key TEXT PRIMARY KEY, value TEXT)")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS _schema_meta (key TEXT PRIMARY KEY, value TEXT)"
+            )
 
             # Initialize schema migrations audit table if it doesn't exist
             con.execute("""
@@ -1279,7 +1284,10 @@ def compact(
                     # metadata: cool wins, but `reaped` is warm-only (merged in by reap.py
                     # after a rebuild) and must survive.
                     cool_metadata = run.metadata or "{}"
-                    if cool_metadata.strip() in ("", "{}") and (existing[5] or "{}").strip() != "{}":
+                    if (
+                        cool_metadata.strip() in ("", "{}")
+                        and (existing[5] or "{}").strip() != "{}"
+                    ):
                         # An empty cool metadata never replaces real warm metadata: `bth repair`
                         # re-exports warm-only runs to cool without metadata.
                         cool_metadata = existing[5]
@@ -1313,7 +1321,10 @@ def compact(
                         *existing[:3],
                         existing[3] or None,
                         *existing[4:6],
-                        *(_warm_finish_value(c, v) for c, v in zip(_REFRESH_FINISH_COLS, existing[7:])),
+                        *(
+                            _warm_finish_value(c, v)
+                            for c, v in zip(_REFRESH_FINISH_COLS, existing[7:])
+                        ),
                     )
                     if warm_state != fresh_state:
                         set_cols = [
@@ -1341,6 +1352,11 @@ def compact(
                         except (json.JSONDecodeError, TypeError, KeyError):
                             stored_meta = {}
 
+                        try:
+                            at_end = {m["path"]: m for m in json.loads(run.output_metadata or "[]")}
+                        except (json.JSONDecodeError, TypeError, KeyError):
+                            at_end = {}
+
                         refreshed = []
                         for output_path in run.output_paths:
                             prev = stored_meta.get(output_path, {})
@@ -1353,7 +1369,12 @@ def compact(
                                 and prev.get("sha256") is not None
                             ):
                                 fresh["sha256"] = prev["sha256"]
-                            refreshed.append({"path": output_path, **fresh})
+                            refreshed.append(
+                                with_run_end(
+                                    with_run_end({"path": output_path, **fresh}, prev),
+                                    at_end.get(output_path),
+                                )
+                            )
 
                         con.execute(
                             "UPDATE runs SET output_metadata = ? WHERE id = ?",
@@ -1465,7 +1486,8 @@ def compact(
                     run.postmortem_path = rel_path
                     run.postmortem_hypothesis_status = pm.hypothesis_status
                     run.postmortem_has_anomalies = any(
-                        v and str(v).lower() != "none" for v in getattr(pm, "anomalies", {}).values()
+                        v and str(v).lower() != "none"
+                        for v in getattr(pm, "anomalies", {}).values()
                     )
                     run.postmortem_summary = pm.summary
                     run.postmortem_asset_links = json.dumps(pm.asset_links)
@@ -1480,9 +1502,15 @@ def compact(
                 # Collect output metadata
                 output_metadata = []
                 if run.output_paths:
+                    try:
+                        at_end = {m["path"]: m for m in json.loads(run.output_metadata or "[]")}
+                    except (json.JSONDecodeError, TypeError, KeyError):
+                        at_end = {}
                     for output_path in run.output_paths:
                         meta = _collect_output_metadata(output_path)
-                        output_metadata.append({"path": output_path, **meta})
+                        output_metadata.append(
+                            with_run_end({"path": output_path, **meta}, at_end.get(output_path))
+                        )
 
                 # Serialize metadata to JSON
                 output_metadata_json = json.dumps(output_metadata) if output_metadata else "[]"

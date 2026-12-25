@@ -5231,6 +5231,22 @@ def _run_script_body(
         )
         run = dataclasses.replace(run, output_paths=output_paths)
 
+    if not current_mode() and output_paths:
+        # A legacy catalog has no run-end event: the run record itself keeps what the outputs were.
+        from bathos.output_tiers.reference import legacy_run_end_metadata
+        from bathos.workspace import resolve_workspace
+
+        try:
+            run.output_metadata = json.dumps(
+                legacy_run_end_metadata(
+                    output_paths,
+                    fs_root=resolve_workspace(durable_root).fs_root,
+                    cwd=durable_root,
+                )
+            )
+        except Exception as e:  # noqa: BLE001 - recording must never fail a finished run
+            event("run.error", phase="run_end_hashes", exc_type=type(e).__name__, exc_msg=str(e))
+
     if current_mode():
         # run.outputs_hashed (new at run end, flag-on only -- legacy leaves
         # output_metadata to be recomputed at compact, so there is no legacy

@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import tomlkit
 
 from bathos.cli_cyclopts import app
 from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
+from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.ingest import ParityIngestError, ingest_parity_bundle
 from tests import test_parity_raised_calls as raised_calls
 from tests._parity_clock import freeze_ledger_clock
+from tests._parity_compared_calls import matching_both_sides
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import install_declare_seed
 from tests.test_parity_wp32 import (
@@ -360,7 +364,10 @@ def test_ingest_refuses_a_per_input_cell(tmp_path: Path, monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize("refused", [0, 2])
 def test_per_input_table_survives_export_and_import(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], refused: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    refused: int,
 ) -> None:
     """Debt 4492 (1): the import replays to the exporter's bytes, with and without refusals."""
     install_declare_seed(monkeypatch, sys.modules[raised_calls.__name__])
@@ -389,3 +396,88 @@ def test_per_input_table_survives_export_and_import(
         tmp_path / "paper_out",
     )
     assert code == 0, out
+
+
+@pytest.mark.parametrize("damage", ["gone", "truncated", "unreadable"])
+def test_evidence_of_a_run_that_cannot_be_found_is_never_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], damage: str
+) -> None:
+    """A 0.24.0 store lost the first receipt at the second ingest; the cell's evidence stayed."""
+    if damage == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads everything")
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    for name in ("precision", "seed"):
+        ingest_parity_bundle(_parity_run(env, name, f"out_{name}"), parity_store=store)
+    receipts = sorted((store / "standalone_runs" / REC).glob("*.json"))
+    lost = receipts[0]
+    run_id = json.loads(lost.read_text(encoding="utf-8"))["runs"][0]["id"]
+    if damage == "gone":
+        lost.unlink()
+    elif damage == "truncated":
+        lost.write_bytes(lost.read_bytes()[:40])
+    else:
+        lost.chmod(0)
+
+    _code, out = _grade(capsys, env, store, env["cat"])
+    lost.exists() and lost.chmod(0o644)
+    cells = _result(env)["cells"]
+    (cell,) = [c for c in cells if run_id in c["evidence_run_ids"]]
+    assert cell["verdict"] == "inconclusive", cells
+    assert "unknown_evidence_run" in cell["flags"]
+    assert run_id in cell["reason"] and "ingest" in cell["reason"]
+    assert [c["verdict"] for c in cells if c is not cell] == ["pass"]
+    assert all("reason" not in c for c in cells if c is not cell)
+    assert "PASSES" not in out, out
+    assert f"RUN NOT FOUND [{cell['cell_id'][:12]}]" in out and run_id in out, out
+
+
+def test_a_cell_with_catalog_evidence_is_not_left_out_and_a_lost_run_reads_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    ingest_parity_bundle(_parity_run(env, "precision", "out_a"), parity_store=store)
+    _grade(capsys, env, store, env["cat"])
+    cells = _result(env)["cells"]
+    assert cells[1]["verdict"] == "not_covered", cells
+
+    # Evidence for the cell the receipt calls not exposed, from a run the catalog holds.
+    arrays = {"scores": np.array([1.0], dtype=np.float32)}
+    write_cell_evidence(
+        store=env["store"],
+        record_id=REC,
+        cell_id=cells[1]["cell_id"],
+        run_id="run_nc_wp32_1",
+        ours_arrays=arrays,
+        reference_arrays=arrays,
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=matching_both_sides(arrays, arrays),
+    )
+    _grade(capsys, env, store, env["cat"])
+    assert _result(env)["cells"][1]["verdict"] != "not_covered"
+
+    # The same store with the first run's receipt gone: the report and the audit still read it.
+    (receipt,) = (store / "standalone_runs" / REC).glob("*.json")
+    receipt.unlink()
+    _grade(capsys, env, store, env["cat"])
+    assert "reason" in _result(env)["cells"][0]
+    args = ("--decl-path", env["decl"], "--parity-store", store, "--catalog-dir", env["cat"])
+    result_path, report = tmp_path / "result.json", tmp_path / "report.json"
+    code, out = _bth(capsys, "parity", "report", "build", result_path, *args, "--out", report)
+    assert code == 0, out
+    code, out = _bth(capsys, "parity", "audit", REC, "--parity-store", store)
+    assert "reason" not in out and "Traceback" not in out, out
+    assert code == 0, out
+    code, out = _bth(
+        capsys,
+        "parity",
+        "export",
+        report,
+        "--result-path",
+        result_path,
+        *args,
+        "--out",
+        tmp_path / "rec.tar",
+    )
+    assert code != 0 and not (tmp_path / "rec.tar").exists(), out

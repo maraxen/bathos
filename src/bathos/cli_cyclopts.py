@@ -4224,6 +4224,9 @@ def parity_grade_cmd(
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
         for p in res.result.get("raised_calls") or ():
             print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
+        for cell in res.result.get("cells") or ():
+            if cell.get("reason"):
+                print(f"RUN NOT FOUND [{cell['cell_id'][:12]}]: {cell['reason']}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "

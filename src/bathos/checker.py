@@ -142,7 +142,11 @@ def rebaseline_run_outputs(
     before this change.
     """
     from bathos.compact import _collect_output_metadata
-    from bathos.output_tiers.reference import filter_output_relpath, relpath_under_any_root
+    from bathos.output_tiers.reference import (
+        filter_output_relpath,
+        relpath_under_any_root,
+        with_run_end,
+    )
     from bathos.runlog.emit import emit_or_legacy, unit_of_work
 
     decl_roots, decl_include, decl_exclude = _resolve_run_outputs_filter(
@@ -160,7 +164,15 @@ def rebaseline_run_outputs(
         ):
             continue
         filtered_paths.append(p)
-    output_metadata = [{"path": p, **_collect_output_metadata(p)} for p in filtered_paths]
+    try:
+        at_end = {m["path"]: m for m in json.loads(run.output_metadata or "[]")}
+    except (json.JSONDecodeError, TypeError, KeyError):
+        at_end = {}
+    # A new baseline for drift replaces the current facts, never what the run left.
+    output_metadata = [
+        with_run_end({"path": p, **_collect_output_metadata(p)}, at_end.get(p))
+        for p in filtered_paths
+    ]
 
     with unit_of_work(catalog_dir):
 
@@ -244,7 +256,11 @@ def _resolve_local_output_path(
                 )
                 if isinstance(adopted_list, list):
                     for ae in adopted_list:
-                        if isinstance(ae, dict) and ae.get("relpath") == relpath and ae.get("external_root"):
+                        if (
+                            isinstance(ae, dict)
+                            and ae.get("relpath") == relpath
+                            and ae.get("external_root")
+                        ):
                             ext_root = ae.get("external_root")
                             break
             except (json.JSONDecodeError, TypeError):
@@ -313,7 +329,9 @@ def _resolve_run_outputs_filter(
                         out = json.loads(row[0]) if isinstance(row[0], str) else row[0]
                         if isinstance(out, dict):
                             return (
-                                tuple(str(x) for x in (out.get("roots") or []) if isinstance(x, str)),
+                                tuple(
+                                    str(x) for x in (out.get("roots") or []) if isinstance(x, str)
+                                ),
                                 tuple(
                                     str(x) for x in (out.get("include") or []) if isinstance(x, str)
                                 ),

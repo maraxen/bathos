@@ -425,7 +425,7 @@ class TestMinimalGraderAndNCs:
         assert cell["verdict"] == "inconclusive"
         assert cell["flags"] == ["side_not_invoked"]
 
-    def test_b1_unknown_run_and_missing_catalog_give_not_run(self, tmp_path: Path) -> None:
+    def test_b1_unknown_run_and_missing_catalog_are_inconclusive(self, tmp_path: Path) -> None:
         _repo, store, cat, decl_path, decl = self._setup_workspace(tmp_path)
         declare_parity_record(decl_path, parity_store=store)
         cid = _cell_id_from_decl(decl)
@@ -444,7 +444,9 @@ class TestMinimalGraderAndNCs:
         g_unknown = grade_parity_record(
             decl_path, parity_store=store, catalog_dir=cat, track_run=False
         )
-        assert g_unknown.result["cells"][0]["verdict"] == "not_run"
+        cell = g_unknown.result["cells"][0]
+        assert cell["verdict"] == "inconclusive"
+        assert "run-unknown-not-in-catalog" in cell["reason"]
         assert g_unknown.result["evidence_runs"][0]["status"] == "unknown"
         assert g_unknown.result["evidence_runs"][0]["validity_state"] == "unknown"
 
@@ -452,7 +454,7 @@ class TestMinimalGraderAndNCs:
         g_missing = grade_parity_record(
             decl_path, parity_store=store, catalog_dir=missing_cat, track_run=False
         )
-        assert g_missing.result["cells"][0]["verdict"] == "not_run"
+        assert g_missing.result["cells"][0]["verdict"] == "inconclusive"
 
     def test_b3_zero_length_and_all_nan_through_grader_never_pass(self, tmp_path: Path) -> None:
         _repo, store, cat, decl_path, decl = self._setup_workspace(tmp_path)
@@ -2488,7 +2490,7 @@ class TestMinimalGraderAndNCs:
             legacy_dir / "run_old.parquet",
         )
 
-        # Prefix of an existing run_id must NOT match (treated as unknown -> not_run)
+        # Prefix of an existing run_id must NOT match (treated as unknown -> inconclusive)
         _o_ex = np.array([1.0], dtype=np.float32)
         write_cell_evidence(
             store=store_dir,
@@ -2507,7 +2509,7 @@ class TestMinimalGraderAndNCs:
             evidence_run_ids=["run-exact"],
             track_run=False,
         )
-        assert g_prefix.result["cells"][0]["verdict"] == "not_run"
+        assert g_prefix.result["cells"][0]["verdict"] == "inconclusive"
 
         # Exact run_id resolves cleanly from warm/index catalog despite incompatible cool fragment
         _o_full = np.array([1.0], dtype=np.float32)
