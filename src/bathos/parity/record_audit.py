@@ -1969,12 +1969,16 @@ def _check_cleanroom_links(
     result_obj: Mapping[str, Any] | None,
     breaks: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Verify WP24 deny-log and WP25 L3 audit links when the record declares ``clean_room`` (WP29b)."""
+    """Verify WP24 deny-log and WP25 trace audit links when the record declares ``clean_room`` (WP29b)."""
     if not _record_is_clean_room(declaration, result_obj):
         return None
 
     from bathos.errors import CleanroomAuditError, CleanroomDenyLogError
-    from bathos.parity.cleanroom_audit import cleanroom_audit_path, load_cleanroom_audit
+    from bathos.parity.cleanroom_audit import (
+        audit_currency,
+        cleanroom_audit_path,
+        load_cleanroom_audit,
+    )
     from bathos.parity.cleanroom_policy import deny_log_path, read_deny_log
 
     log_path = deny_log_path(store)
@@ -2016,14 +2020,14 @@ def _check_cleanroom_links(
         _add_break(
             breaks,
             "SHA_MISMATCH:cleanroom_audit",
-            f"Clean-room L3 audit path {cr_audit_path} is a symlink (refused)",
+            f"Clean-room trace audit path {cr_audit_path} is a symlink (refused)",
             path=str(cr_audit_path),
         )
     elif not cr_audit_path.is_file():
         _add_break(
             breaks,
             "CLEANROOM_LOG_MISSING",
-            f"Clean-room L3 audit missing at {cr_audit_path} for clean_room record {record_id!r}",
+            f"Clean-room trace audit missing at {cr_audit_path} for clean_room record {record_id!r}",
             path=str(cr_audit_path),
             artifact="cleanroom_audit",
         )
@@ -2034,7 +2038,7 @@ def _check_cleanroom_links(
             _add_break(
                 breaks,
                 "SHA_MISMATCH:cleanroom_audit",
-                f"Clean-room L3 audit at {cr_audit_path} failed integrity verification: {exc}",
+                f"Clean-room trace audit at {cr_audit_path} failed integrity verification: {exc}",
                 path=str(cr_audit_path),
             )
         else:
@@ -2042,7 +2046,7 @@ def _check_cleanroom_links(
                 _add_break(
                     breaks,
                     "SHA_MISMATCH:cleanroom_audit",
-                    f"Clean-room L3 audit at {cr_audit_path} record_id mismatch for {record_id!r}",
+                    f"Clean-room trace audit at {cr_audit_path} record_id mismatch for {record_id!r}",
                     path=str(cr_audit_path),
                 )
             elif log_entries:
@@ -2079,6 +2083,13 @@ def _check_cleanroom_links(
                 and str(sess.get("session_id") or "").strip()
             ):
                 imp_sids.add(str(sess["session_id"]).strip())
+    stale_reasons: list[str] = []
+    if cr_audit is not None:
+        try:
+            stale_reasons = audit_currency(store, cr_audit)
+        except CleanroomAuditError as exc:
+            stale_reasons = [f"the audit could not be checked against the store: {exc}"]
+    current = cr_audit if isinstance(cr_audit, Mapping) and not stale_reasons else None
     return {
         "deny_log_path": str(log_path),
         "deny_log_entry_count": len(log_entries),
@@ -2086,10 +2097,14 @@ def _check_cleanroom_links(
         "cleanroom_audit_sha256": (
             cr_audit.get("sha256") if isinstance(cr_audit, Mapping) else None
         ),
-        "level_achieved": (
-            cr_audit.get("level_achieved") if isinstance(cr_audit, Mapping) else None
+        "level_achieved": current.get("level_achieved") if current else None,
+        "l3": current.get("l3") if current else None,
+        "display_level": current.get("display_level") if current else None,
+        "level_notices": list(current.get("level_notices") or ()) if current else [],
+        "stale_level_achieved": (
+            cr_audit.get("level_achieved") if stale_reasons and cr_audit else None
         ),
-        "l3": cr_audit.get("l3") if isinstance(cr_audit, Mapping) else None,
+        "stale_reasons": stale_reasons,
         "implementer_sessions": sorted(imp_sids),
     }
 
@@ -2588,7 +2603,7 @@ def _check_discrepancies_and_attributions(
                         _add_break(
                             breaks,
                             "DISCREPANCY_JUDGEMENT_INVALID",
-                            f"Clean-room L3 implementer_view_sha256 {expected_impl_sha!r} != {view.implementer_view_sha256!r}",
+                            f"Clean-room implementer_view_sha256 {expected_impl_sha!r} != {view.implementer_view_sha256!r}",
                         )
 
     if has_attr:

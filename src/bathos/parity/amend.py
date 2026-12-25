@@ -66,6 +66,7 @@ from bathos.parity.ledger import (
     read_entries,
     refresh_index,
 )
+from bathos.parity.provenance import check_spec_sha256_append_only, extract_spec_sha256_chain
 from bathos.parity.schema import AMENDMENT_PHASES, ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
@@ -361,6 +362,22 @@ def _collect_prior_evidence_runs(
     return tuple(sorted(affected))
 
 
+def _refuse_replaced_spec_chain(
+    store: ParityStore, prev_decl_sha: str, data: Mapping[str, Any], label: str
+) -> None:
+    """Refuse an amendment that does not keep the declared ``spec_sha256`` chain as a prefix."""
+    if not store.has(prev_decl_sha):
+        return
+    prior = tomllib.loads(store.get_bytes(prev_decl_sha).decode("utf-8"))
+    issues = check_spec_sha256_append_only(
+        extract_spec_sha256_chain(prior),
+        extract_spec_sha256_chain(data),
+        prior_label=f"superseded declaration {label}",
+    )
+    if issues:
+        raise ParityValidationError(issues)
+
+
 def _has_declared_results_seen(data: Mapping[str, Any]) -> bool:
     if "results_seen" in data:
         return True
@@ -551,6 +568,8 @@ def amend_parity_record(
         )
 
     supersedes_ref = f"{record_id}@{prev_decl_sha[:12]}"
+
+    _refuse_replaced_spec_chain(store, prev_decl_sha, data, supersedes_ref)
 
     doc = tomlkit.parse(raw_bytes.decode("utf-8"))
     parity_tbl: Any = doc["parity"]
