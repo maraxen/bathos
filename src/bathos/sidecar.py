@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 import tomllib
 import types
 import typing
@@ -4369,6 +4370,7 @@ NON_PASS_OUTCOME_LABELS = frozenset(
 NON_PASS_OUTCOME_SUFFIXES = ("_invalid", "_fail", "_failed", "_rejected")
 # Rejecting the null hypothesis is the usual name of a supporting result.
 _NULL_REJECTED_LABEL = re.compile(r"(^|_)(null|h0)_rejected$")
+_NEGATED_LABEL = re.compile(r"(^|_)(non|not)_")
 
 
 def is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
@@ -4389,8 +4391,16 @@ def is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
         return False
     if controls is not None and label in (controls.positive_outcome or ()):
         return True
+    return is_pass_direction_name(label)
+
+
+def is_pass_direction_name(label: str) -> bool:
+    """The label rules alone, for when no declaration can be read."""
+    low = label.lower()
+    if label in RESERVED_OUTCOME_LABELS:
+        return False
     if _NULL_REJECTED_LABEL.search(low):
-        return True
+        return not _NEGATED_LABEL.search(low)
     return low not in NON_PASS_OUTCOME_LABELS and not low.endswith(NON_PASS_OUTCOME_SUFFIXES)
 
 
@@ -5254,12 +5264,15 @@ def load_frozen_sidecar(
     run_id: str = "",
     db=None,
 ) -> Sidecar | None:
-    """Load a frozen Sidecar from catalog snapshots or runlog events when the source path is gone."""
+    """Load a frozen Sidecar from catalog snapshots, the run's events or the sidecar cache.
+
+    A copy stored under a recorded sha256 is used only if its bytes still hash to it.
+    """
     if catalog_dir is not None and sidecar_sha256:
         try:
-            snap = sidecar_snapshot_path(catalog_dir, sidecar_sha256)
-            if snap.is_file():
-                return parse_sidecar(snap)
+            found = _parse_if_sha(sidecar_snapshot_path(catalog_dir, sidecar_sha256), sidecar_sha256)
+            if found is not None:
+                return found
         except (OSError, ValueError, SidecarError) as e:
             logger.debug("Frozen sha256 snapshot unreadable for %s: %s", sidecar_sha256, e)
 
@@ -5269,13 +5282,16 @@ def load_frozen_sidecar(
             if run_snap.is_file():
                 payload = json.loads(run_snap.read_text())
                 snap_sha = payload.get("sidecar_sha256") or ""
-                if snap_sha:
-                    toml_snap = sidecar_snapshot_path(catalog_dir, snap_sha)
-                    if toml_snap.is_file():
-                        return parse_sidecar(toml_snap)
-                decl = payload.get("declaration")
-                if isinstance(decl, dict) and decl:
-                    return Sidecar.from_declaration(decl)
+                # A record for other bytes than the run's own is not the run's declaration.
+                if not sidecar_sha256 or snap_sha == sidecar_sha256:
+                    if snap_sha:
+                        toml_snap = sidecar_snapshot_path(catalog_dir, snap_sha)
+                        found = _parse_if_sha(toml_snap, snap_sha)
+                        if found is not None:
+                            return found
+                    decl = payload.get("declaration")
+                    if isinstance(decl, dict) and decl:
+                        return Sidecar.from_declaration(decl)
         except (OSError, ValueError, json.JSONDecodeError, SidecarError) as e:
             logger.debug("Frozen per-run snapshot unreadable for %s: %s", run_id, e)
 
@@ -5285,7 +5301,84 @@ def load_frozen_sidecar(
             return Sidecar.from_declaration(decl)
         except SidecarError as e:
             logger.debug("Frozen event declaration unreadable for %s: %s", run_id, e)
+
+    if sidecar_sha256:
+        # ``bth run`` caches the bytes it ran with here.
+        cache = Path.home() / ".bth" / "sidecar-cache"
+        for cached in (cache / sidecar_sha256[:2], cache):
+            try:
+                found = _parse_if_sha(cached / f"{sidecar_sha256}.bth.toml", sidecar_sha256)
+            except (OSError, SidecarError) as e:
+                logger.debug("Cached sidecar unreadable for %s: %s", sidecar_sha256, e)
+                continue
+            if found is not None:
+                return found
     return None
+
+
+# Parsed sidecars by file identity: a big campaign reads and hashes one file once, not per run.
+_PARSED_BY_FILE: dict[tuple, Sidecar] = {}
+
+
+def _file_key(path: Path) -> tuple:
+    st = path.stat()
+    return (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _parse_once(path: Path) -> Sidecar:
+    key = _file_key(path)
+    found = _PARSED_BY_FILE.get(key)
+    if found is None:
+        found = _PARSED_BY_FILE[key] = parse_sidecar(path)
+    return found
+
+
+_DIGEST_BY_FILE: dict[tuple, str] = {}
+
+
+def _parse_if_sha(path: Path, sha256: str) -> Sidecar | None:
+    """Parse ``path`` only if its bytes hash to ``sha256``; each file version is hashed once."""
+    if not path.is_file():
+        return None
+    key = _file_key(path)
+    digest = _DIGEST_BY_FILE.get(key)
+    if digest is None:
+        digest = _DIGEST_BY_FILE[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != sha256:
+        return None
+    found = _parse_once(path)
+    return found if found.source_sha256 == sha256 else None
+
+
+def changed_file_refuses(path: str | Path, label: str) -> bool:
+    """Whether a sidecar changed since a run marks ``label`` as not supporting.
+
+    For a run whose own declaration is lost. It can only make the verdict stricter: the label
+    rules know nothing of ``is_residual`` or ``negative_outcome``. Never a reason to support.
+    """
+    try:
+        current = _parse_once(Path(path))
+    except (OSError, SidecarError):
+        return False
+    spec = current.outcomes.get(label)
+    controls = current.controls
+    return bool(spec is not None and spec.is_residual) or (
+        controls is not None and label in (controls.negative_outcome or ())
+    )
+
+
+_WARNED_UNAVAILABLE: set[tuple[str, str]] = set()
+
+
+def warn_declaration_unavailable(run_id: str, catalog_dir: Path | None = None) -> None:
+    """Say, once per run, that the run cannot be judged by the declaration it ran with."""
+    key = (str(catalog_dir or ""), run_id)
+    if run_id and key not in _WARNED_UNAVAILABLE:
+        _WARNED_UNAVAILABLE.add(key)
+        print(
+            f"warning: run {run_id[:8]}: the sidecar declaration recorded for it is not available",
+            file=sys.stderr,
+        )
 
 
 def resolve_sidecar_for_run(
@@ -5295,21 +5388,50 @@ def resolve_sidecar_for_run(
     sidecar_sha256: str = "",
     run_id: str = "",
     db=None,
+    warn: bool = True,
 ) -> Sidecar | None:
-    """Parse a run's sidecar from disk (snapshotting it if possible), or fall back to frozen state.
+    """The sidecar a stored run ran with.
 
-    When `sidecar_path` points to a file inside a disappeared `/tmp` worktree, this falls back
-    to the frozen snapshot in `<catalog>/sidecars/snapshots/` or the `run.started` declaration.
-    Raises `SidecarError` if the on-disk file exists at `sidecar_path` but is malformed.
+    The file at ``sidecar_path`` is used only while its sha256 is the recorded one; otherwise a
+    frozen copy is used. With no frozen copy the result is None, never the changed file. A run
+    that recorded no sha256 is read from the file as it is now, with a warning. Raises
+    `SidecarError` for a malformed file of such a run only.
     """
-    if sidecar_path:
-        path_obj = Path(sidecar_path)
-        if path_obj.is_file():
+    path_obj = Path(sidecar_path) if sidecar_path else None
+    live = path_obj is not None and path_obj.is_file()
+    if not sidecar_sha256:
+        if warn and sidecar_path:
+            warn_declaration_unavailable(run_id, catalog_dir)
+        if path_obj is not None and live:
             sidecar = parse_sidecar(path_obj)
             if catalog_dir is not None:
-                snapshot_sidecar_file(path_obj, catalog_dir, sha256=sidecar_sha256, run_id=run_id)
+                snapshot_sidecar_file(path_obj, catalog_dir, run_id=run_id)
             return sidecar
-    return load_frozen_sidecar(catalog_dir, sidecar_sha256=sidecar_sha256, run_id=run_id, db=db)
+        return load_frozen_sidecar(catalog_dir, run_id=run_id, db=db)
+
+    if path_obj is not None and live:
+        try:
+            sidecar = _parse_if_sha(path_obj, sidecar_sha256)
+        except (OSError, SidecarError) as e:
+            logger.debug("Sidecar %s unreadable since run %s: %s", path_obj, run_id, e)
+            sidecar = None
+        if sidecar is not None:
+            if catalog_dir is not None:
+                if sidecar_snapshot_path(catalog_dir, sidecar_sha256).is_file():
+                    snapshot_sidecar_declaration(
+                        sidecar, catalog_dir, run_id=run_id, sha256=sidecar_sha256
+                    )
+                else:
+                    snapshot_sidecar_file(
+                        path_obj, catalog_dir, sha256=sidecar_sha256, run_id=run_id
+                    )
+            return sidecar
+    frozen = load_frozen_sidecar(
+        catalog_dir, sidecar_sha256=sidecar_sha256, run_id=run_id, db=db
+    )
+    if frozen is None and warn:
+        warn_declaration_unavailable(run_id, catalog_dir)
+    return frozen
 
 
 def is_in_enforced_dir(script_path: Path) -> bool:

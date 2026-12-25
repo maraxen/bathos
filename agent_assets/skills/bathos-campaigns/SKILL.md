@@ -451,7 +451,7 @@ Sidecar field: `claim_isolates = ["V_sequence_identity"]`
 ### Connecting probes to the Union Gate
 
 Each probe maps to one or more `[[claim.union_gate.clauses]]` in `claim.bth.toml`.
-A clause is covered when at least one run has all of its `hypothesis_ids` in `claim_discriminates`.
+What covers or contradicts a clause is stated under the Union Gate rules above: a counted run with a pass-direction outcome, and no counted run without one.
 
 Typical pattern: one scaled-divergence probe covers the main-effect clause; one null-injection probe covers the eval-validity clause; one information-ablation probe covers each isolation clause.
 

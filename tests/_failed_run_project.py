@@ -166,7 +166,6 @@ class Project:
 
     def campaign(self, name: str, mode: str) -> str:
         self.bth("campaign", "create", "--name", name, "--mode", mode)
-        out = self.bth("campaign", "ls")
         from bathos.campaigns import read_cool_campaigns
 
         matches = [c.id for c in read_cool_campaigns(self.catalog) if c.name == name]
@@ -177,7 +176,7 @@ class Project:
             row = db.execute("SELECT id FROM campaigns WHERE name = ?", [name]).fetchone()
         finally:
             db.close()
-        assert row, out
+        assert row, self.bth("campaign", "ls")
         return row[0]
 
     def db(self):
@@ -240,10 +239,16 @@ def _sequential_evalue(proj: Project, run_id: str) -> float:
     return script["evalue_product"]
 
 
-def _claim_campaign(proj: Project, run_id: str, *, bound: bool) -> tuple[str, Path]:
+def _claim_campaign(
+    proj: Project, run_id: str, *, bound: bool, parity: bool = True
+) -> tuple[str, Path]:
     cid = proj.campaign("conf", "confirmation")
     claim = proj.root / "c.claim.toml"
-    claim.write_text(CLAIM.replace("@RUN@", run_id if bound else ""), encoding="utf-8")
+    text = CLAIM.replace("@RUN@", run_id if bound else "")
+    if not parity:
+        head, rest = text.split("[[confounds]]", 1)
+        text = head + rest[rest.index("[[claim.discriminability]]") :]
+    claim.write_text(text, encoding="utf-8")
     proj.bth("claim", "register", "c.claim.toml", cid, "--workspace-root", str(proj.root))
     return cid, claim
 

@@ -2419,7 +2419,8 @@ def _conclude_campaign_impl(
             msg = (
                 f"Cannot conclude campaign {full_id[:8]}: governing claim has untested/non-tested "
                 f"assumption(s): {'; '.join(details)}. Mark status = 'tested', add a waiver reason "
-                "on the assumption, or pass --force-verdict to record an override."
+                "on the assumption. The command line has no bypass; only Python "
+                "conclude_campaign(..., force_verdict=True) records an override."
             )
             if campaign_mode == "exploration":
                 print(f"WARNING: {msg}")
@@ -2443,8 +2444,9 @@ def _conclude_campaign_impl(
                     )
                 msg = (
                     f"Cannot conclude campaign {full_id[:8]}: claim decision_scope is not a subset "
-                    f"of tested scope ({'; '.join(scope_parts)}). Run the missing levels or pass "
-                    "--force-verdict to record an override."
+                    f"of tested scope ({'; '.join(scope_parts)}). Run the missing levels. The "
+                    "command line has no bypass; only Python "
+                    "conclude_campaign(..., force_verdict=True) records an override."
                 )
                 if campaign_mode == "exploration":
                     print(f"WARNING: {msg}")

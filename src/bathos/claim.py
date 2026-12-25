@@ -3130,12 +3130,24 @@ class UnionGateResult:
     contradicting_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _stored_sidecar_path(rec: Mapping[str, Any], workspace_root: Path | None) -> Path | None:
+    if not rec.get("sidecar_path"):
+        return None
+    path = Path(rec["sidecar_path"])
+    return Path(workspace_root) / path if workspace_root and not path.is_absolute() else path
+
+
 def _contradiction(clause_id: str, run_id: str, rec: Mapping[str, Any]) -> dict[str, Any]:
     from bathos.sidecar import pass_direction_labels
 
     sidecar = rec.get("sidecar")
     override = str(rec.get("override") or "none")
+    if sidecar is None:
+        declaration = "unavailable"
+    else:
+        declaration = "recorded" if rec.get("sidecar_sha256") else "unrecorded"
     return {
+        "declaration": declaration,
         "clause_id": clause_id,
         "run_id": run_id,
         "outcome": rec["outcome"],
@@ -3148,11 +3160,17 @@ def describe_contradiction(item: Mapping[str, Any], clause: str) -> str:
     """One line naming the run behind a contradicted clause, and what to do if its label is wrong."""
     text = (
         f"{clause} is contradicted by run {item['run_id'][:8]}: outcome {item['outcome']!r} "
-        "is not a pass label of its sidecar"
+        "is not a pass label"
     )
+    if item["override"]:
+        text += f" (set by a post-mortem verdict_override={item['override']!r})"
+    if item["declaration"] == "unavailable":
+        return text + ". Its sidecar declaration is not available, so the label rules decide."
+    text += " of its sidecar"
     if not item["override"]:
-        return text
-    text += f" (set by a post-mortem verdict_override={item['override']!r})"
+        if item["declaration"] == "unrecorded":
+            return text + ". The run recorded no sidecar sha256, so the file as it is now decides."
+        return text + ". The sidecar it ran with decides; later edits to the file do not count."
     if not item["pass_labels"]:
         return text + ". Its sidecar declares no pass label, so this run cannot support the clause."
     return (
@@ -3348,19 +3366,34 @@ def _rec_ran_cleanly(rec: Mapping[str, Any]) -> bool:
     )
 
 
-def _is_run_failure_verdict(outcome: str, sidecar: Any | None) -> bool:
+def _is_run_failure_verdict(
+    outcome: str,
+    sidecar: Any | None,
+    *,
+    declaration_recorded: bool = False,
+    changed_path: str | Path | None = None,
+) -> bool:
     """Return True if *outcome* represents a failure verdict (§7.1).
 
     The pass-direction rule decides, so a ``fail`` branch counts whether or not it declares
     ``is_residual``.
     """
-    from bathos.sidecar import NEUTRAL_OUTCOME_LABELS, pass_direction_labels
+    from bathos.sidecar import (
+        NEUTRAL_OUTCOME_LABELS,
+        changed_file_refuses,
+        is_pass_direction_name,
+        pass_direction_labels,
+    )
 
     out = str(outcome or "").strip()
     if not out or out in NEUTRAL_OUTCOME_LABELS:
         return False
     if sidecar is not None and getattr(sidecar, "outcomes", None):
         return out not in pass_direction_labels(sidecar)
+    if declaration_recorded and sidecar is None:
+        return not is_pass_direction_name(out) or bool(
+            changed_path and changed_file_refuses(changed_path, out)
+        )
     return out.lower() in _EXPLICIT_FAILURE_OUTCOMES
 
 
@@ -3665,7 +3698,12 @@ def run_union_gate_detailed(
                 if rec["outcome"] in non_verdict_explicit:
                     extra_excl.add(rid)
                     continue
-                if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
+                if _is_run_failure_verdict(
+                    rec["outcome"],
+                    rec.get("sidecar"),
+                    declaration_recorded=bool(rec["sidecar_sha256"]),
+                    changed_path=_stored_sidecar_path(rec, workspace_root),
+                ):
                     extra_excl.add(rid)
                     pos_contradicted = True
                     contradicting_runs.append(_contradiction(clause_id, rid, rec))
@@ -3708,7 +3746,12 @@ def run_union_gate_detailed(
                 continue
             if rec["outcome"] in non_verdict_explicit:
                 continue
-            if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
+            if _is_run_failure_verdict(
+                    rec["outcome"],
+                    rec.get("sidecar"),
+                    declaration_recorded=bool(rec["sidecar_sha256"]),
+                    changed_path=_stored_sidecar_path(rec, workspace_root),
+                ):
                 has_contradiction = True
                 contradicting_runs.append(_contradiction(clause_id, rid, rec))
                 continue
@@ -4591,7 +4634,11 @@ def _resolve_member_sidecar(
     catalog_dir: Path | None,
 ):
     """Resolve a run's Sidecar via workspace-relative path, frozen snapshot, or SHA-matched suffix."""
-    from bathos.sidecar import parse_sidecar, resolve_sidecar_for_run
+    from bathos.sidecar import (
+        parse_sidecar,
+        resolve_sidecar_for_run,
+        warn_declaration_unavailable,
+    )
 
     candidate: str | Path | None = sidecar_path or None
     if sidecar_path:
@@ -4605,8 +4652,11 @@ def _resolve_member_sidecar(
         sidecar_sha256=sidecar_sha256,
         run_id=run_id,
         db=db,
+        warn=False,  # other places are searched below
     )
     if sc is not None:
+        if not sidecar_sha256 and sidecar_path:
+            warn_declaration_unavailable(run_id, catalog_dir)
         return sc
 
     # Legacy cluster runs recorded an absolute remote path (debt #2225). When no frozen
@@ -4645,6 +4695,8 @@ def _resolve_member_sidecar(
         )
         if local_sc is not None:
             return parse_sidecar(local_sc)
+    if sidecar_path or sidecar_sha256:
+        warn_declaration_unavailable(run_id, catalog_dir)
     return None
 
 

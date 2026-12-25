@@ -223,14 +223,7 @@ def test_protocol_baseline_is_not_taken_from_a_failed_run(tmp_path, by, exit_cod
 
 def _claim_without_parity(project) -> tuple:
     """A registered claim without the parity confound, which downgrades a campaign by itself."""
-    cid, claim = _claim_campaign(project, "", bound=False)
-    text = claim.read_text(encoding="utf-8")
-    head, rest = text.split("[[confounds]]", 1)
-    claim.write_text(head + rest[rest.index("[[claim.discriminability]]") :], encoding="utf-8")
-    project.bth(
-        "claim", "register", "c.claim.toml", cid, "--workspace-root", str(project.root), "--force"
-    )
-    return cid, claim
+    return _claim_campaign(project, "", bound=False, parity=False)
 
 
 def _conclude(project, cid: str) -> str:
