@@ -1,4 +1,4 @@
-"""OS-level read-deny layer (`L2-os`), canary check (S19), and egress probe (WP24).
+"""OS-level read-deny layer, canary check (S19), and egress probe (WP24). `L2-os` is not awarded.
 
 Implements Parity Evidence Standard (spec 261123) §5.3, §5.5, and §12.2 WP24:
 - Canary planting under each denied directory root (and direct absence tracking for

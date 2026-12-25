@@ -1,4 +1,4 @@
-"""Clean-room trace audit (L3), derived read log, spec leak scan & similarity scan (WP25).
+"""Clean-room trace audit (the transcript search), derived read log, spec leak scan & similarity scan (WP25).
 
 Implements Parity Evidence Standard (spec 261123) §5.4–§5.5, §12.2 WP25, and
 spec 261209 A15 / A24:
@@ -9,7 +9,7 @@ spec 261209 A15 / A24:
   2. Praxia dispatch records (``.praxia/dispatch_runs.jsonl``, ``dispatches.jsonl``,
      ``agent_results.jsonl``, and configurable overrides).
   3. Archived Claude Code transcripts parsed via
-     ``cisternal.usage.transcript.stream_transcript_events`` (and ``discover_transcript_files``).
+     ``cisternal.usage.transcript.discover_transcript_files``.
 - Derived read log evaluating collected implementer tool calls against the WP24 deny policy.
 - Deterministic spec leak scan (callable before ``spec_sha256`` is fixed and during audit)
   scanning spec text + redacted discrepancy views (including ``says`` values) with fixed
@@ -24,6 +24,8 @@ spec 261209 A15 / A24:
 from __future__ import annotations
 
 import ast
+import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -31,21 +33,44 @@ import os
 import re
 import subprocess
 import tokenize
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from cisternal.usage.policy_hook import PathUrlPolicy, evaluate_policy, load_policy
-from cisternal.usage.transcript import discover_transcript_files, stream_transcript_events
+from cisternal.usage.transcript import discover_transcript_files
 
 from bathos.errors import CleanroomAuditError
+from bathos.parity import cleanroom_git as cg
+from bathos.parity.cleanroom_calls import (
+    BROKEN_LINE_ADVICE,
+    SPAWN_TOOLS,
+    broken_lines_text,
+    is_advisor,
+    match_calls,
+    merge_decisions,
+    name_calls,
+    never_ran,
+    read_transcript_line,
+    server_calls,
+    server_result_ids,
+    spawn_failed,
+    unknown_types,
+)
 from bathos.parity.cleanroom_git import scrubbed_git_env
 from bathos.parity.cleanroom_policy import (
+    L2_REASON_TEXT,
+    CleanroomDenyLogError,
     build_l2_evidence_bundle,
+    deny_log_position_holds,
     find_cleanroom_marker,
+    hook_decision_entries,
     is_surface_hook_wired,
     load_cleanroom_marker,
     load_session_latch,
+    read_deny_log,
+    withhold_l2,
 )
 from bathos.parity.store import (
     ParityStore,
@@ -57,6 +82,9 @@ __all__ = [
     "CLEANROOM_AUDIT_SCHEMA_VERSION",
     "CLEANROOM_SPEC_SCAN_SCHEMA_VERSION",
     "audit_cleanroom_record",
+    "SEARCH_IS_SEPARATE",
+    "record_lacks_spec",
+    "audit_currency",
     "cleanroom_audit_path",
     "collect_committing_sessions",
     "collect_dispatch_records",
@@ -67,10 +95,13 @@ __all__ = [
     "scan_spec_leaks",
 ]
 
-CLEANROOM_AUDIT_SCHEMA_VERSION = "cleanroom_audit.v1"
+CLEANROOM_AUDIT_SCHEMA_VERSION = "cleanroom_audit.v3"
+_READABLE_AUDIT_SCHEMAS = ("cleanroom_audit.v1", CLEANROOM_AUDIT_SCHEMA_VERSION)
 CLEANROOM_SPEC_SCAN_SCHEMA_VERSION = "cleanroom_spec_scan.v1"
 
 _LEVEL_ORDER = {"L1": 1, "L2-hook": 2, "L2-os": 3}
+_ROLES = ("spec_author", "verifier", "implementer")
+#: Tools that start a subagent, whose own transcript the audit also needs.
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _MAX_SIM_FILE_BYTES = 2 * 1024 * 1024
@@ -177,7 +208,7 @@ def load_cleanroom_audit(store: ParityStore, record_id: str) -> dict[str, Any] |
         raise CleanroomAuditError(
             f"Clean-room audit file {idx_path} record_id mismatch: {raw.get('record_id')!r} != {record_id!r}"
         )
-    if raw.get("schema_version") != CLEANROOM_AUDIT_SCHEMA_VERSION:
+    if raw.get("schema_version") not in _READABLE_AUDIT_SCHEMAS:
         raise CleanroomAuditError(
             f"Clean-room audit file {idx_path} invalid schema_version {raw.get('schema_version')!r}"
         )
@@ -209,6 +240,206 @@ def load_cleanroom_audit(store: ParityStore, record_id: str) -> dict[str, Any] |
             f"Clean-room audit {idx_path} sha256 mismatch: stored {stored_sha}, recomputed {recomputed}"
         )
     return raw
+
+
+#: Said wherever a level and the search are printed together.
+SEARCH_IS_SEPARATE = (
+    "The transcript search is separate from the L levels: it is not a level and does not raise one."
+)
+
+#: Findings that show something wrong. Any other finding means that evidence is missing.
+_VIOLATIONS = frozenset(
+    {
+        "CROSS_RECORD_LATCH_MISMATCH",
+        "DECLARED_POLICY_MISMATCH",
+        "POLICY_MISMATCH",
+        "DENY_LOG_CHANGED",
+        "DENY_NOT_IN_TRANSCRIPT",
+        "DIRTY_IMPL_PATH",
+        "POST_SEAL_ACTIVITY",
+        "SPEC_LEAK_DETECTED",
+        "UNDECLARED_COMMITTING_SESSION",
+        "UNDECLARED_DISPATCH_SESSION",
+        "UNDECLARED_TRANSCRIPT_EDITOR",
+        "UNMAPPED_COMMIT",
+        "UNSESSIONED_CHANGE",
+        "UPSTREAM_ACCESS_IN_TRANSCRIPT",
+        "UPSTREAM_ATTACHED_IN_TRANSCRIPT",
+    }
+)
+
+
+def level_text(
+    level: str | None,
+    *,
+    declared: bool,
+    clean: bool,
+    codes: Sequence[str],
+    searched: tuple[int, int],
+) -> str:
+    """The level and the result of the transcript search, in words."""
+    if level is None:
+        level = (
+            "none (the record declares no specification: provenance.spec_sha256)"
+            if declared
+            else "none (no readable declaration, so no specification)"
+        )
+    # the calls the search examined, of those that ran; hook decisions are counted elsewhere
+    covered = f"arguments of {searched[0]} of {searched[1]} tool calls searched"
+    if clean:
+        return f"{level}; transcript search clean ({covered})"
+    wrong = [c for c in codes if c in _VIOLATIONS]
+    reasons = list(dict.fromkeys(wrong or codes))
+    why = ", ".join(reasons[:3]) + (f" and {len(reasons) - 3} more" if len(reasons) > 3 else "")
+    status = "not clean" if wrong else "incomplete"
+    return f"{level}; transcript search {status} ({covered}): {why or 'no commit or session to search'}"
+
+
+def _listed_sessions(declaration: Mapping[str, Any] | None) -> list[str]:
+    """``provenance.implementer_sessions`` of the declaration, as written."""
+    prov = (declaration or {}).get("provenance")
+    listed = prov.get("implementer_sessions") if isinstance(prov, Mapping) else None
+    if not isinstance(listed, list):
+        return []
+    return [s.strip() for s in listed if isinstance(s, str) and s.strip()]
+
+
+#: Findings that say something declared, opened or logged is not in the evidence.
+_UNACCOUNTED = frozenset(
+    {
+        "DECISION_NOT_IN_TRANSCRIPT",
+        "DENY_LOG_CHANGED",
+        "DENY_LOG_UNREADABLE",
+        "DENY_NOT_IN_TRANSCRIPT",
+        "NO_TOOL_CALLS",
+        "RESULT_WITHOUT_CALL",
+        "SEGMENT_UNSEALED",
+        "SESSION_NOT_OPENED",
+        "SUBAGENT_TRANSCRIPT_NOT_COLLECTED",
+        "TRANSCRIPT_CORRUPT",
+        "TRANSCRIPT_MISSING_OR_CORRUPT",
+        "TRANSCRIPT_NOT_COLLECTED",
+        "UNKNOWN_TRANSCRIPT_TYPE",
+    }
+)
+
+
+def record_lacks_spec(store: ParityStore, record_id: str) -> bool:
+    """Whether *record_id* has no level: the store holds no declaration of it that names a
+    specification."""
+    declaration, _opens, _seals = _load_declaration_and_sessions_from_store(store, record_id)
+    return declaration is None or not _declared_spec_chain(declaration)
+
+
+def _evidence_fingerprint(
+    store: ParityStore,
+    *,
+    record_id: str,
+    session_ids: Collection[str],
+    worktree: Path | None,
+    paths: Sequence[str],
+    flag_ids: Collection[str],
+) -> str:
+    """A digest of what an audit of *record_id* read and can change afterwards.
+
+    The record's declaration and session entries, its person judgements, its denials, the sessions
+    logged under it and the uncommitted files under the declared paths. A judgement is the record's
+    when it names the record or one of the spec flags in *flag_ids*. Allowed decisions are left
+    out, so that a session that goes on after its seal does not make a stored audit old.
+    """
+    entries: list[str] = []
+    if (store.root / "ledger").is_dir():
+        from bathos.parity.ledger import KIND_CLEANROOM_SESSION, KIND_DECLARATION, read_entries
+
+        entries = [
+            str(e.entry_id)
+            for e in read_entries(store.root)
+            if e.record_id == record_id and e.kind in (KIND_DECLARATION, KIND_CLEANROOM_SESSION)
+        ]
+    try:
+        logged = read_deny_log(store)
+    except CleanroomDenyLogError:
+        logged = []
+    mine = set(session_ids)
+    denials = sum(
+        1
+        for e in logged
+        if e.get("decision") == "deny"
+        and not e.get("is_probe")
+        and (e.get("record_id") == record_id or e.get("session_id") in mine)
+    )
+    try:
+        dirty = (
+            list(cg.dirty_paths(worktree, paths))
+            if worktree is not None and worktree.is_dir()
+            else None
+        )
+    except cg.CleanroomGitError:
+        dirty = None
+    return _sha256_canonical(
+        {
+            "entries": entries,
+            "judgements": [
+                j
+                for j in _load_person_judgements(store)
+                if any(name in _canonical_json(j) for name in (record_id, *flag_ids))
+            ],
+            "denials": denials,
+            "logged_sessions": sorted(
+                {str(e.get("session_id")) for e in logged if e.get("record_id") == record_id}
+            ),
+            "dirty": dirty,
+        }
+    )
+
+
+def audit_currency(store: ParityStore, audit: Mapping[str, Any]) -> list[str]:
+    """Why the level of a stored *audit* may not be shown as current; empty when it may.
+
+    A stored audit speaks for the format, the HEAD, the declared spec and the evidence it was
+    computed from.
+    """
+    if audit.get("schema_version") != CLEANROOM_AUDIT_SCHEMA_VERSION:
+        return [
+            f"the audit has the older format {audit.get('schema_version')}: run "
+            "`bth cleanroom audit` again"
+        ]
+    used = audit.get("inputs") or {}
+    reasons: list[str] = []
+    worktree = str(used.get("worktree") or "")
+    try:
+        head = cg.head_commit(Path(worktree)) if worktree and Path(worktree).is_dir() else ""
+    except cg.CleanroomGitError:
+        head = ""
+    if not head:
+        reasons.append(f"HEAD could not be checked in the audited worktree {worktree!r}")
+    elif head != used.get("worktree_head"):
+        reasons.append(
+            f"HEAD of {worktree} is {head[:12]}, and the audit read "
+            f"{str(used.get('worktree_head'))[:12]}"
+        )
+    declaration, _opens, _seals = _load_declaration_and_sessions_from_store(
+        store, str(audit.get("record_id"))
+    )
+    chain = _declared_spec_chain(declaration)
+    if (chain[-1] if chain else None) != used.get("declared_spec_sha256"):
+        reasons.append("the declared spec has changed since the audit")
+    now = _evidence_fingerprint(
+        store,
+        record_id=str(audit.get("record_id")),
+        session_ids=[str(s.get("session_id")) for s in audit.get("sessions") or ()],
+        worktree=Path(worktree) if worktree else None,
+        paths=[str(p) for p in used.get("impl_paths") or ()],
+        flag_ids=[
+            str(f["flag_id"]) for f in (audit.get("spec_leak_scan") or {}).get("flags") or ()
+        ],
+    )
+    if now != used.get("evidence_sha256"):
+        reasons.append(
+            "the record's declaration, sessions, judgements, denials or uncommitted files have "
+            "changed since the audit: run `bth cleanroom audit` again"
+        )
+    return reasons
 
 
 # --------------------------------------------------------------------------- ledger & judgement helpers (lazy)
@@ -375,12 +606,8 @@ def _commit_has_person_judgement(
     commit_sha: str,
     record_id: str,
     person_judgements: Sequence[Mapping[str, Any]],
-    explicit_commit_judgements: Mapping[str, Mapping[str, Any]] | None,
 ) -> str | None:
-    if explicit_commit_judgements and commit_sha in explicit_commit_judgements:
-        j = explicit_commit_judgements[commit_sha]
-        if _is_valid_person_judgement(j):
-            return str(j.get("id") or j.get("judgement_id") or "judgement")
+    """The id of the person judgement that attributes *commit_sha*, if there is one."""
     short = commit_sha[:12]
     accepted_subjects = {
         f"commit:{commit_sha}",
@@ -389,12 +616,12 @@ def _commit_has_person_judgement(
         f"record:{record_id}/commit:{short}",
     }
     for j in person_judgements:
-        if not _is_valid_person_judgement(j):
-            continue
-        subj = str(j.get("subject") or "").strip()
-        trace = j.get("trace")
-        trace_commit = str(trace.get("commit") or "").strip() if isinstance(trace, Mapping) else ""
-        if subj in accepted_subjects or trace_commit in (commit_sha, short):
+        # ``issue_clean_room`` is the step that a clean-room attribution is recorded under
+        if (
+            _is_valid_person_judgement(j)
+            and j.get("step") == "issue_clean_room"
+            and str(j.get("subject") or "").strip() in accepted_subjects
+        ):
             return str(j.get("id") or j.get("judgement_id") or "judgement")
     return None
 
@@ -412,7 +639,6 @@ def collect_committing_sessions(
     dispatch_expected_pairs: Mapping[str, tuple[str, str]] | None = None,
     base_commit: str = "",
     person_judgements: Sequence[Mapping[str, Any]] = (),
-    explicit_commit_judgements: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Collector 1: map every commit touching *impl_paths* to a declared session or person judgement."""
     repo = Path(repo_root).resolve()
@@ -592,9 +818,7 @@ def collect_committing_sessions(
         dispatch_id = next((trailers[k] for k in _TRAILER_DISPATCH_KEYS if k in trailers), "")
         agent_id = next((trailers[k] for k in _TRAILER_AGENT_KEYS if k in trailers), "")
 
-        judgement_id = _commit_has_person_judgement(
-            sha, record_id, person_judgements, explicit_commit_judgements
-        )
+        judgement_id = _commit_has_person_judgement(sha, record_id, person_judgements)
 
         if sess_ref:
             valid_id = bool(_SESSION_ID_RE.match(sess_ref))
@@ -955,8 +1179,14 @@ def collect_dispatch_records(
 
 def _extract_tool_calls_from_record(
     rec: Mapping[str, Any], payload: Mapping[str, Any]
-) -> list[tuple[str, Any]]:
-    calls: list[tuple[str, Any]] = []
+) -> list[tuple[str, Any, str, bool]]:
+    """(name, input, block id, counted) for each tool call that *rec* shows.
+
+    A ``message`` counts as a call only in an ``assistant`` record. Claude Code also writes request
+    copies of the same message (``api-request-blob``), often with other input: those are returned
+    with ``counted`` False, to be scanned for access and not counted.
+    """
+    calls: list[tuple[str, Any, str, bool]] = []
     # Shape 1: Claude Code assistant message with content blocks
     msg = rec.get("message")
     if isinstance(msg, Mapping):
@@ -966,19 +1196,122 @@ def _extract_tool_calls_from_record(
                 if isinstance(block, Mapping) and block.get("type") == "tool_use":
                     name = str(block.get("name") or block.get("tool_name") or "").strip()
                     if name:
-                        calls.append((name, block.get("input") or block.get("tool_input") or {}))
+                        calls.append(
+                            (
+                                name,
+                                block.get("input") or block.get("tool_input") or {},
+                                str(block.get("id") or ""),
+                                rec.get("type") in (None, "assistant"),
+                            )
+                        )
     # Shape 2: direct tool_use event / payload
     if rec.get("type") == "tool_use" or rec.get("event") == "tool_use":
         src = payload if isinstance(payload, Mapping) else rec
         name = str(src.get("name") or src.get("tool_name") or src.get("tool") or "").strip()
         if name:
-            calls.append((name, src.get("input") or src.get("tool_input") or src.get("args") or {}))
+            tool_input = src.get("input") or src.get("tool_input") or src.get("args") or {}
+            calls.append((name, tool_input, str(src.get("tool_use_id") or ""), True))
     # Shape 3: top-level tool_name / tool_input record (only if not Shape 2)
     elif "tool_name" in rec or "tool" in rec:
         name = str(rec.get("tool_name") or rec.get("tool") or "").strip()
         if name:
-            calls.append((name, rec.get("tool_input") or rec.get("input") or rec.get("args") or {}))
+            tool_input = rec.get("tool_input") or rec.get("input") or rec.get("args") or {}
+            calls.append((name, tool_input, str(rec.get("tool_use_id") or ""), True))
     return calls
+
+
+def _tool_results(rec: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """(tool_use_id, result) for each tool result that a ``user`` record holds."""
+    msg = rec.get("message")
+    if rec.get("type") != "user" or not isinstance(msg, Mapping):
+        return []
+    blocks = msg.get("content")
+    extra = rec.get("toolUseResult")
+    agent_id = str(extra.get("agentId") or "") if isinstance(extra, Mapping) else ""
+    out: list[tuple[str, dict[str, Any]]] = []
+    for block in blocks if isinstance(blocks, list) else []:
+        if not isinstance(block, Mapping) or block.get("type") != "tool_result":
+            continue
+        content = block.get("content")
+        if isinstance(content, list):
+            content = "".join(str(c.get("text") or "") for c in content if isinstance(c, Mapping))
+        out.append(
+            (
+                str(block.get("tool_use_id") or ""),
+                {
+                    "is_error": bool(block.get("is_error")),
+                    "text": str(content or ""),
+                    "agent_id": agent_id,
+                },
+            )
+        )
+    return out
+
+
+_BASH_INPUT = re.compile(r"<bash-input>(.*?)(?:</bash-input>|\Z)", re.DOTALL)
+
+
+def _user_commands(rec: Mapping[str, Any]) -> list[str]:
+    """The shell commands that the user ran with ``!``, as a ``user`` record holds them.
+
+    Claude Code runs these itself: no tool call is made and no hook sees them. Only text that
+    starts with the tag counts, so that a message or a summary that quotes it does not.
+    """
+    att = rec.get("attachment")
+    if (
+        rec.get("type") == "attachment"
+        and isinstance(att, Mapping)
+        and att.get("type") == "queued_command"
+        and att.get("commandMode") == "bash"
+    ):
+        return [str(att.get("prompt") or "")]
+    msg = rec.get("message")
+    if rec.get("type") != "user" or not isinstance(msg, Mapping) or rec.get("isCompactSummary"):
+        return []
+    content = msg.get("content")
+    if isinstance(content, str):
+        texts = [content]
+    elif isinstance(content, list):
+        texts = [
+            str(b.get("text") or "")
+            for b in content
+            if isinstance(b, Mapping) and b.get("type") == "text"
+        ]
+    else:
+        return []
+    out: list[str] = []
+    for text in texts:
+        found = _BASH_INPUT.match(text.lstrip())
+        if found:
+            out.append(found.group(1))
+    return out
+
+
+def _attached_paths(rec: Mapping[str, Any]) -> list[str]:
+    """Paths of the files that an ``attachment`` record puts into the conversation.
+
+    Hook attachments are left out: a denial message quotes the path that was denied.
+    """
+    att = rec.get("attachment")
+    if rec.get("type") != "attachment" or not isinstance(att, Mapping):
+        return []
+    if str(att.get("type") or "").startswith("hook_"):
+        return []
+    entries = [att]
+    for key in ("files", "skills", "reloadTexts"):
+        listed = att.get(key)
+        if isinstance(listed, list):
+            entries.extend(e for e in listed if isinstance(e, Mapping))
+    values = (
+        e.get(k) for e in entries for k in ("filename", "path", "filePath", "displayPath", "uri")
+    )
+    return sorted(
+        {
+            unquote(urlsplit(v).path) if v.startswith("file:") else v
+            for v in values
+            if isinstance(v, str) and v.strip()
+        }
+    )
 
 
 def _extract_write_target_paths(tool_input: Any) -> list[str]:
@@ -1029,7 +1362,7 @@ def collect_transcript_events(
     impl_paths: Sequence[str] = (),
     worktree: Path | None = None,
 ) -> dict[str, Any]:
-    """Collector 3: parse archived Claude Code transcripts via ``stream_transcript_events``."""
+    """Collector 3: parse archived Claude Code transcripts line by line."""
     resolved_files: list[Path] = []
     seen_paths: set[str] = set()
     findings: list[dict[str, Any]] = []
@@ -1133,6 +1466,18 @@ def collect_transcript_events(
 
     sessions: dict[tuple[str, str], dict[str, Any]] = {}
     tool_calls: list[dict[str, Any]] = []
+    scan_calls: list[dict[str, Any]] = []
+    user_commands: list[dict[str, Any]] = []
+    seen_commands: set[str] = set()
+    server: dict[tuple[str, str], dict[str, Any]] = {}
+    answered: set[tuple[str, str]] = set()
+    started: set[tuple[str, str]] = set()
+    named_sessions: set[str] = set()
+    named_agents: set[str] = set()
+    spoke: set[str] = set()  # agents with a record of their own, not only a notice about them
+    unknown: dict[tuple[str, str], set[str]] = {}
+    results: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    seen_calls: set[tuple[Any, ...]] = set()
 
     for tf in resolved_files:
         rp = os.path.realpath(tf)
@@ -1168,59 +1513,54 @@ def collect_transcript_events(
                 )
                 continue
 
-        # Pre-scan JSONL lines so corrupt/malformed entries never vanish silently inside stream_transcript_events.
-        corrupt = False
+        # Read every line here, so that a broken one is named and never drops the rest unsaid.
+        records: list[dict[str, Any]] = []
+        broken: list[int] = []
+        salvaged = 0
         nonempty = 0
-        for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        # only "\n" ends a JSONL line: a JSON string may hold U+2028, which splitlines() splits
+        for lineno, raw_line in enumerate(raw_text.split("\n"), start=1):
             if not raw_line.strip():
                 continue
             nonempty += 1
-            try:
-                parsed_line = json.loads(raw_line)
-            except ValueError as exc:
-                findings.append(
-                    {
-                        "code": "TRANSCRIPT_CORRUPT",
-                        "severity": "fail",
-                        "supplementary": False,
-                        "path": str(tf),
-                        "line": lineno,
-                        "message": f"Malformed transcript JSONL at {tf}:{lineno}: {exc}",
-                    }
-                )
-                corrupt = True
-                break
-            if not isinstance(parsed_line, dict):
-                findings.append(
-                    {
-                        "code": "TRANSCRIPT_CORRUPT",
-                        "severity": "fail",
-                        "supplementary": False,
-                        "path": str(tf),
-                        "line": lineno,
-                        "message": f"Transcript JSONL line must be an object at {tf}:{lineno}",
-                    }
-                )
-                corrupt = True
-                break
-        if corrupt or nonempty == 0:
-            if nonempty == 0:
-                findings.append(
-                    {
-                        "code": "TRANSCRIPT_CORRUPT",
-                        "severity": "fail",
-                        "supplementary": False,
-                        "path": str(tf),
-                        "message": f"Transcript file {tf} is empty",
-                    }
-                )
+            found, whole = read_transcript_line(raw_line)
+            records.extend(found)
+            if not whole:
+                broken.append(lineno)
+                salvaged += bool(found)
+        if nonempty == 0:
+            findings.append(
+                {
+                    "code": "TRANSCRIPT_CORRUPT",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "path": str(tf),
+                    "message": f"Transcript file {tf} is empty",
+                }
+            )
             continue
+        if broken:
+            findings.append(
+                _fail_finding(
+                    "TRANSCRIPT_CORRUPT",
+                    f"{tf}: {broken_lines_text(broken)}. A broken line may hold a tool call, so "
+                    f"neither L2 nor a clean search is given. {salvaged} of them held a complete "
+                    f"record beside the cut one, and it was read. {BROKEN_LINE_ADVICE}",
+                    path=str(tf),
+                    line=broken[0],
+                    lines=broken,
+                )
+            )
 
         file_sid = ""
         file_aid = ""
         file_cwd = ""
-        for ev in stream_transcript_events(tf):
-            rec = ev.raw_record
+        lines_seen: dict[str, int] = {}
+        for rec in records:
+            stamp = str(rec.get("timestamp") or rec.get("ts") or "") or None
+            payload = rec.get("payload") or rec.get("data") or rec
+            line_sha = _sha256_canonical(rec)
+            lines_seen[line_sha] = lines_seen.get(line_sha, 0) + 1
             sid = str(rec.get("sessionId") or rec.get("session_id") or file_sid).strip()
             aid = str(rec.get("agentId") or rec.get("agent_id") or file_aid).strip()
             cwd = str(rec.get("cwd") or file_cwd).strip()
@@ -1247,18 +1587,88 @@ def collect_transcript_events(
                         "declared": is_decl if (declared_sids or pair_set) else False,
                     },
                 )
-            for tool_name, tool_input in _extract_tool_calls_from_record(rec, ev.payload):
-                tool_calls.append(
+            for part, (kind, name) in enumerate(unknown_types(rec)):
+                unknown.setdefault((kind, name), set()).add(f"{line_sha}/{part}")
+            where_from = {
+                "session_id": eff_sid,
+                "agent_id": eff_aid,
+                "cwd": cwd or file_cwd,
+                "timestamp": stamp,
+                "transcript": str(tf),
+            }
+            for call in server_calls(rec):
+                server.setdefault((eff_sid, call["id"] or line_sha), {**where_from, **call})
+            answered.update((eff_sid, i) for i in server_result_ids(rec) if i)
+            if rec.get("type") == "call-started" and rec.get("toolUseId"):
+                started.add((eff_sid, str(rec["toolUseId"])))
+            if rec.get("type") == "derived-from":
+                named_sessions.update(
+                    str(e["id"])
+                    for e in rec.get("sessions") or []
+                    if isinstance(e, Mapping) and e.get("id")
+                )
+            elif rec.get("type") == "fork-context-ref" and rec.get("parentSessionId"):
+                named_sessions.add(str(rec["parentSessionId"]))
+            elif rec.get("type") == "started" and rec.get("agentId"):
+                named_agents.add(str(rec["agentId"]))
+            if eff_aid and rec.get("type") not in ("started", "launched", "result"):
+                spoke.add(eff_aid)
+            for command in _user_commands(rec):
+                if line_sha in seen_commands:
+                    continue
+                user_commands.append(
                     {
                         "session_id": eff_sid,
                         "agent_id": eff_aid,
                         "cwd": cwd or file_cwd,
-                        "timestamp": ev.timestamp,
-                        "tool_name": tool_name,
-                        "tool_input": tool_input,
+                        "timestamp": stamp,
                         "transcript": str(tf),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                        "tool_use_id": "",
                     }
                 )
+            seen_commands.add(line_sha)
+            for tid, result in _tool_results(rec):
+                results.setdefault((eff_sid, tid), []).append(result)
+            where = {
+                "session_id": eff_sid,
+                "agent_id": eff_aid,
+                "cwd": cwd or file_cwd,
+                "timestamp": stamp,
+                "transcript": str(tf),
+            }
+            for attached in _attached_paths(rec):
+                scan_calls.append(
+                    {
+                        **where,
+                        "tool_name": "Read",
+                        "tool_input": {"file_path": attached},
+                        "tool_use_id": "",
+                        "attached": True,
+                    }
+                )
+            for call_index, (tool_name, tool_input, block_id, counted) in enumerate(
+                _extract_tool_calls_from_record(rec, payload)
+            ):
+                call = {
+                    **where,
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                    "tool_use_id": block_id,
+                    "digest": _argument_digest(tool_name, tool_input),
+                }
+                # one call per block id; without an id, per line, so a copied file adds nothing
+                call_key = (
+                    (eff_sid, block_id)
+                    if block_id
+                    else (eff_sid, eff_aid, line_sha, lines_seen[line_sha], call_index)
+                )
+                if not counted or call_key in seen_calls:
+                    scan_calls.append(call)
+                else:
+                    seen_calls.add(call_key)
+                    tool_calls.append(call)
                 if (
                     not is_decl
                     and tool_name in _WRITE_TOOL_NAMES
@@ -1283,10 +1693,75 @@ def collect_transcript_events(
                         }
                     )
 
+    # a block that only a request copy holds still shows a call: count it, once per id
+    # except a copy that compaction numbered again: it repeats a counted call and has no result
+    recorded = {(c["session_id"], c["tool_name"], c["digest"]) for c in tool_calls}
+    copies_only: list[dict[str, Any]] = []
+    for call in scan_calls:
+        key = (call["session_id"], call["tool_use_id"])
+        renumbered = (
+            call["tool_use_id"].startswith("earliercard_")
+            and key not in results
+            and (call["session_id"], call["tool_name"], call["digest"]) in recorded
+        )
+        if call["tool_use_id"] and key not in seen_calls and not renumbered:
+            seen_calls.add(key)
+            tool_calls.append(call)
+        else:
+            copies_only.append(call)
+    scan_calls = copies_only
+    for call in tool_calls:
+        found = results.get((call["session_id"], call["tool_use_id"]), [])
+        # two different results for one call say nothing about it
+        agreed = bool(found) and all(r == found[0] for r in found)
+        call["result"] = found[0] if call["tool_use_id"] and agreed else None
+    counted_inputs = {(c["session_id"], c["tool_name"], c["digest"]) for c in tool_calls}
+    scan_calls = [
+        c
+        for c in scan_calls
+        if c.get("attached") or (c["session_id"], c["tool_name"], c["digest"]) not in counted_inputs
+    ]
+
+    for (kind, name), places in sorted(unknown.items()):
+        findings.append(
+            _fail_finding(
+                "UNKNOWN_TRANSCRIPT_TYPE",
+                f"{len(places)} {kind}(s) of type {name!r} are not understood by this reader, so "
+                "what they hold was not searched. A newer bathos may read them.",
+                type_kind=kind,
+                type_name=name,
+                count=len(places),
+            )
+        )
+    own_files = {s for s, a in sessions if not a}  # a fork does not stand for its parent
+    for sid in sorted(named_sessions - own_files):
+        findings.append(
+            _fail_finding(
+                "TRANSCRIPT_NOT_COLLECTED",
+                f"A transcript says it took its context from session {sid!r}, whose transcript "
+                "was not collected.",
+                session_id=sid,
+            )
+        )
+    for aid in sorted(named_agents - spoke):
+        findings.append(
+            _fail_finding(
+                "SUBAGENT_TRANSCRIPT_NOT_COLLECTED",
+                f"A transcript says subagent {aid!r} started, and its transcript was not collected.",
+                agent_id=aid,
+            )
+        )
+    shown = seen_calls | set(server)
     return {
+        "server_calls": list(server.values()),
+        "user_commands": user_commands,
+        "orphan_results": sorted(
+            k for k in {*results, *started, *answered} if k[1] and k not in shown
+        ),
         "transcripts": [str(f) for f in resolved_files],
         "sessions": list(sessions.values()),
         "tool_calls": tool_calls,
+        "scan_calls": scan_calls,
         "findings": findings,
     }
 
@@ -1357,6 +1832,19 @@ def derive_read_log(
             cwd=cwd or None,
         )
         upstream_access = not decision.allowed
+        if call.get("attached"):
+            if upstream_access:
+                findings.append(
+                    _fail_finding(
+                        "UPSTREAM_ATTACHED_IN_TRANSCRIPT",
+                        f"Transcript for session {sid!r} holds an attached file that the policy "
+                        f"denies: {decision.reason or decision.matched_rule}",
+                        session_id=sid,
+                        agent_id=aid,
+                        matched_rule=decision.matched_rule,
+                    )
+                )
+            continue
         row = {
             "session_id": sid,
             "agent_id": aid,
@@ -1980,6 +2468,574 @@ def scan_implementation_similarity(
     }
 
 
+# --------------------------------------------------------------------------- Evidence completeness
+
+
+def _declared_spec_chain(declaration: Mapping[str, Any] | None) -> list[str]:
+    """``provenance.spec_sha256`` as a list; a single string is a chain of one."""
+    if not isinstance(declaration, Mapping):
+        return []
+    from bathos.parity.provenance import extract_spec_sha256_chain
+
+    prov = declaration.get("provenance")
+    if isinstance(prov, Mapping) and isinstance(prov.get("spec_sha256"), str):
+        return [prov["spec_sha256"]]
+    return extract_spec_sha256_chain(declaration)
+
+
+def _readable_session_entries(store: ParityStore, record_id: str) -> list[Any]:
+    """The record's session entries, without those whose payload is not a JSON object."""
+    if not (store.root / "ledger").is_dir():
+        return []
+    # imported here: the ledger loads pyarrow, which this module must not load on import
+    from bathos.parity.cleanroom_session import session_entries
+
+    entries = []
+    for e in session_entries(store, record_id):
+        try:
+            if isinstance(json.loads(e.payload), dict):
+                entries.append(e)
+        except ValueError:
+            continue
+    return entries
+
+
+def _fail_finding(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "code": code,
+        "severity": "fail",
+        "supplementary": False,
+        **extra,
+        "message": message,
+    }
+
+
+def _norm_rel(path: Any) -> str:
+    out = str(path).strip().replace("\\", "/")
+    while out.startswith("./"):
+        out = out[2:]
+    return out.rstrip("/")
+
+
+def _declared_policy_shas(store: ParityStore, record_id: str) -> set[str]:
+    """``provenance.deny_policy_sha256`` of every declaration version of the record."""
+    if not (store.root / "ledger").is_dir():
+        return set()
+    import tomllib
+
+    from bathos.parity.ledger import KIND_DECLARATION, read_entries
+
+    shas: set[str] = set()
+    for e in read_entries(store.root):
+        if e.record_id != record_id or e.kind != KIND_DECLARATION:
+            continue
+        try:
+            doc = tomllib.loads(store.get_bytes(e.declaration_sha256).decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        prov = doc.get("provenance")
+        if isinstance(prov, Mapping):
+            sha = str(prov.get("deny_policy_sha256") or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", sha):
+                shas.add(sha)
+    return shas
+
+
+def _segment_windows(
+    store: ParityStore, record_id: str
+) -> tuple[dict[str, list[tuple[int, int]]], list[dict[str, Any]], dict[str, set[str]]]:
+    """Per implementer session, the deny log byte range of each sealed segment.
+
+    Also returns the findings for segments whose range is not known, and per session the L2
+    reasons they give.
+    """
+    opens: dict[tuple[str, int], tuple[str, Any]] = {}
+    seals: dict[tuple[str, int], Any] = {}
+    for e in _readable_session_entries(store, record_id):
+        p = json.loads(e.payload)
+        if p.get("role") != "implementer" or p.get("evidence_only"):
+            continue
+        key = (str(p.get("session_key")), int(p.get("segment", 0)))
+        if p.get("event") == "open":
+            opens.setdefault(key, (str(p.get("session_id") or ""), p.get("deny_log_position")))
+        elif p.get("event") == "seal":
+            seals.setdefault(key, p.get("deny_log_position"))
+    windows: dict[str, list[tuple[int, int]]] = {}
+    findings: list[dict[str, Any]] = []
+    reasons: dict[str, set[str]] = {}
+
+    def _lost(sid: str, segment: int, code: str, reason: str, message: str) -> None:
+        reasons.setdefault(sid, set()).add(reason)
+        findings.append(_fail_finding(code, message, session_id=sid, segment=segment))
+
+    for key, (sid, start) in opens.items():
+        if key not in seals:
+            continue
+        end = seals[key]
+        if not isinstance(start, Mapping) or not isinstance(end, Mapping):
+            _lost(
+                sid,
+                key[1],
+                "LOG_POSITION_NOT_RECORDED",
+                "no_log_position",
+                f"Segment {key[1]} of session {sid!r} records no deny log position, so the "
+                "decisions between its open and seal are not known.",
+            )
+            continue
+        try:
+            holds = deny_log_position_holds(store, start) and deny_log_position_holds(store, end)
+        except CleanroomDenyLogError:
+            holds = False
+        if not holds:
+            _lost(
+                sid,
+                key[1],
+                "DENY_LOG_CHANGED",
+                "deny_log_changed",
+                f"The deny log no longer starts with what it held at the open or seal of "
+                f"segment {key[1]} of session {sid!r}.",
+            )
+            continue
+        windows.setdefault(sid, []).append((int(start["bytes"]), int(end["bytes"])))
+    return windows, findings, reasons
+
+
+def _argument_digest(tool: str, tool_input: Any) -> str:
+    """The digest the hook logs for a call."""
+    return evaluate_policy(
+        {"tool_name": tool, "tool_input": tool_input}, PathUrlPolicy(mode="off")
+    ).argument_digest
+
+
+def _transcript_gap_findings(
+    *,
+    sessions: Sequence[Mapping[str, Any]],
+    declared_sids: Collection[str],
+    declared_pairs: Collection[tuple[str, str]],
+    tool_calls: Sequence[Mapping[str, Any]],
+    orphan_results: Sequence[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """What the collected transcripts show is missing from them: every tool call, the call of
+    every tool result, and the transcript of every subagent."""
+    findings: list[dict[str, Any]] = []
+    for sid, tool_id in orphan_results:
+        findings.append(
+            _fail_finding(
+                "RESULT_WITHOUT_CALL",
+                f"A transcript of session {sid!r} shows that call {tool_id} started or returned "
+                "and does not hold the call, so it is not whole.",
+                session_id=sid,
+                tool_use_id=tool_id,
+            )
+        )
+    with_transcript = {
+        str(s["session_id"])
+        for s in sessions
+        if "transcript" in s["collectors"] and s["session_id"] in declared_sids
+    }
+    for sid in sorted(with_transcript):
+        calls = [c for c in tool_calls if c["session_id"] == sid]
+        if not calls:
+            findings.append(
+                _fail_finding(
+                    "NO_TOOL_CALLS",
+                    f"The collected transcript of implementer session {sid!r} holds no tool "
+                    "call, so it cannot show what the implementer read.",
+                    session_id=sid,
+                )
+            )
+        # a call that was denied, rejected or failed started no subagent
+        spawns = [
+            c
+            for c in calls
+            if c["tool_name"] in SPAWN_TOOLS
+            and not spawn_failed(c)
+            and not (c["decision"] is None and never_ran(c))
+            and not (
+                c["decision"] is not None
+                and any(e.get("decision") == "deny" for e in c["decision"]["entries"])
+            )
+        ]
+        # a result names its subagent: that transcript, not any other, must be there
+        ids = [str((c["result"] or {}).get("agent_id") or "") for c in spawns]
+        named = {i for i in ids if i}
+        collected = {
+            str(s["agent_id"])
+            for s in sessions
+            if s["session_id"] == sid and s["agent_id"] and "transcript" in s["collectors"]
+        }
+        own = {a for s, a in declared_pairs if s == sid}
+        spare = collected - own - named
+        unnamed = sum(1 for i in ids if not i)
+        missing = sorted(named - collected)
+        if missing or unnamed > len(spare):
+            which = f" Missing by id: {', '.join(missing)}." if missing else ""
+            findings.append(
+                _fail_finding(
+                    "SUBAGENT_TRANSCRIPT_NOT_COLLECTED",
+                    f"Session {sid!r} started {len(spawns)} subagent(s) and not every one of their "
+                    f"transcripts was collected; pass each one with --transcript.{which}",
+                    session_id=sid,
+                )
+            )
+    return findings
+
+
+def _session_evidence_findings(
+    store: ParityStore,
+    *,
+    record_id: str,
+    sessions: Sequence[Mapping[str, Any]],
+    declared_sids: Collection[str],
+    listed: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Every session the declaration lists needs an open, and every implementer session a sealed
+    segment and a collected transcript."""
+    from bathos.parity.cleanroom_session import implementer_chain_findings
+
+    entries = _readable_session_entries(store, record_id)
+    findings: list[dict[str, Any]] = []
+    opened: set[str] = set()
+    sealed: set[tuple[str, int]] = set()
+    opens: list[dict[str, Any]] = []
+    for e in entries:
+        p = json.loads(e.payload)
+        if p.get("role") != "implementer":
+            continue
+        if p.get("event") == "open":
+            opens.append(p)
+            opened.add(str(p.get("session_id") or ""))
+        elif p.get("event") == "seal":
+            sealed.add((str(p.get("session_key")), int(p.get("segment", 0))))
+
+    def _fail(code: str, sid: str, message: str) -> None:
+        findings.append(
+            {
+                "code": code,
+                "severity": "fail",
+                "supplementary": False,
+                "session_id": sid,
+                "message": message,
+            }
+        )
+
+    # by the declaration itself, not by what a collector happened to see
+    accounted = {str(p.get(k) or "") for p in opens for k in ("session_id", "session_key")}
+    seen_ids = {str(s.get("session_id") or "") for s in sessions}
+    for name in listed:
+        # a listed session that a collector saw is named below
+        if name not in accounted and name not in seen_ids:
+            _fail(
+                "SESSION_NOT_OPENED",
+                name,
+                f"The declaration lists implementer session {name!r} and no implementer "
+                "`session open` of this record has that id or key.",
+            )
+
+    chain = implementer_chain_findings(entries)
+    if "overlapping_segments" in chain:
+        _fail(
+            "OVERLAPPING_SEGMENTS",
+            "",
+            "A clean transcript search needs each implementer segment sealed before the next one is opened.",
+        )
+    if "segment_unsealed" in chain:
+        for p in opens:
+            segment = int(p.get("segment", 0))
+            if (str(p.get("session_key")), segment) not in sealed:
+                sid = str(p.get("session_id") or "")
+                _fail(
+                    "SEGMENT_UNSEALED",
+                    sid,
+                    f"A clean transcript search needs a `session seal` for segment {segment} of implementer "
+                    f"session {sid!r}.",
+                )
+    for s in sessions:
+        sid = str(s.get("session_id") or "")
+        collectors = s.get("collectors") or []
+        implementer = (
+            sid in declared_sids or "ledger_open" in collectors or "git_trailer" in collectors
+        )
+        if not implementer:
+            continue
+        if sid not in opened:
+            _fail(
+                "SESSION_NOT_OPENED",
+                sid,
+                f"A clean transcript search needs a `session open` and `session seal` for implementer session {sid!r}.",
+            )
+        if "transcript" not in collectors:
+            _fail(
+                "TRANSCRIPT_NOT_COLLECTED",
+                sid,
+                f"A clean transcript search needs the transcript of implementer session {sid!r} "
+                f"(agent {str(s.get('agent_id') or '')!r}), and none was collected.",
+            )
+    return findings
+
+
+def _sealed_tree_findings(
+    store: ParityStore,
+    *,
+    record_id: str,
+    worktree: Path | None,
+    judged: Callable[[str], str | None],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compare the sealed implementation trees with later opens and with HEAD.
+
+    Commit trailers are written by the committer, so a commit made after a seal can carry a
+    valid one. The sealed tree is what the seal recorded. A change is accepted when a person's
+    judgement covers every commit that made it (261123 §5.4 item 2).
+    """
+    findings: list[dict[str, Any]] = []
+    notices: list[str] = []
+    if worktree is None or not worktree.is_dir():
+        return findings, notices
+    events = [
+        p
+        for p in (json.loads(e.payload) for e in _readable_session_entries(store, record_id))
+        if p.get("role") == "implementer" and not p.get("evidence_only")
+    ]
+    last_seal: Mapping[str, Any] | None = None
+
+    def _compare(code: str, commit: str, when: str) -> None:
+        if last_seal is None:
+            return
+        try:
+            paths = [str(x) for x in last_seal.get("paths") or ()]
+            tree = cg.impl_tree_sha256(worktree, commit, paths)
+        except cg.CleanroomGitError as exc:
+            findings.append(
+                {
+                    "code": "SEALED_TREE_UNVERIFIABLE",
+                    "severity": "fail",
+                    "supplementary": False,
+                    "message": f"Cannot compare the sealed implementation tree {when}: {exc}",
+                }
+            )
+            return
+        if tree != last_seal.get("impl_tree_sha256"):
+            try:
+                changed = cg.commits_touching(worktree, str(last_seal.get("tip")), commit, paths)
+            except cg.CleanroomGitError:
+                changed = ()
+            if changed and all(judged(c) for c in changed):
+                notices.append(
+                    f"The declared paths changed {when}; a person's judgement covers the "
+                    f"commit(s): {', '.join(c[:12] for c in changed)}."
+                )
+                return
+            findings.append(
+                {
+                    "code": code,
+                    "severity": "fail",
+                    "supplementary": False,
+                    "sealed_tip": last_seal.get("tip"),
+                    "message": (
+                        f"The declared paths changed {when}: they no longer match the tree "
+                        f"sealed at {last_seal.get('tip')}."
+                    ),
+                }
+            )
+
+    for p in events:
+        if p.get("event") == "open":
+            _compare("UNSESSIONED_CHANGE", str(p.get("worktree_head")), "between two segments")
+        elif p.get("event") == "seal":
+            last_seal = p
+    _compare("POST_SEAL_ACTIVITY", "HEAD", "after the last seal")
+
+    # Equal trees do not show equal history: an amended or rebased commit can gain a trailer.
+    for p in events:
+        if p.get("event") != "seal":
+            continue
+        tip = str(p.get("tip") or "")
+        try:
+            kept = cg.is_ancestor(worktree, tip, "HEAD")
+        except cg.CleanroomGitError:
+            kept = False
+        if not kept:
+            findings.append(
+                _fail_finding(
+                    "SEALED_TIP_NOT_IN_HISTORY",
+                    f"The commit sealed for segment {p.get('segment', 0)} ({tip[:12]}) is not in "
+                    "the history of HEAD, so the audited commits may have been rewritten. "
+                    "After a squash merge or rebase, check out the sealed commit (`git worktree "
+                    f"add <dir> {tip[:12]}`) and audit it with --worktree <dir>.",
+                    sealed_tip=tip,
+                )
+            )
+
+    return findings, notices
+
+
+def _level_notices(
+    *,
+    worktree: Path | None,
+    opens: Sequence[Mapping[str, Any]],
+    tool_calls: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """What a reader of the level needs beside it: what it cannot say about the code."""
+    notices: list[str] = []
+    # a call that was rejected or denied wrote nothing
+    ran = [
+        c
+        for c in tool_calls
+        if not (c["decision"] is None and never_ran(c))
+        and not (
+            c["decision"] is not None
+            and any(e.get("decision") == "deny" for e in c["decision"]["entries"])
+        )
+    ]
+    if not any(c["tool_name"] in {*_WRITE_TOOL_NAMES, "Bash"} for c in ran):
+        notices.append(
+            "The collected transcripts hold no call that could have written the code (no edit "
+            "or shell call), so the level says nothing about how the declared paths were written."
+        )
+    if worktree is None or not worktree.is_dir() or not opens:
+        return notices
+    paths = [str(x) for x in opens[0].get("paths") or ()]
+    head = str(opens[0].get("worktree_head") or "")
+    try:
+        present = sorted(set(paths) - set(cg.missing_paths(worktree, head, paths)))
+        commits = cg.commits_in_history(worktree, head, present) if present else ()
+    except cg.CleanroomGitError as exc:
+        return [*notices, f"Code present before the first implementer open was not checked: {exc}"]
+    if present:
+        listed = ", ".join(c[:12] for c in commits[:10])
+        more = f" and {len(commits) - 10} more" if len(commits) > 10 else ""
+        notices.append(
+            "Declared paths already held code before the first implementer open, and the audit "
+            f"does not check who wrote it: {', '.join(present)} (commit(s) {listed}{more})."
+        )
+    return notices
+
+
+def _reconcile_deny_log(
+    store: ParityStore,
+    *,
+    record_id: str,
+    session_ids: Collection[str],
+    windows: Mapping[str, Sequence[tuple[int, int]]],
+    tool_calls: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Match the calls to the hook's decisions and require each decision in a transcript.
+
+    A denial counts wherever it is in the log. An allowed call of an implementer session counts
+    up to that session's last seal, or without end while a segment of it is unsealed. A session
+    that the record never opened counts up to the record's last seal; one opened in another role
+    only for denials. Returns the denial rows and the findings.
+    """
+    findings: list[dict[str, Any]] = []
+    try:
+        logged = read_deny_log(store, offsets=True)
+    except CleanroomDenyLogError as exc:
+        logged = []
+        findings.append(_fail_finding("DENY_LOG_UNREADABLE", f"The deny log cannot be read: {exc}"))
+    mine = [
+        e for e in logged if e.get("record_id") == record_id or e.get("session_id") in session_ids
+    ]
+    decisions = merge_decisions(mine)
+    opens = [
+        p
+        for p in (json.loads(e.payload) for e in _readable_session_entries(store, record_id))
+        if p.get("event") == "open"
+    ]
+    implementers = {str(p.get("session_id")) for p in opens if p.get("role") == "implementer"}
+    others = {str(p.get("session_id")) for p in opens} - implementers
+    record_end = max((hi for w in windows.values() for _lo, hi in w), default=None)
+
+    def _end(sid: str) -> float:
+        """The log position before which a decision of *sid* must be in a transcript."""
+        if sid in others:
+            return 0
+        if sid not in implementers:
+            return float("inf") if record_end is None else record_end
+        own = windows.get(sid, ())
+        segments = sum(
+            1 for p in opens if p.get("role") == "implementer" and str(p.get("session_id")) == sid
+        )
+        return max(hi for _lo, hi in own) if len(own) == segments else float("inf")
+
+    unmatched = {id(d) for d in match_calls(tool_calls, decisions)}
+
+    # a session that the log holds and nobody opened, also when its transcript was passed
+    unopened = {
+        d["session_id"]
+        for d in decisions
+        if d["session_id"] not in implementers | others
+        and any(
+            e.get("record_id") == record_id and e["_offset"] < _end(d["session_id"])
+            for e in d["entries"]
+        )
+    }
+    for sid in sorted(unopened):
+        findings.append(
+            _fail_finding(
+                "SESSION_NOT_OPENED",
+                f"The hook logged calls of session {sid!r} under this record and no `session "
+                "open` of this record names it.",
+                session_id=sid,
+            )
+        )
+
+    rows: list[dict[str, Any]] = []
+    for d in decisions:
+        sid, found = d["session_id"], id(d) not in unmatched
+        denied = next((e for e in d["entries"] if e.get("decision") == "deny"), None)
+        if denied is not None:
+            rows.append(
+                {
+                    "session_id": sid,
+                    "agent_id": d["agent_id"],
+                    "tool": d["tool"],
+                    "tool_use_id": d["tool_use_id"],
+                    "matched_rule": denied.get("matched_rule"),
+                    "argument_digest": denied.get("argument_digest"),
+                    "timestamp": denied.get("timestamp"),
+                    "in_transcript": found,
+                }
+            )
+        if found:
+            continue
+        due = any(
+            (e.get("record_id") == record_id and e["_offset"] < _end(sid))
+            or any(lo <= e["_offset"] < hi for lo, hi in windows.get(sid, ()))
+            for e in d["entries"]
+        )
+        if denied is None and not due:
+            continue
+        findings.append(
+            _fail_finding(
+                "DENY_NOT_IN_TRANSCRIPT" if denied is not None else "DECISION_NOT_IN_TRANSCRIPT",
+                f"The hook {'denied' if denied is not None else 'decided'} a {d['tool']} call "
+                f"({d['tool_use_id'] or 'no id'}) of session {sid!r} that no collected "
+                "transcript contains. Pass the whole transcript of that session with --transcript.",
+                session_id=sid,
+                tool=d["tool"],
+            )
+        )
+    return rows, findings
+
+
+def _allowed_by(policy: PathUrlPolicy | None, call: Mapping[str, Any]) -> bool:
+    """Whether *policy*, enforced, allows the input that the transcript gives for *call*."""
+    if policy is None:
+        return False
+    enforce = dataclasses.replace(policy, mode="enforce")
+    cwd = str(call.get("cwd") or "") or None
+    return evaluate_policy(
+        {
+            "session_id": call["session_id"],
+            "tool_name": call["tool_name"],
+            "tool_input": call["tool_input"],
+            "cwd": cwd or os.getcwd(),
+        },
+        enforce,
+        cwd=cwd,
+    ).allowed
+
+
 # --------------------------------------------------------------------------- Main audit entrypoint
 
 
@@ -2027,10 +3083,17 @@ def _resolve_policies_by_session(
     worktree: Path | None,
     session_ids: Sequence[str],
     opens: Sequence[Mapping[str, Any]],
-) -> tuple[PathUrlPolicy | None, dict[str, PathUrlPolicy | None], list[dict[str, Any]]]:
+    declared_shas: Collection[str],
+) -> tuple[
+    PathUrlPolicy | None,
+    dict[str, PathUrlPolicy | None],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     """Resolve deny policy per session cleanly with fail-closed SHA & record verification."""
     findings: list[dict[str, Any]] = []
     explicit_policy: PathUrlPolicy | None = None
+    explicit_sha = ""
     if policy_path is not None and str(policy_path).strip():
         pp = Path(policy_path)
         if pp.is_symlink() or not pp.is_file():
@@ -2045,6 +3108,7 @@ def _resolve_policies_by_session(
             )
         else:
             try:
+                explicit_sha = hashlib.sha256(pp.read_bytes()).hexdigest()
                 explicit_policy = load_policy(pp)
             except Exception as exc:
                 findings.append(
@@ -2090,6 +3154,20 @@ def _resolve_policies_by_session(
                     "message": marker_err,
                 }
             )
+
+    # The shas the store recorded: at open, at latch, and in the declaration.
+    recorded = set(declared_shas) | set(open_shas.values())
+    for sid in session_ids:
+        latch = load_session_latch(store, sid) if sid and _SESSION_ID_RE.match(sid) else None
+        if latch is not None and latch.record_id == record_id:
+            recorded.add(latch.deny_policy_sha256)
+    overrides: list[dict[str, Any]] = []
+    if explicit_policy is not None and explicit_sha not in recorded:
+        overrides.append(
+            {"argument": "policy", "given": explicit_sha, "recorded": sorted(recorded)}
+        )
+    if recorded:
+        explicit_policy = None
 
     per_session: dict[str, PathUrlPolicy | None] = {}
     for sid in session_ids:
@@ -2143,13 +3221,36 @@ def _resolve_policies_by_session(
             except (OSError, ValueError):
                 per_session[sid] = None
                 continue
-        per_session[sid] = marker_policy or fallback_open_policy
+        per_session[sid] = fallback_open_policy or marker_policy
+
+    for sid, pol in per_session.items():
+        if pol is None:
+            continue
+        used = str(pol.policy_sha256 or "")
+        if declared_shas and used not in declared_shas:
+            findings.append(
+                _fail_finding(
+                    "DECLARED_POLICY_MISMATCH",
+                    f"The deny policy of session {sid!r} ({used}) is not the declared "
+                    "deny_policy_sha256.",
+                    session_id=sid,
+                )
+            )
+        elif used not in recorded and explicit_policy is None:
+            findings.append(
+                _fail_finding(
+                    "POLICY_NOT_RECORDED",
+                    f"The deny policy used for session {sid!r} ({used}) was not recorded at "
+                    "session open, latch or declaration.",
+                    session_id=sid,
+                )
+            )
 
     default_pol = explicit_policy or next(
         (p for p in per_session.values() if p is not None),
-        marker_policy or fallback_open_policy,
+        fallback_open_policy or marker_policy,
     )
-    return default_pol, per_session, findings
+    return default_pol, per_session, findings, overrides
 
 
 def audit_cleanroom_record(
@@ -2170,11 +3271,9 @@ def audit_cleanroom_record(
     transcript_paths: Sequence[Path | str] = (),
     transcript_archive_dir: Path | str | None = None,
     base_commit: str = "",
-    commit_judgements: Mapping[str, Mapping[str, Any]] | None = None,
-    spec_adjudications: Sequence[Mapping[str, Any]] = (),
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Run WP25 clean-room trace audit (L3), derived read log, spec leak scan, and similarity scan."""
+    """Run WP25 clean-room trace audit, derived read log, spec leak scan, and similarity scan."""
     if not isinstance(record_id, str) or not record_id.strip():
         raise CleanroomAuditError("record_id must be a non-empty string")
     rid = record_id.strip()
@@ -2191,17 +3290,24 @@ def audit_cleanroom_record(
                 resolved_wt = Path(w).resolve()
                 break
 
-    eff_paths: list[str] = [str(p).strip() for p in impl_paths if str(p).strip()]
-    if not eff_paths and isinstance(declaration, Mapping):
+    # Base commit, paths and policy come from the ledger and the declaration. An argument that
+    # differs is named, keeps the search from being clean and is not used; it is used only where nothing is recorded.
+    overrides: list[dict[str, Any]] = []
+    live_opens = [op for op in impl_opens if not op.get("evidence_only")]
+    recorded_paths: set[str] = set()
+    if isinstance(declaration, Mapping):
         impl_tbl = declaration.get("implementation")
         if isinstance(impl_tbl, Mapping) and isinstance(impl_tbl.get("paths"), list):
-            eff_paths = [str(p).strip() for p in impl_tbl["paths"] if str(p).strip()]
-    if not eff_paths:
-        for op in impl_opens:
-            ps = op.get("paths")
-            if isinstance(ps, list) and ps:
-                eff_paths = [str(p).strip() for p in ps if str(p).strip()]
-                break
+            recorded_paths.update(_norm_rel(p) for p in impl_tbl["paths"])
+    for op in impl_opens:
+        recorded_paths.update(_norm_rel(p) for p in op.get("paths") or ())
+    recorded_paths.discard("")
+    given_paths = sorted({_norm_rel(p) for p in impl_paths} - {""})
+    if given_paths and given_paths != sorted(recorded_paths):
+        overrides.append(
+            {"argument": "impl_paths", "given": given_paths, "recorded": sorted(recorded_paths)}
+        )
+    eff_paths = sorted(recorded_paths) or given_paths
 
     # Corroborate seal join_agent_id strictly by session_key or dispatch_id (P1-2).
     join_by_key: dict[str, str] = {}
@@ -2290,10 +3396,19 @@ def audit_cleanroom_record(
                     if not any(ps == sname for ps, _pa in declared_pairs):
                         declared_pairs.add((sname, ""))
 
-    # Base commit before clean-room implementation, if recorded at first open
-    eff_base = base_commit.strip()
-    if not eff_base and impl_opens:
-        eff_base = str(impl_opens[0].get("worktree_head") or "").strip()
+    # Base commit before clean-room implementation, as recorded at the first open
+    recorded_base = str(live_opens[0].get("worktree_head") or "").strip() if live_opens else ""
+    given_base = base_commit.strip()
+    if given_base:
+        resolved_given = given_base
+        if resolved_wt is not None:
+            with contextlib.suppress(cg.CleanroomGitError):
+                resolved_given = cg.resolve_commit(resolved_wt, given_base)
+        if resolved_given != recorded_base:
+            overrides.append(
+                {"argument": "base_commit", "given": resolved_given, "recorded": recorded_base}
+            )
+    eff_base = recorded_base or given_base
 
     person_judgements = _load_person_judgements(store)
 
@@ -2326,7 +3441,6 @@ def audit_cleanroom_record(
             dispatch_expected_pairs=dispatch_expected_pairs,
             base_commit=eff_base,
             person_judgements=person_judgements,
-            explicit_commit_judgements=commit_judgements,
         )
 
     # 2. Collector 2: praxia dispatch records
@@ -2340,7 +3454,7 @@ def audit_cleanroom_record(
         explicit_files=dispatch_records,
     )
 
-    # 3. Collector 3: archived transcripts via stream_transcript_events
+    # 3. Collector 3: archived transcripts
     transcript_res = collect_transcript_events(
         store=store,
         transcript_paths=transcript_paths,
@@ -2400,16 +3514,38 @@ def audit_cleanroom_record(
     )
 
     # 4. Derived read log against WP24 deny policy (per-session, fail-closed)
-    default_policy, policies_by_session, policy_findings = _resolve_policies_by_session(
+    declared_policy_shas = _declared_policy_shas(store, rid)
+    (
+        default_policy,
+        policies_by_session,
+        policy_findings,
+        policy_overrides,
+    ) = _resolve_policies_by_session(
         store=store,
         record_id=rid,
         policy_path=policy_path,
         worktree=resolved_wt,
         session_ids=[s["session_id"] for s in sessions_list],
         opens=impl_opens,
+        declared_shas=declared_policy_shas,
     )
+    overrides.extend(policy_overrides)
+    tool_calls = transcript_res["tool_calls"]
+    # `!` commands are searched like calls; they stay out of the matching with hook decisions
+    user_commands = transcript_res["user_commands"]
+    server_ran = transcript_res["server_calls"]
+    server_searched = [
+        {
+            **c,
+            "tool_name": c["searched_as"][0],
+            "tool_input": c["searched_as"][1],
+            "tool_use_id": c["id"],
+        }
+        for c in server_ran
+        if c["searched_as"] is not None
+    ]
     derived_read_log, read_findings = derive_read_log(
-        transcript_res["tool_calls"],
+        [*tool_calls, *transcript_res["scan_calls"], *user_commands, *server_searched],
         policy=default_policy,
         policies_by_session=policies_by_session,
         default_cwd=str(resolved_wt or ""),
@@ -2419,11 +3555,53 @@ def audit_cleanroom_record(
 
     # 5. Spec leak scan (deterministic, A24)
     eff_spec_text = spec_text
+    spec_bytes = spec_text.encode("utf-8") if spec_text else None
     if not eff_spec_text and spec_path is not None and str(spec_path).strip():
         sp = Path(spec_path).expanduser().resolve()
         if not sp.is_file():
             raise CleanroomAuditError(f"Spec file not found: {sp}")
-        eff_spec_text = sp.read_text(encoding="utf-8", errors="replace")
+        # hashed as bytes: reading as text would rewrite line endings
+        spec_bytes = sp.read_bytes()
+        eff_spec_text = spec_bytes.decode("utf-8", errors="replace")
+
+    notices: list[str] = []
+    spec_sha_findings: list[dict[str, Any]] = []
+    declared_chain = _declared_spec_chain(declaration)
+    scanned_sha = None if spec_bytes is None else hashlib.sha256(spec_bytes).hexdigest()
+    if declaration is None:
+        spec_sha_findings.append(
+            _fail_finding(
+                "NO_DECLARATION",
+                f"The parity store holds no readable declaration for record {rid!r}, "
+                "so no level is given.",
+            )
+        )
+    elif not declared_chain:
+        spec_sha_findings.append(
+            _fail_finding(
+                "NO_DECLARED_SPEC",
+                "The declaration names no specification (provenance.spec_sha256), so no level "
+                "is given and the transcript search is incomplete.",
+            )
+        )
+    elif scanned_sha is None:
+        spec_sha_findings.append(
+            _fail_finding(
+                "SPEC_NOT_SUPPLIED",
+                "The declared spec was not compared or scanned for leaks: pass it with --spec.",
+                declared_spec_sha256=declared_chain[-1],
+            )
+        )
+    elif scanned_sha != declared_chain[-1]:
+        spec_sha_findings.append(
+            _fail_finding(
+                "SPEC_SHA256_MISMATCH",
+                f"The scanned spec ({scanned_sha}) is not the last declared "
+                f"spec_sha256 ({declared_chain[-1]}).",
+                scanned_spec_sha256=scanned_sha,
+                declared_spec_sha256=declared_chain[-1],
+            )
+        )
 
     eff_disc_doc = discrepancy_doc
     if eff_disc_doc is None and discrepancies_path is not None and str(discrepancies_path).strip():
@@ -2437,7 +3615,7 @@ def audit_cleanroom_record(
         else:
             eff_disc_doc = json.loads(dp.read_text(encoding="utf-8"))
 
-    adjs = [*spec_adjudications, *person_judgements]
+    adjs = list(person_judgements)
     spec_leak_scan = scan_spec_leaks(
         spec_text=eff_spec_text,
         discrepancy_doc=eff_disc_doc,
@@ -2480,6 +3658,28 @@ def audit_cleanroom_record(
     session_levels: list[str] = []
     unwired_findings: list[dict[str, Any]] = []
     has_unwired_surface = False
+    windows_by_sid, window_findings, window_reasons = _segment_windows(store, rid)
+    broken_transcript = any(f.get("lines") for f in transcript_res["findings"])
+    deny_log, deny_findings = _reconcile_deny_log(
+        store,
+        record_id=rid,
+        session_ids={s["session_id"] for s in sessions_list},
+        windows=windows_by_sid,
+        tool_calls=tool_calls,
+    )
+    never_run = [c for c in tool_calls if c["decision"] is None and never_ran(c)]
+    if never_run:
+        notices.append(
+            f"{len(never_run)} call(s) never ran, by their result, and need no hook decision: "
+            f"{name_calls(never_run)}."
+        )
+    by_digest = [c for c in tool_calls if c["by_digest"]]
+    if by_digest:
+        notices.append(
+            f"{len(by_digest)} call(s) were matched by argument digest only, because the log "
+            f"entries carry no tool_use_id: {name_calls(by_digest)}."
+        )
+    coverage: dict[str, tuple[int, int, int]] = {}
     for s in sessions_list:
         sid = s["session_id"]
         surf = s.get("surface") or ""
@@ -2551,7 +3751,79 @@ def audit_cleanroom_record(
             continue
 
         if sid not in l2_bundles:
-            l2_bundles[sid] = build_l2_evidence_bundle(store, session_id=sid)
+            windows = windows_by_sid.get(sid, [])
+            bundle: dict[str, Any] = build_l2_evidence_bundle(
+                store, session_id=sid, windows=windows
+            )
+            try:
+                logged = read_deny_log(store, session_id=sid, offsets=True)
+            except CleanroomDenyLogError:
+                logged = []
+            latched_sha = bundle["deny_policy_sha256"]
+            decided = {
+                e["_offset"]
+                for e in hook_decision_entries(logged, policy_sha256=latched_sha, windows=windows)
+            }
+            calls = [
+                c
+                for c in tool_calls
+                if c["session_id"] == sid and not (c["decision"] is None and never_ran(c))
+            ]
+            covered = [
+                c
+                for c in calls
+                if c["decision"] is not None
+                and any(e["_offset"] in decided for e in c["decision"]["entries"])
+            ]
+            covered_ids = {id(c) for c in covered}
+            uncovered = [c for c in calls if id(c) not in covered_ids]
+            differing = [c for c in covered if c["differs"]]
+            policy_of = policies_by_session.get(sid, default_policy)
+            refused = [c for c in differing if not _allowed_by(policy_of, c)]
+            if differing:
+                notices.append(
+                    f"The input of {len(differing)} call(s) differs between the transcript and "
+                    f"the hook: {name_calls(differing)}. The policy "
+                    + (
+                        f"denies the input of {name_calls(refused)}."
+                        if refused
+                        else "allows what the transcript gives, so L2 is not withheld for it."
+                    )
+                )
+            n_decisions = len(merge_decisions([e for e in logged if e["_offset"] in decided]))
+            n_calls, n_matched = len(calls), len(covered)
+            coverage[sid] = (n_decisions, n_calls, n_matched)
+            if declared_policy_shas and latched_sha and latched_sha not in declared_policy_shas:
+                bundle = withhold_l2(bundle, "policy_not_declared")
+            if bundle["level_achieved"] != "L1" and (n_calls == 0 or uncovered):
+                bundle = withhold_l2(bundle, "tool_calls_without_hook_decision")
+            if refused:
+                bundle = withhold_l2(bundle, "tool_input_differs_from_hook")
+            if broken_transcript:
+                bundle = withhold_l2(bundle, "transcript_broken")
+            for reason in sorted(window_reasons.get(sid, ())):
+                bundle = withhold_l2(bundle, reason)
+            if "os_layer_not_tied_to_session" in (bundle.get("reasons") or ()):
+                notices.append(
+                    f"L2-os is not awarded for session {sid!r}: `canary verify` tests a sandbox "
+                    "that it starts itself, not the session's."
+                )
+            if uncovered and calls:
+                notices.append(
+                    f"Calls of session {sid!r} with no hook decision between open and seal: "
+                    f"{name_calls(uncovered)}."
+                )
+            bundle = {**bundle, "tool_call_count": n_calls, "matched_tool_call_count": n_matched}
+            l2_bundles[sid] = bundle
+            reasons = bundle.get("reasons") or ()
+            for code, text in L2_REASON_TEXT.items():
+                if code in reasons:
+                    notices.append(
+                        f"L2 is not awarded for session {sid!r}: {text}. Only decisions between "
+                        "session open and seal count, by position in the log, and an unsealed "
+                        f"segment has no end; they "
+                        f"match {n_matched} of {n_calls} tool calls ({n_decisions} decisions)."
+                    )
         ev = l2_bundles[sid]
         ev_surf = str(ev.get("surface") or "")
         if ev_surf and not ev.get("surface_wired", True):
@@ -2581,12 +3853,158 @@ def audit_cleanroom_record(
             )
         session_levels.append(str(ev.get("level_achieved") or "L1"))
 
-    if has_unwired_surface or not session_levels:
+    level_achieved: str | None
+    if declaration is None or not declared_chain:
+        level_achieved = None
+        l2_bundles = {
+            sid: {
+                **bundle,
+                "level_achieved": None,
+                "enforced": False,
+                "proves": [],
+                "reasons": [*(bundle.get("reasons") or ()), "no_declared_spec"],
+            }
+            for sid, bundle in l2_bundles.items()
+        }
+    elif has_unwired_surface or not session_levels:
         level_achieved = "L1"
     else:
         level_achieved = min(session_levels, key=lambda lv: _LEVEL_ORDER.get(lv, 1))
 
+    # 8. Evidence completeness: seals, transcripts, sealed trees and the deny log
+    session_findings = _session_evidence_findings(
+        store,
+        record_id=rid,
+        sessions=sessions_list,
+        declared_sids=declared_sids,
+        listed=_listed_sessions(declaration),
+    )
+    tree_findings, tree_notices = _sealed_tree_findings(
+        store,
+        record_id=rid,
+        worktree=resolved_wt,
+        judged=lambda c: _commit_has_person_judgement(c, rid, person_judgements),
+    )
+    notices.extend(tree_notices)
+    registered = {
+        str(json.loads(e.payload).get("role")) for e in _readable_session_entries(store, rid)
+    }
+    missing_roles = [r for r in _ROLES if r not in registered]
+    if missing_roles:
+        notices.append(f"Roles never registered: {', '.join(missing_roles)}.")
+    gap_findings = _transcript_gap_findings(
+        sessions=sessions_list,
+        declared_sids=declared_sids,
+        declared_pairs=declared_pairs,
+        tool_calls=tool_calls,
+        orphan_results=transcript_res["orphan_results"],
+    )
+    upstream_root = Path(upstream_checkout).resolve() if upstream_checkout else None
+    _names, _rel, up_ngrams, up_defs = _collect_upstream_corpus(upstream_root, (), ())
+    if not up_ngrams and not up_defs:
+        gap_findings.append(
+            _fail_finding(
+                "UPSTREAM_NOT_SCANNED",
+                "No upstream source was read, so the spec was not scanned for upstream names "
+                "and no similarity scan ran: pass the reference with --upstream-checkout.",
+            )
+        )
+    denied_roots = [
+        os.path.realpath(d)
+        for pol in [default_policy, *policies_by_session.values()]
+        if pol is not None
+        for d in pol.denied_paths
+    ]
+    if upstream_root is not None and (up_ngrams or up_defs):
+        real_up = os.path.realpath(upstream_root)
+        if not any(real_up == d or real_up.startswith(d + os.sep) for d in denied_roots):
+            gap_findings.append(
+                _fail_finding(
+                    "UPSTREAM_NOT_DENIED",
+                    f"--upstream-checkout {real_up} is not under a path that the deny policy "
+                    "denies, so it cannot be taken for the reference. Pass the reference at the "
+                    "same path that the policy denies; a copy elsewhere does not count. "
+                    + (
+                        f"Denied: {', '.join(list(dict.fromkeys(denied_roots))[:20])}."
+                        if denied_roots
+                        else "No deny policy that denies a path was found for this record."
+                    ),
+                )
+            )
+    override_findings = [
+        _fail_finding(
+            "OVERRIDE_DIFFERS" if o["recorded"] else "OVERRIDE_UNVERIFIABLE",
+            f"The {o['argument']} argument ({o['given']}) "
+            + (
+                f"differs from the recorded value ({o['recorded']}); the recorded value was used."
+                if o["recorded"]
+                else "cannot be checked: the ledger and declaration record no value."
+            ),
+            argument=o["argument"],
+        )
+        for o in overrides
+    ]
+    opened_wt = next((str(op.get("worktree")) for op in live_opens if op.get("worktree")), "")
+    if worktree and opened_wt and resolved_wt != Path(opened_wt).resolve():
+        notices.append(f"Audited {resolved_wt}, not the worktree opened ({opened_wt}).")
+    try:
+        worktree_head = cg.head_commit(resolved_wt) if resolved_wt is not None else ""
+    except cg.CleanroomGitError:
+        worktree_head = ""
+    inputs = {
+        "base_commit": eff_base,
+        "impl_paths": eff_paths,
+        "policy_sha256_by_session": {
+            sid: (pol.policy_sha256 if pol is not None else None)
+            for sid, pol in policies_by_session.items()
+        },
+        "declared_policy_sha256": sorted(declared_policy_shas),
+        "spec_sha256": scanned_sha,
+        "declared_spec_sha256": declared_chain[-1] if declared_chain else None,
+        "worktree": str(resolved_wt or ""),
+        "worktree_head": worktree_head,
+        "upstream_checkout": str(upstream_root or ""),
+        "upstream_files": [str(x) for x in upstream_files],
+        "upstream_identifiers": [str(x) for x in upstream_identifiers],
+        "overrides": overrides,
+        "evidence_sha256": _evidence_fingerprint(
+            store,
+            record_id=rid,
+            session_ids=[s["session_id"] for s in sessions_list],
+            worktree=resolved_wt,
+            paths=eff_paths,
+            flag_ids=[str(f["flag_id"]) for f in spec_leak_scan["flags"]],
+        ),
+    }
+
+    server_findings = [
+        _fail_finding(
+            "SERVER_CALL_NOT_SEARCHABLE",
+            f"The API ran {c['name']!r} ({c['id'] or 'no id'}) itself and its input does not say "
+            "what it reached, so it was not searched.",
+            session_id=c["session_id"],
+        )
+        for c in server_ran
+        if c["searched_as"] is None and not is_advisor(c)
+    ]
+
+    # both the declaration check and the log check can name one session: keep the first
+    missing = {f["session_id"] for f in session_findings if f["code"] == "SESSION_NOT_OPENED"}
+    deny_findings = [
+        f
+        for f in deny_findings
+        if f["code"] != "SESSION_NOT_OPENED" or f["session_id"] not in missing
+    ]
+
     primary_findings = [
+        *override_findings,
+        *gap_findings,
+        *session_findings,
+        *tree_findings,
+        *server_findings,
+        *deny_findings,
+        *window_findings,
+        *spec_sha_findings,
         *commit_res["findings"],
         *dispatch_res["findings"],
         *transcript_res["findings"],
@@ -2596,6 +4014,26 @@ def audit_cleanroom_record(
     ]
     all_findings = [*primary_findings, *similarity_scan["flags"]]
 
+    # whatever is declared, opened or logged and not accounted for takes L2
+    unaccounted = any(f["code"] in _UNACCOUNTED for f in primary_findings)
+    others_ran = [c for c in server_ran if not is_advisor(c)]
+    caps = [
+        ("evidence_unaccounted", unaccounted),
+        ("user_shell_command", bool(user_commands)),
+        ("server_tool_call", bool(others_ran)),
+    ]
+    for reason, applies in caps:
+        if not applies:
+            continue
+        # a bundle with no level (no specification) stays without one
+        l2_bundles = {
+            sid: withhold_l2(b, reason) if b["level_achieved"] is not None else b
+            for sid, b in l2_bundles.items()
+        }
+        if level_achieved is not None:
+            level_achieved = "L1"
+            notices.append(f"L2 is not awarded: {L2_REASON_TEXT[reason]}.")
+
     has_audited_commits = len(commit_res["commits"]) > 0
     commits_ok = has_audited_commits and commit_res["all_mapped"]
     l3 = (
@@ -2604,7 +4042,57 @@ def audit_cleanroom_record(
         and len(primary_findings) == 0
         and not has_unwired_surface
     )
-    display_level = f"{level_achieved} + L3" if l3 else level_achieved
+    coverage_total = {
+        "decisions": sum(c[0] for c in coverage.values()),
+        "tool_calls": sum(c[1] for c in coverage.values()),
+        "matched": sum(c[2] for c in coverage.values()),
+    }
+    ran = [c for c in tool_calls if not (c["decision"] is None and never_ran(c))]
+    examined = [
+        c for c in ran if policies_by_session.get(c["session_id"], default_policy) is not None
+    ]
+    display_level = level_text(
+        level_achieved,
+        declared=declaration is not None,
+        clean=l3,
+        codes=[str(f["code"]) for f in primary_findings],
+        searched=(len(examined), len(ran)),
+    )
+
+    level_notices = _level_notices(
+        worktree=resolved_wt,
+        opens=live_opens,
+        tool_calls=[c for c in tool_calls if c["session_id"] in declared_sids],
+    )
+    if user_commands:
+        level_notices.append(
+            f"{len(user_commands)} shell command(s) that the user ran with `!` are in the "
+            "transcripts. No hook saw them, so L2 is not awarded; their text was searched "
+            "against the deny policy and their output was not."
+        )
+    advisors = len(server_ran) - len(others_ran)
+    if advisors:
+        level_notices.append(
+            f"{advisors} advisor call(s): the API ran them, so no hook decision was checked, and "
+            "the reply is not searched."
+        )
+    if others_ran:
+        level_notices.append(
+            f"The API ran {len(others_ran)} other call(s) itself "
+            f"({', '.join(sorted({c['name'] for c in others_ran}))}). No hook saw them, so L2 is "
+            "not awarded; their inputs were searched where they say what was reached, and their "
+            "replies were not."
+        )
+    level_notices.extend(
+        f"incomplete: {f['count']} {f['type_kind']}(s) of type {f['type_name']!r} are not "
+        "understood."
+        for f in transcript_res["findings"]
+        if f["code"] == "UNKNOWN_TRANSCRIPT_TYPE"
+    )
+    level_notices.append(
+        "A call that is in neither the transcripts nor the hook log cannot be seen."
+    )
+    notices.extend(level_notices)
 
     body: dict[str, Any] = {
         "schema_version": CLEANROOM_AUDIT_SCHEMA_VERSION,
@@ -2620,6 +4108,16 @@ def audit_cleanroom_record(
         "dispatches": dispatch_res["files"],
         "transcripts": transcript_res["transcripts"],
         "derived_read_log": derived_read_log,
+        "deny_log": deny_log,
+        "deny_count": len(deny_log),
+        "notices": notices,
+        "level_notices": level_notices,
+        "calls_never_run": [
+            {"session_id": c["session_id"], "tool": c["tool_name"], "tool_use_id": c["tool_use_id"]}
+            for c in never_run
+        ],
+        "inputs": inputs,
+        "hook_coverage": coverage_total,
         "spec_leak_scan": spec_leak_scan,
         "similarity_scan": similarity_scan,
         "l2_evidence_by_session": l2_bundles,

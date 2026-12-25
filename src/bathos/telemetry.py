@@ -652,16 +652,9 @@ def telemetry_rotate(
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     with duckdb.connect(str(db_path)) as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS telemetry_index (
-                archive_path TEXT PRIMARY KEY,
-                start_time TEXT,
-                end_time TEXT,
-                event_count BIGINT,
-                sha256 TEXT,
-                rotated_at TEXT
-            );
-        """)
+        from bathos.validity import TELEMETRY_INDEX_DDL
+
+        con.execute(TELEMETRY_INDEX_DDL)
 
         for file_path in candidates:
             host, pid = _parse_telemetry_filename(file_path.name)

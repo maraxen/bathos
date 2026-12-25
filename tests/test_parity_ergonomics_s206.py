@@ -1091,7 +1091,8 @@ def test_docs_and_rigor_gates_skill_refresh() -> None:
         / "references"
         / "parity-cleanroom-and-ledger.md"
     ).read_text(encoding="utf-8")
-    assert "WP25" in cleanroom_doc
+    # what a user needs: the live command, its MCP tool and the option, not the work-package label
     assert "bth cleanroom audit" in cleanroom_doc
-    assert "implemented" in cleanroom_doc.lower()
+    assert "cleanroom_audit" in cleanroom_doc
+    assert "--require-l3" in cleanroom_doc
     assert "planned / unimplemented" not in cleanroom_doc

@@ -160,7 +160,7 @@ class TestWP34ReferenceDocsAndTriggers:
             "L1",
             "L2-hook",
             "L2-os",
-            "L3",
+            "transcript search",  # was "L3": the search is no longer written as a level
             "What it does NOT prove",
             # 11. Metric-choice ledger (WP15)
             "WP15",

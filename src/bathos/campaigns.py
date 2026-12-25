@@ -738,7 +738,8 @@ def run_stepback_triggers_nonblocking(
         print(
             f"WARNING: step-back triggers fired on campaign {str(res.get('campaign_id', campaign_id))[:8]}"
             f" ({', '.join(res.get('active_triggers') or []) or 'no named trigger'}): "
-            f"advisory raised to Level {level}. Review with `bth stepback review`.",
+            f"advisory raised to Level {level}. Review with "
+            f"`bth stepback review --campaign-id {res.get('campaign_id', campaign_id)}`.",
             file=sys.stderr,
         )
     return res
@@ -1589,6 +1590,17 @@ def link_cool_runs_to_campaigns(
             )
 
 
+def _superseded_run_ids(db) -> list[str]:
+    """Ids of superseded runs. Their e-values are not evidence: the successor's are."""
+    for sql in (
+        "SELECT entity_id FROM supersession_edges WHERE entity_type = 'run'",
+        "SELECT from_id FROM supersession_edges WHERE from_type = 'run'",
+    ):
+        with suppress(duckdb.Error):
+            return [r[0] for r in db.execute(sql).fetchall()]
+    return []
+
+
 def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> bool:
     """Return True if all scripts in the campaign have E_n >= stopping_threshold."""
     excluded = ", ".join(
@@ -1596,13 +1608,15 @@ def _campaign_threshold_met(db, campaign_id: str, stopping_threshold: float) -> 
     )
     rows = db.execute(
         f"""
-        SELECT EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded})))
+        SELECT EXP(SUM(CASE WHEN list_contains(?, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
+            ELSE LN(cr.evalue) END)
+            FILTER (WHERE r.outcome NOT IN ({excluded})))
         FROM campaign_runs cr
         INNER JOIN runs r ON cr.run_id = r.id
         WHERE cr.campaign_id = ?
         GROUP BY COALESCE(NULLIF(r.script_sha256, ''), r.sidecar_path, '_ungrouped')
     """,
-        [campaign_id],
+        [_superseded_run_ids(db), campaign_id],
     ).fetchall()
     if not rows:
         return False
@@ -3486,16 +3500,20 @@ def review_campaign(
                     f"""
             SELECT
                 COALESCE(NULLIF(r.script_sha256, ''), r.sidecar_path, '_ungrouped') AS script_key,
-                COUNT(*) FILTER (WHERE r.outcome NOT IN ({excluded})) AS n_effective,
-                COUNT(*) FILTER (WHERE r.outcome IN ({excluded})) AS n_excluded,
-                EXP(SUM(LN(cr.evalue)) FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
+                COUNT(*) FILTER (WHERE r.outcome NOT IN ({excluded})
+                    AND NOT list_contains($1, cr.run_id)) AS n_effective,
+                COUNT(*) FILTER (WHERE r.outcome IN ({excluded})
+                    OR list_contains($1, cr.run_id)) AS n_excluded,
+                EXP(SUM(CASE WHEN list_contains($1, cr.run_id) THEN LEAST(LN(cr.evalue), 0)
+                    ELSE LN(cr.evalue) END)
+                    FILTER (WHERE r.outcome NOT IN ({excluded}))) AS evalue_product
             FROM campaign_runs cr
             INNER JOIN runs r ON cr.run_id = r.id
-            WHERE cr.campaign_id = ? AND cr.evalue IS NOT NULL
+            WHERE cr.campaign_id = $2 AND cr.evalue IS NOT NULL
             GROUP BY script_key
             ORDER BY script_key
         """,
-                    [campaign_id],
+                    [_superseded_run_ids(db), campaign_id],
                 ).fetchall()
             except duckdb.Error:
                 script_rows = []

@@ -596,7 +596,7 @@ RESOLUTION_HINTS: dict[BathosErrorCode, str] = {
     BathosErrorCode.CLEANROOM_POLICY_ERROR: "Verify the clean-room deny policy TOML, SHA-256 hash, and policy root coverage before starting the session.",
     BathosErrorCode.CLEANROOM_MARKER_ERROR: "Verify `.bathos-cleanroom.toml` at the worktree root has valid `record_id`, 64-hex `deny_policy_sha256`, and `mode` (off|shadow|advisory|enforce).",
     BathosErrorCode.CLEANROOM_CANARY_ERROR: "Plant canaries under all denied directory roots before session start and ensure the canary verifier asserts ENOENT absence (never EACCES).",
-    BathosErrorCode.CLEANROOM_SANDBOX_ERROR: "Ensure bubblewrap (`bwrap`) and user namespaces are available on Linux when requiring OS-level L2-os isolation.",
+    BathosErrorCode.CLEANROOM_SANDBOX_ERROR: "Ensure bubblewrap (`bwrap`) and user namespaces are available on Linux when requiring OS-level isolation.",
     BathosErrorCode.CLEANROOM_DENY_LOG_ERROR: "Verify the parity store deny log and session latch files are writable and untampered.",
     # Parity WP25 clean-room trace audit & leak scan error.
     BathosErrorCode.CLEANROOM_AUDIT_ERROR: "Check the parity record declaration, worktree path, deny policy, transcript archive, and parity store before re-running `bth cleanroom audit`.",
