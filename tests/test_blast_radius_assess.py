@@ -98,7 +98,7 @@ class TestCommitAnchor:
         assert report.affected == []
         assert len(report.unaffected_run_ids) == 1
 
-    def test_run_touching_unrelated_file_is_unaffected(self, repo, catalog_dir):
+    def test_run_not_naming_a_changed_module_is_unknown(self, repo, catalog_dir):
         _commit_file(repo, "scripts/experiments/foo.py", "a = 1\n", "initial")
         fix_sha = _commit_file(repo, "scripts/experiments/foo.py", "a = 2\n", "fix bug")
 
@@ -116,7 +116,9 @@ class TestCommitAnchor:
 
         affected_ids = [m.run_id for m in report.affected]
         assert run2.id not in affected_ids
-        assert run2.id in report.unaffected_run_ids
+        # bar.py may import foo.py, and bathos records no imports (debt 4437).
+        assert report.unknown_run_ids == [run2.id]
+        assert report.unaffected_run_ids == []
 
     def test_dirty_run_touching_changed_file_is_unverifiable(self, repo, catalog_dir):
         pre_fix_sha = _commit_file(repo, "scripts/experiments/foo.py", "a = 1\n", "initial")
@@ -225,7 +227,10 @@ class TestManyRunsAreNotSilentlyTruncated:
         report = assess_blast_radius(catalog_dir, repo, commit=fix_sha)
 
         total_considered = (
-            len(report.affected) + len(report.unverifiable) + len(report.unaffected_run_ids)
+            len(report.affected)
+            + len(report.unverifiable)
+            + len(report.unknown)
+            + len(report.unaffected_run_ids)
         )
         assert total_considered == total_runs, (
             f"expected all {total_runs} runs considered, got {total_considered} -- "
