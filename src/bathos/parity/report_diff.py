@@ -13,6 +13,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.badge import display_badge
+from bathos.parity.headline import headline_qualifier, qualify, record_headline
+
 REPORT_DIFF_SCHEMA_VERSION = "parity_report_diff.v1"
 _AXES = ("result", "coverage", "assurance", "freshness", "registration")
 
@@ -77,13 +80,16 @@ def _report_meta(report: Mapping[str, Any]) -> dict[str, Any]:
     badge = report.get("badge")
     badge_summary: dict[str, Any] | None = None
     if isinstance(badge, Mapping):
+        shown_t0, shown_t1 = display_badge(report)
         badge_summary = {
-            "t0": badge.get("t0"),
-            "t1": badge.get("t1"),
+            "t0": shown_t0,
+            "t1": shown_t1,
             "t1_sha256": badge.get("t1_sha256"),
             "t2_sha256": badge.get("t2_sha256"),
         }
+    headline = {"headline": record_headline(report)} if headline_qualifier(report) else {}
     return {
+        **headline,
         "record_id": report.get("record_id"),
         "record_sha256": report.get("record_sha256"),
         "result_sha256": report.get("result_sha256"),
@@ -197,6 +203,8 @@ def _index_clauses(clauses: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[st
 def _diff_clauses(
     clauses_a: Sequence[Mapping[str, Any]],
     clauses_b: Sequence[Mapping[str, Any]],
+    *,
+    missing: tuple[str, str] = ("", ""),
 ) -> list[dict[str, Any]]:
     map_a = _index_clauses(clauses_a)
     map_b = _index_clauses(clauses_b)
@@ -225,6 +233,12 @@ def _diff_clauses(
             va = ax_a.get("value") if isinstance(ax_a, Mapping) else None
             vb = ax_b.get("value") if isinstance(ax_b, Mapping) else None
             if va != vb:
+                if axis == "result":
+                    # Quoted values: a pass says what is missing from its report.
+                    va, vb = (
+                        v if v is None else qualify(v, q)
+                        for v, q in zip((va, vb), missing, strict=True)
+                    )
                 axis_diffs[axis] = {"from": va, "to": vb}
         counts_changed = (ca.get("passing"), ca.get("required")) != (cb.get("passing"), cb.get("required"))
         if axis_diffs or counts_changed:
@@ -379,6 +393,7 @@ def diff_parity_reports(report_a: Mapping[str, Any], report_b: Mapping[str, Any]
     clause_axis_changes = _diff_clauses(
         report_a.get("clauses") or (),
         report_b.get("clauses") or (),
+        missing=(headline_qualifier(report_a), headline_qualifier(report_b)),
     )
     shared_stages_changes = _diff_shared_stages(report_a, report_b)
 

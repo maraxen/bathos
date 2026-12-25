@@ -191,6 +191,7 @@ from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.raised_calls import (
     agreed_only_details,
+    port_refused_inputs,
     raise_details,
     refusal_details,
     unagreed_raises,
@@ -3512,6 +3513,22 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
+    """Drop from *replayed* what a headline reads and a result of an older version does not hold."""
+    held = {
+        str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c
+    }
+    for cell in replayed.get("cells") or ():
+        if str(cell.get("cell_id")) not in held:
+            cell.pop("port_refused_inputs", None)
+    base = replayed.get("grade_inputs", {}).get("chained_base")
+    old = (stored.get("grade_inputs") or {}).get("chained_base") or {}
+    if isinstance(base, dict):
+        for key in ("not_run", "inputs_not_run", "port_refusals", "one_side_refusals"):
+            if key not in old:
+                base.pop(key, None)
+
+
 def _evaluate_cell(
     *,
     declaration: Mapping[str, Any],
@@ -4307,6 +4324,11 @@ def _evaluate_cell(
         base_row["achieved_kinds"] = achieved_kinds
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+
+    if base_row.get("per_input_results"):
+        refused = port_refused_inputs(usable_manifests, base_row["per_input_results"])
+        if refused is not None:
+            base_row["port_refused_inputs"] = refused
 
     # A recorded call that raised never disappears, whatever the other calls and runs returned.
     if base_row["verdict"] not in ("waived", "not_covered"):
@@ -7369,6 +7391,7 @@ def grade_parity_record(
             added_problems = replayed.pop("negative_control_problems", [])
             replayed.pop("negative_controls_untied", None)
             replayed.pop("raised_calls", None)
+            _drop_headline_keys(replayed, existing_obj)
             replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
         if added_problems and replayed_bytes != existing_bytes:

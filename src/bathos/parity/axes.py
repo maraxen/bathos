@@ -12,6 +12,7 @@ from bathos.parity.grader_registry import (
     waiver_matches_cell,
     waiver_target_keys_for_declaration,
 )
+from bathos.parity.headline import cells_not_run, inputs_not_run, port_refusals
 from bathos.parity.schema import (
     ALL_G_CODES,
     APPLICABLE_G_CODES,
@@ -703,7 +704,23 @@ def extract_chained_base_axes(base_result: Mapping[str, Any]) -> dict[str, Any]:
         "assurance": weakest_assur,
         "freshness": weakest_fresh,
         "registration": weakest_reg,
+        **_missing_from_base(base_result),
     }
+
+
+def _missing_from_base(base_result: Mapping[str, Any]) -> dict[str, int]:
+    """What a headline over this base must name.
+
+    ``not_run`` is always present: a chained base without it was graded before 0.24.1.
+    """
+    refused, one_side = port_refusals(base_result)
+    counts = {
+        "not_run": cells_not_run(base_result),
+        "inputs_not_run": inputs_not_run(base_result),
+        "port_refusals": refused,
+        "one_side_refusals": one_side,
+    }
+    return {k: v for k, v in counts.items() if v or k == "not_run"}
 
 
 def _apply_chained_floor_to_clauses(

@@ -20,10 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.badge import (
+    display_badge,
     format_reference_qualifier,
+    needs_headline,
     render_t0,
     render_t1,
 )
+from bathos.parity.headline import record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
@@ -127,6 +130,18 @@ def _matches_reference(references: Sequence[Mapping[str, Any]], target: str) -> 
     return False
 
 
+def _shown_badge(
+    report: Mapping[str, Any] | None, badge: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """*badge* with the T0 and T1 a person should read."""
+    if badge is None:
+        return None
+    shown = dict(badge)
+    if report is not None and isinstance(report.get("badge"), Mapping):
+        shown["t0"], shown["t1"] = display_badge(report)
+    return shown
+
+
 def _synthesize_report_from_result(
     *,
     result_obj: Mapping[str, Any],
@@ -215,6 +230,9 @@ def _synthesize_report_from_result(
     raw_cb = gi.get("chained_base")
     if isinstance(raw_cb, Mapping):
         body["chained_base"] = dict(raw_cb)
+
+    if needs_headline(body):
+        body["headline"] = record_headline(body)
 
     h2 = hashlib.sha256(canonical_report_bytes(body)).hexdigest()
     t1 = render_t1(body, h2)
@@ -525,7 +543,7 @@ def _collect_versions(
             else ((rep_obj or {}).get("reference_set") if isinstance((rep_obj or {}).get("reference_set"), Mapping) else None)
         )
         auth_ref = resolve_authoritative_reference_from_list(refs, rset) if refs else {}
-        ref_qual = format_reference_qualifier(refs, reference_set=rset) if refs else ""
+        ref_qual = format_reference_qualifier(refs, reference_set=rset, headline=True) if refs else ""
 
         raw_gi = (res_obj or {}).get("grade_inputs")
         gi: Mapping[str, Any] = raw_gi if isinstance(raw_gi, Mapping) else {}
@@ -585,7 +603,8 @@ def _collect_versions(
                 "schema_label": eff_meta["label"],
                 "upgraded": bool(eff_meta["upgraded"]),
                 "upgraded_from": eff_meta["upgraded_from"],
-                "badge": dict(badge_obj) if badge_obj is not None else None,
+                "badge": _shown_badge(rep_obj, badge_obj),
+                "headline": record_headline(rep_obj or res_obj or {}),
                 "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                 "_report_obj": rep_obj,
             }

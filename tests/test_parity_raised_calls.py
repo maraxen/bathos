@@ -265,6 +265,7 @@ def _per_input_grade(
     refused: int = 2,
     exc: str = "ValueError",
     extra_raise_on: str | None = None,
+    omit: int = 0,
 ) -> dict[str, Any]:
     """A behavioural per-input record (threshold 0.8): the port refuses the first *refused* inputs."""
     repo = tmp_path / "repo"
@@ -295,6 +296,8 @@ def _per_input_grade(
         if i < refused:
             entry["ours"] = {"accepted": False, "crashed": False, "reason": exc}
             ours = {**_raised_call("ours"), "input_sha256": sha, "exception": exc}
+        if i >= len(CORPUS) - omit:
+            continue  # the harness wrote nothing for this input
         per_input[sha] = entry
         calls += [ours, ref]
     if extra_raise_on is not None:

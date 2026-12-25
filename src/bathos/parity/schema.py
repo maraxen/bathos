@@ -3880,6 +3880,13 @@ def validate_declaration(
                     f"invalid strictness {parity.get('strictness')!r}",
                 )
             )
+        elif parity.get("strictness") == "inconclusive_allowed":
+            warnings.warn(
+                'parity.strictness = "inconclusive_allowed" has no effect: an inconclusive cell '
+                "always keeps its clause from PASSES",
+                UserWarning,
+                stacklevel=2,
+            )
         if (
             parity.get("badge_min_tier") is not None
             and parity.get("badge_min_tier") not in DATA_TIERS

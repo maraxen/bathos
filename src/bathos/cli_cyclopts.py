@@ -4013,6 +4013,15 @@ def parity_scaffold_cmd(
         print(text, end="")
 
 
+def _with_headline(result: dict | None) -> dict | None:
+    """*result* as printed: it gains ``headline`` when something is missing beside a pass."""
+    from bathos.parity.headline import headline_qualifier, record_headline
+
+    if result is None or not headline_qualifier(result):
+        return result
+    return {**result, "headline": record_headline(result)}
+
+
 @parity_app.command(name="grade")
 def parity_grade_cmd(
     declaration_path: str = "",
@@ -4041,6 +4050,7 @@ def parity_grade_cmd(
         find_stale_declaration_pooled_runs,
         grade_parity_record,
     )
+    from bathos.parity.headline import headline_qualifier, qualify, record_headline
     from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.record_config import same_agent_rule_warnings
@@ -4105,16 +4115,18 @@ def parity_grade_cmd(
             "environment_note": res.environment_note,
             "environment_differs": res.environment_differs,
             "result_path": str(res.result_path),
-            "result": result_obj,
+            "result": _with_headline(result_obj),
         }
         if reexecute:
             verify_payload["reexecuted"] = True
         print(json.dumps(verify_payload, indent=2, sort_keys=True))
     elif json_out:
-        print(json.dumps(res.result, indent=2, sort_keys=True))
+        print(json.dumps(_with_headline(res.result), indent=2, sort_keys=True))
     elif verify:
         if res.environment_note:
             print(res.environment_note)
+        if headline_qualifier(res.result):
+            print(record_headline(res.result))
         if reexecute and not res.verified:
             print(f"REEXECUTION MISMATCH: {res.result_path}")
             print("result_verified: false")
@@ -4124,6 +4136,7 @@ def parity_grade_cmd(
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
+        missing = headline_qualifier(res.result)
         for cl in clauses:
             ktxt = format_kind_set(
                 cl["kinds"],
@@ -4131,7 +4144,8 @@ def parity_grade_cmd(
                 incompat_class=cl.get("incompatibility_class"),
             )
             clause_parts.append(
-                f"{cl['axes']['result']['value']} {ktxt} {cl['passing']}/{cl['required']}"
+                f"{qualify(cl['axes']['result']['value'], missing)} {ktxt} "
+                f"{cl['passing']}/{cl['required']}"
             )
         is_prov = (not clauses) or any(
             cl.get("axes", {}).get("assurance", {}).get("value") == "PROVISIONAL" for cl in clauses
@@ -4716,7 +4730,7 @@ def parity_report_build_cmd(
 ) -> None:
     """Build T2 parity report JSON, T3 bundle manifest, and T0/T1 badges from a result JSON."""
     from bathos.errors import ParityRecordConfigError, ParityStoreError
-    from bathos.parity.badge import BadgeValidationError, ReportLintError
+    from bathos.parity.badge import BadgeValidationError, ReportLintError, display_badge
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
@@ -4787,8 +4801,8 @@ def parity_report_build_cmd(
     if json_out:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(report["badge"]["t0"])
-        print(report["badge"]["t1"])
+        for line in display_badge(report):
+            print(line)
         print(f"report: {out_p}")
 
 
