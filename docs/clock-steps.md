@@ -74,4 +74,6 @@ that names the old record.
 
 One limit: a discrepancy predicted before an ablation cannot be so in the new record if the arm
 script already ran, because those runs count. The new record is then ordered, but that
-discrepancy reads `discrepancy_basis_mismatch`.
+discrepancy reads `discrepancy_basis_mismatch`. Set `prediction_basis = "pre_results"` for it in the
+copied discrepancy file before you register that file: it is then registered before any result of
+the new record, which is what `pre_results` says.
