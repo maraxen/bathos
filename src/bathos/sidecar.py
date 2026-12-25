@@ -4367,25 +4367,31 @@ NON_PASS_OUTCOME_LABELS = frozenset(
     }
 )
 NON_PASS_OUTCOME_SUFFIXES = ("_invalid", "_fail", "_failed", "_rejected")
+# Rejecting the null hypothesis is the usual name of a supporting result.
+_NULL_REJECTED_LABEL = re.compile(r"(^|_)(null|h0)_rejected$")
 
 
 def is_pass_direction_outcome(sidecar: Any, label: str, spec: Any) -> bool:
     """Return True if `label` is a pass-direction outcome.
 
-    A declared, non-residual branch counts as pass-direction unless its name is a known non-pass
-    word (``fail``, ``rejected``, ``no_go``, ...), ends in a non-pass suffix (``_failed``, ...),
-    is bathos-reserved, or is listed in ``[controls] negative_outcome``. Names the rule does not
-    know (for example ``unstable``) count as pass-direction.
+    In this order: a residual or reserved label never is; neither is ``fail``, or a label listed
+    in ``[controls] negative_outcome``. A label listed in ``[controls] positive_outcome`` is,
+    whatever its name, and so are ``null_rejected`` and ``h0_rejected``, also with a prefix.
+    Otherwise a label is pass-direction unless its name is a known non-pass word (``rejected``,
+    ``no_go``, ...) or ends in a non-pass suffix (``_failed``, ...). Names the rule does not know
+    (for example ``unstable``) count as pass-direction.
     """
-    if spec.is_residual:
+    if spec.is_residual or label in RESERVED_OUTCOME_LABELS:
         return False
     low = label.lower()
-    if low in NON_PASS_OUTCOME_LABELS or low.endswith(NON_PASS_OUTCOME_SUFFIXES):
-        return False
-    if label in RESERVED_OUTCOME_LABELS:
-        return False
     controls = getattr(sidecar, "controls", None)
-    return not (controls is not None and label in (controls.negative_outcome or ()))
+    if low == "fail" or (controls is not None and label in (controls.negative_outcome or ())):
+        return False
+    if controls is not None and label in (controls.positive_outcome or ()):
+        return True
+    if _NULL_REJECTED_LABEL.search(low):
+        return True
+    return low not in NON_PASS_OUTCOME_LABELS and not low.endswith(NON_PASS_OUTCOME_SUFFIXES)
 
 
 def pass_direction_labels(sidecar: Sidecar) -> set[str]:

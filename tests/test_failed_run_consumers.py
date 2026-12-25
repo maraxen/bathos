@@ -221,6 +221,25 @@ def test_protocol_baseline_is_not_taken_from_a_failed_run(tmp_path, by, exit_cod
     assert (found is None) is bool(exit_code)
 
 
+def _claim_without_parity(project) -> tuple:
+    """A registered claim without the parity confound, which downgrades a campaign by itself."""
+    cid, claim = _claim_campaign(project, "", bound=False)
+    text = claim.read_text(encoding="utf-8")
+    head, rest = text.split("[[confounds]]", 1)
+    claim.write_text(head + rest[rest.index("[[claim.discriminability]]") :], encoding="utf-8")
+    project.bth(
+        "claim", "register", "c.claim.toml", cid, "--workspace-root", str(project.root), "--force"
+    )
+    return cid, claim
+
+
+def _conclude(project, cid: str) -> str:
+    return project.bth(
+        "campaign", "conclude", "--campaign-id", cid, "--outcome-label", "success",
+        "--conclusion", "c", "--workspace-root", str(project.root),
+    )
+
+
 # the outcomes of the example sidecar in the project guide: no branch is marked residual
 GUIDE_SIDECAR = """[experiment]
 hypothesis = "NVT with dt=0.5fs maintains 5K temperature stability over 50ps"
@@ -257,14 +276,7 @@ def test_the_gate_reads_fail_in_the_guide_sidecar_as_a_failure(tmp_path) -> None
 )
 def test_a_finished_fail_run_contradicts_the_clause(project, x, fail_branch, concluded) -> None:
     """A finished run whose outcome is `fail` must not cover a clause, nor conclude a success."""
-    cid, claim = _claim_campaign(project, "", bound=False)
-    # without the parity confound, which downgrades the campaign by itself
-    text = claim.read_text(encoding="utf-8")
-    head, rest = text.split("[[confounds]]", 1)
-    claim.write_text(head + rest[rest.index("[[claim.discriminability]]") :], encoding="utf-8")
-    project.bth(
-        "claim", "register", "c.claim.toml", cid, "--workspace-root", str(project.root), "--force"
-    )
+    cid, _ = _claim_without_parity(project)
     run = project.run(
         "main", exit_code=0, x=x, discriminates=True, stage="validation", fail_branch=fail_branch
     )
@@ -326,3 +338,57 @@ def test_only_a_finished_run_opens_the_citation_reminder(
         if o.trigger == "citation_contradicted"
     ]
     assert bool(reminders) is opens
+
+
+def test_a_null_rejected_run_covers_the_clause(project) -> None:
+    cid, _ = _claim_without_parity(project)
+    run = project.run(
+        "main", exit_code=0, discriminates=True, stage="validation", label="null_rejected"
+    )
+    assert run.outcome == "null_rejected"
+    project.bth("campaign", "add", "--run-id", run.id, "--campaign-id", cid)
+    assert '"outcome_label": "success"' in _conclude(project, cid)
+
+
+def test_a_contradiction_names_the_run_and_the_override_and_the_remedy_works(project) -> None:
+    cid, _ = _claim_without_parity(project)
+    run = project.run(
+        "main", exit_code=0, x=0.0, discriminates=True, stage="validation", fail_branch="plain"
+    )
+    project.bth("campaign", "add", "--run-id", run.id, "--campaign-id", cid)
+    project.override_to_pass(run.id)
+    project.bth("compact")
+    out = re.sub(r"\s+", " ", _conclude(project, cid))
+    assert f"contradicted by run {run.id[:8]}: outcome 'pass'" in out
+    assert "post-mortem verdict_override='pass'" in out
+    assert "set verdict_override to one of ['confirmed']" in out
+    (report,) = project.catalog.glob(f"sidecars/{cid}/claim_coverage_*.json")
+    (entry,) = json.loads(report.read_text(encoding="utf-8"))["contradicting_runs"]
+    assert (entry["run_id"], entry["override"]) == (run.id, "pass")
+
+    # what the message says to do
+    (path,) = project.root.rglob(f"*{run.id}*.bth.postmortem.toml")
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace('verdict_override = "pass"', 'verdict_override = "confirmed"'),
+        encoding="utf-8",
+    )
+    project.bth("postmortem", "validate", str(path))
+    project.bth("compact")
+    assert '"outcome_label": "success"' in _conclude(project, cid)
+
+
+def test_compact_says_when_it_rewrites_stored_evalues(project) -> None:
+    run = project.run("seq", exit_code=0)
+    cid = project.campaign("seq", "sequential")
+    project.bth("campaign", "add", "--run-id", run.id, "--campaign-id", cid)
+    project.bth("compact")
+    db = project.writable_db()
+    try:
+        db.execute("UPDATE campaign_runs SET evalue = 123.0")
+    finally:
+        db.close()
+    rebuild = ["--rebuild-index"] if (project.catalog / "index.db").exists() else []
+    assert "rewrote 1 stored e-value" in project.bth("compact", *rebuild)
+    assert "rewrote" not in project.bth("compact", *rebuild)
+

@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A supporting result is not read as a failure by its name:** a label listed in `[controls] positive_outcome` (not in `negative_outcome`, not reserved) is pass-direction whatever its name, and so are `null_rejected` and `h0_rejected`, also with a prefix, which repairs stored runs. `rejected` and `hypothesis_rejected` stay non-pass, and `fail` is always non-pass. The Union Gate, e-values and the contradicted-citation check use this one rule.
+- **More `campaign_confounded` reminders can open**, because more campaigns now conclude `confounded`.
+- **A git-ignored compiled library in a port's package folder leaves its commit unconfirmed with a parity store too** (`.so`, `.so.N`, `.pyd`, `.dylib`, `.dll`): a library opened with `ctypes` is not in the loaded-files record.
+- **A contradicted clause names the run**, its outcome and any `verdict_override`, and says what to do. `bth parity grade` says why a commit is unconfirmed. `bth compact` says when it rewrites stored e-values.
+
 - **A finished run whose outcome is `fail` no longer covers a Union Gate clause**, with or without `is_residual`; it contradicts the claim. The gate now uses the same pass-direction rule as the evidence checks, so `rejected`, `*_failed`, `*_invalid` and `[controls] negative_outcome` labels count the same way. Concluding an earlier campaign again can give a different answer.
 - **Exit code of a `completed` run:** the Union Gate, a premise's `sensitivity_check` and the protocol-parity baseline now refuse a run that records `completed` with a non-zero exit code.
 - **A run that stored no cell evidence no longer decides the measured commit:** a reference-only run named for a cell could make the implementation revision read `mixed`.

@@ -6713,6 +6713,10 @@ def _import_check(found: Any, loaded: Mapping[str, Any] | None) -> tuple[str | N
     if not isinstance(found, Mapping) or found.get("ok") is not True:
         why = found.get("reason") if isinstance(found, Mapping) else None
         return None, str(why or "the run did not record which files it would import")
+    # Before the loaded-files comparison, which cannot see a library opened with ``ctypes``.
+    native = found.get("native") or ()
+    if native:
+        return None, f"the package folder holds a compiled library git does not track: {native[0]}"
     tops = set(found.get("tops") or ())
     tracked = found.get("modules") or {}
     rows: list[Mapping[str, Any]] = []
@@ -6737,6 +6741,34 @@ def _import_check(found: Any, loaded: Mapping[str, Any] | None) -> tuple[str | N
     if untracked:
         return None, f"the package folder holds files git does not track, such as {untracked[0]}"
     return "static", None
+
+
+def _commit_remedy(reason: str) -> str:
+    """What to do about an unconfirmed commit, by the kind of reason ``_import_check`` gave."""
+    if "git does not track" in reason or "not in this commit" in reason:
+        return (
+            "Commit that file, rerun and regrade. If it is only a generated file such as "
+            "_version.py, you can instead keep the result with this caveat."
+        )
+    if "not imported from" in reason or "lists no module" in reason:
+        return "Make the run import the package from its checkout, then rerun and regrade."
+    return "Rerun with the current bathos and regrade."
+
+
+def implementation_commit_notes(result: Mapping[str, Any]) -> list[str]:
+    """Why a counted run's implementation commit was not confirmed, and what to do about it."""
+    notes = []
+    for entry in result.get("evidence_runs") or ():
+        own = entry.get("implementation_checkout") if isinstance(entry, Mapping) else None
+        if not isinstance(own, Mapping) or own.get("imported") or not own.get("reason"):
+            continue
+        if not entry.get("cited_by_counted_cell"):
+            continue
+        notes.append(
+            f"implementation commit not confirmed for run {str(entry.get('run_id', ''))[:8]}: "
+            f"{own['reason']}. {_commit_remedy(str(own['reason']))}"
+        )
+    return notes
 
 
 def _implementation_checkout(

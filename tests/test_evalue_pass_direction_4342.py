@@ -267,3 +267,54 @@ def test_is_failure_outcome_pinned_debt_4342():
     assert is_failure_outcome(sc, "x_failed") is False
     assert is_failure_outcome(sc, "null_hit") is False
     assert is_failure_outcome(sc, "other") is True
+
+
+def _verdict_sidecar(tmp_path, label, controls=""):
+    from bathos.sidecar import parse_sidecar
+
+    path = tmp_path / "v.bth.toml"
+    path.write_text(
+        '[experiment]\nhypothesis = "h"\n'
+        f'[outcomes.{label}]\ncondition = "x >= 5"\ndecision = "go"\nreasoning = "r"\n'
+        '[outcomes.partial]\ncondition = "x < 5"\ndecision = "stop"\nreasoning = "r"\n'
+        "is_residual = true\n"
+        f"{controls}"
+        '[result_schema]\nx = "float"\n',
+        encoding="utf-8",
+    )
+    return parse_sidecar(path)
+
+
+@pytest.mark.parametrize(
+    ("label", "positive", "negative", "is_pass"),
+    [
+        ("null_rejected", False, False, True),
+        ("h0_rejected", False, False, True),
+        ("strong_null_rejected", False, False, True),
+        ("Null_Rejected", False, False, True),
+        ("hypothesis_rejected", False, False, False),
+        ("rejected", False, False, False),
+        ("annull_rejected", False, False, False),
+        ("null_rejected", False, True, False),
+        ("null_rejected", True, True, False),
+        ("hypothesis_rejected", True, False, True),
+        ("rejected", True, False, True),
+        ("fail", True, False, False),
+        ("FAIL", True, False, False),
+    ],
+)
+def test_declared_and_null_rejecting_labels(tmp_path, label, positive, negative, is_pass) -> None:
+    from bathos.claim import _is_run_failure_verdict
+    from bathos.sidecar import compute_evalue, pass_direction_labels
+
+    controls = "[controls]\n" if positive or negative else ""
+    if positive:
+        controls += f'positive_outcome = ["{label}"]\n'
+    if negative:
+        controls += f'negative_outcome = ["{label}"]\n'
+    sidecar = _verdict_sidecar(tmp_path, label, controls)
+    assert (label in pass_direction_labels(sidecar)) is is_pass
+    assert _is_run_failure_verdict(label, sidecar) is not is_pass
+    sidecar.popper_null_pass_rate, sidecar.popper_alt_pass_rate = 0.1, 0.9
+    assert (compute_evalue(sidecar, label) > 1) is is_pass
+

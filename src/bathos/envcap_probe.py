@@ -31,6 +31,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -371,6 +372,10 @@ def _git_files(root: str, rel: str, others: bool) -> list[str]:
     return [name for name in res[1].split("\0") if name]
 
 
+# A compiled library, which ``ctypes`` can open without it ever appearing in ``sys.modules``.
+_NATIVE_LIBRARY = re.compile(r"\.(so(\.\d+)*|pyd|dylib|dll)$", re.IGNORECASE)
+
+
 def _importable(rel: str) -> bool:
     """Whether Python could import the file at *rel*; caches under ``__pycache__`` do not count."""
     if "__pycache__" in rel.split("/"):
@@ -396,7 +401,9 @@ def _scan_location(top: str, path: Path, root: str, out: dict[str, Any]) -> None
         raise RuntimeError("the package holds too many files to check")
     for name in untracked:
         # A directory entry is a nested repository, whose files this repository does not track.
-        if name.endswith("/") or _importable(name):
+        if _NATIVE_LIBRARY.search(name):
+            out["native"].append(name)
+        if name.endswith("/") or _importable(name) or _NATIVE_LIBRARY.search(name):
             out["untracked"].append(name)
     for name in tracked:
         file = Path(root) / name
@@ -407,6 +414,8 @@ def _scan_location(top: str, path: Path, root: str, out: dict[str, Any]) -> None
         if not _importable(name) or not file.is_file():
             continue
         if not file.resolve().is_relative_to(root):
+            if _NATIVE_LIBRARY.search(name):
+                out["native"].append(name)
             out["untracked"].append(name)
             continue
         parts = (file.name,) if base == file.parent else file.relative_to(base).parts
@@ -423,7 +432,7 @@ def _checkout_import(dist: Any, name: str, root: str | None) -> dict[str, Any]:
     top-level module resolves to the checkout's own tracked files. ``modules`` holds their sha256,
     so a later comparison with what the run loaded also sees path changes the script made itself.
     """
-    out: dict[str, Any] = {"ok": False, "reason": None, "tops": [], "modules": {}, "untracked": []}
+    out: dict[str, Any] = {"ok": False, "reason": None, "tops": [], "modules": {}, "untracked": [], "native": []}
     if root is None:
         out["reason"] = "the package is not in a git checkout"
         return out
@@ -467,6 +476,7 @@ def _checkout_import(dist: Any, name: str, root: str | None) -> dict[str, Any]:
         out["reason"] = "no module of the package was found by name"
         return out
     out["untracked"] = sorted(out["untracked"])[:_MAX_UNTRACKED_NAMED]
+    out["native"] = sorted(out["native"])[:_MAX_UNTRACKED_NAMED]
     out["ok"] = True
     return out
 

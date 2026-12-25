@@ -2677,7 +2677,11 @@ def _conclude_campaign_impl(
                 )
 
         # Run Union Gate (which may also downgrade if clauses are uncovered)
-        from bathos.claim import format_clause_list, run_union_gate_detailed
+        from bathos.claim import (
+            describe_contradiction,
+            format_clause_list,
+            run_union_gate_detailed,
+        )
 
         ug_res = run_union_gate_detailed(
             db, full_id, claim, workspace_root=workspace_root, catalog_dir=catalog_dir
@@ -2689,6 +2693,9 @@ def _conclude_campaign_impl(
             print(
                 f"Union Gate: contradicted clause(s): {format_clause_list(claim, ug_res.contradicted_clauses)}"
             )
+        for item in ug_res.contradicting_runs:
+            (clause_ref,) = format_clause_list(claim, [item["clause_id"]])
+            print(f"Union Gate: {describe_contradiction(item, clause_ref)}")
         for excluded_run in ug_res.not_counted_runs:
             print(
                 f"Union Gate: run {excluded_run['run_id'][:8]} is not counted: "
@@ -2781,6 +2788,7 @@ def _conclude_campaign_impl(
             exploratory_excluded_runs=ug_res.exploratory_excluded_runs,
             laundering_tripwires=ug_res.laundering_tripwires,
             not_counted_runs=ug_res.not_counted_runs,
+            contradicting_runs=ug_res.contradicting_runs,
         )
     else:
         from bathos.premises import check_campaign_premise_sensitivity
@@ -4039,6 +4047,7 @@ def emit_claim_coverage_report(
     exploratory_excluded_runs: list[str] | None = None,
     laundering_tripwires: list[dict] | None = None,
     not_counted_runs: list[dict] | None = None,
+    contradicting_runs: list[dict] | None = None,
 ) -> None:
     """Emit a claim-coverage JSON report to the catalog sidecar directory.
 
@@ -4095,6 +4104,8 @@ def emit_claim_coverage_report(
         payload["laundering_tripwires"] = list(laundering_tripwires)
     if not_counted_runs:
         payload["not_counted_runs"] = list(not_counted_runs)
+    if contradicting_runs:
+        payload["contradicting_runs"] = list(contradicting_runs)
 
     # Write to sidecar directory with atomic write-then-rename
     catalog_path = Path(catalog_dir)

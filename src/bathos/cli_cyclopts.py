@@ -4104,6 +4104,11 @@ def parity_grade_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
+    from bathos.parity.grader import implementation_commit_notes
+
+    for note in implementation_commit_notes(res.result or {}):
+        print(note, file=sys.stderr)
+
     if verify and json_out:
         # The stored result, not the replayed one: the replay carries the verifier's numpy and store.
         # Under --reexecute, emit the re-executed result payload with updated evidence levels/verdicts.

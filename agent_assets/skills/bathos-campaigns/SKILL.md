@@ -402,11 +402,11 @@ claim_isolates      = ["C_baseline"]                        # confound / variabl
 
 ### The Union Gate at `conclude`
 
-- A clause is **covered** when some completed run has all of its `hypothesis_ids` in its `claim_discriminates`.
+- A clause counts the runs that have all of its `hypothesis_ids` in their `claim_discriminates`, completed with exit code 0, and are confirmatory (unless the clause is exploratory). It is **covered** when at least one such run has a pass-direction outcome and none has any other verdict. A finished `fail` (or `rejected`, `*_failed`, a `[controls] negative_outcome` label, and so on) **contradicts** the clause, and a later passing run in the same campaign does not clear it. Which names count as a pass is stated in **using-bathos**. A `positive_control = true` clause also needs its differential check.
 - **Validity Gate (Invariant I2):** Covering runs must resolve to validity state `current`. If any covering or member run is in a hidden state (`void`, `affected`, `superseded`, `archived`), `conclude` is refused (`RESULT_VOID`, `RESULT_AFFECTED`, etc.). If suspect or unverifiable, `--ack-suspect` or `--ack-unverifiable` is required (OD-5).
 - **Estimand Boundary Check (OD-6):** Pooling across different estimand epochs without `--allow-mixed-estimand` is refused (`ESTIMAND_BOUNDARY_MIXED`).
 - **confirmation / sequential** campaign: an uncovered clause downgrades the verdict to `confounded`
-  (not `pass`). `bth campaign conclude --force` bypasses, recording `claim_mode='bypassed'`.
+  (not `pass`). There is **no bypass on the command line or over MCP** (`bth campaign conclude` has no `--force`). If a finished run's label is wrong, correct it with a post-mortem `verdict_override` that names a pass label of its sidecar, run `bth compact`, and conclude again; a failed run cannot be overridden into evidence. Otherwise the result stands. The Python API `conclude_campaign(..., force_verdict=True)` bypasses and records `claim_mode='bypassed'`.
 - **exploration** campaign: the checks still run but are warn-only — no downgrade.
 - Modifying the claim file after registration → `conclude` errors on the SHA mismatch; re-register with `--force`.
 - **Signal 12** (`bth sprint-audit`) flags a confirmation campaign with no registered claim — the one case

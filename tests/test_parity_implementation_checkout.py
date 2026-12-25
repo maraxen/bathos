@@ -18,9 +18,11 @@ from typing import Any
 import pytest
 
 from bathos.catalog import read_runs
+from bathos.cli_cyclopts import app
 from bathos.parity.exit_shim import load_loaded_files, store_loaded_files
 from bathos.parity.store import ParityStore
 from tests import test_parity_report as rpt
+from tests._cyclopts_runner import CyclopticRunner
 from tests.test_parity_implementation_revision import _graded, _verify_both, seeds  # noqa: F401
 from tests.test_parity_report import _init_git_repo
 
@@ -278,6 +280,80 @@ def test_run_records_the_script_and_working_folder_repositories(tmp_path) -> Non
     assert checkouts["script"]["git_root"] == str((tmp_path / "harness").resolve())
     assert checkouts["working_dir"]["commit"] == impl_head
     assert checkouts["working_dir"]["git_root"] == str((tmp_path / "impl").resolve())
+
+
+@pytest.mark.parametrize(
+    "script_in_impl", [False, True], ids=["script-elsewhere", "script-in-port"]
+)
+def test_an_ignored_compiled_library_is_unconfirmed_with_a_store(
+    tmp_path, seeds, script_in_impl
+) -> None:
+    """A library opened with ctypes is never in the loaded-files record."""
+    fields, _, _ = _real_run(
+        tmp_path, layout="ignored_extension", record=True, script_in_impl=script_in_impl
+    )
+    _, result, report, paths = _graded_from(tmp_path, seeds, fields)
+    block = result["grade_inputs"]["implementation_revision"]
+    assert block["commit_source"] == "run_script_checkout"
+    assert NOT_CONFIRMED in report["badge"]["t1"]
+    decl, _, store, cat = paths
+    said = CyclopticRunner().invoke(
+        app,
+        ["parity", "grade", str(decl), "--parity-store", str(store), "--catalog-dir", str(cat),
+         "--out", str(tmp_path / "cli-result.json"), "--no-track"],
+    )
+    assert said.exit_code == 0, said.output
+    assert "compiled library git does not track" in said.stderr
+    assert "Commit that file, rerun and regrade" in said.stderr
+    from bathos.parity.grader import implementation_commit_notes
+
+    (note,) = implementation_commit_notes(result)
+    assert "compiled library git does not track: src/aminx/_core" in note
+    assert "rerun" in note
+
+
+@pytest.mark.parametrize(
+    ("reason", "remedy"),
+    [
+        ("module aminx is not imported from this checkout's own files", "import the package from"),
+        ("the check failed: TimeoutExpired: git", "Rerun with the current bathos"),
+    ],
+)
+def test_the_remedy_for_an_unconfirmed_commit_fits_the_reason(reason, remedy) -> None:
+    from bathos.parity.grader import implementation_commit_notes
+
+    entry = {
+        "run_id": "r1",
+        "cited_by_counted_cell": True,
+        "implementation_checkout": {"imported": False, "reason": reason},
+    }
+    (note,) = implementation_commit_notes({"evidence_runs": [entry]})
+    assert remedy in note
+    assert "Commit that file" not in note
+
+
+@pytest.mark.parametrize("name", ["_core.so", "libx.so.1.2", "x.dylib", "x.dll", "x.pyd"])
+def test_every_kind_of_untracked_library_is_listed_past_the_name_limit(
+    tmp_path, monkeypatch, name
+) -> None:
+    repo = tmp_path / "impl"
+    package = repo / "aminx"
+    package.mkdir(parents=True)
+    _init_git_repo(repo)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.so*\n*.dylib\n*.dll\n*.pyd\ngen_*.py\n", encoding="utf-8")
+    _commit_all(repo)
+    for index in range(30):
+        (package / f"gen_{index:02d}.py").write_text("", encoding="utf-8")
+    (package / name).write_bytes(b"x")
+    # the probe is a script that runs on import: load its functions without the call at the end
+    probe_path = Path(__file__).parents[1] / "src" / "bathos" / "envcap_probe.py"
+    monkeypatch.setenv("BTH_PROBE_OUT", str(tmp_path / "probe.json"))
+    probe: dict = {"__name__": "probe_under_test"}
+    exec(compile(probe_path.read_text("utf-8").removesuffix("main()\n"), "probe", "exec"), probe)
+    out: dict = {"modules": {}, "untracked": [], "native": []}
+    probe["_scan_location"]("aminx", package.resolve(), str(repo.resolve()), out)
+    assert out["native"] == [f"aminx/{name}"]
 
 
 @pytest.mark.parametrize(

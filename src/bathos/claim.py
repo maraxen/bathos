@@ -3126,6 +3126,40 @@ class UnionGateResult:
     shadow_emitted: bool = False
     #: ``{"run_id", "reason"}`` for each member run that claims to discriminate but failed.
     not_counted_runs: list[dict[str, str]] = field(default_factory=list)
+    #: ``{"clause_id", "run_id", "outcome", "override", "pass_labels"}`` per contradicting run.
+    contradicting_runs: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _contradiction(clause_id: str, run_id: str, rec: Mapping[str, Any]) -> dict[str, Any]:
+    from bathos.sidecar import pass_direction_labels
+
+    sidecar = rec.get("sidecar")
+    override = str(rec.get("override") or "none")
+    return {
+        "clause_id": clause_id,
+        "run_id": run_id,
+        "outcome": rec["outcome"],
+        "override": "" if override == "none" else override,
+        "pass_labels": sorted(pass_direction_labels(sidecar)) if sidecar else [],
+    }
+
+
+def describe_contradiction(item: Mapping[str, Any], clause: str) -> str:
+    """One line naming the run behind a contradicted clause, and what to do if its label is wrong."""
+    text = (
+        f"{clause} is contradicted by run {item['run_id'][:8]}: outcome {item['outcome']!r} "
+        "is not a pass label of its sidecar"
+    )
+    if not item["override"]:
+        return text
+    text += f" (set by a post-mortem verdict_override={item['override']!r})"
+    if not item["pass_labels"]:
+        return text + ". Its sidecar declares no pass label, so this run cannot support the clause."
+    return (
+        f"{text}. If the run supports the clause, set verdict_override to one of "
+        f"{item['pass_labels']} in its post-mortem, run `bth postmortem validate <file>` and "
+        "`bth compact`, then conclude again."
+    )
 
 
 _EXPLICIT_FAILURE_OUTCOMES = frozenset(
@@ -3595,6 +3629,7 @@ def run_union_gate_detailed(
     uncovered_clauses: list[str] = []
     covered_clauses: list[str] = []
     contradicted_clauses: list[str] = []
+    contradicting_runs: list[dict[str, Any]] = []
     clause_verdicts: dict[str, str] = {}
     exploratory_excluded_runs: list[str] = []
     exploratory_excluded_seen: set[str] = set()
@@ -3633,6 +3668,7 @@ def run_union_gate_detailed(
                 if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
                     extra_excl.add(rid)
                     pos_contradicted = True
+                    contradicting_runs.append(_contradiction(clause_id, rid, rec))
             clause_pos_status = {
                 c["id"]: c["status"]
                 for c in differential_confound_check(
@@ -3674,6 +3710,7 @@ def run_union_gate_detailed(
                 continue
             if _is_run_failure_verdict(rec["outcome"], rec.get("sidecar")):
                 has_contradiction = True
+                contradicting_runs.append(_contradiction(clause_id, rid, rec))
                 continue
             has_valid_cover = True
 
@@ -3738,6 +3775,7 @@ def run_union_gate_detailed(
         legacy_uncovered_clauses=legacy_uncovered,
         covered_clauses=covered_clauses,
         contradicted_clauses=contradicted_clauses,
+        contradicting_runs=sorted(contradicting_runs, key=lambda i: (i["clause_id"], i["run_id"])),
         clause_verdicts=clause_verdicts,
         exploratory_excluded_runs=exploratory_excluded_runs,
         laundering_tripwires=laundering_tripwires,
