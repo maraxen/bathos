@@ -576,7 +576,7 @@ negative_outcome = ["fail", "marginal"]
 
 The control block is declarative; it feeds Sprint Audit Signal 9 (see below).
 
-**Which labels count as a pass for e-values, the Union Gate and the citation check.** A declared, non-residual outcome counts as a pass unless its name says otherwise (`fail`, `failed`, `marginal`, `invalid`, `error`, `unknown`, `rejected`, `falsified`, `no_go`, or a `_fail`, `_failed`, `_invalid`, `_rejected` suffix), is a reserved label, or is listed in `[controls] negative_outcome`. So names such as `not_supported`, `no_effect`, `null_result` or `unstable` **count in favour of the hypothesis** unless you list them in `negative_outcome`. A run that failed to complete never does. A finished run with a non-pass label contradicts a Union Gate clause it discriminates.
+**Which labels count as a pass for e-values, the Union Gate and the citation check.** A residual or reserved label never does, and neither does `fail` or a label listed in `[controls] negative_outcome`. A label listed in `[controls] positive_outcome` does, whatever its name. So do `null_rejected` and `h0_rejected`, also with a prefix (`strong_null_rejected`). Otherwise a declared outcome counts as a pass unless its name says otherwise (`fail`, `failed`, `marginal`, `invalid`, `error`, `unknown`, `rejected`, `falsified`, `no_go`, or a `_fail`, `_failed`, `_invalid`, `_rejected` suffix). So names such as `not_supported`, `no_effect`, `null_result` or `unstable` **count in favour of the hypothesis** unless you list them in `negative_outcome`. A run that failed to complete never does. A finished run with a non-pass label contradicts a Union Gate clause it discriminates.
 
 ### bth submit Gate
 
@@ -1158,6 +1158,6 @@ Device mismatches and silent CPU fallbacks invalidate benchmarks and cause hard-
 - **Setting a tolerance basis (`decomposition_floor`, `published_precision`, `owner_stated`) or `[rng]` strategy (`C-RNG0`, `injected_stream`)** → `references/parity-tolerances-and-rng.md`
 - **Splitting `[[component]]` seams (`C-NP`, first divergence), `[[waiver]]` rules, or `incompatibility` / `precision_amplification` classes** → `references/parity-components-waivers-incompat.md`
 - **Choosing `confirmatory` vs `exploratory` mode or amending a parity record after results (routes V/P/R, `[holdout]`)** → `references/parity-modes-and-amendments.md`
-- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, `L3`) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`
+- **Issuing clean-room evidence (`L1`, `L2-hook`, `L2-os`, the transcript search) or querying the metric-choice ledger (`bth parity metrics`)** → `references/parity-cleanroom-and-ledger.md`
 - **AGENTS.md** (bathos repo): bathos architecture, schema versions, backlog
 - **Global rules**: `~/.claude/rules/ephemeral_scripts.md` — inline vs tracked scripts (the synthetic-ground-truth rule formerly in `~/.claude/rules/BATHOS.md` is folded into **Discipline** above)

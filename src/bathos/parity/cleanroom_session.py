@@ -527,6 +527,10 @@ def open_session(
                 raise CleanroomSessionError(
                     "refs_snapshot_unstored", "refs snapshot hash changed on write"
                 )
+        # not part of ``stated``: a repeated identical open must stay identical
+        from bathos.parity.cleanroom_policy import deny_log_position
+
+        payload["deny_log_position"] = deny_log_position(store)
         entry = append_entry(
             store,
             kind=KIND_CLEANROOM_SESSION,
@@ -728,6 +732,10 @@ def seal_session(
                 raise CleanroomSessionError(
                     "transcript_invalid", "transcript hash changed on write"
                 )
+            if not payload.get("evidence_only"):
+                from bathos.parity.cleanroom_policy import deny_log_position
+
+                payload["deny_log_position"] = deny_log_position(store)
             entry = append_entry(
                 store,
                 kind=KIND_CLEANROOM_SESSION,
