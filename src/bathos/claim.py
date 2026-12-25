@@ -560,6 +560,42 @@ def _collect_counted_scope(
     return scope
 
 
+def _newest_local_result(
+    files: list[tuple[int, Path]], record_id: str, decl_sha: str
+) -> tuple[dict[str, Any] | None, str, str]:
+    """``(result, its file sha256, problem)`` for the newest of this store's own result files.
+
+    Which one is newest is history's rule (:func:`bathos.parity.history.stale_result_note`).
+    A non-empty *problem* means it cannot be told or read, so the result must not back a claim.
+    """
+    from bathos.parity.history import ResultSummary, _summarise_result, stale_result_note
+
+    cache: dict[Path, ResultSummary | None] = {}
+    for _version, path in files:
+        cache[path] = _summarise_result(path)
+    own = [
+        (version, path, summary[2])
+        for version, path in files
+        if (summary := cache[path]) is not None and summary[:2] == (record_id, decl_sha)
+    ]
+    unreadable = sorted({str(path) for path, summary in cache.items() if summary is None})
+    if not own and not unreadable:
+        return None, "", ""
+    result: dict[str, Any] | None = None
+    file_sha = ""
+    if own:
+        _version, top, file_sha = max(own, key=lambda entry: (entry[0], str(entry[1])))
+        result = json.loads(top.read_bytes())
+    if not stale_result_note(file_sha, files, record_id, decl_sha, cache):
+        return result, file_sha, ""
+    if unreadable:
+        why = f"a local result cannot be read ({', '.join(unreadable)})"
+    else:
+        names = ", ".join(sorted({str(path) for _v, path, _sha in own}))
+        why = f"the file versions and grading times do not show which of these is newest: {names}"
+    return result, file_sha, f"{why}. Run `bth parity regrade` for this record"
+
+
 def _resolve_parity_record_bundle(
     ref: str,
     *,
@@ -568,8 +604,21 @@ def _resolve_parity_record_bundle(
     catalog_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Resolve and validate ``<record_id>@<sha12>`` against the parity store (WP51)."""
-    from bathos.parity.history import brought_by_import
-    from bathos.parity.ledger import KIND_DECLARATION, KIND_REGISTRATION, read_entries
+    from bathos.parity.history import (
+        IMPORTED_DIR,
+        _name_version,
+        brought_by_import,
+        configured_declaration,
+        is_imported_file,
+        local_record_files,
+    )
+    from bathos.parity.ledger import (
+        KIND_DECLARATION,
+        KIND_REGISTRATION,
+        LEDGER_DIRNAME,
+        latest_per_record,
+        read_entries,
+    )
     from bathos.parity.store import ParityStore, require_parity_store, resolve_start_dir
 
     record_id, sha12 = _parse_parity_record_ref(ref)
@@ -582,8 +631,20 @@ def _resolve_parity_record_bundle(
     decl_paths_by_sha: dict[str, Path] = {}
     result_paths_by_sha: dict[str, Path] = {}
     result_shas_by_decl: dict[str, str] = {}
+    brought = brought_by_import(store.root)  # an imported base result is not a local grading
+    # Paths this store itself recorded; an imported entry holds the exporter's paths.
+    own_decl_paths: list[str] = []
+    own_result_paths: list[str] = []
 
-    for le in read_entries(store.root):
+    def _note_own_paths(payload: Mapping[str, Any]) -> None:
+        own_decl_paths.extend(
+            str(payload[k]) for k in ("source_path", "decl_path") if payload.get(k)
+        )
+        if payload.get("result_path"):
+            own_result_paths.append(str(payload["result_path"]))
+
+    ledger_entries = read_entries(store.root)
+    for le in ledger_entries:
         if le.record_id != record_id:
             continue
         dsha = str(le.declaration_sha256 or "").strip().lower()
@@ -593,6 +654,10 @@ def _resolve_parity_record_bundle(
             payload = {}
         if not isinstance(payload, Mapping):
             payload = {}
+        if le.kind in (KIND_DECLARATION, KIND_REGISTRATION) and not brought(
+            store.root / LEDGER_DIRNAME / f"entry_{le.entry_id}.parquet"
+        ):
+            _note_own_paths(payload)
         if le.kind == KIND_DECLARATION and dsha:
             decl_shas.add(dsha)
             sp = payload.get("source_path")
@@ -635,6 +700,8 @@ def _resolve_parity_record_bundle(
         except (OSError, ValueError, TypeError):
             rmeta = {}
         if isinstance(rmeta, Mapping):
+            if not brought(reg_file):
+                _note_own_paths(rmeta)
             dsha = str(rmeta.get("declaration_sha256") or "").strip().lower()
             if dsha:
                 decl_shas.add(dsha)
@@ -651,7 +718,6 @@ def _resolve_parity_record_bundle(
                     result_shas_by_decl[dsha] = rsha.strip().lower()
 
     cand_result_files: list[Path] = []
-    brought = brought_by_import(store.root)  # an imported base result is not a local grading
     rdir = store.root / "results"
     if rdir.is_dir():
         for name in (
@@ -719,6 +785,19 @@ def _resolve_parity_record_bundle(
             mismatched_result_shas.append(rsha)
         return None
 
+    imported_root = store.root / IMPORTED_DIR
+    configured = configured_declaration(record_id, start_dir)
+    if configured:
+        own_decl_paths.append(configured)
+    local_reports, local_results = local_record_files(record_id, own_decl_paths, own_result_paths)
+    stored_results = [(_name_version(p.name), p) for p in sorted(rdir.glob("*.json"))]
+    local_files = [
+        (version, path)
+        for version, path in local_results + stored_results
+        if not (is_imported_file(path, imported_root) or brought(path))
+    ]
+    result_obj, local_sha, result_problem = _newest_local_result(local_files, record_id, decl_sha)
+
     search_paths: list[Path] = []
     if decl_sha in result_paths_by_sha:
         search_paths.append(result_paths_by_sha[decl_sha])
@@ -731,7 +810,7 @@ def _resolve_parity_record_bundle(
         search_paths.append(decl_path.parent / f"{stem}.parity.result.json")
         search_paths.append(decl_path.parent / f"{record_id}.parity.result.json")
     search_paths.extend(cand_result_files)
-    for rp in search_paths:
+    for rp in search_paths if result_obj is None else ():
         if not rp.is_file():
             continue
         try:
@@ -752,6 +831,8 @@ def _resolve_parity_record_bundle(
                 result_obj = _try_load_result(parsed_res)
 
     if result_obj is None:
+        if result_problem:
+            raise ValueError(f"Parity record '{ref}': {result_problem}")
         if mismatched_result_shas:
             raise ValueError(
                 f"Parity record '{ref}' is ungraded for declaration '{sha12}' "
@@ -772,6 +853,8 @@ def _resolve_parity_record_bundle(
         )
         report_candidates.insert(0, decl_path.parent / f"{stem}.parity.report.json")
         report_candidates.insert(1, decl_path.parent / f"{record_id}.parity.report.json")
+    if local_sha:
+        report_candidates += [p for _v, p in local_reports]
     for rep_p in report_candidates:
         if not rep_p.is_file():
             continue
@@ -783,9 +866,27 @@ def _resolve_parity_record_bundle(
             isinstance(cand_rep, Mapping)
             and str(cand_rep.get("record_id") or "") == record_id
             and str(cand_rep.get("record_sha256") or "").strip().lower() == decl_sha
+            and (not local_sha or str(cand_rep.get("result_sha256") or "").lower() == local_sha)
         ):
             report_obj = dict(cand_rep)
             break
+
+    # The claim pins a declaration. Say when a later declaration's newest result does not pass.
+    newer_note = ""
+    latest = latest_per_record(ledger_entries).get(record_id)
+    newer_sha = str(latest.declaration_sha256).lower() if latest is not None else decl_sha
+    if newer_sha != decl_sha:
+        newer, _sha, newer_problem = _newest_local_result(local_files, record_id, newer_sha)
+        clause_values = [
+            str(((c.get("axes") or {}).get("result") or {}).get("value") or "")
+            for c in (newer or {}).get("clauses") or ()
+        ]
+        if newer_problem or (newer and not all(map(_clause_is_passing, clause_values))):
+            newer_note = (
+                f"Parity record '{ref}' pins an older declaration; the newest result of "
+                f"declaration {newer_sha[:12]} does not pass: "
+                f"{newer_problem or clause_values}"
+            )
 
     assert isinstance(store, ParityStore)
     return {
@@ -801,6 +902,8 @@ def _resolve_parity_record_bundle(
         "decl_path": decl_path,
         "has_registered_declaration": reg_decl_sha is not None,
         "catalog_dir": catalog_dir,
+        "result_problem": result_problem,
+        "newer_note": newer_note,
     }
 
 
@@ -867,6 +970,8 @@ def _evaluate_parity_record_for_claim(
         refusal_reasons.append(
             f"Parity record '{ref}' has mode='exploratory' and cannot back a claim (spec §3.13, §3.17.2)"
         )
+    if bundle.get("result_problem"):
+        refusal_reasons.append(f"Parity record '{ref}': {bundle['result_problem']}")
 
     clauses = [c for c in (result_obj.get("clauses") or ()) if isinstance(c, Mapping)]
     reg_values = {
@@ -1897,6 +2002,8 @@ def validate_claim(
             )
             if asserts_independence:
                 _refuse_without_parity_run(confound)
+            if bundle.get("newer_note"):
+                infos.append(bundle["newer_note"])
             if eval_res["flag_reasons"]:
                 for reason in eval_res["flag_reasons"]:
                     errors.append(

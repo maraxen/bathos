@@ -4155,6 +4155,12 @@ def parity_grade_cmd(
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
         for p in res.result.get("raised_calls") or ():
             print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
+        establish = res.result.get("what_this_run_can_and_cannot_establish") or {}
+        for line in establish.get("cannot_establish") or ():
+            print(f"Cannot establish: {line}")
+        for c in res.result.get("cells") or ():
+            if "stored_mask_not_applied" in (c.get("flags") or ()):
+                print(f"STORED MASK [{c['cell_id'][:12]}]: {c['metric_values']['reason']}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "

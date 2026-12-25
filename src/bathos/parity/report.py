@@ -40,6 +40,7 @@ from bathos.parity.grader import (
     grade_parity_record,
 )
 from bathos.parity.grader_env import resolve_chained_base_result
+from bathos.parity.grader_kinds import STORED_MASK_FLAG
 from bathos.parity.grader_registry import waiver_matches_cell
 from bathos.parity.judgement import (
     LOOSER_SAME_AGENT_RULES,
@@ -2613,6 +2614,15 @@ def _untied_lines(report: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _stored_mask_lines(report: Mapping[str, Any]) -> list[str]:
+    """Why each cell that stores a mask was not graded."""
+    return [
+        str((cell.get("metric_values") or {}).get("reason"))
+        for cell in report.get("cells") or ()
+        if isinstance(cell, Mapping) and STORED_MASK_FLAG in (cell.get("flags") or ())
+    ]
+
+
 def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
     items: list[str] = []
     if report.get("same_agent_rule"):
@@ -2630,6 +2640,10 @@ def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
     items += [
         f"<li><strong>Calls that raised:</strong> {esc(ln.replace('`', ''))}</li>"
         for ln in _raised_lines(report)
+    ]
+    items += [
+        f"<li><strong>Stored mask:</strong> {esc(ln.replace('`', ''))}</li>"
+        for ln in _stored_mask_lines(report)
     ]
     return "".join(items)
 
@@ -2827,6 +2841,7 @@ _MD_SECTION_HEADINGS: dict[str, tuple[str, ...]] = {
     "triage": (
         "What this run can and cannot establish",
         "Risk / Caveat Flags",
+        "Stored masks",
         "Cell Spotlight",
     ),
     "cells": ("Cell Verdict Matrix", "Five Worst Cells", "Cell Spotlight"),
@@ -2985,6 +3000,10 @@ def render_report_markdown(
     if report.get("raised_calls"):
         l1_lines.extend(["", "## Calls that raised", ""])
         l1_lines.extend(f"- {ln}" for ln in _raised_lines(report))
+
+    if _stored_mask_lines(report):
+        l1_lines.extend(["", "## Stored masks", ""])
+        l1_lines.extend(f"- {ln}" for ln in _stored_mask_lines(report))
 
     blocking, exceptions = _problem_cells(cells)
     l1_lines.extend(["", "## Cell Spotlight", ""])
