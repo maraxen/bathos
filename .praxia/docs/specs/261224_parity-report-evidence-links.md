@@ -52,6 +52,11 @@ spec. Until then such a use reads as the grader decides.
 own error masks is a gap; each check that the conclusion rests on needs its own caught error, otherwise a gap; an older record
 shows the gap until its planned size is recorded; each planted error gets a short reason.
 
+**Decided by the owner, 26 December 2026:** an error the owner named that was over the limit in the original but fell under it
+in the port is a gap, whatever the cause; a named error with a planned size at 1 or below and no port run counts as unnoticed;
+a check that passes although values that must match differ is broken; "Matches the original" needs a pass; a cell that already
+fails without the planted error proves nothing; rule 3 is a gap, not broken, while the grader does not use the declared unit.
+
 **Reported by the campaign's session as the owner's wish:** features beyond the original carry one of three labels, and every
 benchmark covers speed.
 
@@ -134,8 +139,6 @@ says so. The table comes from the scope file (section 9).
 | Matches the original | Graded against the original and passed, with no setting registered as `extension` or `divergence` |
 | Same result, new route | A linked run that passed, on the same commit and weights, shows it equal to the graded result. Both limits are printed. A comparator of kind `chained_record` or `own_prior_version` only suggests this label |
 | New | The settings row says `extension`, or the notes name the feature. Never covered by the parity claim, and wins over a match. Without a linked run: "New, no evidence given" |
-
-That a cell must also pass to carry "Matches the original" is our reading; the owner has not confirmed it.
 
 A `divergence` gets no label; it is listed as a difference. The page says that the list may be incomplete, because a feature
 inside a function has no settings row.
@@ -358,8 +361,7 @@ be checked", so a gap in one planted error never hides a broken result of anothe
 | 10 | Compared at 1 or below | Could not be checked | "Masked by the port's own error" if planned minus that error is at most 1; otherwise "Smaller in the port, cause unknown" |
 
 - **A cell that already fails without the planted error** (`unchanged_verdict` is `fail`) is never "met", in row 2 or 7. If no
-  row says "broken", it reads "could not be checked", because a failure there shows nothing. This is the companion's stricter
-  reading; the owner has not confirmed it.
+  row says "broken", it reads "could not be checked", because a failure there shows nothing.
 - **"Met" needs both sizes,** in row 2 as well. An empty `effect_over_limit` is not a missing size: it means that no value in
   the cell has a ratio, and `n_changed` and `verdict` decide. A size is missing only if no listed file holds the cell.
 - **Per check,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40 cells".
@@ -400,15 +402,15 @@ Per check, the smallest attempt at or above `decision_scale` decides. Cells that
 | Per check | When |
 |---|---|
 | Caught | The verdict is `fail` in at least one cell |
-| Masked | Not caught, and in at least one cell the planned size is above 1, the compared one at 1 or below, and planned minus the port's own error at 1 or below |
-| Unnoticed | `pass` in every cell, and not masked. If the compared size is missing, a planned size at 1 or below, with no change in values without a ratio, also counts |
+| Smaller in the port | Not caught, and in at least one cell the planned size is above 1 and the compared one at 1 or below, while the port's output did change. The page adds "masked by the port's own error" or "cause unknown", as in row 10 |
+| Unnoticed | `pass` in every cell, and not "smaller in the port". If the compared size is missing, a planned size at 1 or below, with no change in values without a ratio, also counts |
 | Gap | Everything else: no attempt at that scale, inconclusive, a file missing or altered |
 
 | For the use | Reader sees |
 |---|---|
 | Unnoticed in every check | "Not established", whatever the rule 2 table says. A failing or inconclusive cell still comes first (section 3) |
 | Caught in some check at exactly `decision_scale` | Noticed: no gap from this error |
-| Anything else | "Supported, with gaps", and which: "masked by the port's own error", "caught only above the size that matters", or what is missing |
+| Anything else | "Supported, with gaps", and which: "masked by the port's own error", "smaller in the port, cause unknown", "caught only above the size that matters", or what is missing |
 
 **Versions of the use file.** The last version is read, with three limits, so that nothing disappears unseen:
 
@@ -483,7 +485,7 @@ this one added; otherwise another machine reads "file missing".
 |---|---|
 | 1 | Yes, with the declaration |
 | 2 | No. The sizes need the size files. Until then: "No error near the limit is recorded" |
-| 3 | No statistic uses the unit. For a statistical claim the rule counts as broken until the grader uses it (4477) |
+| 3 | No statistic uses the unit. For a statistical claim: could not be checked, "independent samples not verified", until the grader uses it (4477) |
 | 4 | Yes for a limit loosened by amendment. A record that was never registered in advance is a gap |
 | 5 | Mostly. A missing revision is stored as forty zeros [V] and must count as not recorded |
 | 6 | Run and commit: yes. Command and output hashes need the catalog and the evidence bundle |
@@ -566,12 +568,13 @@ the page alone. The owner judges both.
 | Draft 4 | Now | Why |
 |---|---|---|
 | Size file only, "may still add fields" | Four files, final | The companion settled them |
-| A named error within the limit in every check: "Not established" | A gap if the port's own error masks it | Owner |
+| A named error within the limit in every check: "Not established" | A gap if it was over the limit in the original and fell under it in the port | Owner |
 | No field for a named error | Use file with `decision_scale`; the smallest attempt at or above it decides | A check could miss the size that matters and pass by catching a larger one |
 | A named error judged by its port run only | A planned size at 1 or below counts as unnoticed when the port run is missing | Leaving out the second run must not help |
 | Cells with some zero, NaN or infinite values not covered | Such values must match; one new gap | The ratio is undefined there. This adds a way to read "broken" |
 | A repair is a different commit | Changed files | An unrelated commit would have counted |
 | A late planned size is always a gap | Counts in two labelled cases | Older records could never close the gap |
+| Rule 3 counts as broken for every statistical claim | A gap | Owner. The tool cannot tell, and sound ports were blocked too |
 | No reason for a planted error | Shown beside it; missing is a mark | Owner |
 | Speed as a sentence | Ratio computed from measured rows, the sentence only as "claimed" | A typed claim can contradict the rows |
 
