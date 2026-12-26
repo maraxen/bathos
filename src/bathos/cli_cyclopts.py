@@ -4251,6 +4251,8 @@ def parity_grade_cmd(
         for cell in res.result.get("cells") or ():
             if cell.get("reason"):
                 print(f"RUN NOT FOUND [{cell['cell_id'][:12]}]: {cell['reason']}")
+            if gone := cell.get("superseded_runs_not_found"):
+                print(f"SUPERSEDED, run not found [{cell['cell_id'][:12]}]: {', '.join(gone)}")
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "

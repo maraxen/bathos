@@ -2914,6 +2914,30 @@ def _slice_markdown_section(lines: Sequence[str], section: str) -> list[str]:
     return kept or list(lines)
 
 
+def _not_found_notes(report: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(label, sentence)`` for each superseded run that cannot be found, and what follows."""
+    cells = [c for c in report.get("cells") or () if c.get("superseded_runs_not_found")]
+    notes = [
+        (
+            "Superseded, run not found",
+            f"cell {str(c['cell_id'])[:12]}: {', '.join(c['superseded_runs_not_found'])}",
+        )
+        for c in cells
+    ]
+    if cells and any(
+        ((cl.get("axes") or {}).get("registration") or {}).get("value") != "prospective"
+        for cl in report.get("clauses") or ()
+    ):
+        notes.append(
+            (
+                "Registration",
+                "a result of a run that cannot be found may be older than the declaration, so "
+                "this does not read prospective.",
+            )
+        )
+    return notes
+
+
 def _retrospective_after_retiring_note(report: Mapping[str, Any]) -> str:
     """One sentence for a `retrospective` record that had a run superseded, else ""."""
     retired = any(c.get("superseded_run_ids") for c in report.get("cells") or ())
@@ -3149,6 +3173,7 @@ def render_report_markdown(
                 else []
             ),
             f"- **First divergence:** {_format_first_divergence_summary(report.get('first_divergence', 'not computed'))}",
+            *(f"- **{label}:** {said}" for label, said in _not_found_notes(report)),
             f"- **Consistency flags:** {len(report.get('consistency_flags') or ())}",
             "",
         ]
@@ -3424,6 +3449,8 @@ def render_report_html(
         order_section_html = f"<h2>Order unknown</h2><ul>{items}</ul>"
     else:
         order_section_html = ""
+    for label, note in _not_found_notes(report):
+        order_section_html += f"<p><strong>{_e(label)}:</strong> {_e(note)}</p>"
     if said := _retrospective_after_retiring_note(report):
         order_section_html += f"<p><strong>Registration:</strong> {_e(said.replace('`', ''))}</p>"
 

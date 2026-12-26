@@ -750,7 +750,11 @@ def _qualifying_superseded_runs_for_cell(
     validity_by_id: Mapping[str, ValidityResult],
     expected_slug_norm: str,
 ) -> set[str]:
-    """Identify runs of *this cell* superseded by a strictly later run of *this cell* with a non-empty reason."""
+    """Identify runs of *this cell* superseded by a strictly later run of *this cell* with a non-empty reason.
+
+    A superseded run that cannot be found (the cell's evidence cites it, nothing holds its record)
+    has no time to compare; the edge still needs a reason and a replacement that is found.
+    """
     if not cell_all_run_ids or not run_supersession_edges:
         return set()
     adj: dict[str, list[str]] = {}
@@ -763,20 +767,46 @@ def _qualifying_superseded_runs_for_cell(
             continue
         old_run = runs_by_id.get(entity_id)
         new_run = runs_by_id.get(superseded_by_id)
-        if old_run is None or new_run is None:
+        if new_run is None:
             continue
-        if old_run.project_slug.strip().lower() != expected_slug_norm:
+        if old_run is not None and old_run.project_slug.strip().lower() != expected_slug_norm:
             continue
         if new_run.project_slug.strip().lower() != expected_slug_norm:
             continue
         new_val = validity_by_id.get(superseded_by_id)
         if new_val is not None and new_val.is_hidden and new_val.state != "superseded":
             continue
-        if not _is_strictly_later(new_run, old_run):
+        if old_run is not None and not _is_strictly_later(new_run, old_run):
             continue
         adj.setdefault(entity_id, []).append(superseded_by_id)
 
     return set(adj.keys())
+
+
+def _lost_run_may_predate(
+    manifests: Sequence[Mapping[str, Any]],
+    found_runs: Mapping[str, Run],
+    context: GradeContext,
+) -> bool:
+    """Whether a result nobody can date any more may be older than the declaration it would read as.
+
+    Cell evidence does not name a declaration version. So a run that cannot be found counts
+    against registration when the record has had more than one version, or when its evidence was
+    stored before the first one.
+    """
+    lost = [m for m in manifests if str(m.get("run_id", "")) not in found_runs]
+    declared = [
+        e
+        for e in context.ledger_entries
+        if e.kind == KIND_DECLARATION and e.record_id == context.record_id
+    ]
+    if not lost or not declared:
+        return False
+    if len({e.declaration_sha256 for e in declared}) > 1:
+        return True
+    stored = [str(m.get("created_at") or "") for m in lost]
+    first = datetime.fromisoformat(declared[0].appended_at)
+    return any(s and datetime.fromisoformat(s) < first for s in stored)
 
 
 PRECISION_BLOCKING_FLAGS = frozenset(
@@ -3857,6 +3887,8 @@ def _evaluate_cell(
         }
     if qualifying_superseded:
         base_row["superseded_run_ids"] = sorted(qualifying_superseded)
+        if not_found := sorted(r for r in qualifying_superseded if r not in runs_by_id):
+            base_row["superseded_runs_not_found"] = not_found
 
     per_run_evals: list[dict[str, Any]] = []
     instrumentation = str(declaration.get("parity", {}).get("instrumentation", "instrumented"))
@@ -4514,7 +4546,10 @@ def _evaluate_cell(
         base_row["reason"] = (
             f"evidence of run {named} is in the store but the run is in neither the catalog nor "
             "a readable receipt: ingest its bundle again (bth parity ingest), or, for a run from "
-            "a catalog, grade with the catalog that holds it"
+            "a catalog, grade with the catalog that holds it. If it cannot be had again, supersede "
+            "it by a run that replaces it: bth parity supersede --record "
+            f"{declaration.get('parity', {}).get('record_id', '<record>')} --from-run "
+            f"{sorted(set(lost_runs))[0]} --to-run <run id> --reason <why>"
         )
 
     if cell_ev_levels_out is not None:
@@ -5575,6 +5610,8 @@ def _build_result_payload(
         first_has_prior_runs=first_has_prior_runs,
         runs=[clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id],
     )
+    if _lost_run_may_predate(manifests, clock_runs_by_id, grade_context):
+        registered_sha = None
     registered_decl: dict[str, Any] | None = None
     if registered_sha is not None:
         if registered_sha == baseline_sha and first_decl is not None:

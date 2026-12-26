@@ -18,7 +18,7 @@ import tomlkit
 from bathos.cli_cyclopts import app
 from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
-from bathos.parity.evidence import write_cell_evidence
+from bathos.parity.evidence import load_cell_evidence_for_record, write_cell_evidence
 from bathos.parity.ingest import ParityIngestError, ingest_parity_bundle
 from tests import test_parity_raised_calls as raised_calls
 from tests._parity_clock import freeze_ledger_clock
@@ -481,3 +481,142 @@ def test_a_cell_with_catalog_evidence_is_not_left_out_and_a_lost_run_reads_every
         tmp_path / "rec.tar",
     )
     assert code != 0 and not (tmp_path / "rec.tar").exists(), out
+
+
+def _lost_and_rerun(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, str, str]:
+    """The first run's receipt is gone with its bundle, and the same adapter was run again."""
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    ingest_parity_bundle(_parity_run(env, "precision", "out_a"), parity_store=store)
+    ingest_parity_bundle(_parity_run(env, "seed", "out_b"), parity_store=store)
+    receipts = sorted((store / "standalone_runs" / REC).glob("*.json"))
+    by_time = {json.loads(p.read_text())["runs"][0]["id"]: p for p in receipts}
+    first = min(by_time, key=lambda r: json.loads(by_time[r].read_text())["runs"][0]["timestamp"])
+    by_time[first].unlink()
+    before = set(by_time)
+    ingest_parity_bundle(_parity_run(env, "precision", "out_c"), parity_store=store)
+    (again,) = {
+        json.loads(p.read_text())["runs"][0]["id"]
+        for p in (store / "standalone_runs" / REC).glob("*.json")
+    } - before
+    return env, first, again
+
+
+def _supersede(
+    capsys: pytest.CaptureFixture[str], env: dict[str, Any], *args: object
+) -> tuple[int, str]:
+    stores = ("--parity-store", env["store"].root, "--catalog-dir", env["cat"])
+    return _bth(capsys, "parity", "supersede", "--decl-path", env["decl"], *stores, *args)
+
+
+def test_a_lost_run_can_be_superseded_by_a_real_one_and_stays_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env, lost, again = _lost_and_rerun(tmp_path, monkeypatch)
+    store = env["store"].root
+    _code, out = _grade(capsys, env, store, env["cat"])
+    assert "RUN NOT FOUND" in out and "PASSES" not in out, out
+    assert "ingest" in out and f"parity supersede --record {REC} --from-run {lost}" in out, out
+
+    pair = ("--from-run", lost, "--to-run", again)
+    code, out = _supersede(capsys, env, *pair, "--reason", " ")
+    assert code != 0 and "--reason is required" in out, out
+    code, out = _supersede(capsys, env, "--from-run", lost, "--reason", "bundle deleted")
+    assert code != 0, out
+    code, out = _supersede(
+        capsys, env, "--from-run", "no-such-run", "--to-run", again, "--reason", "r"
+    )
+    assert code != 0 and "not found" in out, out
+    code, out = _supersede(capsys, env, "--from-run", lost, "--to-run", lost, "--reason", "r")
+    assert code != 0, out
+    code, out = _supersede(capsys, env, *pair, "--reason", "bundle deleted")
+    assert code == 0, out
+
+    _code, out = _grade(capsys, env, store, env["cat"])
+    assert "RUN NOT FOUND" not in out and "PASSES" in out, out
+    result = _result(env)
+    assert lost in result["superseded_run_ids"], result["superseded_run_ids"]
+    assert result["cell_counts"]["superseded_runs"] == 1, result["cell_counts"]
+    (cell,) = [c for c in result["cells"] if lost in c["evidence_run_ids"]]
+    assert cell["superseded_run_ids"] == [lost] == cell["superseded_runs_not_found"], cell
+
+    args = ("--decl-path", env["decl"], "--parity-store", store, "--catalog-dir", env["cat"])
+    report = tmp_path / "report.json"
+    code, out = _bth(
+        capsys, "parity", "report", "build", tmp_path / "result.json", *args, "--out", report
+    )
+    assert code == 0, out
+    code, text = _bth(capsys, "parity", "report", "render", report)
+    assert code == 0, text
+    assert "run not found" in text and lost in text, text[:3000]
+    assert "superseded runs (1)" in text, text[:3000]
+    code, html = _bth(capsys, "parity", "report", "render", report, "--format", "html")
+    assert code == 0 and "run not found" in html and lost in html, html[:3000]
+    # One declaration version: a lost result cannot have been made under another.
+    assert [c["axes"]["registration"]["value"] for c in result["clauses"]] == ["prospective"]
+
+    result_path = tmp_path / "result.json"
+    code, out = _bth(
+        capsys, "parity", "report", "verify", report, "--result-path", result_path, *args
+    )
+    assert code == 0, out
+
+    tar = tmp_path / "rec.tar"
+    export = ("parity", "export", report, "--result-path", result_path, *args, "--out", tar)
+    code, out = _bth(capsys, *export)
+    assert code == 0, out
+    paper = ("--parity-store", tmp_path / "paper", "--out-dir", tmp_path / "paper_out")
+    code, out = _bth(capsys, "parity", "import", tar, *paper)
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("receipt", ["kept", "lost"])
+def test_superseding_a_run_of_an_earlier_declaration_never_reads_prospective(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    receipt: str,
+) -> None:
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    ingest_parity_bundle(_parity_run(env, "precision", "out_a"), parity_store=store)
+    ingest_parity_bundle(_parity_run(env, "seed", "out_b"), parity_store=store)
+    receipts = {
+        json.loads(p.read_text())["runs"][0]["id"]: p
+        for p in (store / "standalone_runs" / REC).glob("*.json")
+    }
+    first = min(receipts, key=lambda r: json.loads(receipts[r].read_text())["runs"][0]["timestamp"])
+
+    # The declaration changes after a result exists, and the cell is measured again.
+    text = env["decl"].read_text()
+    assert "atol = 1e-12" in text
+    env["decl"].write_text(text.replace("atol = 1e-12", "atol = 1e-9"), encoding="utf-8")
+    declare_parity_record(env["decl"], parity_store=store, repo_root=REPO_ROOT)
+    ingest_parity_bundle(_parity_run(env, "precision", "out_c"), parity_store=store)
+    ingest_parity_bundle(_parity_run(env, "seed", "out_d"), parity_store=store)
+    every = {
+        json.loads(p.read_text())["runs"][0]["id"]
+        for p in (store / "standalone_runs" / REC).glob("*.json")
+    }
+    (again,) = [
+        r
+        for r in every - set(receipts)
+        if _cell_of(env["store"], r) == _cell_of(env["store"], first)
+    ]
+    if receipt == "lost":
+        receipts[first].unlink()
+    pair = ("--from-run", first, "--to-run", again, "--reason", "amended")
+    code, out = _supersede(capsys, env, *pair)
+    if receipt == "kept" and code != 0:  # a receipt-only run cannot be superseded at all
+        assert "not found" in out, out
+    _code, out = _grade(capsys, env, store, env["cat"])
+    values = [c["axes"]["registration"]["value"] for c in _result(env)["clauses"]]
+    assert values == ["amended"], values
+
+
+def _cell_of(env_store: Any, run_id: str) -> set[str]:
+    return {
+        str(m["cell_id"])
+        for m in load_cell_evidence_for_record(env_store, REC)
+        if m["run_id"] == run_id
+    }

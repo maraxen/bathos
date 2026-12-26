@@ -3312,7 +3312,9 @@ def _unknown_notice(report, *, saved: bool, flag: bool, written: int) -> str:
         "the fix."
     )
     if already:
-        notice += f" {already} more were already on record for this anchor; nothing new was written."
+        notice += (
+            f" {already} more were already on record for this anchor; nothing new was written."
+        )
     if written or already:
         notice += (
             f" On the saved runs, unless already affected, {effect}. NEXT: check whether the "
@@ -3945,7 +3947,9 @@ def compact_tool(
                 "(ingested = new events, skipped = already-known events)"
             )
     after = _stored_evalues(cat_dir)
-    rewritten = sum(1 for key, old in before.items() if old is not None and key in after and after[key] != old)
+    rewritten = sum(
+        1 for key, old in before.items() if old is not None and key in after and after[key] != old
+    )
     if rewritten:
         line = (
             f"compact: rewrote {rewritten} stored e-value(s) under the current rules; "
@@ -9650,7 +9654,9 @@ def list_outputs_tool(
                 f["status"] = "unreadable"
                 f["size_bytes"] = 0
 
-    return {"run_id": run_id, "files": files, "live": live}
+    from bathos.output_tiers.reference import without_listings
+
+    return {"run_id": run_id, "files": without_listings(files), "live": live}
 
 
 @cisternal.tool(
@@ -10768,7 +10774,9 @@ def doctor_tool(
     try:
         missing = missing_supersessions(_get_catalog_dir(None))
     except (duckdb.Error, OSError) as exc:
-        result["supersession_warning"] = f"could not check for supersessions lost at cut-over: {exc}"
+        result["supersession_warning"] = (
+            f"could not check for supersessions lost at cut-over: {exc}"
+        )
         return result
     if missing:
         result["missing_supersessions"] = missing

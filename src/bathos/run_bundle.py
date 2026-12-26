@@ -22,6 +22,7 @@ import importlib.metadata
 import io
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -30,7 +31,7 @@ import tarfile
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -842,6 +843,8 @@ def _declared_outputs(run_row: dict[str, Any], events: list[dict[str, Any]]) -> 
 #: Allowed difference between a file time and the run's own times. The clocks are not the same one.
 _CLOCK_SLACK_S = 60.0
 _NOT_WRITTEN = "not written by the run"
+_APPEARED = "appeared after the run"
+_CHANGED = "changed after the run"
 
 
 def _epoch(raw: Any) -> float | None:
@@ -863,6 +866,8 @@ class _RunRecord:
     at_end: dict[str, str]  # relpath or path -> SHA-256 hashed as the run ended
     existed: set[str]  # relpaths and paths some record saw present, and not older than the run
     later: list[tuple[str, float, list[str]]]  # (run id, start, paths) that started after this one
+    # declared folder -> {name: [size, mtime]} of what it held as the run ended
+    listings: dict[str, dict[str, list[float]]] = field(default_factory=dict)
 
     def older_than_run(self, mtime: float) -> bool:
         return self.start is not None and mtime < self.start - _CLOCK_SLACK_S
@@ -871,6 +876,19 @@ class _RunRecord:
         if self.failed and not self.existed.intersection(names):
             return f"{_NOT_WRITTEN} (the run failed and no record shows the file existed)"
         return "missing"
+
+    def judge_listed(self, target: Path, listed: list[float]) -> str | None:
+        """Why a file in the run-end listing of its folder is not as the run left it."""
+        size, mtime = listed
+        if self.failed and self.older_than_run(mtime):
+            return f"{_NOT_WRITTEN} (the run failed and the file there is older than the run)"
+        now = target.stat()
+        # Exactly the listed time, or that time cut to whole seconds as some archives keep it.
+        if now.st_size != size or now.st_mtime not in (mtime, math.floor(mtime)):
+            return (
+                f"{_CHANGED}: its size or modification time is not the one listed as the run ended"
+            )
+        return None
 
     def judge(
         self, rel: str, target: Path, sha: str, recorded_sha: str | None = None
@@ -889,8 +907,17 @@ class _RunRecord:
         if self.end is not None and mtime > self.end + _CLOCK_SLACK_S:
             return f"changed after the run: modified {mtime - self.end:.0f} s after the run ended"
         for run_id, start, paths in self.later:
-            if mtime >= start - _CLOCK_SLACK_S and any(
-                rel == p or rel.startswith(f"{p}/") for p in paths
+            # A file no newer than this run's end was not touched by a later run. The recorded end
+            # can be early by the time the run took to start, hence the second; a run that started
+            # after that end and before the file's time counts without it.
+            if (
+                mtime >= start - _CLOCK_SLACK_S
+                and (
+                    self.end is None
+                    or mtime > self.end + 1.0
+                    or (start >= self.end and mtime > start)
+                )
+                and any(rel == p or rel.startswith(f"{p}/") for p in paths)
             ):
                 return (
                     f"changed after the run: run {run_id} declared the same path later "
@@ -969,6 +996,12 @@ def _run_record(
             facts = entry.get("run_end")
             if isinstance(facts, dict) and facts.get("relpath"):
                 names.add(str(facts["relpath"]))
+            listed = entry.get("listing")
+            if not isinstance(listed, dict) and isinstance(facts, dict):
+                listed = facts.get("listing")
+            if isinstance(listed, dict):
+                for name in names:
+                    record.listings.setdefault(name, listed)
             if entry.get("status") == "present":
                 mtime = entry.get("mtime_unix")
                 if not (record.failed and mtime is not None and record.older_than_run(mtime)):
@@ -980,6 +1013,22 @@ def _run_record(
                 for name in names:
                     record.at_end.setdefault(name, str(ran))
     return record
+
+
+def _declared_roots(events: list[dict[str, Any]]) -> bool:
+    return any(
+        ev.get("kind") == "run.started" and (ev.get("data") or {}).get("outputs_declared")
+        for ev in events
+    )
+
+
+def _roots_never_hashed(events: list[dict[str, Any]]) -> bool:
+    """A run that declared ``[outputs]`` roots but has no run-end hashes of them."""
+    return _declared_roots(events) and not any(
+        ev.get("kind") == "run.outputs_hashed"
+        and (ev.get("data") or {}).get("phase") == PHASE_RUN_END
+        for ev in events
+    )
 
 
 def _shown(path: str) -> str:
@@ -1017,7 +1066,7 @@ def _unrecorded_outputs(
     def leave(path: str, reason: str) -> None:
         omitted.append({"path": _shown(path), "reason": reason})
 
-    def take(rel: str, root: Path, shown: str) -> None:
+    def take(rel: str, root: Path, shown: str, listed: list[float] | None = None) -> None:
         if rel in refs or rel in extra:
             return
         if problem := _name_problem(rel):
@@ -1030,7 +1079,11 @@ def _unrecorded_outputs(
                 return
             payload = read(target)
             sha = _sha256_bytes(payload)
-            why = record.judge(rel, target, sha)
+            why = (
+                record.judge(rel, target, sha)
+                if listed is None
+                else record.judge_listed(target, listed)
+            )
         except RunBundleUnsafePathError:
             leave(shown, "is or passes through a symlink")
         except OSError:
@@ -1072,11 +1125,26 @@ def _unrecorded_outputs(
                     walked += [Path(d) / n for n in (*files, *linked)]
                 for folder in unlisted:
                     leave(Path(os.path.relpath(folder, root)).as_posix(), "not readable")
-                if not walked and not unlisted:
+                listing = record.listings.get(raw, record.listings.get(rel))
+                if not walked and not unlisted and not listing:
                     leave(raw, record.missing(raw, rel) if record.failed else "empty folder")
+                gone = dict(listing or {})
                 for child in sorted(walked):
                     child_rel = Path(os.path.normpath(child)).relative_to(root).as_posix()
-                    take(child_rel, root, child_rel)
+                    name = Path(os.path.normpath(child)).relative_to(os.path.normpath(full))
+                    listed = gone.pop(name.as_posix(), None)
+                    if listing is not None and listed is None:
+                        if child_rel not in refs:
+                            leave(child_rel, f"{_APPEARED}: it is not in the folder's run-end list")
+                    else:
+                        take(child_rel, root, child_rel, listed)
+                for name in sorted(gone):
+                    gone_rel = f"{rel}/{name}"
+                    if gone_rel not in refs and not any(
+                        gone_rel.startswith(f"{Path(os.path.relpath(f, root)).as_posix()}/")
+                        for f in unlisted
+                    ):
+                        leave(gone_rel, "missing")
             else:
                 take(rel, root, raw)
             break
@@ -1293,13 +1361,32 @@ def export_run_bundle(
             {"relpath": relpath, "sha256": sha, "size_bytes": size, "hashed_at": "export"}
             for relpath, (sha, size) in sorted(extra.items())
         ]
-        lost = [o for o in omitted if not o["reason"].startswith(_NOT_WRITTEN)]
+        if _roots_never_hashed(events):
+            omitted.append(
+                {
+                    "path": "[outputs] roots",
+                    "reason": "never hashed: the run was stopped before its hashes were stored",
+                }
+            )
+        harmless = (_NOT_WRITTEN, _APPEARED)
+        lost = [o for o in omitted if not o["reason"].startswith(harmless)]
         if lost and not allow_missing_outputs:
             listed = "; ".join(f"{o['path']} ({o['reason']})" for o in lost)
+            hint = ""
+            # `adopt` is closed to a run that declared [outputs] roots: do not name it there.
+            if (
+                is_log_mode(cd)
+                and not _declared_roots(events)
+                and any(o["reason"].startswith(_CHANGED) for o in lost)
+            ):
+                hint = (
+                    " If a changed file is in fact this run's, record it as it is now with "
+                    f"`bth outputs adopt {full_run_id} --root <path> --reason <why>` and export again."
+                )
             raise RunBundleInvalidError(
                 f"{len(lost)} output(s) of run {full_run_id} cannot be included: {listed}. "
                 "Nothing was written. Restore them, or pass --allow-missing-outputs to export "
-                "without them."
+                f"every other file and leave out only these.{hint}"
             )
 
     # Optional git.bundle

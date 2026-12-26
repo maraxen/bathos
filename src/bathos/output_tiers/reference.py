@@ -356,6 +356,49 @@ def file_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
         return {"status": "unreadable", "size_bytes": 0}
 
 
+#: The most files a declared folder's run-end listing holds. A larger folder gets no listing.
+FOLDER_LISTING_LIMIT = 10_000
+
+
+def _folder_listing(folder: Path) -> dict[str, Any]:
+    """``{"listing": {name: [size, mtime]}}`` of the files under *folder*; no content is read.
+
+    ``{"listing_incomplete": True}`` when there are more than :data:`FOLDER_LISTING_LIMIT` files or
+    something cannot be listed: a partial list would make a real file look new.
+    """
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    listing: dict[str, list[float]] = {}
+    try:
+        for d, dirs, files in os.walk(folder, onerror=fail):
+            linked = [x for x in dirs if os.path.islink(os.path.join(d, x))]
+            for name in (*files, *linked):
+                full = Path(d) / name
+                st = full.lstat()
+                rel = full.relative_to(folder).as_posix()
+                rel.encode("utf-8")
+                listing[rel] = [st.st_size, st.st_mtime]
+                if len(listing) > FOLDER_LISTING_LIMIT:
+                    return {"listing_incomplete": True}
+    except (OSError, UnicodeEncodeError):
+        return {"listing_incomplete": True}
+    return {"listing": listing}
+
+
+def without_listings(files: list[Any]) -> list[Any]:
+    """``output_metadata`` entries for display: a folder's run-end listing can be thousands of names."""
+    out: list[Any] = []
+    for entry in files:
+        if isinstance(entry, dict):
+            entry = {k: v for k, v in entry.items() if k != "listing"}
+            if isinstance(entry.get("run_end"), dict):
+                entry["run_end"] = {k: v for k, v in entry["run_end"].items() if k != "listing"}
+        out.append(entry)
+    return out
+
+
 def run_end_payload(
     output_paths: Iterable[str],
     roots: Iterable[str],
@@ -392,6 +435,9 @@ def run_end_payload(
 
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
+    output_paths = list(output_paths)
+    # Listed before anything is hashed, which can take long while other runs write.
+    listings = {p: _folder_listing(cwd / p) for p in output_paths if (cwd / p).is_dir()}
     for p in output_paths:
         rel = normalize_relpath(p, fs_root, base=cwd)
         if rel is not None:
@@ -405,7 +451,15 @@ def run_end_payload(
                 continue
             seen.add(rel)
         target = Path(p) if Path(p).is_absolute() else cwd / p
-        entries.append({"path": p, **file_metadata(target), "relpath": rel, "phase": PHASE_RUN_END})
+        entries.append(
+            {
+                "path": p,
+                **file_metadata(target),
+                "relpath": rel,
+                "phase": PHASE_RUN_END,
+                **listings.get(p, {}),
+            }
+        )
     for item in expanded:
         if item.relpath in seen:
             continue
@@ -455,7 +509,8 @@ def legacy_run_end_metadata(
     out: list[dict[str, Any]] = []
     for e in run_end_payload(output_paths, [], fs_root=fs_root, cwd=cwd)["output_metadata"]:
         facts = {k: v for k, v in e.items() if k not in ("path", "phase")}
-        out.append({"path": e["path"], **facts, "run_end": facts})
+        current = {k: v for k, v in facts.items() if not k.startswith("listing")}
+        out.append({"path": e["path"], **current, "run_end": facts})
     return out
 
 

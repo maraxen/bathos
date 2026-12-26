@@ -1002,7 +1002,15 @@ def export_portable_record(
         for er in result_obj.get("evidence_runs", ()) or ()
         if isinstance(er, Mapping) and er.get("run_id")
     }
-    unknown = sorted(cited - set(runs_by_id) - receipt_run_set)
+    # A run graded as superseded and not found has nothing to send; its edge and its cell
+    # evidence travel, so the other side grades it the same way.
+    superseded_gone = {
+        str(rid)
+        for cell in result_obj.get("cells", ()) or ()
+        if isinstance(cell, Mapping)
+        for rid in cell.get("superseded_runs_not_found") or ()
+    } & {eid for eid, _sid, why in relevant_edges if why.strip()}
+    unknown = sorted(cited - set(runs_by_id) - receipt_run_set - superseded_gone)
     if unknown:
         raise PortableRecordError(
             f"Evidence run(s) {unknown} of record {record_id!r} are in neither the catalog "

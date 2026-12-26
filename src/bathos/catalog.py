@@ -56,6 +56,18 @@ def write_run(run: Run, catalog_dir: Path) -> None:
     event("catalog.write_parquet", path=str(target), rows=1, duration_ms=int(duration_ms))
 
 
+def set_output_metadata(catalog_dir: Path, project_slug: str, run_id: str, value: str) -> None:
+    """Add ``output_metadata`` to a stored run, leaving every other column as it is on disk."""
+    target = catalog_dir / "runs" / project_slug / f"run_{run_id}.parquet"
+    table = pq.ParquetFile(target).read()
+    column = table.schema.get_field_index("output_metadata")
+    field = table.schema.field(column)
+    table = table.set_column(column, field, pa.array([value] * table.num_rows, type=field.type))
+    tmp = target.with_name(f"run_{run_id}.tmp.parquet")
+    pq.write_table(table, tmp)
+    tmp.rename(target)
+
+
 def iter_run_fragments(runs_dir: Path, *, recursive: bool = True) -> list[Path]:
     """Sorted `run_*.parquet` fragments under `runs_dir`, excluding in-flight temps.
 
@@ -402,8 +414,10 @@ def compact_submit_provenance(
                 continue
             old_file.unlink(missing_ok=True)
 
-    if not dry_run and result.projects_processed > 0 and (
-        result.files_before != result.files_after or result.rows_pruned > 0
+    if (
+        not dry_run
+        and result.projects_processed > 0
+        and (result.files_before != result.files_after or result.rows_pruned > 0)
     ):
         event(
             "catalog.compact_submit_provenance",
