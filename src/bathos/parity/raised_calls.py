@@ -177,3 +177,29 @@ def refusal_details(
             text += f" ({in_scope} reported as in-scope refusals, not counted as failing)"
         out.append(text)
     return out
+
+
+def port_refused_inputs(
+    manifests: Sequence[Mapping[str, Any]], per_input_results: Mapping[str, Any]
+) -> list[str] | None:
+    """Inputs the port refused and the reference answered; ``None`` when no input was mismatched."""
+    mismatched = [
+        str(sha)
+        for sha, row in per_input_results.items()
+        if isinstance(row, Mapping)
+        and row.get("status") in ("rejection_mismatch", "in_scope_refused")
+    ]
+    if not mismatched:
+        return None
+    refused = []
+    for sha in mismatched:
+        for m in manifests:
+            entry = (m.get("per_input") or {}).get(sha)
+            if not isinstance(entry, Mapping):
+                continue
+            if (entry.get("ours") or {}).get("status") == "rejected" and (
+                entry.get("reference") or {}
+            ).get("status") == "accepted":
+                refused.append(sha)
+                break
+    return sorted(refused)

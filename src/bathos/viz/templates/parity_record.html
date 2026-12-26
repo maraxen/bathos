@@ -14,7 +14,7 @@
   <h2>Imported reports that are not used</h2>
   <ul>
     {% for r in imported_rows %}
-    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if not r.verified %}; do not rely on it{% elif r.overall %}; {{ r.overall }}{% endif %}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
     {% endfor %}
   </ul>
   {% endif %}

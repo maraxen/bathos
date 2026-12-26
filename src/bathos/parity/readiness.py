@@ -21,6 +21,8 @@ from bathos.env_capture import pool_complete
 from bathos.errors import ParityReadinessError
 from bathos.parity.amendments_g26 import STANDARD_DRIFT_MAX_AGE_DAYS, STANDARD_FLOOR_MULTIPLE
 from bathos.parity.axes import ACTIVE_G_CODES
+from bathos.parity.badge import display_badge
+from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.gate_ladder import (
@@ -48,6 +50,7 @@ from bathos.parity.grader_kinds import (
     stored_control_problem,
 )
 from bathos.parity.grader_registry import VERIFIED_DRIFT_STATUSES, evaluate_registry_drift
+from bathos.parity.headline import is_partial, partial_reason, record_headline
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
 from bathos.parity.nc_checks import load_sealed_reference
 from bathos.parity.pins import assess_record_staleness
@@ -1341,6 +1344,10 @@ def _evaluate_c10(
             issues.append(f"clause freshness is {fresh.get('value')!r} (expected 'current')")
             break
 
+    headline_obj = with_base_gaps(result_obj, store.root)
+    if is_partial(headline_obj):
+        issues.append(f"the record {partial_reason(headline_obj)}: {record_headline(headline_obj)}")
+
     chained_base = result_obj.get("chained_base") or (result_obj.get("grade_inputs") or {}).get(
         "chained_base"
     )
@@ -1977,8 +1984,8 @@ def evaluate_readiness(
         "report_t2_sha256": badge_obj.get("t2_sha256"),
         "repo": str(impl_sec.get("repo", "")),
         "prong": str(parity_sec.get("prong", "")),
-        "badge_t0": str(badge_obj.get("t0", "")),
-        "badge_t1": str(badge_obj.get("t1", "")),
+        "badge_t0": display_badge(rep_obj)[0] if rep_obj else "",
+        "badge_t1": display_badge(rep_obj)[1] if rep_obj else "",
         "registration": reg_state,
         "labels": labels,
         "waivers": waivers,
