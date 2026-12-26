@@ -102,7 +102,7 @@ could drop out. [V] The first row that fits decides:
 | 2 | No counted cell of the use has a result, for example when every cell is waived or none ran | No result |
 | 3 | A counted cell fails | Not supported |
 | 4 | A counted cell is inconclusive or contested | Inconclusive |
-| 5 | A hard rule of section 9 is broken, or an error the owner named went unnoticed in every check of the use | Not established, and which rule or error |
+| 5 | A hard rule of section 9 is broken, or an error the owner named went unnoticed in every check where it was tried and was noticed in none (section 9) | Not established, and which rule or error |
 | 6 | Anything is missing: cells not run, not covered or waived, declared deviations, stale results, a hard rule the tool could not check, or an error the owner named with outcome "gap" (section 9) | Supported, with gaps, and each gap named |
 | 7 | None of the above | Supported |
 
@@ -117,7 +117,7 @@ residues would have missed it"). There is no computed "narrow margin" label; its
 
 | Speed file | Reader sees |
 |---|---|
-| Has measured rows, whatever `claim` says | The ratio per size, original ÷ port, computed from rows with the same size, batch, precision and hardware; one per release of the original it was compared with. Hardware, settings, precision and sizes beside it |
+| Has measured rows with at least one comparable pair, whatever `claim` says | The ratio per size, original ÷ port, computed from rows with the same size, batch, precision and hardware; one per release of the original it was compared with. Hardware, settings, precision and sizes beside it |
 | Has measured rows, but no pair with the same conditions | "Speed: measured, no comparable pair", with the rows |
 | Has a claim and no run | "Speed: claimed, no run recorded" |
 | Says `none` and has no rows | "Speed: not measured, none claimed" |
@@ -360,21 +360,22 @@ be checked", so a gap in one planted error never hides a broken result of anothe
 | 5 | The cell already fails without the error | Not checked | "fails here without the planted error too" |
 | 6 | Result inconclusive | Not checked | "too few samples at this size" |
 | 7 | The check fails it, and no value has a ratio in either size (exact comparison, limit 0) | Met | "caught 5 changed values" |
-| 8 | The check fails it, but only must-match values show it; or the compared size is at 1 or below, or empty | Not checked | "caught only at values that must match exactly", or "failed, but the error was under the limit in the port" |
+| 8 | The check fails it, but only must-match values show it; or the compared size is at 1 or below, or empty; or only the planned size is empty | Not checked | "caught only at values that must match exactly", "failed, but the error was under the limit in the port", or "the size in the original could not be measured" |
 | 9 | The check fails it; planned above 1 and up to 2 | Met | "caught an error of 1.4 × the limit (1.6 in the compared outputs)" |
 | 10 | The check fails it; planned above 2 | Not checked | "smallest error caught: 3 × the limit" |
 | 11 | The check passes it; compared at 1 or below, or empty | Not checked | "masked by the port's own error" if planned minus the size of that error is at most 1. Otherwise "smaller in the port, cause unknown" |
 
 "Not checked" means "could not be checked", a gap. Rows 1 and 2 need only the files they use, so another missing file cannot
-hide a broken result. "Nothing changed in the original" means: planned size empty, and no must-match value changed. Row 3
+hide a broken result. Those files must be sound: present, unaltered, from a finished run, with the limit and alpha of the grade.
+Otherwise row 3 applies. "Nothing changed in the original" means: planned size empty, and no must-match value changed. Row 3
 includes behavioural uses because today any changed value counts as caught, whatever the threshold (4505). [V]
 
 - **An empty `effect_over_limit` is not a missing size:** no value in the cell has a ratio, and `n_no_ratio_differ`,
-  `n_changed` and `verdict` decide. A size is "not recorded" if no file for it is in the ledger. A listed file that is missing
-  or altered is row 3.
+  `n_changed` and `verdict` decide. A size is "not recorded" if no listed file that counts holds this cell; a
+  planned size recorded too late does not count. A listed file that is missing or altered is row 3.
 - **Per check,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40 cells".
-- **Per use,** each check that the conclusion rests on needs its own met cell. These are all checks in the use file, or without
-  one, all checks of the declaration for this use. A check without one is a gap and gets its own
+- **Per use,** each check that the conclusion rests on needs its own met cell. These are all checks in the use file, plus any
+  check of the declaration for this use that the file does not list. A check without one is a gap and gets its own
   line: "Check B: no error near the limit is recorded". A broken check makes the use "Not established", even if another is met.
 - **All recorded attempts are listed.** Only planned sizes recorded before the compared one count, so sizing again afterwards
   cannot turn a broken result into a gap. If several count, the first is used. Of several compared ones the last counts,
@@ -382,6 +383,9 @@ includes behavioural uses because today any changed value counts as caught, what
 - **A repair** means that the files of the port, the check or the harness changed. A new commit with the same files is none.
   A change to the planted error's own code is none either; it needs a new `control_id`.
   After a repair of the port or the harness, the earlier planned size still serves.
+- **A mistake in the planted error itself** can cause row 1: the error never reached the output. A corrected error replaces that
+  result, and an "unnoticed" that rests on it, if it has the same fault and scale, a new `control_id` that names the old one, and
+  both sizes recorded again. The old attempt stays listed. A row 2 result is never replaced this way.
 - **A planned size recorded after the first grade** is a gap, "sized after the results". In two cases it counts and is no gap, but
   keeps that label: the record was graded before this format existed, or the check was repaired. Fault, scale, metric and limit must be
   those of the stored control, and a compared entry must follow it. Such a size never clears a broken result.
@@ -409,7 +413,7 @@ first line that fits:
 
 | | When |
 |---|---|
-| Gap | Row 3 applies to a file of this attempt: missing or altered, no finished run, another limit or alpha than graded, a behavioural use with stored arrays |
+| Gap | Row 3 applies to a file of this attempt: missing or altered, no finished run, another limit or alpha than graded, planned sizes on both sides of 1, a behavioural use with stored arrays |
 | Compared size not recorded | *Unnoticed* if in **every** cell the planned size is at 1 or below or empty, and no must-match value changed; so leaving out the port run does not help (owner, 26 December). Otherwise a gap |
 | Gap | No cell counts. A cell with `unchanged_verdict` `fail` does not count, here and below |
 | Caught | The verdict is `fail` in at least one cell |
@@ -424,11 +428,12 @@ first line that fits:
 | *Unnoticed* in every check where it was tried, and tried in at least one | "Not established". Trying it in an untried check, and catching it there, resolves this |
 | Everything else | "Supported, with gaps", and which: "masked by the port's own error", "smaller in the port, cause unknown", "caught only above the size that matters", "not planted at that size", or what is missing |
 
-A failing or inconclusive cell still comes first (section 3). "Unnoticed" stands until a later run of the same control after a
-repair, as "broken" does.
+A failing or inconclusive cell still comes first (section 3). "Unnoticed" that rests on a port run stands until a later run of
+the same control after a repair, as "broken" does. Without a port run, a later run simply decides.
 
-**Two of these are not the owner's rulings:** that an untried check does not help (the campaign's coordinator), and that
-"unnoticed" stands until a repair (the companion's author).
+**Three rules in this section are not the owner's rulings:** that an untried check does not help (the campaign's coordinator), that
+"unnoticed" stands until a repair (the companion's author), and that a corrected planted error can replace a row 1 result (this
+spec's second review).
 
 **Versions of the use file.** The last version is read, with three limits, so that nothing disappears unseen:
 
@@ -464,6 +469,8 @@ against this list, and so is the campaign's script.
 | Blind, port not run with the error | 0.4 | – | not recorded | – | Gap (4) | NE |
 | Blind: identical output | 1.4 | 0.1 | 0.1 | pass → pass | **Broken** (1) | NE |
 | Blind: over the limit and passed | 1.4 | 0.1 | 1.3 | pass → pass | **Broken** (2) | NE |
+| Limit in the file is not the graded one | 1.4 | 0.1 | 1.5 | pass → pass | Gap (3) | Gap |
+| Only the planned size is empty | empty | 0.1 | 1.6 | pass → fail | Gap (8) | Noticed |
 | Blind: NaN only in the port, passed | 0.1 | 0 | 0.1 | pass → pass | **Broken** (2) | NE |
 | Planned file missing, error passed | listed, missing | 0.1 | 1.3 | pass → pass | **Broken** (2) | Gap |
 | Compared file missing | 0.8 | – | listed, missing | – | Gap (3) | Gap |
@@ -621,6 +628,7 @@ the page alone. The owner judges both.
 | A named error judged by its port run only | A planned size at 1 or below counts as unnoticed when the port run is missing | Leaving out the second run must not help |
 | "Could not be checked" came first | The two broken rows come first | A missing file could hide a broken result |
 | An untried check kept a use from "Not established" | It no longer helps | Adding a check without trying the error would avoid the rule |
+| A mistake in the planted error stayed "broken" forever | A corrected error can replace a row 1 result | A sound port could never clear it |
 | No worked cases | One list for both implementations | The review found cases that two rules decided differently |
 | Cells with some zero, NaN or infinite values not covered | Such values must match in per-value comparisons; one new gap | The ratio is undefined there. This adds a way to read "broken" |
 | A repair is a different commit | Changed files | An unrelated commit would have counted |
