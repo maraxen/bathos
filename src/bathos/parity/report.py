@@ -43,6 +43,7 @@ from bathos.parity.grader import (
     grade_parity_record,
 )
 from bathos.parity.grader_env import resolve_chained_base_result
+from bathos.parity.grader_kinds import STORED_MASK_FLAG
 from bathos.parity.grader_registry import waiver_matches_cell
 from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_qualifier, record_headline
 from bathos.parity.judgement import (
@@ -2649,6 +2650,15 @@ def _untied_lines(report: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _stored_mask_lines(report: Mapping[str, Any]) -> list[str]:
+    """Why each cell that stores a mask was not graded."""
+    return [
+        str((cell.get("metric_values") or {}).get("reason"))
+        for cell in report.get("cells") or ()
+        if isinstance(cell, Mapping) and STORED_MASK_FLAG in (cell.get("flags") or ())
+    ]
+
+
 def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
     items: list[str] = []
     if report.get("same_agent_rule"):
@@ -2666,6 +2676,10 @@ def _control_html(report: Mapping[str, Any], esc: Callable[[Any], str]) -> str:
     items += [
         f"<li><strong>Calls that raised:</strong> {esc(ln.replace('`', ''))}</li>"
         for ln in _raised_lines(report)
+    ]
+    items += [
+        f"<li><strong>Stored mask:</strong> {esc(ln.replace('`', ''))}</li>"
+        for ln in _stored_mask_lines(report)
     ]
     return "".join(items)
 
@@ -2872,6 +2886,7 @@ _MD_SECTION_HEADINGS: dict[str, tuple[str, ...]] = {
     "triage": (
         "What this run can and cannot establish",
         "Risk / Caveat Flags",
+        "Stored masks",
         "Cell Spotlight",
     ),
     "cells": ("Cell Verdict Matrix", "Five Worst Cells", "Cell Spotlight"),
@@ -3046,6 +3061,10 @@ def render_report_markdown(
     if report.get("raised_calls"):
         l1_lines.extend(["", "## Calls that raised", ""])
         l1_lines.extend(f"- {ln}" for ln in _raised_lines(report))
+
+    if _stored_mask_lines(report):
+        l1_lines.extend(["", "## Stored masks", ""])
+        l1_lines.extend(f"- {ln}" for ln in _stored_mask_lines(report))
 
     blocking, exceptions = _problem_cells(cells)
     l1_lines.extend(["", "## Cell Spotlight", ""])
@@ -4266,7 +4285,9 @@ def _show_stale_note(
         is_imported_file,
         local_record_files,
         stale_result_note,
+        this_store_results,
     )
+    from bathos.parity.ledger import read_entries
     from bathos.parity.store import ParityStoreUnavailableError
 
     rid = str(report.get("record_id") or "")
@@ -4294,20 +4315,21 @@ def _show_stale_note(
             owner = rid if named.fullmatch(path.name) else None
         if owner == rid:
             results.append((_name_version(path.name), path.resolve()))
-    results = [e for e in results if not is_imported_file(e[1], imported_root)]
-    if store is not None:
+    declaration_sha = str(report.get("record_sha256") or "").lower()
+    cache: dict[Path, Any] = {}
+    if store is None:
+        results = [e for e in results if not is_imported_file(e[1], imported_root)]
+    else:
+        try:
+            entries = read_entries(store.root)
+        except Exception:  # history reports a damaged ledger; the files still say something
+            entries = []
         brought = brought_by_import(store.root)
-        results += [
-            (_name_version(p.name), p)
-            for p in sorted((store.root / "results").glob("*.json"))
-            if not (is_imported_file(p, imported_root) or brought(p))
-        ]
+        results = this_store_results(
+            store, entries, rid, declaration_sha, results, brought, cache
+        )
     return stale_result_note(
-        str(report.get("result_sha256") or ""),
-        results,
-        rid,
-        str(report.get("record_sha256") or "").lower(),
-        {},
+        str(report.get("result_sha256") or ""), results, rid, declaration_sha, cache
     )
 
 

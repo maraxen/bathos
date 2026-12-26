@@ -19,7 +19,7 @@ import tomllib
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,7 @@ from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
     LEDGER_DIRNAME,
+    ParityLedgerEntry,
     ParityLedgerError,
     read_entries,
 )
@@ -150,6 +151,24 @@ def is_imported_file(path: Path, imported_root: Path) -> bool:
         return True  # it was imported and cannot be shown to have changed since
 
 
+def _import_members(store_root: Path) -> tuple[dict[Path, str], str]:
+    """``({path: sha256} of every imported member, the list file that cannot be read or "")``."""
+    members: dict[Path, str] = {}
+    record = store_root / PROVENANCE_DIR
+    try:
+        for record in sorted((store_root / PROVENANCE_DIR).glob("*.json")):
+            for rel, sha in json.loads(record.read_text(encoding="utf-8"))["members"].items():
+                members[store_root / rel] = str(sha)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return members, str(record)
+    return members, ""
+
+
+def unreadable_import_list(store_root: Path) -> str:
+    """The import list of *store_root* that cannot be read, or ``""``."""
+    return _import_members(store_root)[1]
+
+
 def brought_by_import(store_root: Path) -> Callable[[Path], bool]:
     """A test for "this store file was added by an import, and has not changed since".
 
@@ -157,18 +176,10 @@ def brought_by_import(store_root: Path) -> Callable[[Path], bool]:
     the list of imported files cannot be read, every ledger, declaration and registration
     file is treated as imported.
     """
-    brought: dict[Path, str] = {}
-    unknown = False
-    try:
-        records = sorted((store_root / PROVENANCE_DIR).glob("*.json"))
-        for record in records:
-            for rel, sha in json.loads(record.read_text(encoding="utf-8"))["members"].items():
-                brought[store_root / rel] = str(sha)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        unknown = True
+    brought, unreadable = _import_members(store_root)
 
     def is_brought(path: Path) -> bool:
-        if unknown:
+        if unreadable:
             return True
         sha = brought.get(path)
         if sha is None:
@@ -190,27 +201,298 @@ CLOCK_MARGIN = timedelta(seconds=60)
 
 
 def _graded_at(obj: Mapping[str, Any]) -> datetime | None:
-    """``grade_inputs.as_of`` with its time zone, or ``None`` if it cannot be compared."""
+    """``grade_inputs.as_of`` with its time zone, or ``None`` if it cannot be compared.
+
+    A date without a time (``--as-of 2026-12-05``) is midnight UTC.
+    """
     try:
-        when = datetime.fromisoformat(str(obj["grade_inputs"]["as_of"]))
+        text = str(obj["grade_inputs"]["as_of"])
+        when = datetime.fromisoformat(text)
     except (KeyError, TypeError, ValueError):
         return None
-    return when if when.tzinfo is not None else None
+    if when.tzinfo is not None:
+        return when
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return None
+    return when.replace(tzinfo=UTC)
 
 
 def _summarise_result(path: Path) -> ResultSummary | None:
     """What the stale check needs from one result file, or ``None`` if it cannot be read."""
     try:
-        raw = path.read_bytes()
+        return _summarise_bytes(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _summarise_bytes(raw: bytes) -> ResultSummary | None:
+    try:
         obj = json.loads(raw.decode("utf-8"))
         rid = str(obj.get("record_id") or "")
         sha = str(obj.get("record_sha256") or "").lower()
         cells = [str(c.get("verdict") or "unknown") for c in obj.get("cells") or ()]
-    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+    except (ValueError, AttributeError, TypeError, RecursionError):
         return None
     counts = ", ".join(f"{v} {cells.count(v)}" for v in sorted(set(cells)))
     counts += safe_qualifier(obj)  # "pass 2" alone would hide what never ran
     return rid, sha, hashlib.sha256(raw).hexdigest(), counts, _graded_at(obj)
+
+
+# version, path, verdict counts, grading time
+Rival = tuple[int, Path, str, datetime | None]
+
+
+def stored_result_files(
+    store_root: Path, record_id: str, brought: Callable[[Path], bool]
+) -> list[tuple[int, Path]]:
+    """``(version, path)`` of this store's ``results/`` files that may be results of *record_id*.
+
+    Imported files are left out. A file that cannot be read is kept only if it is named for
+    the record: any other name says nothing about this record.
+    """
+    imported_root = store_root / IMPORTED_DIR
+    named = re.compile(re.escape(record_id) + r"(\.v\d+)?(\.parity)?(\.result)?\.json")
+    return [
+        (_name_version(path.name), path)
+        for path in sorted((store_root / "results").glob("*.json"))
+        if not (is_imported_file(path, imported_root) or brought(path))
+        and (named.fullmatch(path.name) or _summarise_result(path) is not None)
+    ]
+
+
+#: The summary of a registered result whose bytes the store never kept: no result, not a
+#: damaged one. A real summary always has a file sha256.
+NOT_STORED: ResultSummary = ("", "", "", "", None)
+
+NOT_STORED_TEXT = (
+    "this store does not hold the bytes of the registered result (bathos before 0.23.0 did "
+    "not store them) and holds no result that it graded since. Run `bth parity regrade` for "
+    "this record, which writes a new result version, then register that file with "
+    "`bth parity register`"
+)
+
+
+def only_not_stored(paths: Sequence[tuple[int, Path]], cache: Mapping[Path, Any]) -> bool:
+    """True when every entry of *paths* is a registered result the store never kept."""
+    return bool(paths) and all(cache.get(path) == NOT_STORED for _v, path in paths)
+
+
+def _graded_since(
+    store: ParityStore,
+    path: Path,
+    registration: ParityLedgerEntry,
+    ledger: Mapping[str, ParityLedgerEntry],
+    declaration_sha: str,
+) -> bool:
+    """True when this store graded the result at *path* after *registration* was appended.
+
+    By ledger position: the result records the newest entry its grade read, and the entry's
+    hash shows that it was this ledger. Clock times do not decide.
+    """
+    try:
+        obj = json.loads(path.read_bytes())
+        inputs = obj["grade_inputs"]
+        mark = str(inputs["ledger_high_water_mark"])
+        held = ledger.get(mark)
+        return (
+            held is not None
+            and held.entry_hash == inputs["ledger_high_water_hash"]
+            and mark >= registration.entry_id
+            and str(obj["record_id"]) == registration.record_id
+            and str(obj["record_sha256"]).lower() == declaration_sha
+            and not other_store(obj, store.root)
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def registered_result(
+    store: ParityStore,
+    entries: Iterable[ParityLedgerEntry],
+    record_id: str,
+    declaration_sha: str,
+    others: Iterable[tuple[int, Path]],
+    brought: Callable[[Path], bool],
+    cache: dict[Path, ResultSummary | None],
+) -> list[tuple[int, Path]]:
+    """The result last registered in this store from its own grading, as ``[(version, path)]``.
+
+    The store keeps the registered bytes, so this result still counts after its file was
+    overwritten, for example by a grade into another store. The entry is then the store's
+    blob, and *cache* receives its summary (the blob may be packed). While the file still
+    holds the result, or once this store graded that file again no earlier, the entry is the
+    file. A later registration replaces an earlier one, even when its bytes are missing.
+    Damaged bytes count as a result that cannot be read. Bytes the store never kept are no
+    result: a result among *others* graded here since then stands alone, else the entry is
+    the blob's path with :data:`NOT_STORED`. One whose result was graded in another store,
+    or that an import added, is not this store's own.
+    """
+    entries = list(entries)
+    latest: Mapping[str, Any] | None = None
+    registration: ParityLedgerEntry | None = None
+    for entry in entries:
+        if (
+            entry.kind != KIND_REGISTRATION
+            or entry.record_id != record_id
+            or entry.declaration_sha256.lower() != declaration_sha
+            or brought(store.root / LEDGER_DIRNAME / f"entry_{entry.entry_id}.parquet")
+        ):
+            continue
+        try:
+            payload = json.loads(entry.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, Mapping) and payload.get("result_sha256"):
+            latest, registration = payload, entry
+    if latest is None:  # a store whose registration has no ledger entry
+        meta = store.root / "registrations" / f"{record_id}.json"
+        try:
+            obj = json.loads(meta.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return []
+        if (
+            not isinstance(obj, Mapping)
+            or str(obj.get("declaration_sha256") or "").lower() != declaration_sha
+            or not obj.get("result_sha256")
+            or brought(meta)
+        ):
+            return []
+        latest = obj
+
+    sha = str(latest["result_sha256"]).lower()
+    path = Path(str(latest.get("result_path") or ""))
+    version = _name_version(path.name)
+    try:
+        blob = store.blob_path(sha)
+    except ValueError:
+        return []
+    summary: ResultSummary | None = None
+    held = True
+    try:
+        held = store.has(sha)
+        if held:
+            raw = store.get_bytes(sha)
+            if other_store(json.loads(raw), store.root):
+                return []
+            summary = _summarise_bytes(raw)
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass  # a damaged blob counts as a result that cannot be read
+    if _holds_or_replaces(store, path, sha, summary):
+        return [(version, path)]
+    if not held:
+        ledger = {e.entry_id: e for e in entries}
+        if registration is not None and any(
+            _graded_since(store, other, registration, ledger, declaration_sha)
+            for _v, other in others
+        ):
+            return []
+        summary = NOT_STORED
+    cache[blob] = summary
+    return [(version, blob)]
+
+
+def _holds_or_replaces(
+    store: ParityStore, path: Path, sha: str, registered: ResultSummary | None
+) -> bool:
+    """True when *path* still holds the registered bytes, or this store wrote it again since."""
+    try:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == sha:
+            return True
+        if registered is None or other_store(json.loads(raw), store.root):
+            return False
+        summary = _summarise_bytes(raw)
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False
+    if summary is None or summary[:2] != registered[:2]:
+        return False
+    when, before = summary[4], registered[4]
+    return when is not None and before is not None and when >= before
+
+
+def this_store_results(
+    store: ParityStore,
+    entries: Iterable[ParityLedgerEntry],
+    record_id: str,
+    declaration_sha: str,
+    beside: Iterable[tuple[int, Path]],
+    brought: Callable[[Path], bool],
+    cache: dict[Path, ResultSummary | None],
+) -> list[tuple[int, Path]]:
+    """Every result this store knows as its own for one declaration of a record.
+
+    The files *beside* the declaration, those in ``results/``, and the registered one.
+    Claims, history, the explorer and ``report show`` all decide from this list.
+    """
+    imported_root = store.root / IMPORTED_DIR
+    files = [
+        entry for entry in beside if not is_imported_file(entry[1], imported_root)
+    ] + stored_result_files(store.root, record_id, brought)
+    return files + registered_result(
+        store, entries, record_id, declaration_sha, files, brought, cache
+    )
+
+
+def unordered_results(
+    report_sha: str,
+    results: Iterable[tuple[int, Path]],
+    record_id: str,
+    declaration_sha: str,
+    cache: dict[Path, ResultSummary | None],
+) -> tuple[list[tuple[int, Path]], list[Rival], list[Path]]:
+    """``(unreadable, rivals, untimed)``: what may be newer than the graded result.
+
+    The graded result must beat every other result of this declaration twice: a higher file
+    version, and a grading time later by more than ``CLOCK_MARGIN``. Neither alone orders
+    them, because a plain ``grade`` rewrites version 1 after a regrade and the clock can
+    step. A file that cannot be read has no time: a higher version of the graded result
+    settles it, except for version 1, which a plain ``grade`` may have rewritten since.
+    *untimed* are the results of the declaration with no grading time that can be compared.
+    """
+    found: list[tuple[int, Path, str, str, datetime | None]] = []
+    unreadable: list[tuple[int, Path]] = []
+    for version, path in {p: (v, p) for v, p in results}.values():
+        if path not in cache:
+            cache[path] = _summarise_result(path)
+        summary = cache[path]
+        if summary is None or summary == NOT_STORED:
+            unreadable.append((version, path))
+            continue
+        rid, sha, file_sha, counts, when = summary
+        if rid != record_id or (declaration_sha and sha != declaration_sha):
+            continue
+        found.append((version, path, file_sha, counts, when))
+    graded = [f for f in found if f[2] == report_sha.lower()]
+    top, _path, _sha, _counts, when = max(
+        graded, key=lambda f: f[0], default=(0, Path(), "", "", None)
+    )
+    rivals = [
+        (v, path, counts, other)
+        for v, path, sha, counts, other in found
+        if sha != report_sha.lower()
+        and not (v < top and when and other and when - other > CLOCK_MARGIN)
+    ]
+    return (
+        sorted(
+            u for u in unreadable if u[0] == 1 or u[0] >= top or cache[u[1]] == NOT_STORED
+        ),
+        sorted(rivals, key=lambda r: r[:2]),
+        sorted(path for _v, path, _sha, _counts, other in found if other is None),
+    )
+
+
+def unordered_remedy(unreadable: Sequence[tuple[int, Path]], untimed: Sequence[Path]) -> str:
+    """What to do about the files :func:`unordered_results` returned."""
+    if unreadable:
+        names = ", ".join(display_path(str(path)) for _v, path in unreadable)
+        return f"Restore or remove {names}"
+    remedy = "run `bth parity regrade` for this record, at least 60 seconds after the last grade"
+    if untimed:
+        names = ", ".join(display_path(str(path)) for path in untimed)
+        remedy += f"; first move aside {names} (no grading time that can be compared)"
+    return remedy
 
 
 def stale_result_note(
@@ -222,42 +504,29 @@ def stale_result_note(
 ) -> str:
     """Why a report may not be the report of the newest local result, or ``""``.
 
-    *results* are this store's own result files as ``(version, path)``. The graded result
-    must beat every other result of this declaration twice: a higher file version, and a
-    grading time later by more than ``CLOCK_MARGIN``. Neither alone orders them, because a
-    plain ``grade`` rewrites version 1 after a regrade and the clock can step. A result
-    that cannot be read, or a report whose graded result is not among them, is out of date.
+    *results* are this store's own result files as ``(version, path)``; the rule is
+    :func:`unordered_results`. A report whose graded result is not among them is out of date.
     """
-    found: list[tuple[int, str, str, datetime | None]] = []  # version, sha, counts, time
-    for version, path in {p: (v, p) for v, p in results}.values():
-        if path not in cache:
-            cache[path] = _summarise_result(path)
-        summary = cache[path]
-        if summary is None:
-            return (
-                f"OUT OF DATE or unknown: a local result (version {version}) cannot be read, "
-                "so this report may not grade the newest result"
-            )
-        rid, sha, file_sha, counts, when = summary
-        if rid != record_id or (declaration_sha and sha != declaration_sha):
-            continue
-        found.append((version, file_sha, counts, when))
-    graded = [f for f in found if f[1] == report_sha.lower()]
-    top, _sha, _counts, when = max(graded, key=lambda f: f[0], default=(0, "", "", None))
-    rivals = sorted(
-        {
-            f"version {v}: {counts or 'no cells'}"
-            for v, sha, counts, other in found
-            if sha != report_sha.lower()
-            and not (v < top and when and other and when - other > CLOCK_MARGIN)
-        }
+    unreadable, rivals, untimed = unordered_results(
+        report_sha, results, record_id, declaration_sha, cache
     )
+    if only_not_stored(unreadable, cache):
+        return f"OUT OF DATE or unknown: {NOT_STORED_TEXT}."
+    if unreadable:
+        unreadable = [u for u in unreadable if cache[u[1]] != NOT_STORED]
+        version, path = unreadable[0]
+        return (
+            f"OUT OF DATE or unknown: a local result (version {version}, "
+            f"{display_path(str(path))}) cannot be read, so this report may not grade the newest "
+            f"result. {unordered_remedy(unreadable, untimed)}"
+        )
     if not rivals:
         return ""
+    listed = "; ".join(sorted({f"version {v}: {counts or 'no cells'}" for v, _p, counts, _w in rivals}))
     return (
-        f"OUT OF DATE or unclear: this store has a local result ({'; '.join(rivals)}) that "
+        f"OUT OF DATE or unclear: this store has a local result ({listed}) that "
         "this report does not grade, and the file versions and grading times do not show "
-        "that the graded result is newer; run `bth parity regrade` for this record"
+        f"that the graded result is newer; {unordered_remedy(unreadable, untimed)}"
     )
 
 
@@ -302,13 +571,17 @@ def report_check(raw: Mapping[str, Any]) -> tuple[str, str]:
     return "", ""
 
 
+def other_store(graded: Mapping[str, Any], store_root: Path) -> str:
+    """The parity store a report or result records, if it is not *store_root*; else ``""``."""
+    meta = graded.get("parity_store")
+    path = str(meta.get("path") or "") if isinstance(meta, Mapping) else ""
+    return "" if path in (str(store_root), display_path(str(store_root))) else path
+
+
 def other_store_note(report: Mapping[str, Any], store_root: Path) -> str:
     """Say when a report records a different parity store from the one being read."""
-    meta = report.get("parity_store")
-    path = str(meta.get("path") or "") if isinstance(meta, Mapping) else ""
-    if not path or path in (str(store_root), display_path(str(store_root))):
-        return ""
-    return f"this report was graded in another store: {path}"
+    path = other_store(report, store_root)
+    return f"this report was graded in another store: {path}" if path else ""
 
 
 def configured_declaration(record_id: str, start_dir: Path | str | None) -> str:
@@ -975,11 +1248,6 @@ def _collect_versions(
 
     imp_root = store.root / IMPORTED_DIR
     result_cache: dict[Path, ResultSummary | None] = {}
-    stored_files = [
-        (_name_version(p.name), p)
-        for p in sorted((store.root / "results").glob("*.json"))
-        if not (is_imported_file(p, imp_root) or brought(p))
-    ]
     records: list[dict[str, Any]] = []
     for key, slot in entries_by_key.items():
         rec_id, decl_sha = key
@@ -1141,12 +1409,22 @@ def _collect_versions(
             if rep_obj is not None and report_source != "imported":
                 stale = stale_result_note(
                     str(rep_obj.get("result_sha256") or ""),
-                    found_results + stored_files,
+                    this_store_results(
+                        store, ledger_entries, rec_id, decl_sha, found_results, brought, result_cache
+                    ),
                     rec_id,
                     decl_sha,
                     result_cache,
                 )
                 if stale:
+                    graded = str(rep_obj.get("result_sha256") or "")
+                    registered = slot["registered"] and graded == slot["result_sha256"]
+                    # Registering clears a note about rival results, not one about unreadable ones.
+                    if registered and stale.startswith("OUT OF DATE or unclear"):
+                        stale += (
+                            ". This row shows the registered report: register the newest "
+                            "result with `bth parity register` to clear this"
+                        )
                     notes.insert(0, stale)
                 elsewhere = (
                     other_store_note(rep_obj, store.root) if report_source == "local" else ""
