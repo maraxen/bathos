@@ -577,8 +577,11 @@ def _newest_local_result(
     A non-empty *problem* means it cannot be told or read, so the result must not back a claim.
     """
     from bathos.parity.history import (
+        NOT_STORED,
+        NOT_STORED_TEXT,
         ResultSummary,
         _summarise_result,
+        only_not_stored,
         unordered_remedy,
         unordered_results,
     )
@@ -602,7 +605,10 @@ def _newest_local_result(
         )
         result = json.loads(_result_bytes(top, store, seen))
     unreadable, rivals, untimed = unordered_results(file_sha, files, record_id, decl_sha, cache)
+    if only_not_stored(unreadable, cache):
+        return result, file_sha, top, NOT_STORED_TEXT[0].upper() + NOT_STORED_TEXT[1:]
     if unreadable:
+        unreadable = [u for u in unreadable if cache[u[1]] != NOT_STORED]
         why = "a local result cannot be read"
     elif rivals and own:
         names = ", ".join(sorted({str(path) for _v, path, _sha in own}))
@@ -651,6 +657,8 @@ def _fail_here_behind_another_store(
     )
     if not problem and (here is None or _result_passes(here)):
         return ""
+    if path is None:
+        return f"the newest result, {newest}, was graded in another store ({elsewhere}). {problem}"
     return (
         f"the newest result, {newest}, was graded in another store ({elsewhere}), and the newest "
         f"result of this store ({store_root}), {path}, does not pass: "
