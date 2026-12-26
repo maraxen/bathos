@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
 from bathos.errors import ParityStoreError
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.headline import qualify, safe_qualifier
 from bathos.parity.history import (
     _name_version,
@@ -430,6 +431,7 @@ def row_note(row: ParityRecordRow) -> str:
 
 def _overall_text(view: dict[str, Any]) -> str:
     """The result the report states for its clauses, e.g. ``"INCONCLUSIVE"``."""
+    view = shown_with_base_gaps(view)
     found: list[str] = []
     for clause in view.get("clauses") or ():
         axes = clause.get("axes") if isinstance(clause, dict) else None

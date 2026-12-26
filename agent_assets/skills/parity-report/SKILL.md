@@ -187,6 +187,23 @@ bth parity audit result.parity.result.json \
 
 After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
 
+## Reading the headline
+
+A passing result says what is missing beside the pass word. The stored clause value stays `PASSES`; the badge, report, history, claim messages, readiness and `bth parity grade` show:
+
+| Headline | Meaning |
+|---|---|
+| `PASSES (PARTIAL: 2 not run)` | 2 required **cells** have no verdict because they never ran. A bare number means cells. |
+| `PASSES (PARTIAL: 2 inputs not run)` | No run wrote a result for 2 inputs of a counted per-input cell. |
+| `PASSES (PARTIAL: 1 not run in base chain-a-v1)` | A record further down the `chained_record` chain is partial; the name says which. |
+| `PASSES (base chain-a-v1 coverage unknown: regrade)` | A chained record graded before 0.24.1 did not keep what its base missed. Regrade it. Where the base result cannot be read from this store the text says `restore its base result, then regrade`. |
+| `PASSES (coverage unknown: regrade)` | A result of 0.24.0 or earlier that can be read two ways about which cells it counted, or the `as registered` side of any dual display graded before 0.24.1. Regrade it. |
+| `PASSES (2 inputs refused by the port)` | A passing per-input use tolerated port refusals (`refused by one side` when a 0.24.0 result cannot say which). |
+
+In a dual display each side counts its own gaps: the `as registered` text names what the registered declaration's run missed, even where an amendment dropped those inputs or cells.
+
+Only what the verdict counts is named: exploratory cells and cells below `badge_min_tier` are not, and waived or not-covered cells are not "not run". A partial record, or one whose coverage (its own or a base's) is unknown, does not satisfy a claim binding or readiness criterion C10. The `PARTIAL` verdict of `bathos-literature-parity` is a different thing (accepted deviations in a literature reproduction).
+
 ## Reference Guides (Load on Demand)
 
 - **Adapter manifests (`cli`, `python_callable`, `http`), `inputs.json`, `judgements.jsonl`, and `self-attested ordering` rules** → `references/parity-runner-workflow.md`

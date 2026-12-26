@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import tomllib
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +104,12 @@ def test_both_sides_raising_a_listed_rejection_on_one_input_is_agreement(tmp_pat
     result, _ = rec.grade()
     assert _cell(result)["verdict"] == "pass", (_cell(result), result.get("raised_calls"))
     assert "raised_calls" not in result
+
+
+def _ahead() -> str:
+    """An hour ahead: a wall clock that steps back leaves the registry "after as_of", and the
+    cell reads inconclusive."""
+    return (datetime.now(UTC) + timedelta(hours=1)).isoformat()
 
 
 def _refusal_record(tmp_path: Path, *, register: str) -> dict[str, Any]:
@@ -205,7 +211,9 @@ def _refusal_record(tmp_path: Path, *, register: str) -> dict[str, Any]:
     if register == "after":
         set_ledger_clock(run_at + timedelta(minutes=5))
         policy()
-    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, track_run=False, as_of=_ahead()
+    )
     return {**ws, "graded": graded, "cids": cids}
 
 
@@ -323,7 +331,9 @@ def _per_input_grade(
     )
     assert declared.declaration_sha256
     seed_passing_nc(store, cat, "pi-refusal-v1", "u1", project_slug="repo")
-    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, track_run=False, as_of=_ahead()
+    )
     return graded.result
 
 
@@ -441,7 +451,9 @@ def test_98_of_100_labels_and_a_raise_on_a_second_input_fails(tmp_path: Path) ->
         ],
     )
     seed_passing_nc(store, cat, "labels-v1", "score-main", nc_run_id="nc-labels")
-    graded = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, track_run=False)
+    graded = grade_parity_record(
+        decl_path, parity_store=store, catalog_dir=cat, track_run=False, as_of=_ahead()
+    )
     [cell] = graded.result["cells"]
     assert cell["verdict"] == "fail", cell
     assert "crashed" in cell["flags"]

@@ -903,9 +903,11 @@ def _evaluate_parity_record_for_claim(
     parity_sec = declaration.get("parity") if isinstance(declaration.get("parity"), Mapping) else {}
     mode = str(parity_sec.get("mode") or "").strip()
 
+    from bathos.parity.base_gaps import with_base_gaps
     from bathos.parity.headline import (
         headline_qualifier,
         is_partial,
+        partial_reason,
         qualify,
         record_headline,
     )
@@ -961,13 +963,14 @@ def _evaluate_parity_record_for_claim(
     clause_results = [
         str(((c.get("axes") or {}).get("result") or {}).get("value") or "") for c in clauses
     ]
-    qualifier = headline_qualifier(result_obj)
+    headline_obj = with_base_gaps(result_obj, getattr(bundle.get("store"), "root", None))
+    qualifier = headline_qualifier(headline_obj)
     if not clause_results or any(not _clause_is_passing(rv) for rv in clause_results):
         shown = [qualify(rv, qualifier) for rv in clause_results] or ["NO RESULT"]
         flag_reasons.append(f"Parity record '{ref}' badge clauses do not pass: {shown}")
-    elif is_partial(result_obj):
+    elif is_partial(headline_obj):
         flag_reasons.append(
-            f"Parity record '{ref}' is partial: {record_headline(result_obj)}"
+            f"Parity record '{ref}' {partial_reason(headline_obj)}: {record_headline(headline_obj)}"
         )
 
     # A record with required cells that never ran answers only part of its question, whatever
