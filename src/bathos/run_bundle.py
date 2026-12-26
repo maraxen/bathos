@@ -22,6 +22,7 @@ import importlib.metadata
 import io
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -29,7 +30,8 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -47,6 +49,7 @@ from bathos.errors import (
 )
 from bathos.index import connect_legacy, connect_read, index_db_path
 from bathos.output_tiers.reference import (
+    PHASE_ADOPTED,
     PHASE_RUN_END,
     RUN_NOT_FOUND,
     OutputTierError,
@@ -81,6 +84,9 @@ logger = logging.getLogger(__name__)
 
 BUNDLE_FORMAT = "bathos.bundle.v1"
 BUNDLE_VERSION = 1
+# Written only when a bundle carries outputs the run recorded no hash for (``extra_outputs``) or
+# leaves some out (``omitted_outputs``); an older bathos refuses it instead of dropping them.
+BUNDLE_VERSION_OUTPUT_LISTS = 2
 DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024 * 1024  # 512 MiB; 0 = unlimited
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_EVENTS_BYTES = 64 * 1024 * 1024
@@ -529,10 +535,23 @@ def _collect_log_causal_closure(
     return sorted(by_eid.values(), key=lambda e: (e.get("ts", ""), e.get("eid", "")))
 
 
-def _resolve_legacy_run(catalog_dir: Path, run_id: str, project: str | None) -> Any:
-    if not project:
-        return get_run(run_id, catalog_dir, allow_cool_fallback=True, include_superseded=True)
+def _other_log_runs(con: Any, run_row: dict[str, Any]) -> list[dict[str, Any]]:
+    cursor = con.execute(
+        "SELECT id, timestamp, hostname, sidecar_path, output_paths, output_metadata "
+        "FROM runs WHERE project_slug = ? AND id != ?",
+        [run_row.get("project_slug"), run_row.get("id")],
+    )
+    names = [d[0] for d in cursor.description]
+    return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
+
+def _other_legacy_runs(catalog_dir: Path, run_row: dict[str, Any]) -> list[dict[str, Any]]:
+    pool = _legacy_pool(catalog_dir, str(run_row.get("project_slug") or ""))
+    return [run_event_data(r) for r in pool.values()]
+
+
+def _legacy_pool(catalog_dir: Path, project: str) -> dict[str, Any]:
+    """``id -> Run`` of one project, compacted or not."""
     from bathos.catalog import read_runs
     from bathos.query import _SOURCE_KEY, COOL_UNINDEXED_SOURCE, find_runs
 
@@ -551,6 +570,14 @@ def _resolve_legacy_run(catalog_dir: Path, run_id: str, project: str | None) -> 
                 meta[_SOURCE_KEY] = COOL_UNINDEXED_SOURCE
                 r.metadata = json.dumps(meta)
                 pool[r.id] = r
+    return pool
+
+
+def _resolve_legacy_run(catalog_dir: Path, run_id: str, project: str | None) -> Any:
+    if not project:
+        return get_run(run_id, catalog_dir, allow_cool_fallback=True, include_superseded=True)
+
+    pool = _legacy_pool(catalog_dir, project)
 
     if run_id in pool:
         return pool[run_id]
@@ -600,20 +627,20 @@ def _synthesize_legacy_closure(
         )
     )
 
-    # Synthesize run.outputs_hashed when output_metadata is present
-    parsed_om: list[dict[str, Any]] = []
-    if run.output_metadata and run.output_metadata != "[]":
-        with contextlib.suppress(json.JSONDecodeError):
-            loaded = json.loads(run.output_metadata)
-            if isinstance(loaded, list):
-                parsed_om = [x for x in loaded if isinstance(x, dict)]
-    if parsed_om:
+    # Only what was hashed as the run ended may be labelled run_end. Anything read later (a
+    # compaction, this export) is not, and must not decide this event's content.
+    at_end: list[dict[str, Any]] = []
+    for entry in _metadata_entries(run.output_metadata):
+        facts = entry.get("run_end")
+        if isinstance(facts, dict) and facts.get("relpath"):
+            at_end.append({"path": entry.get("path"), **facts, "phase": PHASE_RUN_END})
+    if at_end:
         oh_eid = str(uuid.uuid5(NAMESPACE_BATHOS, f"bundle-legacy:run.outputs_hashed:{run.id}"))
         events.append(
             build_envelope(
                 kind="run.outputs_hashed",
                 entity=[run.id],
-                data={"phase": PHASE_RUN_END, "output_metadata": parsed_om},
+                data={"phase": PHASE_RUN_END, "output_metadata": at_end},
                 main_root=main_root,
                 worktree_root=worktree_root,
                 project=run.project_slug,
@@ -779,6 +806,376 @@ def _write_archive_atomic(out_path: Path, members: list[tuple[str, bytes]]) -> N
         raise
 
 
+def _metadata_entries(raw: Any) -> list[dict[str, Any]]:
+    """``output_metadata`` as a list of dicts, whether it arrived as JSON text or as a list."""
+    if isinstance(raw, str):
+        with contextlib.suppress(json.JSONDecodeError):
+            raw = json.loads(raw)
+    return [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+
+
+def _path_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        with contextlib.suppress(json.JSONDecodeError):
+            raw = json.loads(raw)
+    return [str(p) for p in raw if p] if isinstance(raw, list) else []
+
+
+def _declared_outputs(run_row: dict[str, Any], events: list[dict[str, Any]]) -> list[str]:
+    """Every output path the run names: its ``output_paths`` and what was hashed for it.
+
+    A hashed entry's ``relpath`` is preferred: the recorded path is relative to the directory the
+    script ran in, which need not be the worktree root.
+    """
+    named: dict[str, str] = {}
+    for ev in events:
+        if ev.get("kind") != "run.outputs_hashed":
+            continue
+        for entry in _metadata_entries((ev.get("data") or {}).get("output_metadata")):
+            if entry.get("path"):
+                path = str(entry["path"])
+                named[path] = str(entry.get("relpath") or path)
+    for p in _path_list(run_row.get("output_paths")):
+        named.setdefault(p, p)
+    return list(dict.fromkeys(named.values()))
+
+
+#: Allowed difference between a file time and the run's own times. The clocks are not the same one.
+_CLOCK_SLACK_S = 60.0
+_NOT_WRITTEN = "not written by the run"
+_APPEARED = "appeared after the run"
+_CHANGED = "changed after the run"
+
+
+def _epoch(raw: Any) -> float | None:
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            raw = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    if not isinstance(raw, datetime):
+        return None
+    return (raw if raw.tzinfo else raw.replace(tzinfo=UTC)).timestamp()
+
+
+@dataclass
+class _RunRecord:
+    """What the catalog holds about a run's outputs, to judge the files that are on disk now."""
+
+    failed: bool
+    start: float | None
+    end: float | None
+    at_end: dict[str, str]  # relpath or path -> SHA-256 hashed as the run ended
+    existed: set[str]  # relpaths and paths some record saw present, and not older than the run
+    later: list[tuple[str, float, list[str]]]  # (run id, start, paths) that started after this one
+    # declared folder -> {name: [size, mtime]} of what it held as the run ended
+    listings: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+
+    def older_than_run(self, mtime: float) -> bool:
+        return self.start is not None and mtime < self.start - _CLOCK_SLACK_S
+
+    def missing(self, *names: str) -> str:
+        if self.failed and not self.existed.intersection(names):
+            return f"{_NOT_WRITTEN} (the run failed and no record shows the file existed)"
+        return "missing"
+
+    def judge_listed(self, target: Path, listed: list[float]) -> str | None:
+        """Why a file in the run-end listing of its folder is not as the run left it."""
+        size, mtime = listed
+        if self.failed and self.older_than_run(mtime):
+            return f"{_NOT_WRITTEN} (the run failed and the file there is older than the run)"
+        now = target.stat()
+        # Exactly the listed time, or that time cut to whole seconds as some archives keep it.
+        if now.st_size != size or now.st_mtime not in (mtime, math.floor(mtime)):
+            return (
+                f"{_CHANGED}: its size or modification time is not the one listed as the run ended"
+            )
+        return None
+
+    def judge(
+        self, rel: str, target: Path, sha: str, recorded_sha: str | None = None
+    ) -> str | None:
+        """Why *target* is not this run's output, or ``None`` when nothing shows that."""
+        mtime = target.stat().st_mtime
+        if self.failed and self.older_than_run(mtime):
+            return f"{_NOT_WRITTEN} (the run failed and the file there is older than the run)"
+        ran = self.at_end.get(rel)
+        if ran is not None:
+            if sha == ran:
+                return None
+            return "changed after the run: its SHA-256 is not the one hashed as the run ended"
+        if recorded_sha is not None and sha != recorded_sha:
+            return "changed after the run: its SHA-256 is not the one recorded for it"
+        if self.end is not None and mtime > self.end + _CLOCK_SLACK_S:
+            return f"changed after the run: modified {mtime - self.end:.0f} s after the run ended"
+        for run_id, start, paths in self.later:
+            # A file no newer than this run's end was not touched by a later run. The recorded end
+            # can be early by the time the run took to start, hence the second; a run that started
+            # after that end and before the file's time counts without it.
+            if (
+                mtime >= start - _CLOCK_SLACK_S
+                and (
+                    self.end is None
+                    or mtime > self.end + 1.0
+                    or (start >= self.end and mtime > start)
+                )
+                and any(rel == p or rel.startswith(f"{p}/") for p in paths)
+            ):
+                return (
+                    f"changed after the run: run {run_id} declared the same path later "
+                    "and may have overwritten it"
+                )
+        return None
+
+
+def _later_runs(
+    others: Iterable[dict[str, Any]], run_row: dict[str, Any], roots: list[Path]
+) -> list[tuple[str, float, list[str]]]:
+    """Runs that started after this one ended and can have written into the same folders.
+
+    A run that ran at the same time (an array task beside this one) shows nothing either way.
+    """
+    start = _epoch(run_row.get("timestamp"))
+    if start is None:
+        return []
+    ended = start + float(run_row.get("duration_s") or 0) - _CLOCK_SLACK_S
+    out: list[tuple[str, float, list[str]]] = []
+    for other in others:
+        theirs = _epoch(other.get("timestamp"))
+        if (
+            str(other.get("id")) == str(run_row.get("id"))
+            or theirs is None
+            or theirs <= max(start, ended)
+        ):
+            continue
+        sidecar = Path(str(other.get("sidecar_path") or ""))
+        if sidecar.is_absolute():
+            if not any(sidecar.is_relative_to(r) for r in roots):
+                continue
+        elif other.get("hostname") != run_row.get("hostname"):
+            continue
+        named = _path_list(other.get("output_paths"))
+        named += [
+            str(e["run_end"]["relpath"])
+            for e in _metadata_entries(other.get("output_metadata"))
+            if isinstance(e.get("run_end"), dict) and e["run_end"].get("relpath")
+        ]
+        rels: list[str] = []
+        for p in named:
+            for root in roots:
+                full = Path(os.path.normpath(root / p))
+                if full.is_relative_to(root) and full != root:
+                    rels.append(full.relative_to(root).as_posix())
+        if rels:
+            out.append((str(other["id"]), theirs, rels))
+    return out
+
+
+def _run_record(
+    run_row: dict[str, Any],
+    events: list[dict[str, Any]],
+    others: Iterable[dict[str, Any]],
+    roots: list[Path],
+) -> _RunRecord:
+    start = _epoch(run_row.get("timestamp"))
+    status = str(run_row.get("status") or "")
+    duration = run_row.get("duration_s")
+    end = start + float(duration or 0) if start is not None and status != "running" else None
+    record = _RunRecord(
+        failed=status == "failed",
+        start=start,
+        end=end,
+        at_end={},
+        existed=set(),
+        later=_later_runs(others, run_row, roots),
+    )
+    for ev in events:
+        kind, data = ev.get("kind"), ev.get("data") or {}
+        if kind not in ("run.outputs_hashed", "run.imported"):
+            continue
+        for entry in _metadata_entries(data.get("output_metadata")):
+            names = {str(n) for n in (entry.get("relpath"), entry.get("path")) if n}
+            facts = entry.get("run_end")
+            if isinstance(facts, dict) and facts.get("relpath"):
+                names.add(str(facts["relpath"]))
+            listed = entry.get("listing")
+            if not isinstance(listed, dict) and isinstance(facts, dict):
+                listed = facts.get("listing")
+            if isinstance(listed, dict):
+                for name in names:
+                    record.listings.setdefault(name, listed)
+            if entry.get("status") == "present":
+                mtime = entry.get("mtime_unix")
+                if not (record.failed and mtime is not None and record.older_than_run(mtime)):
+                    record.existed |= names
+            ran = facts.get("sha256") if isinstance(facts, dict) else None
+            if kind == "run.outputs_hashed" and data.get("phase") == PHASE_RUN_END:
+                ran = ran or entry.get("sha256")
+            if ran:
+                for name in names:
+                    record.at_end.setdefault(name, str(ran))
+    return record
+
+
+def _declared_roots(events: list[dict[str, Any]]) -> bool:
+    return any(
+        ev.get("kind") == "run.started" and (ev.get("data") or {}).get("outputs_declared")
+        for ev in events
+    )
+
+
+def _roots_never_hashed(events: list[dict[str, Any]]) -> bool:
+    """A run that declared ``[outputs]`` roots but has no run-end hashes of them."""
+    return _declared_roots(events) and not any(
+        ev.get("kind") == "run.outputs_hashed"
+        and (ev.get("data") or {}).get("phase") == PHASE_RUN_END
+        for ev in events
+    )
+
+
+def _shown(path: str) -> str:
+    return path.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _name_problem(rel: str) -> str | None:
+    """Why import would refuse the archive member for *rel*."""
+    try:
+        rel.encode("utf-8")
+        _validate_archive_member_name(f"{OUTPUT_BLOB_PREFIX}{rel}")
+    except (UnicodeEncodeError, RunBundleUnsafePathError):
+        return "its name cannot go in a bundle (a backslash, or not UTF-8): rename the file"
+    return None
+
+
+def _unrecorded_outputs(
+    declared: list[str],
+    refs: dict[str, Any],
+    roots: list[Path],
+    record: _RunRecord,
+    read: Callable[[Path], bytes],
+    add: Callable[[str, bytes], None],
+) -> tuple[dict[str, tuple[str, int]], list[dict[str, str]]]:
+    """``(relpath -> (SHA-256, size) of what was added, outputs left out with the reason)``.
+
+    This is for declared paths without a recorded hash.
+
+    A folder is taken file by file. Symlinks are never followed. Whatever cannot be read is left out
+    by name, never skipped.
+    """
+    extra: dict[str, tuple[str, int]] = {}
+    omitted: list[dict[str, str]] = []
+
+    def leave(path: str, reason: str) -> None:
+        omitted.append({"path": _shown(path), "reason": reason})
+
+    def take(rel: str, root: Path, shown: str, listed: list[float] | None = None) -> None:
+        if rel in refs or rel in extra:
+            return
+        if problem := _name_problem(rel):
+            leave(shown, problem)
+            return
+        try:
+            target = _ensure_symlink_free_path(root, rel)
+            if not target.is_file():
+                leave(shown, "not a regular file")
+                return
+            payload = read(target)
+            sha = _sha256_bytes(payload)
+            why = (
+                record.judge(rel, target, sha)
+                if listed is None
+                else record.judge_listed(target, listed)
+            )
+        except RunBundleUnsafePathError:
+            leave(shown, "is or passes through a symlink")
+        except OSError:
+            leave(shown, "not readable")
+        else:
+            if why:
+                leave(shown, why)
+            else:
+                add(rel, payload)
+                extra[rel] = (sha, len(payload))
+
+    recorded = {*refs, *(e.path for e in refs.values())}
+    for raw in declared:
+        if raw in recorded:
+            continue
+        path = Path(raw)
+        for root in roots:
+            full = path if path.is_absolute() else root / path
+            try:
+                full.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                leave(raw, "not readable")
+                break
+            try:
+                rel = Path(os.path.normpath(full)).relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if rel in refs:
+                break
+            if os.path.isdir(full) and not full.is_symlink():
+                unlisted: list[str] = []
+                walked: list[Path] = []
+                for d, dirs, files in os.walk(
+                    full, onerror=lambda exc: unlisted.append(str(exc.filename))
+                ):
+                    linked = (x for x in dirs if os.path.islink(os.path.join(d, x)))
+                    walked += [Path(d) / n for n in (*files, *linked)]
+                for folder in unlisted:
+                    leave(Path(os.path.relpath(folder, root)).as_posix(), "not readable")
+                listing = record.listings.get(raw, record.listings.get(rel))
+                if not walked and not unlisted and not listing:
+                    leave(raw, record.missing(raw, rel) if record.failed else "empty folder")
+                gone = dict(listing or {})
+                for child in sorted(walked):
+                    child_rel = Path(os.path.normpath(child)).relative_to(root).as_posix()
+                    name = Path(os.path.normpath(child)).relative_to(os.path.normpath(full))
+                    listed = gone.pop(name.as_posix(), None)
+                    if listing is not None and listed is None:
+                        if child_rel not in refs:
+                            leave(child_rel, f"{_APPEARED}: it is not in the folder's run-end list")
+                    else:
+                        take(child_rel, root, child_rel, listed)
+                for name in sorted(gone):
+                    gone_rel = f"{rel}/{name}"
+                    if gone_rel not in refs and not any(
+                        gone_rel.startswith(f"{Path(os.path.relpath(f, root)).as_posix()}/")
+                        for f in unlisted
+                    ):
+                        leave(gone_rel, "missing")
+            else:
+                take(rel, root, raw)
+            break
+        else:
+            outside = any(os.path.exists(r / path) for r in roots)
+            leave(raw, "outside the run's worktree" if outside else record.missing(raw))
+    return extra, omitted
+
+
+def _refuse_what_import_would(members: list[tuple[str, bytes]]) -> None:
+    """Apply the import's own container limits to a bundle before it is written."""
+    limits = {
+        "manifest.json": MAX_MANIFEST_BYTES,
+        "events.jsonl": MAX_EVENTS_BYTES,
+        "sidecar.bth.toml": MAX_SIDECAR_BYTES,
+        "git.bundle": MAX_GIT_BUNDLE_BYTES,
+    }
+    problems: list[str] = []
+    if len(members) > MAX_MEMBER_COUNT:
+        problems.append(f"{len(members)} files, more than the {MAX_MEMBER_COUNT} it accepts")
+    for name, payload in members:
+        if name in limits and len(payload) > limits[name]:
+            problems.append(f"{name} is {len(payload)} bytes, more than {limits[name]}")
+        _validate_archive_member_name(name)
+    if problems:
+        raise RunBundleInvalidError(
+            f"Nothing was written: import would refuse this bundle ({'; '.join(problems)}). "
+            "Declare fewer outputs, or pack a folder of many small files into one archive."
+        )
+
+
 def export_run_bundle(
     run_id: str,
     output_path: str | Path,
@@ -790,6 +1187,7 @@ def export_run_bundle(
     allow_missing_sidecar: bool = False,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     catalog_dir: Path | None = None,
+    allow_missing_outputs: bool = False,
 ) -> dict[str, Any]:
     """Export a single run and its full causal closure into a verifiable `bathos.bundle.v1` archive."""
     cd = Path(catalog_dir) if catalog_dir is not None else default_catalog_dir()
@@ -800,6 +1198,7 @@ def export_run_bundle(
         con = connect_read(cd, wire_validity=False)
         try:
             run_row = _resolve_log_run_row(con, run_id, project)
+            others = _other_log_runs(con, run_row) if include_outputs else []
             events = _collect_log_causal_closure(con, run_row, with_campaign=with_campaign)
             campaign_ctx = _build_campaign_context_log(con, run_row, with_campaign=with_campaign)
         finally:
@@ -819,6 +1218,7 @@ def export_run_bundle(
         source_main_root = str(run_row.get("_resolved_main_root") or "")
         source_worktree_root = str(run_row.get("_resolved_worktree_root") or "")
         project_id = run_row.get("_project_id")
+        others = _other_legacy_runs(cd, run_row) if include_outputs else []
 
     if not events:
         raise RunBundleInvalidError(f"No events found for run {full_run_id}")
@@ -863,10 +1263,36 @@ def export_run_bundle(
     outputs_manifest: list[dict[str, Any]] = []
     blob_members: list[tuple[str, bytes]] = []
     total_output_bytes = 0
+    omitted: list[dict[str, str]] = []
+    record: _RunRecord | None = None
+    roots: list[Path] = []
+    if include_outputs:
+        roots = [Path(r) for r in (source_worktree_root, source_main_root) if r]
+        roots += [Path(e.worktree_root) for e in refs.values() if e.worktree_root]
+        roots = list(dict.fromkeys(roots))
+        record = _run_record(run_row, events, others, roots)
+
+    def within_limit(size: int) -> None:
+        if max_output_bytes > 0 and total_output_bytes + size > max_output_bytes:
+            raise RunBundleInvalidError(
+                f"Total output blob size ({total_output_bytes + size} bytes) exceeds "
+                f"max_output_bytes ({max_output_bytes})"
+            )
+
+    def read_output(target: Path) -> bytes:
+        within_limit(target.stat().st_size)  # before the file is read into memory
+        return target.read_bytes()
+
+    def add_blob(relpath: str, payload: bytes) -> None:
+        nonlocal total_output_bytes
+        within_limit(len(payload))
+        total_output_bytes += len(payload)
+        blob_members.append((f"{OUTPUT_BLOB_PREFIX}{relpath}", payload))
+
     for relpath in sorted(refs):
         entry = refs[relpath]
         blob_included = False
-        if include_outputs:
+        if record is not None:
             root_candidates = [
                 Path(r)
                 for r in (
@@ -877,34 +1303,44 @@ def export_run_bundle(
                 )
                 if r
             ]
-            blob_file: Path | None = None
-            for root in root_candidates:
-                if (root / relpath).exists() or (root / relpath).is_symlink():
-                    blob_file = _ensure_symlink_free_path(root, relpath)
-                    break
-            if blob_file is None and entry.path:
-                ep = Path(entry.path)
-                if ep.is_symlink():
-                    raise RunBundleUnsafePathError(f"Refusing symlink output: {ep}")
-                if ep.is_file():
-                    blob_file = ep
-            if blob_file is None:
-                raise RunBundleInvalidError(f"Output blob missing for run {full_run_id}: {relpath}")
-            payload = blob_file.read_bytes()
-            actual_sha = _sha256_bytes(payload)
-            if actual_sha != entry.sha256:
-                raise RunBundleTamperedError(
-                    f"Output blob SHA-256 mismatch for {relpath}: "
-                    f"expected {entry.sha256}, got {actual_sha}"
-                )
-            total_output_bytes += len(payload)
-            if max_output_bytes > 0 and total_output_bytes > max_output_bytes:
-                raise RunBundleInvalidError(
-                    f"Total output blob size ({total_output_bytes} bytes) exceeds "
-                    f"max_output_bytes ({max_output_bytes})"
-                )
-            blob_members.append((f"{OUTPUT_BLOB_PREFIX}{relpath}", payload))
-            blob_included = True
+            reason = _name_problem(relpath)
+            try:
+                blob_file: Path | None = None
+                for root in root_candidates:
+                    if os.path.lexists(root / relpath):
+                        blob_file = _ensure_symlink_free_path(root, relpath)
+                        break
+                ep = Path(entry.path) if entry.path else None
+                if blob_file is None and ep is not None:
+                    if ep.is_symlink():
+                        raise RunBundleUnsafePathError(f"Refusing symlink output: {ep}")
+                    if ep.is_file():
+                        blob_file = ep
+                if blob_file is None:
+                    # lexists is also False for a file in a folder that cannot be searched
+                    for root in root_candidates:
+                        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                            (root / relpath).lstat()
+                    reason = record.missing(relpath, entry.path)
+                elif reason is None:
+                    payload = read_output(blob_file)
+                    # A run-end or adopted hash was taken on purpose. A legacy one was read
+                    # at some later time, so matching it shows little by itself.
+                    # An adopted hash was taken on purpose after the run, of files that may
+                    # well be newer than it: it alone decides.
+                    if entry.phase != PHASE_ADOPTED:
+                        reason = record.judge(
+                            relpath, blob_file, _sha256_bytes(payload), entry.sha256
+                        )
+                    if reason is None and _sha256_bytes(payload) != entry.sha256:
+                        reason = "changed after the run: its SHA-256 is not the one recorded for it"
+                    if reason is None:
+                        add_blob(relpath, payload)
+                        blob_included = True
+            except OSError:
+                reason = "not readable"
+            if reason:
+                omitted.append({"path": _shown(relpath), "reason": reason})
         outputs_manifest.append(
             {
                 "relpath": entry.relpath,
@@ -914,6 +1350,44 @@ def export_run_bundle(
                 "blob_included": blob_included,
             }
         )
+
+    extra_manifest: list[dict[str, Any]] = []
+    if record is not None:
+        extra, left_out = _unrecorded_outputs(
+            _declared_outputs(run_row, events), refs, roots, record, read_output, add_blob
+        )
+        omitted += left_out
+        extra_manifest = [
+            {"relpath": relpath, "sha256": sha, "size_bytes": size, "hashed_at": "export"}
+            for relpath, (sha, size) in sorted(extra.items())
+        ]
+        if _roots_never_hashed(events):
+            omitted.append(
+                {
+                    "path": "[outputs] roots",
+                    "reason": "never hashed: the run was stopped before its hashes were stored",
+                }
+            )
+        harmless = (_NOT_WRITTEN, _APPEARED)
+        lost = [o for o in omitted if not o["reason"].startswith(harmless)]
+        if lost and not allow_missing_outputs:
+            listed = "; ".join(f"{o['path']} ({o['reason']})" for o in lost)
+            hint = ""
+            # `adopt` is closed to a run that declared [outputs] roots: do not name it there.
+            if (
+                is_log_mode(cd)
+                and not _declared_roots(events)
+                and any(o["reason"].startswith(_CHANGED) for o in lost)
+            ):
+                hint = (
+                    " If a changed file is in fact this run's, record it as it is now with "
+                    f"`bth outputs adopt {full_run_id} --root <path> --reason <why>` and export again."
+                )
+            raise RunBundleInvalidError(
+                f"{len(lost)} output(s) of run {full_run_id} cannot be included: {listed}. "
+                "Nothing was written. Restore them, or pass --allow-missing-outputs to export "
+                f"every other file and leave out only these.{hint}"
+            )
 
     # Optional git.bundle
     git_bundle_bytes: bytes | None = None
@@ -934,7 +1408,9 @@ def export_run_bundle(
 
     manifest_body: dict[str, Any] = {
         "format": BUNDLE_FORMAT,
-        "bundle_version": BUNDLE_VERSION,
+        "bundle_version": BUNDLE_VERSION_OUTPUT_LISTS
+        if (extra_manifest or omitted)
+        else BUNDLE_VERSION,
         "source_mode": source_mode,
         "run_id": full_run_id,
         "project_slug": run_row.get("project_slug"),
@@ -954,6 +1430,9 @@ def export_run_bundle(
         "campaign_context": campaign_ctx,
         "git": git_meta,
     }
+    if extra_manifest or omitted:
+        manifest_body["extra_outputs"] = extra_manifest
+        manifest_body["omitted_outputs"] = omitted
     bundle_sha256 = _sha256_bytes(_canonical_bytes_strict(manifest_body))
     manifest = {**manifest_body, "bundle_sha256": bundle_sha256}
     manifest_bytes = json.dumps(
@@ -970,6 +1449,7 @@ def export_run_bundle(
         members.append(("git.bundle", git_bundle_bytes))
     members.extend(blob_members)
 
+    _refuse_what_import_would(members)
     _write_archive_atomic(out_path, members)
 
     return {
@@ -980,7 +1460,9 @@ def export_run_bundle(
         "events_count": len(events),
         "events_sha256": events_sha256,
         "sidecar_included": sidecar_bytes is not None,
-        "outputs_count": len(outputs_manifest),
+        "outputs_count": len(blob_members) if include_outputs else len(outputs_manifest),
+        "outputs_hashed_at_export": [e["relpath"] for e in extra_manifest],
+        "omitted_outputs": omitted,
         "include_outputs": include_outputs,
         "include_git": include_git,
         "source_mode": source_mode,
@@ -1198,7 +1680,11 @@ def _verify_bundle_in_memory(
     manifest = _loads_strict(members["manifest.json"])
     if not isinstance(manifest, dict):
         raise RunBundleInvalidError("manifest.json must be a JSON object")
-    if manifest.get("format") != BUNDLE_FORMAT or manifest.get("bundle_version") != BUNDLE_VERSION:
+    version = manifest.get("bundle_version")
+    if manifest.get("format") != BUNDLE_FORMAT or version not in (
+        BUNDLE_VERSION,
+        BUNDLE_VERSION_OUTPUT_LISTS,
+    ):
         raise RunBundleInvalidError(
             f"Unsupported bundle format/version: {manifest.get('format')!r} v{manifest.get('bundle_version')!r}"
         )
@@ -1381,18 +1867,35 @@ def _verify_bundle_in_memory(
         for k, v in members.items()
         if k.startswith(OUTPUT_BLOB_PREFIX)
     }
+    extra_refs: dict[str, tuple[str, int]] = {}
+    omitted_paths: set[str] = set()
+    if manifest.get("bundle_version") == BUNDLE_VERSION_OUTPUT_LISTS:
+        try:
+            for item in manifest.get("extra_outputs") or []:
+                extra_refs[str(item["relpath"])] = (str(item["sha256"]), int(item["size_bytes"]))
+            omitted_paths = {str(o["path"]) for o in manifest.get("omitted_outputs") or []}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RunBundleTamperedError(f"Invalid output list in manifest: {exc}") from exc
+    elif "extra_outputs" in manifest or "omitted_outputs" in manifest:
+        raise RunBundleTamperedError("Output lists need bundle_version 2")
+    if set(extra_refs) & set(expected_refs):
+        raise RunBundleTamperedError("manifest.extra_outputs repeats a recorded output")
     if include_outputs:
-        if set(blob_members) != set(expected_refs):
-            missing = sorted(set(expected_refs) - set(blob_members))
-            extra = sorted(set(blob_members) - set(expected_refs))
+        wanted = (set(expected_refs) - omitted_paths) | set(extra_refs)
+        if set(blob_members) != wanted:
+            missing = sorted(wanted - set(blob_members))
+            extra = sorted(set(blob_members) - wanted)
             raise RunBundleTamperedError(
                 f"Output blobs mismatch against reference_hashes: missing={missing}, extra={extra}"
             )
-        for rel, entry in expected_refs.items():
+        recorded = {rel: (e.sha256, e.size_bytes) for rel, e in expected_refs.items()}
+        for rel, (sha, size) in {**recorded, **extra_refs}.items():
+            if rel not in blob_members:
+                continue
             blob = blob_members[rel]
-            if _sha256_bytes(blob) != entry.sha256:
+            if _sha256_bytes(blob) != sha:
                 raise RunBundleTamperedError(f"Output blob SHA-256 mismatch for {rel!r}")
-            if entry.size_bytes is not None and len(blob) != entry.size_bytes:
+            if size is not None and len(blob) != size:
                 raise RunBundleTamperedError(f"Output blob size mismatch for {rel!r}")
     elif blob_members:
         raise RunBundleTamperedError(
@@ -1442,7 +1945,10 @@ def verify_run_bundle(
         "events_count": len(vb.events),
         "events_sha256": vb.manifest.get("events_sha256"),
         "sidecar_included": vb.sidecar_bytes is not None,
-        "outputs_count": len(vb.expected_refs),
+        "outputs_count": len(vb.output_blobs)
+        if vb.manifest.get("include_outputs")
+        else len(vb.expected_refs),
+        "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
         "include_outputs": bool(vb.manifest.get("include_outputs")),
         "include_git": bool(vb.manifest.get("include_git")),
         "source_mode": vb.manifest.get("source_mode"),
@@ -1591,12 +2097,41 @@ def _output_copy_signature(ev: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _same_legacy_record(held: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """True when two exports of one legacy run differ only in facts read after it ran.
+
+    A legacy export is rebuilt from the catalog each time, and its event ids are fixed per run.
+    Compaction adds some fields (``output_metadata``) and does not keep others (``manifest_path``), so
+    a field that only one side has says nothing. Two different values still conflict.
+    """
+    for key in ("kind", "entity", "project"):
+        if held.get(key) != incoming.get(key):
+            return False
+    if not (held.get("writer") == incoming.get("writer") == "bundle-legacy"):
+        return False
+    a, b = held.get("data") or {}, incoming.get("data") or {}
+    if held.get("kind") == "run.outputs_hashed":
+        hashes = [
+            {e.get("relpath"): e.get("sha256") for e in _metadata_entries(d.get("output_metadata"))}
+            for d in (a, b)
+        ]
+        return all(hashes[0][k] == hashes[1][k] for k in hashes[0].keys() & hashes[1].keys())
+    if held.get("kind") != "run.imported":
+        return False
+    empty = (None, "", "[]", "{}", [], {})
+    return all(
+        a.get(k) == b.get(k) or a.get(k) in empty or b.get(k) in empty
+        for k in (a.keys() | b.keys()) - {"output_metadata", "source_class"}
+    )
+
+
 def _check_events_equivocation(
     cd: Path,
     *,
     run_id: str,
     events: list[dict[str, Any]],
     event_digests: dict[str, str],
+    held_differently: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     eids = [str(ev["eid"]) for ev in events]
     entity_keys: list[list[str]] = []
@@ -1627,6 +2162,15 @@ def _check_events_equivocation(
         prior = existing_digests.get(eid)
         if prior is not None:
             if prior != digest:
+                if any(
+                    held.get("eid") == eid and _same_legacy_record(held, ev)
+                    for held in existing_entity_events
+                ):
+                    # Kept as first imported: writing the other form would conflict at ingest.
+                    if held_differently is not None:
+                        held_differently.add(eid)
+                    skipped_eids.append(eid)
+                    continue
                 raise RunImportConflictError(
                     f"Same-eid equivocation detected for eid={eid} (existing digest {prior} != {digest})"
                 )
@@ -1729,9 +2273,12 @@ def _check_events_equivocation(
     return new_events, skipped_eids
 
 
-def _check_equivocation(cd: Path, vb: _VerifiedBundle) -> tuple[list[dict[str, Any]], list[str]]:
+def _check_equivocation(
+    cd: Path, vb: _VerifiedBundle, held_differently: set[str]
+) -> tuple[list[dict[str, Any]], list[str]]:
     return _check_events_equivocation(
         cd,
+        held_differently=held_differently,
         run_id=vb.run_id,
         events=vb.events,
         event_digests=vb.event_digests,
@@ -1767,7 +2314,7 @@ def _extract_outputs_safely(
     overwrite_outputs: bool,
     dry_run: bool,
 ) -> list[str]:
-    if not vb.expected_refs:
+    if not vb.expected_refs and not vb.output_blobs:
         return []
     if not vb.manifest.get("include_outputs"):
         raise RunBundleInvalidError(
@@ -1775,10 +2322,9 @@ def _extract_outputs_safely(
         )
 
     actions: list[tuple[Path, bytes]] = []
-    for relpath, entry in sorted(vb.expected_refs.items()):
+    for relpath, blob in sorted(vb.output_blobs.items()):
         _check_parent_dirs_no_symlink(dest_dir, relpath)
         target = dest_dir / relpath
-        blob = vb.output_blobs[relpath]
         if target.exists() or target.is_symlink():
             st = os.lstat(target)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -1786,7 +2332,7 @@ def _extract_outputs_safely(
                     f"Refusing to extract over symlink/non-regular file: {target}"
                 )
             existing_sha = _sha256_file(target)
-            if existing_sha == entry.sha256:
+            if existing_sha == _sha256_bytes(blob):
                 continue
             if not overwrite_outputs:
                 raise RunBundleTamperedError(
@@ -1801,7 +2347,7 @@ def _extract_outputs_safely(
     written: list[str] = []
     for target, blob in actions:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:10]}.tmp")
+        tmp = target.with_name(f".{uuid.uuid4().hex}.tmp")
         try:
             with open(tmp, "wb") as fh:
                 fh.write(blob)
@@ -1909,7 +2455,8 @@ def import_run_bundle(
         worktree_root=worktree_root,
         catalog_dir=cd,
     )
-    new_events, skipped_eids = _check_equivocation(cd, vb)
+    held_differently: set[str] = set()
+    new_events, skipped_eids = _check_equivocation(cd, vb, held_differently)
 
     # Pre-validate output extraction before writing any log/receipt/sidecar
     extract_dest: Path | None = None
@@ -1947,6 +2494,7 @@ def import_run_bundle(
                 str(vb.local_worktree_root) if vb.local_worktree_root else None
             ),
             "extracted_outputs": [],
+            "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
         }
 
     extracted: list[str] = []
@@ -1961,6 +2509,10 @@ def import_run_bundle(
     stem = f"{vb.run_id}.{vb.bundle_sha256[:12]}"
     candidates = _import_target_candidates(vb, safe_host=safe_host, safe_slug=safe_slug)
 
+    events_to_write = vb.events_bytes
+    if held_differently:
+        events_to_write = b"".join(_canonical_bytes_strict(ev) + b"\n" for ev in new_events)
+
     if not new_events:
         for cand_dir, _, _ in candidates:
             cand_receipt = cand_dir / f"{stem}.receipt.json"
@@ -1968,7 +2520,7 @@ def import_run_bundle(
                 has_receipt = cand_receipt.is_file()
             except OSError:
                 has_receipt = False
-            if has_receipt:
+            if has_receipt or held_differently:
                 return {
                     "ok": True,
                     "status": "already_present",
@@ -1986,6 +2538,7 @@ def import_run_bundle(
                         str(vb.local_worktree_root) if vb.local_worktree_root else None
                     ),
                     "extracted_outputs": extracted,
+                    "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
                 }
 
     # Cache verified sidecar bytes if not already matched in local checkout
@@ -2031,7 +2584,7 @@ def import_run_bundle(
         receipt_path = cand_dir / f"{stem}.receipt.json"
         wrote_jsonl = False
         try:
-            _atomic_write_bytes(jsonl_path, vb.events_bytes)
+            _atomic_write_bytes(jsonl_path, events_to_write)
             wrote_jsonl = True
             _atomic_write_bytes(receipt_path, receipt_bytes)
         except OSError as exc:
@@ -2078,6 +2631,7 @@ def import_run_bundle(
         "local_sidecar_path": str(resolved_sidecar_path) if resolved_sidecar_path else None,
         "local_worktree_root": (str(vb.local_worktree_root) if vb.local_worktree_root else None),
         "extracted_outputs": extracted,
+        "omitted_outputs": vb.manifest.get("omitted_outputs") or [],
     }
 
 

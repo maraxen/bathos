@@ -10,6 +10,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from bathos.parity.axes import ACTIVE_G_CODES, dual_display_is_superseded_not_rerun
+from bathos.parity.headline import (
+    base_unknown,
+    headline_qualifier,
+    is_pass_value,
+    qualify,
+    record_headline,
+)
 from bathos.parity.schema import (
     APPLICABLE_G_CODES,
     DATA_TIERS,
@@ -58,6 +65,7 @@ def format_reference_qualifier(
     *,
     chained_base: Mapping[str, Any] | None = None,
     reference_set: Mapping[str, Any] | None = None,
+    headline: bool = False,
 ) -> str:
     """Render `<REFERENCE-QUALIFIER>@<REF-REV>` per §9.3.4."""
     if not references:
@@ -80,6 +88,10 @@ def format_reference_qualifier(
         bres = str(
             (chained_base or {}).get("base_reading") or (chained_base or {}).get("result") or "base"
         )
+        base_result = str((chained_base or {}).get("result") or "")
+        missing = headline_qualifier({"chained_base": chained_base or {}}) if headline else ""
+        if base_result and missing:
+            bres = bres.replace(base_result, qualify(base_result, missing), 1)
         base = f"chained record {brec} ({bres})"
     elif kind == "sealed_dump":
         ucommit = str(ident.get("upstream_commit", ""))[:12]
@@ -214,6 +226,7 @@ def _render_clauses_and_shared_tokens(
     *,
     include_knobs_not_computed_in_axes: bool,
     force_inline_for_segment: bool = False,
+    qualifier: str = "",
 ) -> tuple[str, list[str]]:
     if not clauses:
         return "NO RESULT WITHIN-TOLERANCE 0/0", []
@@ -242,7 +255,7 @@ def _render_clauses_and_shared_tokens(
     shared_set = set(shared)
     rendered_clauses: list[str] = []
     for cl, tlist in zip(clauses, per_clause_tokens, strict=True):
-        res_val = str(cl["axes"]["result"]["value"])
+        res_val = qualify(str(cl["axes"]["result"]["value"]), qualifier)
         kset = format_kind_set(
             cl["kinds"],
             fallback_from=cl.get("fallback_from"),
@@ -259,8 +272,56 @@ def _render_clauses_and_shared_tokens(
     return "; ".join(rendered_clauses), shared
 
 
+def needs_headline(report_body: Mapping[str, Any]) -> bool:
+    """Whether something is missing beside a pass value of the report or its dual display."""
+    dual = report_body.get("dual_display_result")
+    return bool(headline_qualifier(report_body)) or bool(
+        isinstance(dual, Mapping)
+        and not dual_display_is_superseded_not_rerun(dual)
+        and any(
+            is_pass_value(((c.get("axes") or {}).get("result") or {}).get("value", ""))
+            for c in dual.get("clauses") or ()
+        )
+        and headline_qualifier(report_body, dual=dual)
+    )
+
+
+def pins_headline(report_body: Mapping[str, Any]) -> bool:
+    """Whether a new report stores a headline.
+
+    Not when all that is missing is what an old chained base did not keep: the store may tell, and
+    a stored "unknown" would outlive that. :func:`display_badge` still never shows it as complete.
+    """
+    if not needs_headline(report_body):
+        return False
+    return not base_unknown(report_body) or needs_headline({**report_body, "chained_base": {}})
+
+
+def display_badge(report: Mapping[str, Any]) -> tuple[str, str]:
+    """``(T0, T1)`` as a person should read them.
+
+    The stored badge of a report built before the headline rule may say a bare ``PASSES``. It is
+    part of the report's hash chain, so it stays as stored; what is shown is rendered again with the
+    rule, keeping the stored tier hashes.
+    """
+    badge = report.get("badge")
+    badge = badge if isinstance(badge, Mapping) else {}
+    stored = str(badge.get("t0") or ""), str(badge.get("t1") or "")
+    from bathos.parity.base_gaps import shown_with_base_gaps
+
+    view = shown_with_base_gaps(report)
+    if "headline" in view or not needs_headline(view):
+        return stored
+    body = {k: v for k, v in view.items() if k != "badge"}
+    body["headline"] = record_headline(body)
+    t0 = render_t0(body, str(badge.get("t1_sha256") or ""))
+    t1 = render_t1(body, str(badge.get("t2_sha256") or ""))
+    return t0, t1
+
+
 def _render_dual_display(
     dual: Mapping[str, Any] | None,
+    report_body: Mapping[str, Any] | None = None,
 ) -> str | None:
     if not dual:
         return None
@@ -278,6 +339,11 @@ def _render_dual_display(
         dual.get("clauses", []),
         include_knobs_not_computed_in_axes=False,
         force_inline_for_segment=True,
+        qualifier=(
+            headline_qualifier(report_body, dual=dual)
+            if report_body is not None and "headline" in report_body
+            else ""
+        ),
     )
     return f"{prefix} {seg_clauses_text}"
 
@@ -905,11 +971,12 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
         clauses,
         include_knobs_not_computed_in_axes=False,  # T1 puts 'knobs not computed' once in knobs segment
         force_inline_for_segment=False,
+        qualifier=headline_qualifier(report_body) if "headline" in report_body else "",
     )
     verdict.append(clauses_txt)
     verdict.extend(shared_tokens)
 
-    dual_txt = _render_dual_display(report_body.get("dual_display_result"))
+    dual_txt = _render_dual_display(report_body.get("dual_display_result"), report_body)
     if dual_txt:
         verdict.append(dual_txt)
 
@@ -919,6 +986,7 @@ def render_t1(report_body: Mapping[str, Any], h2_full: str) -> str:
         report_body.get("references", []),
         chained_base=report_body.get("chained_base"),
         reference_set=report_body.get("reference_set"),
+        headline="headline" in report_body,
     )
     verdict.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
 
@@ -978,11 +1046,12 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
         clauses,
         include_knobs_not_computed_in_axes=True,
         force_inline_for_segment=False,
+        qualifier=headline_qualifier(report_body) if "headline" in report_body else "",
     )
     parts.append(clauses_txt)
     parts.extend(shared_tokens)
 
-    dual_txt = _render_dual_display(report_body.get("dual_display_result"))
+    dual_txt = _render_dual_display(report_body.get("dual_display_result"), report_body)
     if dual_txt:
         parts.append(dual_txt)
 
@@ -992,6 +1061,7 @@ def render_t0(report_body: Mapping[str, Any], h1_full: str) -> str:
         report_body.get("references", []),
         chained_base=report_body.get("chained_base"),
         reference_set=report_body.get("reference_set"),
+        headline="headline" in report_body,
     )
     parts.append(f"{impl_name}@{impl_rev} vs {ref_qual}")
     if _unconfirmed_checkout(report_body.get("implementation_revision")):
@@ -1660,7 +1730,7 @@ def validate_badge(
             )
         basis_label = "as registered" if basis == "registered" else "as first declared"
         if dual_display_is_superseded_not_rerun(dual):
-            expected_dual = _render_dual_display(dual)
+            expected_dual = _render_dual_display(dual, report_body)
             if expected_dual and (expected_dual not in t0_segs or expected_dual not in t1_segs):
                 errors.append(f"badge missing required dual-display segment {expected_dual!r}")
         else:

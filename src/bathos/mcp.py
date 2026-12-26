@@ -3312,7 +3312,9 @@ def _unknown_notice(report, *, saved: bool, flag: bool, written: int) -> str:
         "the fix."
     )
     if already:
-        notice += f" {already} more were already on record for this anchor; nothing new was written."
+        notice += (
+            f" {already} more were already on record for this anchor; nothing new was written."
+        )
     if written or already:
         notice += (
             f" On the saved runs, unless already affected, {effect}. NEXT: check whether the "
@@ -3945,7 +3947,9 @@ def compact_tool(
                 "(ingested = new events, skipped = already-known events)"
             )
     after = _stored_evalues(cat_dir)
-    rewritten = sum(1 for key, old in before.items() if old is not None and key in after and after[key] != old)
+    rewritten = sum(
+        1 for key, old in before.items() if old is not None and key in after and after[key] != old
+    )
     if rewritten:
         line = (
             f"compact: rewrote {rewritten} stored e-value(s) under the current rules; "
@@ -5046,6 +5050,7 @@ def bundle_export_tool(
     allow_missing_sidecar: bool = False,
     max_output_bytes: int = 512 * 1024 * 1024,
     catalog_dir: str = "",
+    allow_missing_outputs: bool = False,
 ) -> dict:
     """Export a single run and its causal closure into a verifiable ``bathos.bundle.v1`` archive."""
     from bathos.output_tiers.reference import OutputTierError
@@ -5068,6 +5073,7 @@ def bundle_export_tool(
             allow_missing_sidecar=allow_missing_sidecar,
             max_output_bytes=max_output_bytes,
             catalog_dir=cat_dir,
+            allow_missing_outputs=allow_missing_outputs,
         )
     except (BathosError, OutputTierError, AmbiguousRunId, ValueError, OSError) as exc:
         return _bundle_tool_error(exc)
@@ -5126,6 +5132,7 @@ def sync_tool(
     project_root: str | None = None,
     machine: str = "",
     status: bool = False,
+    allow_missing_outputs: bool = False,
 ) -> dict:
     """Sync catalog to/from remote.
 
@@ -5143,6 +5150,8 @@ def sync_tool(
         project_root: Project root directory (empty = resolve from MCP root/env/cwd)
         machine: Pull every project's run log from this machine (a myxcel profile name);
             needs no project or configured remote
+        allow_missing_outputs: With include_outputs, pull runs whose outputs cannot all be
+            included, naming the ones left out (the remote needs a bathos that knows the flag)
         status: Show what has been received from each synced machine, without the network
 
     Returns:
@@ -5154,7 +5163,7 @@ def sync_tool(
 
     if machine or status:
         per_project = remote_name or project or since or include_outputs or with_campaign
-        if per_project or allow_missing_sidecar or dry_run:
+        if per_project or allow_missing_sidecar or allow_missing_outputs or dry_run:
             return {"error": "--machine and --status combine only with --run and --catalog-dir"}
         if status and run_ids:
             return {"error": "--status does not look up runs: use `bth sync --machine` with --run"}
@@ -5206,6 +5215,7 @@ def sync_tool(
         or include_outputs
         or with_campaign
         or allow_missing_sidecar
+        or allow_missing_outputs
         or dry_run
     )
     if selective:
@@ -5224,6 +5234,7 @@ def sync_tool(
                 include_outputs=include_outputs,
                 with_campaign=with_campaign,
                 allow_missing_sidecar=allow_missing_sidecar,
+                allow_missing_outputs=allow_missing_outputs,
                 dry_run=dry_run,
                 project_root=config_path.parent,
             )
@@ -7759,6 +7770,7 @@ async def mcp_bundle_export_tool(
     allow_missing_sidecar: bool = False,
     max_output_bytes: int = 512 * 1024 * 1024,
     catalog_dir: str = "",
+    allow_missing_outputs: bool = False,
 ) -> dict:
     """Export a single run and its causal closure into a verifiable ``bathos.bundle.v1`` archive."""
     return bundle_export_tool(
@@ -7771,6 +7783,7 @@ async def mcp_bundle_export_tool(
         allow_missing_sidecar=allow_missing_sidecar,
         max_output_bytes=max_output_bytes,
         catalog_dir=catalog_dir,
+        allow_missing_outputs=allow_missing_outputs,
     )
 
 
@@ -7820,6 +7833,7 @@ async def mcp_sync_tool(
     project_root: str | None = None,
     machine: str = "",
     status: bool = False,
+    allow_missing_outputs: bool = False,
     token: str = "",  # noqa: ARG001 — consumed by @require_write_token, not the tool body
 ) -> dict:
     """Sync catalog to/from remote.
@@ -7842,6 +7856,7 @@ async def mcp_sync_tool(
         project_root=project_root,
         machine=machine,
         status=status,
+        allow_missing_outputs=allow_missing_outputs,
     )
 
 
@@ -9639,7 +9654,9 @@ def list_outputs_tool(
                 f["status"] = "unreadable"
                 f["size_bytes"] = 0
 
-    return {"run_id": run_id, "files": files, "live": live}
+    from bathos.output_tiers.reference import without_listings
+
+    return {"run_id": run_id, "files": without_listings(files), "live": live}
 
 
 @cisternal.tool(
@@ -10757,7 +10774,9 @@ def doctor_tool(
     try:
         missing = missing_supersessions(_get_catalog_dir(None))
     except (duckdb.Error, OSError) as exc:
-        result["supersession_warning"] = f"could not check for supersessions lost at cut-over: {exc}"
+        result["supersession_warning"] = (
+            f"could not check for supersessions lost at cut-over: {exc}"
+        )
         return result
     if missing:
         result["missing_supersessions"] = missing

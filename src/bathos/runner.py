@@ -5317,30 +5317,36 @@ def _run_script_body(
         )
         run = dataclasses.replace(run, output_paths=output_paths)
 
+    refused_outputs: dict[str, Any] | None = None
+    declared_roots: list[str] = []
     if current_mode():
-        # run.outputs_hashed (new at run end, flag-on only -- legacy leaves
-        # output_metadata to be recomputed at compact, so there is no legacy
-        # write to skip here per se; this is purely additive behavior).
-        #
-        # Output-tiering standard (spec 261023 sections 3.1-3.3): the entries keep the legacy keys
-        # and add `relpath` + `phase: "run_end"`, hashed uncapped; declared [outputs] roots are
-        # expanded; a refused expansion is recorded as a tombstone (`refused`, no entries). When
-        # roots are declared the emit is hard_fail, because `adopt` is closed to such a run and
-        # a lost run-end event would leave it with no reference set at all.
-        from bathos.output_tiers.reference import run_end_payload
+        # Whether the declared roots are refused is part of the finished run, and costs only a
+        # listing. The hashes themselves are taken after it is stored (below), so that a kill
+        # while hashing loses only them.
+        from bathos.output_tiers.reference import (
+            PHASE_RUN_END,
+            OutputTierError,
+            expand_roots,
+        )
         from bathos.workspace import resolve_workspace
 
         declared_roots = list(sidecar.outputs.roots) if sidecar and sidecar.outputs else []
-        declared_include = list(sidecar.outputs.include) if sidecar and sidecar.outputs else []
-        declared_exclude = list(sidecar.outputs.exclude) if sidecar and sidecar.outputs else []
-        outputs_payload = run_end_payload(
-            output_paths,
-            declared_roots,
-            fs_root=resolve_workspace(durable_root).fs_root,
-            cwd=durable_root,
-            include=declared_include,
-            exclude=declared_exclude,
-        )
+        if sidecar and sidecar.outputs and declared_roots:
+            try:
+                expand_roots(
+                    declared_roots,
+                    resolve_workspace(durable_root).fs_root,
+                    include=list(sidecar.outputs.include),
+                    exclude=list(sidecar.outputs.exclude),
+                )
+            except OutputTierError as exc:
+                refused_outputs = {
+                    "phase": PHASE_RUN_END,
+                    "output_metadata": [],
+                    "refused": exc.error_code,
+                    "refused_detail": exc.detail,
+                }
+        outputs_payload = refused_outputs or {}
         if outputs_payload.get("refused"):
             event(
                 "run.outputs_refused",
@@ -5371,35 +5377,6 @@ def _run_script_body(
                     f"{outputs_payload.get('refused_detail')}); this run has no reference hash set",
                     file=sys.stderr,
                 )
-        try:
-            emit_event(
-                kind="run.outputs_hashed",
-                entity=[run.id],
-                data=outputs_payload,
-                cwd=durable_root,
-                hard_fail=bool(declared_roots),
-                worktree_root=durable_root,
-            )
-        except RunLogNotLaunchedError as e:
-            # Not swallowed: the command exits non-zero. run.finished is still written so the
-            # run does not stay "running" for the reaper; it has `outputs_declared` and no
-            # run-end event, which is what keeps `adopt` closed.
-            event("run.error", phase="outputs_hashed", exc_type=type(e).__name__, exc_msg=str(e))
-            print(f"Error: {e}", file=sys.stderr)
-            if exit_code == 0:
-                exit_code = 1
-            # The record is written from `run`, not from these locals: set its exit code and
-            # status too, or the stored run stays "completed" with exit 0.
-            run.exit_code = exit_code
-            run.status = "failed"
-            run.outcome, run.outcome_error_reason = _error_outcome_for_failed_run(
-                run.outcome,
-                run.outcome_error_reason,
-                f"exit_code={exit_code}; run log not launched: {e}",
-            )
-            outcome, outcome_error_reason = run.outcome, run.outcome_error_reason
-            run.tentative_outcome = _tentative_for_failed_run(sidecar, run.tentative_outcome)
-
         finish_outcome = emit_event(
             kind="run.finished",
             entity=[run.id],
@@ -5472,6 +5449,99 @@ def _run_script_body(
             event(
                 "run.error", phase="observation_promote", exc_type=type(e).__name__, exc_msg=str(e)
             )
+
+    # Output hashes come last: everything above is stored already, and hashing a large output can
+    # take minutes in which the job may be killed.
+    if not current_mode() and output_paths:
+        # A legacy catalog has no run-end event: the run record itself keeps what the outputs were.
+        from bathos.catalog import set_output_metadata
+        from bathos.output_tiers.reference import legacy_run_end_metadata
+        from bathos.workspace import resolve_workspace
+
+        try:
+            run.output_metadata = json.dumps(
+                legacy_run_end_metadata(
+                    output_paths,
+                    fs_root=resolve_workspace(durable_root).fs_root,
+                    cwd=durable_root,
+                )
+            )
+            set_output_metadata(catalog_dir, run.project_slug, run.id, run.output_metadata)
+        except Exception as e:  # noqa: BLE001 - recording must never fail a finished run
+            event("run.error", phase="run_end_hashes", exc_type=type(e).__name__, exc_msg=str(e))
+
+    if current_mode():
+        # run.outputs_hashed (new at run end, flag-on only).
+        #
+        # Output-tiering standard (spec 261023 sections 3.1-3.3): the entries keep the legacy keys
+        # and add `relpath` + `phase: "run_end"`, hashed uncapped; declared [outputs] roots are
+        # expanded; a refused expansion is recorded as a tombstone (`refused`, no entries). When
+        # roots are declared the emit is hard_fail, because `adopt` is closed to such a run and
+        # a lost run-end event would leave it with no reference set at all.
+        from bathos.output_tiers.reference import run_end_payload
+        from bathos.workspace import resolve_workspace
+
+        if output_paths or declared_roots:
+            # The finished run is in the log; fold it now too. The command's own fold runs at
+            # its end, which a kill while hashing never reaches.
+            from bathos.runlog.ingest import ingest_after_write
+
+            try:
+                ingest_after_write(catalog_dir)
+            except Exception as e:  # noqa: BLE001 - a failed refresh is caught up by the next
+                event("run.error", phase="early_ingest", exc_type=type(e).__name__, exc_msg=str(e))
+
+        outputs_payload = refused_outputs or run_end_payload(
+            output_paths,
+            declared_roots,
+            fs_root=resolve_workspace(durable_root).fs_root,
+            cwd=durable_root,
+            include=list(sidecar.outputs.include) if sidecar and sidecar.outputs else [],
+            exclude=list(sidecar.outputs.exclude) if sidecar and sidecar.outputs else [],
+        )
+        try:
+            emit_event(
+                kind="run.outputs_hashed",
+                entity=[run.id],
+                data=outputs_payload,
+                cwd=durable_root,
+                hard_fail=bool(declared_roots),
+                worktree_root=durable_root,
+            )
+        except RunLogNotLaunchedError as e:
+            # Not swallowed: the command exits non-zero. run.finished is written again so the
+            # run does not stay "running" for the reaper; it has `outputs_declared` and no
+            # run-end event, which is what keeps `adopt` closed.
+            event("run.error", phase="outputs_hashed", exc_type=type(e).__name__, exc_msg=str(e))
+            print(f"Error: {e}", file=sys.stderr)
+            if exit_code == 0:
+                exit_code = 1
+            # The record is written from `run`, not from these locals: set its exit code and
+            # status too, or the stored run stays "completed" with exit 0.
+            run.exit_code = exit_code
+            run.status = "failed"
+            run.outcome, run.outcome_error_reason = _error_outcome_for_failed_run(
+                run.outcome,
+                run.outcome_error_reason,
+                f"exit_code={exit_code}; run log not launched: {e}",
+            )
+            outcome, outcome_error_reason = run.outcome, run.outcome_error_reason
+            run.tentative_outcome = _tentative_for_failed_run(sidecar, run.tentative_outcome)
+            emit_event(
+                kind="run.finished",
+                entity=[run.id],
+                data=run_event_data(run),
+                cwd=durable_root,
+                worktree_root=durable_root,
+            )
+            if validated_epistemic_payload is not None:
+                emit_event(
+                    kind="run.epistemic_recorded",
+                    entity=[run.id],
+                    data={"outcome": outcome, "epistemic_outcome": validated_epistemic_payload},
+                    cwd=durable_root,
+                    worktree_root=durable_root,
+                )
 
     run_outcome_var.set((run.outcome, run.outcome_error_reason))
     _notify_if_slurm_ingest_skipped(run.id)

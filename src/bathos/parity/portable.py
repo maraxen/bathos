@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.config import default_catalog_dir
+from bathos.parity.badge import display_badge
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
@@ -60,6 +61,13 @@ from bathos.parity.ledger import (
     read_entries,
 )
 from bathos.parity.pathdisplay import display_path
+from bathos.parity.receipts import (
+    RECEIPTS_DIR,
+    read_receipts,
+    receipt_paths,
+    receipt_run_ids,
+    record_id_of_receipt_path,
+)
 from bathos.parity.report import (
     ParityReportVerifyError,
     _discover_companion_decl_path,
@@ -81,6 +89,8 @@ logger = logging.getLogger(__name__)
 
 PORTABLE_MANIFEST_FILENAME = "portable_manifest.json"
 PORTABLE_SCHEMA_VERSION = "portable_record.v1"
+# Written only when the bundle carries parity-run receipts; 0.24.0 refuses it before writing.
+PORTABLE_SCHEMA_VERSION_RECEIPTS = "portable_record.v1.1"
 IMPORT_LOCK_FILENAME = ".import.lock"
 _MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 _STREAM_CHUNK_BYTES = 1024 * 1024
@@ -210,6 +220,10 @@ def _refuse_unexported_members(
     shapes = [s.replace("{rid}", rid) for s in _EXPORTED_STORE_PATHS]
     bases: set[str] | None = None
     for rel, path in sorted(members.items()):
+        receipt_ids = record_id_of_receipt_path(rel)
+        if receipt_ids is not None and receipt_ids[0] == record_id:
+            _check_receipt(manifest, path, rel, record_id, receipt_ids[1])
+            continue
         if any(re.fullmatch(s, rel) for s in shapes):
             continue
         result = re.fullmatch(r"results/([^/]+)\.json", rel)
@@ -227,6 +241,23 @@ def _refuse_unexported_members(
             raise PortableSecurityError(
                 f"Store member {rel!r} is not the result of a chained base of {record_id!r}"
             )
+
+
+def _check_receipt(
+    manifest: Mapping[str, Any], path: Path, rel: str, record_id: str, run_id: str
+) -> None:
+    """A receipt must be what its path says, in a bundle that declares it carries receipts."""
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        body = None
+    if (
+        manifest.get("schema_version") != PORTABLE_SCHEMA_VERSION_RECEIPTS
+        or not isinstance(body, Mapping)
+        or body.get("record_id") != record_id
+        or (run_id and run_id not in receipt_run_ids(body))
+    ):
+        raise PortableSecurityError(f"Store member {rel!r} is not a run receipt of {record_id!r}")
 
 
 def _serialize_run(run: Run) -> dict[str, Any]:
@@ -390,6 +421,48 @@ def _collect_sealed_dump_case_blobs(store: ParityStore, dump_sha: str, out_blobs
             bsha = case_entry.get("bundle_sha256")
             if isinstance(bsha, str) and is_sha256_hex(bsha.strip().lower()):
                 out_blobs.add(bsha.strip().lower())
+
+
+def _add_blob(value: Any, store: ParityStore, withheld: set[str], out_blobs: set[str]) -> None:
+    """Add a blob a record names, if it is a digest the exporter holds and did not withhold.
+
+    A named blob the exporter does not hold is left out: the import-side replay then refuses.
+    """
+    if isinstance(value, str):
+        sha = value.strip().lower()
+        if is_sha256_hex(sha) and sha not in withheld and store.has(sha):
+            out_blobs.add(sha)
+
+
+def _collect_evidence_blobs(
+    store: ParityStore, manifest: Mapping[str, Any], withheld: set[str], out_blobs: set[str]
+) -> None:
+    """The array bundles, reference dump and inputs one cell evidence manifest names.
+
+    The T3 ``arrays`` section lists only pooled arrays, so a per-input cell's bundles are named
+    here. The T3 manifest itself is not changed: its digest is part of existing reports.
+    """
+    for key in ("ours_bundle_sha256", "reference_bundle_sha256"):
+        _add_blob(manifest.get(key), store, withheld, out_blobs)
+    dump = manifest.get("reference_dump_sha256")
+    _add_blob(dump, store, withheld, out_blobs)
+    if isinstance(dump, str) and dump.strip().lower() in out_blobs:
+        _collect_sealed_dump_case_blobs(store, dump.strip().lower(), out_blobs)
+    inputs = manifest.get("input_sha256")
+    if isinstance(inputs, Mapping):
+        for side in inputs.values():
+            if isinstance(side, Sequence) and not isinstance(side, (str, bytes)):
+                for sha in side:
+                    _add_blob(sha, store, withheld, out_blobs)
+
+
+def _stored_declaration(store: ParityStore, sha: Any) -> Mapping[str, Any]:
+    """The declaration blob *sha*, parsed, or ``{}``."""
+    if not isinstance(sha, str) or not is_sha256_hex(sha.strip().lower()):
+        return {}
+    if not store.has(sha.strip().lower()):
+        return {}
+    return tomllib.loads(store.get_bytes(sha.strip().lower()).decode("utf-8"))
 
 
 def _safe_filename(name: str, label: str) -> str:
@@ -773,6 +846,14 @@ def export_portable_record(
             s = ref_env.strip().lower()
             if s not in withheld_cas_shas:
                 cas_shas.add(s)
+        _collect_evidence_blobs(store, m, withheld_cas_shas, cas_shas)
+
+    # The corpus list a per-input cell is graded against (the dual display may name another).
+    dual_sha_c = dual_display.get("declaration_sha256") if isinstance(dual_display, Mapping) else None
+    for plan_decl in (declaration, _stored_declaration(store, dual_sha_c)):
+        for plan_cell in plan_decl.get("cell_plan", ()) or ():
+            if isinstance(plan_cell, Mapping) and manifests:
+                _add_blob(plan_cell.get("corpus_sha256"), store, withheld_cas_shas, cas_shas)
 
     # Counterfactual ablation manifests + blobs for this record (#4126)
     from bathos.parity.attribution import (
@@ -818,6 +899,31 @@ def export_portable_record(
                         s = sobj["arrays_sha256"].strip().lower()
                         if is_sha256_hex(s) and s not in withheld_cas_shas:
                             cas_shas.add(s)
+
+    # Receipts of runs made by parity-run: no catalog holds those runs, so they travel here.
+    receipt_run_set: set[str] = set()
+    receipts_exported = False
+    for receipt_path in receipt_paths(store.root, record_id):
+        data = receipt_path.read_bytes()
+        receipt = json.loads(data.decode("utf-8"))
+        run_ids = receipt_run_ids(receipt)
+        if not run_ids:
+            continue
+        # A pre-0.24.1 receipt is written under its first run's name, so that it never
+        # collides with the single file an importer may already hold.
+        safe_first = validate_safe_store_segment(run_ids[0], "run_id")
+        rel = _validate_store_rel_path(f"{RECEIPTS_DIR}/{record_id}/{safe_first}.json")
+        if receipt_path.parent.name == record_id:
+            rel = _validate_store_rel_path(receipt_path.relative_to(store.root).as_posix())
+        extra_store_files[rel] = (data, "standalone_receipt")
+        receipts_exported = True
+        receipt_run_set.update(run_ids)
+        for named in (
+            receipt.get("declaration_sha256"),
+            *(r.get("env_blob_sha256") for r in receipt["runs"] if isinstance(r, Mapping)),
+        ):
+            if isinstance(named, str) and is_sha256_hex(named) and named not in withheld_cas_shas:
+                cas_shas.add(named)
 
     # Declarations metadata for this record
     decl_dir = store.root / "declarations" / record_id
@@ -891,6 +997,26 @@ def export_portable_record(
 
     sorted_run_ids = sorted(all_run_ids)
     runs_by_id = _load_runs_by_id(cat_dir, sorted_run_ids)
+    cited = {
+        str(er["run_id"])
+        for er in result_obj.get("evidence_runs", ()) or ()
+        if isinstance(er, Mapping) and er.get("run_id")
+    }
+    # A run graded as superseded and not found has nothing to send; its edge and its cell
+    # evidence travel, so the other side grades it the same way.
+    superseded_gone = {
+        str(rid)
+        for cell in result_obj.get("cells", ()) or ()
+        if isinstance(cell, Mapping)
+        for rid in cell.get("superseded_runs_not_found") or ()
+    } & {eid for eid, _sid, why in relevant_edges if why.strip()}
+    unknown = sorted(cited - set(runs_by_id) - receipt_run_set - superseded_gone)
+    if unknown:
+        raise PortableRecordError(
+            f"Evidence run(s) {unknown} of record {record_id!r} are in neither the catalog "
+            f"{cat_dir} nor a parity-run receipt in the parity store: the bundle would be "
+            "incomplete. Nothing was written."
+        )
     for run in runs_by_id.values():
         eb = getattr(run, "env_blob_sha256", None)
         if isinstance(eb, str) and is_sha256_hex(eb.strip().lower()):
@@ -1176,7 +1302,10 @@ def export_portable_record(
     manifest_members.sort(key=lambda m: m["tar_path"])
 
     portable_manifest: dict[str, Any] = {
-        "schema_version": PORTABLE_SCHEMA_VERSION,
+        # A reader that does not know receipts must refuse, not import a record without its runs.
+        "schema_version": PORTABLE_SCHEMA_VERSION_RECEIPTS
+        if receipts_exported
+        else PORTABLE_SCHEMA_VERSION,
         "record_id": record_id,
         "record_sha256": decl_sha,
         "result_sha256": result_sha,
@@ -1245,10 +1374,14 @@ def export_portable_record(
 def _validate_manifest_structure(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise PortableSecurityError("portable_manifest.json must be a JSON object")
-    if manifest.get("schema_version") != PORTABLE_SCHEMA_VERSION:
+    if manifest.get("schema_version") not in (
+        PORTABLE_SCHEMA_VERSION,
+        PORTABLE_SCHEMA_VERSION_RECEIPTS,
+    ):
         raise PortableSecurityError(
             f"Unsupported portable_manifest schema_version {manifest.get('schema_version')!r}; "
-            f"expected {PORTABLE_SCHEMA_VERSION!r}"
+            f"expected {PORTABLE_SCHEMA_VERSION!r} or {PORTABLE_SCHEMA_VERSION_RECEIPTS!r}; "
+            "a newer bathos may be needed"
         )
     for req_key in (
         "record_id",
@@ -1796,6 +1929,14 @@ def _import_portable_record(
         f"run records and project_slug ({manifest['project_slug']}) read from exporter's statement "
         f"({len(ctx.runs_by_id)} run(s); not verified against a local bathos catalog)",
     ]
+    receipt_runs = sum(
+        len(receipt_run_ids(r)) for r in read_receipts(store_root, record_id)
+    )
+    if receipt_runs:
+        unrepeatable_checks.append(
+            f"{receipt_runs} run(s) made by parity-run read from their ingest receipts "
+            "(exporter's statement; no catalog holds them)"
+        )
     if weights_obj.get("present") and not weights_included:
         unrepeatable_checks.append(
             "weights artifact hash check skipped (weights omitted on export; digests kept)"
@@ -1841,8 +1982,8 @@ def _import_portable_record(
         "report_path": str(installed_record_paths["report"]),
         "result_path": str(installed_record_paths["result"]),
         "decl_path": str(installed_record_paths["declaration"]),
-        "t0": str(report_obj["badge"]["t0"]),
-        "t1": str(report_obj["badge"]["t1"]),
+        "t0": display_badge(report_obj)[0],
+        "t1": display_badge(report_obj)[1],
         "t1_sha256": str(verify_info["t1_sha256"]),
         "t2_sha256": str(verify_info["t2_sha256"]),
         "bundle_sha256": str(verify_info["bundle_sha256"]),

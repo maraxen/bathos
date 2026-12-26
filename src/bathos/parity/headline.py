@@ -1,0 +1,291 @@
+"""The headline of a result: one string that says what is missing beside ``PASSES``.
+
+A record never reads as a bare ``PASSES`` (or ``VALID``) while a required cell has no verdict
+because it never ran, or while a passing per-input cell tolerated a refusal by the port. The stored
+clause value is unchanged, so old records still verify. Every place that shows the value to a person
+goes through this module; code that asks whether a record passes uses :func:`is_partial` too.
+
+An input of a passing per-input cell that no run wrote a result for is named the same way.
+
+A result stores what this needs (``headline_counts``, for itself and for its dual display). Only a
+result of 0.24.0 or earlier is inferred from its cells, and one that can be read two ways says
+``coverage unknown: regrade``.
+
+Waived and not-covered cells are declared gaps. They stay on the coverage axis and are not counted
+here.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from bathos.parity.schema import DATA_TIER_RANK
+
+PASS_WORDS = ("PASSES", "VALID")
+# The keys a headline reads that a result of an older version does not hold.
+BASE_HEADLINE_KEYS = ("not_run", "gaps", "port_refusals", "one_side_refusals")
+
+
+def is_pass_value(value: str) -> bool:
+    return str(value).startswith(PASS_WORDS)
+
+
+def _clauses(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [c for c in (record.get("clauses") or ()) if isinstance(c, Mapping)]
+
+
+def _chained_base(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    base = record.get("chained_base")
+    if not isinstance(base, Mapping):
+        inputs = record.get("grade_inputs")
+        base = inputs.get("chained_base") if isinstance(inputs, Mapping) else None
+    return base if isinstance(base, Mapping) else {}
+
+
+def cells_not_run(record: Mapping[str, Any]) -> int:
+    """Required cells of *record* with no verdict because they never ran."""
+    total = 0
+    for clause in _clauses(record):
+        coverage = (clause.get("axes") or {}).get("coverage") or {}
+        total += int(coverage.get("not_run") or 0)
+    return total
+
+
+def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What a headline reads from the cells of one evaluation; stored beside its clauses.
+
+    A cell the clauses leave out carries ``counted: false``. A per-input cell may pass without an
+    input no run wrote a result for, and with inputs refused; a cell graded from 0.24.1 names the
+    ones the port refused (``port_refused_inputs``), an older one only that one side refused.
+    """
+    counted = [c for c in cells if isinstance(c, Mapping) and c.get("counted", True)]
+    missing: set[str] = set()
+    by_port: set[str] = set()
+    by_one_side: set[str] = set()
+    for cell in counted:
+        if cell.get("verdict") in ("waived", "not_covered"):
+            continue
+        rows = cell.get("per_input_results")
+        rows = rows if isinstance(rows, Mapping) else {}
+        missing.update(
+            str(sha)
+            for sha, row in rows.items()
+            if isinstance(row, Mapping) and row.get("status") == "missing"
+        )
+        if cell.get("verdict") not in ("pass", "declared_deviation"):
+            continue
+        named = cell.get("port_refused_inputs")
+        if named is not None:
+            by_port.update(str(s) for s in named)
+            continue
+        for sha, row in rows.items():
+            status = row.get("status") if isinstance(row, Mapping) else None
+            if status == "in_scope_refused":
+                by_port.add(str(sha))
+            elif status == "rejection_mismatch":
+                by_one_side.add(str(sha))
+    return {
+        "counted_cells": [str(c.get("cell_id")) for c in counted],
+        "inputs_not_run": len(missing),
+        "port_refusals": len(by_port),
+        "one_side_refusals": len(by_one_side - by_port),
+    }
+
+
+def badge_min_tier(record: Mapping[str, Any]) -> str:
+    """The tier *record* counts from, or ``""`` when it does not say."""
+    meta = record.get("parity_metadata")
+    named = meta.get("badge_min_tier") if isinstance(meta, Mapping) else None
+    return str(named or record.get("badge_min_tier") or "")
+
+
+def has_stored_counts(record: Mapping[str, Any]) -> bool:
+    """Whether *record* says itself which cells it counted."""
+    return isinstance(record.get("headline_counts"), Mapping) or any(
+        "counted" in c for c in record.get("cells") or () if isinstance(c, Mapping)
+    )
+
+
+def own_counts(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """:func:`headline_counts` of *record* itself; ``None`` when nothing can tell.
+
+    Without stored counts or marks, the counted set is one of the tier cuts (with registered
+    ``exploratory`` flags dropped or not) whose size is the number of cells the clauses hold. The
+    badge's tier fixes the cut when the record names it. Sets that give different counts are not
+    chosen between.
+    """
+    stored = record.get("headline_counts")
+    if isinstance(stored, Mapping):
+        return stored
+    cells = [c for c in record.get("cells") or () if isinstance(c, Mapping)]
+    clauses = _clauses(record)
+    total = sum(
+        int(cl.get(key) or 0)
+        for cl in clauses
+        for key in ("required", "deviations", "waived", "not_covered")
+    )
+    if has_stored_counts(record) or len(cells) <= total:
+        return headline_counts(cells)
+    registered = any(
+        ((cl.get("axes") or {}).get("registration") or {}).get("has_registered_declaration")
+        for cl in clauses
+    )
+    tier = badge_min_tier(record)
+    cuts = [DATA_TIER_RANK[tier]] if tier in DATA_TIER_RANK else set(DATA_TIER_RANK.values())
+    ranks = [DATA_TIER_RANK.get(str(c.get("data_tier", "toy")), 0) for c in cells]
+    found: list[dict[str, Any]] = []
+    for cut in cuts:
+        for drop_flagged in (False, True) if registered else (False,):
+            chosen = [
+                cell
+                for rank, cell in zip(ranks, cells, strict=True)
+                if rank >= cut and not (drop_flagged and cell.get("exploratory"))
+            ]
+            if len(chosen) == total:
+                counts = headline_counts(chosen)
+                del counts["counted_cells"]
+                if counts not in found:
+                    found.append(counts)
+    return found[0] if len(found) == 1 else None
+
+
+def coverage_unknown(record: Mapping[str, Any]) -> bool:
+    """Whether *record* cannot say what its own counted cells left out."""
+    return own_counts(record) is None
+
+
+def inputs_not_run(record: Mapping[str, Any]) -> int:
+    """Distinct inputs of a counted per-input cell that no run wrote a result for."""
+    return int((own_counts(record) or {}).get("inputs_not_run") or 0)
+
+
+def base_unknown(record: Mapping[str, Any]) -> bool:
+    """A chained base stored without its counts (before 0.24.1): nothing says it was complete."""
+    base = _chained_base(record)
+    return "coverage" in base and "not_run" not in base
+
+
+def base_gaps(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """What is missing in each link of the chain below *record*, nearest first."""
+    base = _chained_base(record)
+    if base_unknown(record):
+        link = {"record_id": base.get("record_id"), "unknown": True}
+        if base.get("absent"):
+            link["absent"] = True
+        return [link]
+    gaps = base.get("gaps")
+    if gaps is None and base.get("not_run"):
+        gaps = [{"record_id": base.get("record_id"), "not_run": base["not_run"]}]
+    return [g for g in gaps or () if isinstance(g, Mapping)]
+
+
+def is_partial(record: Mapping[str, Any]) -> bool:
+    """Whether something required never ran, or cannot be ruled out, along the whole chain."""
+    return bool(
+        cells_not_run(record)
+        or coverage_unknown(record)
+        or inputs_not_run(record)
+        or base_gaps(record)
+    )
+
+
+def partial_reason(record: Mapping[str, Any]) -> str:
+    """How a refusal names :func:`is_partial`: nothing is called partial that is only unknown."""
+    gaps = base_gaps(record)
+    known = any(g.get("not_run") or g.get("inputs_not_run") for g in gaps)
+    if cells_not_run(record) or inputs_not_run(record) or known:
+        return "is partial"
+    return "has unknown coverage" if coverage_unknown(record) else "has unknown base coverage"
+
+
+def port_refusals(record: Mapping[str, Any]) -> tuple[int, int]:
+    """``(refused by the port, refused by one side)``: distinct inputs tolerated by passing cells."""
+    return _with_base_refusals(own_counts(record), record)
+
+
+def _with_base_refusals(
+    own: Mapping[str, Any] | None, record: Mapping[str, Any]
+) -> tuple[int, int]:
+    own = own or {}
+    base = _chained_base(record)
+    return (
+        int(own.get("port_refusals") or 0) + int(base.get("port_refusals") or 0),
+        int(own.get("one_side_refusals") or 0) + int(base.get("one_side_refusals") or 0),
+    )
+
+
+def _counted_noun(count: int, unit: str) -> str:
+    """``2`` for cells (the owner's form), ``2 inputs`` for anything else."""
+    return f"{count} {unit}{'' if count == 1 else 's'}" if unit else str(count)
+
+
+def headline_qualifier(record: Mapping[str, Any], *, dual: Mapping[str, Any] | None = None) -> str:
+    """The text that follows ``PASSES`` for *record*, such as ``" (PARTIAL: 1 not run)"``.
+
+    Empty when nothing is missing. With *dual*, the text is for the dual display: graded under
+    another declaration, so it has its own clauses and stored counts, over the same base. The
+    record's cells never stand in for them: a cell the amendment removed is not among them.
+    """
+    if dual is None:
+        graded, counts = record, own_counts(record)
+    else:
+        graded, counts = dual, dual.get("headline_counts")
+    inputs = int((counts or {}).get("inputs_not_run") or 0)
+    own: list[str] = []
+    for count, unit in ((cells_not_run(graded), ""), (inputs, "input")):
+        if count:
+            own.append(f"{_counted_noun(count, unit)} not run")
+    unknown: list[str] = [] if counts is not None else ["coverage unknown: regrade"]
+    for link in base_gaps(record):
+        name = f" {link['record_id']}" if link.get("record_id") else ""
+        if link.get("unknown"):
+            how = "restore its base result, then regrade" if link.get("absent") else "regrade"
+            unknown.append(f"base{name} coverage unknown: {how}")
+        for key, unit in (("not_run", ""), ("inputs_not_run", "input")):
+            count = int(link.get(key) or 0)
+            if count:
+                own.append(f"{_counted_noun(count, unit)} not run in base{name}")
+    parts: list[str] = [f"PARTIAL: {', '.join(own)}"] if own else []
+    parts += unknown
+    for count, who in zip(
+        _with_base_refusals(counts, record), ("the port", "one side"), strict=True
+    ):
+        if count:
+            noun = "input" if count == 1 else "inputs"
+            parts.append(f"{count} {noun} refused by {who}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def qualify(value: str, qualifier: str) -> str:
+    """*value* with *qualifier* when it is a pass; any other value unchanged."""
+    return f"{value}{qualifier}" if is_pass_value(value) else value
+
+
+# A reader that must not fail on a damaged file shows this, never a bare pass.
+UNAVAILABLE = " (headline not available)"
+
+
+def safe_qualifier(record: Mapping[str, Any]) -> str:
+    """:func:`headline_qualifier`, or :data:`UNAVAILABLE` for a record too damaged to count."""
+    try:
+        return headline_qualifier(record)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return UNAVAILABLE
+
+
+def safe_record_headline(record: Mapping[str, Any]) -> str:
+    """:func:`record_headline`, or ``"NO RESULT"`` with a note for a damaged record."""
+    try:
+        return record_headline(record)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return "NO RESULT" + UNAVAILABLE
+
+
+def record_headline(record: Mapping[str, Any]) -> str:
+    """The one string for a whole record: its weakest clause value, qualified."""
+    clauses = _clauses(record)
+    if not clauses:
+        return "NO RESULT"
+    value = str(((clauses[0].get("axes") or {}).get("result") or {}).get("value") or "NO RESULT")
+    return qualify(value, headline_qualifier(record))

@@ -93,7 +93,9 @@ def _parse_progress2(line: str) -> RsyncProgress | None:
 
 def _parse_transferred_count(rsync_output: str) -> int | None:
     """The file count in rsync's ``--stats`` summary, or None when there is no summary."""
-    m = re.search(r"^Number of (?:regular )?files transferred: ([\d,.]+)", rsync_output, re.MULTILINE)
+    m = re.search(
+        r"^Number of (?:regular )?files transferred: ([\d,.]+)", rsync_output, re.MULTILINE
+    )
     return int(re.sub(r"\D", "", m.group(1))) if m else None
 
 
@@ -644,6 +646,7 @@ since_iso = cfg.get("since_iso") or ""
 include_outputs = bool(cfg.get("include_outputs"))
 with_campaign = bool(cfg.get("with_campaign"))
 allow_missing_sidecar = bool(cfg.get("allow_missing_sidecar"))
+allow_missing_outputs = bool(cfg.get("allow_missing_outputs"))
 dry_run = bool(cfg.get("dry_run"))
 
 _ISO_TS_RE = re.compile(
@@ -736,6 +739,7 @@ staged_rel = f"~/.bth/tmp/{batch_name}"
 exports = []
 staged_files = []
 resolved_ids = []
+failed = []
 try:
     for idx, rid in enumerate(matched):
         out_name = f"{idx:04d}.bthbundle"
@@ -749,12 +753,19 @@ try:
             cmd.append("--with-campaign")
         if allow_missing_sidecar:
             cmd.append("--allow-missing-sidecar")
+        if allow_missing_outputs:
+            cmd.append("--allow-missing-outputs")
         exp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-        if exp.returncode != 0:
-            raise RuntimeError((exp.stderr or exp.stdout or f"bundle export failed for {rid}").strip())
-        exp_json = json.loads(exp.stdout)
-        if exp_json.get("error"):
-            raise RuntimeError(str(exp_json["error"]))
+        try:
+            if exp.returncode != 0:
+                raise RuntimeError((exp.stderr or exp.stdout or "bundle export failed").strip())
+            exp_json = json.loads(exp.stdout)
+            if exp_json.get("error"):
+                raise RuntimeError(str(exp_json["error"]))
+        except Exception as exc:
+            # One run that cannot be exported must not hold back the others.
+            failed.append({"run_id": rid, "error": str(exc)})
+            continue
         exports.append(exp_json)
         staged_files.append(f"{staged_rel}/{out_name}")
         resolved_ids.append(str(exp_json.get("run_id") or rid))
@@ -771,6 +782,7 @@ print(json.dumps({
     "staged_dir": staged_rel,
     "staged_files": staged_files,
     "exports": exports,
+    "failed": failed,
 }))
 """.strip()
 
@@ -875,7 +887,9 @@ def _collect_staged_causal_closure(
                 _keep(ev)
         elif kind.startswith("blast_radius."):
             if (data.get("entity_type") == "run" and data.get("entity_id") == run_id) or (
-                sc_sha and data.get("entity_type") == "sidecar" and data.get("anchor_value") == sc_sha
+                sc_sha
+                and data.get("entity_type") == "sidecar"
+                and data.get("anchor_value") == sc_sha
             ):
                 _keep(ev)
         elif kind.startswith("trust_ledger.") and data.get("run_id") == run_id:
@@ -889,13 +903,17 @@ def _collect_staged_causal_closure(
         elif kind in ("validity.acknowledged", "validity.estimand_override_recorded"):
             if _run_id_in_run_ids(data.get("run_ids"), run_id):
                 _keep(ev)
-        elif with_campaign and campaign_id and (
-            entity in ([campaign_id], [campaign_id, run_id])
-            or (
-                kind.startswith("campaign_edge.")
-                and len(entity) == 3
-                and entity[2] == "campaign"
-                and campaign_id in (entity[0], entity[1])
+        elif (
+            with_campaign
+            and campaign_id
+            and (
+                entity in ([campaign_id], [campaign_id, run_id])
+                or (
+                    kind.startswith("campaign_edge.")
+                    and len(entity) == 3
+                    and entity[2] == "campaign"
+                    and campaign_id in (entity[0], entity[1])
+                )
             )
         ):
             _keep(ev)
@@ -931,7 +949,7 @@ def _mirror_fallback_selective_pull(
     """Fallback when remote lacks `bth bundle export`: pull mirror/log into temp staging,
     filter causal closure, enforce guards, write `sync_pull_mirror_unverified`, and ingest."""
     from bathos.cluster import pull_path
-    from bathos.errors import RunBundleInvalidError, RunImportConflictError
+    from bathos.errors import BathosError, RunBundleInvalidError, RunImportConflictError
     from bathos.output_tiers.reference import RUN_NOT_FOUND, OutputTierError
     from bathos.query import AmbiguousRunId
     from bathos.run_bundle import (
@@ -1020,7 +1038,9 @@ def _mirror_fallback_selective_pull(
                 events_by_eid[eid] = ev
                 digests_by_eid[eid] = digest
 
-        all_events = sorted(events_by_eid.values(), key=lambda e: (e.get("ts", ""), e.get("eid", "")))
+        all_events = sorted(
+            events_by_eid.values(), key=lambda e: (e.get("ts", ""), e.get("eid", ""))
+        )
         run_events_map: dict[str, list[dict[str, Any]]] = {}
         for ev in all_events:
             if ev.get("kind") in _RUN_KINDS:
@@ -1054,192 +1074,223 @@ def _mirror_fallback_selective_pull(
 
         warnings: list[str] = []
         planned: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        first_error: Exception | None = None
         for rid in matched_ids:
-            _validate_safe_run_id(rid)
-            reves = run_events_map[rid]
-            if not any(ev.get("kind") in ("run.started", "run.imported") for ev in reves):
-                raise RunBundleInvalidError(
-                    f"Remote run {rid} in mirror lacks genesis event (run.started / run.imported)"
-                )
-            folded = folded_by_id[rid]
-            if folded.get("status") == "running":
-                warnings.append(f"Run {rid} is non-terminal (status='running') on remote mirror")
-
-            closure = _collect_staged_causal_closure(
-                all_events, rid, folded, with_campaign=with_campaign
-            )
-            ev_digests = {str(ev["eid"]): digests_by_eid[str(ev["eid"])] for ev in closure}
-            new_events, skipped_eids = _check_events_equivocation(
-                catalog_dir,
-                run_id=rid,
-                events=closure,
-                event_digests=ev_digests,
-            )
-
-            started_evs = [e for e in reves if e.get("kind") == "run.started"] or reves
-            ev_pid = next((e.get("project_id") for e in started_evs if e.get("project_id")), None)
-            local_main_root, local_worktree_root = _resolve_local_project_roots(
-                worktree_root=worktree_root,
-                bundle_project_id=ev_pid,
-                bundle_project_slug=folded.get("project_slug"),
-            )
-            sc_sha = str(folded.get("sidecar_sha256") or "")
-            sc_path = str(folded.get("sidecar_path") or "")
-            local_sc_path: Path | None = None
-            if sc_sha:
-                _validate_safe_sha256(sc_sha, label="sidecar_sha256")
-                found_bytes, local_sc_path = _probe_sidecar_bytes(
-                    sidecar_path=sc_path,
-                    sidecar_sha256=sc_sha,
-                    run_id=rid,
-                    catalog_dir=catalog_dir,
-                    worktree_root=str(local_worktree_root) if local_worktree_root else None,
-                    main_root=str(local_main_root) if local_main_root else None,
-                    allow_raw_sidecar_path=False,
-                )
-                if found_bytes is None and not allow_missing_sidecar:
+            try:
+                _validate_safe_run_id(rid)
+                reves = run_events_map[rid]
+                if not any(ev.get("kind") in ("run.started", "run.imported") for ev in reves):
                     raise RunBundleInvalidError(
-                        f"Mirror fallback run {rid} requires sidecar sha256={sc_sha}, which is missing locally; "
-                        "pass --allow-missing-sidecar to proceed"
+                        f"Remote run {rid} in mirror lacks genesis event (run.started / run.imported)"
+                    )
+                folded = folded_by_id[rid]
+                if folded.get("status") == "running":
+                    warnings.append(
+                        f"Run {rid} is non-terminal (status='running') on remote mirror"
                     )
 
-            events_bytes = b"".join(_canonical_bytes_strict(ev) + b"\n" for ev in closure)
-            synth_sha = _sha256_bytes(events_bytes)
-            planned.append(
+                closure = _collect_staged_causal_closure(
+                    all_events, rid, folded, with_campaign=with_campaign
+                )
+                ev_digests = {str(ev["eid"]): digests_by_eid[str(ev["eid"])] for ev in closure}
+                new_events, skipped_eids = _check_events_equivocation(
+                    catalog_dir,
+                    run_id=rid,
+                    events=closure,
+                    event_digests=ev_digests,
+                )
+
+                started_evs = [e for e in reves if e.get("kind") == "run.started"] or reves
+                ev_pid = next(
+                    (e.get("project_id") for e in started_evs if e.get("project_id")), None
+                )
+                local_main_root, local_worktree_root = _resolve_local_project_roots(
+                    worktree_root=worktree_root,
+                    bundle_project_id=ev_pid,
+                    bundle_project_slug=folded.get("project_slug"),
+                )
+                sc_sha = str(folded.get("sidecar_sha256") or "")
+                sc_path = str(folded.get("sidecar_path") or "")
+                local_sc_path: Path | None = None
+                if sc_sha:
+                    _validate_safe_sha256(sc_sha, label="sidecar_sha256")
+                    found_bytes, local_sc_path = _probe_sidecar_bytes(
+                        sidecar_path=sc_path,
+                        sidecar_sha256=sc_sha,
+                        run_id=rid,
+                        catalog_dir=catalog_dir,
+                        worktree_root=str(local_worktree_root) if local_worktree_root else None,
+                        main_root=str(local_main_root) if local_main_root else None,
+                        allow_raw_sidecar_path=False,
+                    )
+                    if found_bytes is None and not allow_missing_sidecar:
+                        raise RunBundleInvalidError(
+                            f"Mirror fallback run {rid} requires sidecar sha256={sc_sha}, which is missing locally; "
+                            "pass --allow-missing-sidecar to proceed"
+                        )
+
+                events_bytes = b"".join(_canonical_bytes_strict(ev) + b"\n" for ev in closure)
+                synth_sha = _sha256_bytes(events_bytes)
+                planned.append(
+                    {
+                        "run_id": rid,
+                        "folded": folded,
+                        "closure": closure,
+                        "events_bytes": events_bytes,
+                        "bundle_sha256": synth_sha,
+                        "new_events": new_events,
+                        "skipped_eids": skipped_eids,
+                        "started": started_evs[0],
+                        "local_main_root": local_main_root,
+                        "local_worktree_root": local_worktree_root,
+                        "local_sc_path": local_sc_path,
+                        "sc_sha": sc_sha,
+                    }
+                )
+            except (BathosError, OutputTierError, ValueError, OSError) as exc:
+                failed.append({"run_id": rid, "error": str(exc)})
+                first_error = first_error or exc
+
+        if first_error is not None and not planned:
+            raise first_error  # nothing is left to pull
+
+        def told(result: dict[str, Any]) -> dict[str, Any]:
+            result["failed"] = failed
+            if failed:
+                listed = "; ".join(f"{f['run_id']}: {f['error']}" for f in failed)
+                done = len(result["imported"])
+                result["ok"] = False
+                result["error"] = f"{len(failed)} run(s) were not pulled ({done} were). {listed}"
+            return result
+
+        if dry_run:
+            return told(
                 {
-                    "run_id": rid,
-                    "folded": folded,
-                    "closure": closure,
-                    "events_bytes": events_bytes,
-                    "bundle_sha256": synth_sha,
-                    "new_events": new_events,
-                    "skipped_eids": skipped_eids,
-                    "started": started_evs[0],
-                    "local_main_root": local_main_root,
-                    "local_worktree_root": local_worktree_root,
-                    "local_sc_path": local_sc_path,
-                    "sc_sha": sc_sha,
+                    "ok": True,
+                    "mode": "sync_pull_mirror_unverified",
+                    "remote": remote_name,
+                    "dry_run": True,
+                    "matched_runs": matched_ids,
+                    "imported": [
+                        {
+                            "run_id": p["run_id"],
+                            "status": "already_present" if not p["new_events"] else "would_import",
+                            "new_events": len(p["new_events"]),
+                            "skipped_existing": len(p["skipped_eids"]),
+                            "import_method": "sync_pull_mirror_unverified",
+                        }
+                        for p in planned
+                    ],
+                    "warnings": warnings,
                 }
             )
 
-        if dry_run:
-            return {
-                "ok": True,
-                "mode": "sync_pull_mirror_unverified",
-                "remote": remote_name,
-                "dry_run": True,
-                "matched_runs": matched_ids,
-                "imported": [
+        imported_results: list[dict[str, Any]] = []
+        for p in planned:
+            try:
+                rid = p["run_id"]
+                folded = p["folded"]
+                origin_host = str(folded.get("hostname") or remote_name or "remote")
+                safe_host = _sanitize_path_segment(origin_host, "remote")
+                safe_slug = _sanitize_path_segment(folded.get("project_slug"), "_unaffiliated")
+                local_main_root = p["local_main_root"]
+                local_worktree_root = p["local_worktree_root"]
+                if local_main_root is not None:
+                    target_dir = local_main_root / ".bth" / "log" / "imported" / safe_host
+                    with contextlib.suppress(Exception):
+                        register_main_root(local_main_root)
+                else:
+                    target_dir = Path.home() / ".bth" / "log" / "imported" / safe_slug / safe_host
+
+                _validate_safe_run_id(rid)
+                stem = f"{rid}.{p['bundle_sha256'][:12]}"
+                jsonl_path = target_dir / f"{stem}.jsonl"
+                receipt_path = target_dir / f"{stem}.receipt.json"
+
+                if not p["new_events"] and receipt_path.is_file():
+                    imported_results.append(
+                        {
+                            "ok": True,
+                            "status": "already_present",
+                            "run_id": rid,
+                            "origin_host": origin_host,
+                            "bundle_sha256": p["bundle_sha256"],
+                            "new_events": 0,
+                            "skipped_existing": len(p["skipped_eids"]),
+                            "import_method": "sync_pull_mirror_unverified",
+                        }
+                    )
+                    continue
+
+                cid = folded.get("campaign_id") or None
+                ext_camp_ref = None if with_campaign else cid
+                git_commit_local = _check_git_commit_local(
+                    str(folded.get("git_hash") or ""),
+                    local_worktree_root or local_main_root,
+                )
+                receipt = {
+                    "v": 1,
+                    "run_id": rid,
+                    "bundle_sha256": p["bundle_sha256"],
+                    "origin_host": origin_host,
+                    "source_main_root": str(p["started"].get("main_root") or ""),
+                    "source_worktree_root": str(p["started"].get("worktree_root") or ""),
+                    "imported_at": _now_utc_iso(),
+                    "import_method": "sync_pull_mirror_unverified",
+                    "remote_name": remote_name,
+                    "local_worktree_root": str(local_worktree_root)
+                    if local_worktree_root
+                    else None,
+                    "local_sidecar_path": str(p["local_sc_path"]) if p["local_sc_path"] else None,
+                    "external_campaign_ref": ext_camp_ref,
+                    "git_commit_local": git_commit_local,
+                    "sidecar_missing_allowed": bool(
+                        allow_missing_sidecar and p["local_sc_path"] is None and p["sc_sha"]
+                    ),
+                }
+                _atomic_write_bytes(jsonl_path, p["events_bytes"])
+                _atomic_write_bytes(
+                    receipt_path,
+                    (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                )
+                imported_results.append(
                     {
-                        "run_id": p["run_id"],
-                        "status": "already_present" if not p["new_events"] else "would_import",
+                        "ok": True,
+                        "status": "imported",
+                        "run_id": rid,
+                        "origin_host": origin_host,
+                        "bundle_sha256": p["bundle_sha256"],
                         "new_events": len(p["new_events"]),
                         "skipped_existing": len(p["skipped_eids"]),
                         "import_method": "sync_pull_mirror_unverified",
                     }
-                    for p in planned
-                ],
-                "warnings": warnings,
-            }
-
-        imported_results: list[dict[str, Any]] = []
-        for p in planned:
-            rid = p["run_id"]
-            folded = p["folded"]
-            origin_host = str(folded.get("hostname") or remote_name or "remote")
-            safe_host = _sanitize_path_segment(origin_host, "remote")
-            safe_slug = _sanitize_path_segment(folded.get("project_slug"), "_unaffiliated")
-            local_main_root = p["local_main_root"]
-            local_worktree_root = p["local_worktree_root"]
-            if local_main_root is not None:
-                target_dir = local_main_root / ".bth" / "log" / "imported" / safe_host
-                with contextlib.suppress(Exception):
-                    register_main_root(local_main_root)
-            else:
-                target_dir = Path.home() / ".bth" / "log" / "imported" / safe_slug / safe_host
-
-            _validate_safe_run_id(rid)
-            stem = f"{rid}.{p['bundle_sha256'][:12]}"
-            jsonl_path = target_dir / f"{stem}.jsonl"
-            receipt_path = target_dir / f"{stem}.receipt.json"
-
-            if not p["new_events"] and receipt_path.is_file():
-                imported_results.append(
-                    {
-                        "ok": True,
-                        "status": "already_present",
-                        "run_id": rid,
-                        "origin_host": origin_host,
-                        "bundle_sha256": p["bundle_sha256"],
-                        "new_events": 0,
-                        "skipped_existing": len(p["skipped_eids"]),
-                        "import_method": "sync_pull_mirror_unverified",
-                    }
                 )
-                continue
-
-            cid = folded.get("campaign_id") or None
-            ext_camp_ref = None if with_campaign else cid
-            git_commit_local = _check_git_commit_local(
-                str(folded.get("git_hash") or ""),
-                local_worktree_root or local_main_root,
-            )
-            receipt = {
-                "v": 1,
-                "run_id": rid,
-                "bundle_sha256": p["bundle_sha256"],
-                "origin_host": origin_host,
-                "source_main_root": str(p["started"].get("main_root") or ""),
-                "source_worktree_root": str(p["started"].get("worktree_root") or ""),
-                "imported_at": _now_utc_iso(),
-                "import_method": "sync_pull_mirror_unverified",
-                "remote_name": remote_name,
-                "local_worktree_root": str(local_worktree_root) if local_worktree_root else None,
-                "local_sidecar_path": str(p["local_sc_path"]) if p["local_sc_path"] else None,
-                "external_campaign_ref": ext_camp_ref,
-                "git_commit_local": git_commit_local,
-                "sidecar_missing_allowed": bool(
-                    allow_missing_sidecar and p["local_sc_path"] is None and p["sc_sha"]
-                ),
-            }
-            _atomic_write_bytes(jsonl_path, p["events_bytes"])
-            _atomic_write_bytes(
-                receipt_path,
-                (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            )
-            imported_results.append(
-                {
-                    "ok": True,
-                    "status": "imported",
-                    "run_id": rid,
-                    "origin_host": origin_host,
-                    "bundle_sha256": p["bundle_sha256"],
-                    "new_events": len(p["new_events"]),
-                    "skipped_existing": len(p["skipped_eids"]),
-                    "import_method": "sync_pull_mirror_unverified",
-                }
-            )
+            except (BathosError, OutputTierError, ValueError, OSError) as exc:
+                failed.append({"run_id": p["run_id"], "error": str(exc)})
 
         ingest_report = run_ingest(catalog_dir)
-        return {
-            "ok": True,
-            "mode": "sync_pull_mirror_unverified",
-            "remote": remote_name,
-            "dry_run": False,
-            "matched_runs": matched_ids,
-            "imported": imported_results,
-            "imported_count": sum(1 for r in imported_results if r["status"] == "imported"),
-            "already_present_count": sum(
-                1 for r in imported_results if r["status"] == "already_present"
-            ),
-            "warnings": warnings,
-            "ingest_report": {
-                "new_events": ingest_report.new_events,
-                "skipped_existing": ingest_report.skipped_existing,
-                "quarantined": ingest_report.quarantined,
-                "entities_refolded": ingest_report.entities_refolded,
-            },
-        }
+        return told(
+            {
+                "ok": True,
+                "mode": "sync_pull_mirror_unverified",
+                "remote": remote_name,
+                "dry_run": False,
+                "matched_runs": matched_ids,
+                "imported": imported_results,
+                "imported_count": sum(1 for r in imported_results if r["status"] == "imported"),
+                "already_present_count": sum(
+                    1 for r in imported_results if r["status"] == "already_present"
+                ),
+                "warnings": warnings,
+                "ingest_report": {
+                    "new_events": ingest_report.new_events,
+                    "skipped_existing": ingest_report.skipped_existing,
+                    "quarantined": ingest_report.quarantined,
+                    "entities_refolded": ingest_report.entities_refolded,
+                },
+            }
+        )
 
 
 def selective_pull_runs(
@@ -1256,6 +1307,7 @@ def selective_pull_runs(
     dry_run: bool = False,
     project_root: Path | None = None,
     worktree_root: str | Path | None = None,
+    allow_missing_outputs: bool = False,
 ) -> dict[str, Any]:
     """Selectively pull matching runs from ``remote_name`` via remote ``bth bundle export`` + ``pull_path``,
     falling back to ``sync_pull_mirror_unverified`` when the remote lacks ``bth bundle``."""
@@ -1275,6 +1327,7 @@ def selective_pull_runs(
         "include_outputs": include_outputs,
         "with_campaign": with_campaign,
         "allow_missing_sidecar": allow_missing_sidecar,
+        "allow_missing_outputs": allow_missing_outputs,
         "dry_run": dry_run,
     }
     remote_cmd = (
@@ -1321,7 +1374,8 @@ def selective_pull_runs(
         )
 
     matched_runs = list(meta.get("matched_runs") or [])
-    if dry_run or not matched_runs:
+    failed: list[Any] = [*(meta.get("failed") or [])]
+    if dry_run or not (matched_runs or failed):
         return {
             "ok": True,
             "mode": "selective_bundle",
@@ -1334,6 +1388,8 @@ def selective_pull_runs(
         }
 
     from bathos.cluster import pull_path
+    from bathos.errors import BathosError
+    from bathos.output_tiers.reference import OutputTierError
     from bathos.run_bundle import import_run_bundle
 
     staged_dir = str(meta.get("staged_dir") or "")
@@ -1344,27 +1400,32 @@ def selective_pull_runs(
     with tempfile.TemporaryDirectory(prefix="bth-sync-pull-") as local_tmp_str:
         local_tmp = Path(local_tmp_str)
         try:
-            if staged_dir:
+            if staged_dir and staged_files:
                 pull_path(host, staged_dir.rstrip("/") + "/", str(local_tmp) + "/")
             bundle_files = sorted(local_tmp.glob("*.bthbundle"))
             if not bundle_files and staged_files:
                 for sf in staged_files:
                     pull_path(host, sf, str(local_tmp) + "/")
                 bundle_files = sorted(local_tmp.glob("*.bthbundle"))
-            if not bundle_files:
+            if not bundle_files and (staged_files or not failed):
                 raise RuntimeError(
                     f"No bundle files arrived after pull_path from {host}:{staged_dir or staged_files}"
                 )
+            ids = dict(zip((Path(f).name for f in staged_files), matched_runs, strict=False))
             for bf in bundle_files:
-                res = import_run_bundle(
-                    bf,
-                    allow_missing_sidecar=allow_missing_sidecar,
-                    catalog_dir=catalog_dir,
-                    worktree_root=worktree_root,
-                    import_method="sync_pull",
-                    remote_name=remote_name,
-                )
-                imported.append(res)
+                try:
+                    res = import_run_bundle(
+                        bf,
+                        allow_missing_sidecar=allow_missing_sidecar,
+                        catalog_dir=catalog_dir,
+                        worktree_root=worktree_root,
+                        import_method="sync_pull",
+                        remote_name=remote_name,
+                    )
+                except (BathosError, OutputTierError, ValueError, OSError) as exc:
+                    failed.append({"run_id": ids.get(bf.name, bf.name), "error": str(exc)})
+                else:
+                    imported.append(res)
         finally:
             if batch_name and re.fullmatch(r"[A-Za-z0-9._-]+", batch_name):
                 with contextlib.suppress(Exception):
@@ -1375,8 +1436,8 @@ def selective_pull_runs(
                         timeout=30,
                     )
 
-    return {
-        "ok": True,
+    result: dict[str, Any] = {
+        "ok": not failed,
         "mode": "selective_bundle",
         "remote": remote_name,
         "dry_run": False,
@@ -1384,4 +1445,9 @@ def selective_pull_runs(
         "imported": imported,
         "imported_count": sum(1 for r in imported if r.get("status") == "imported"),
         "already_present_count": sum(1 for r in imported if r.get("status") == "already_present"),
+        "failed": failed,
     }
+    if failed:
+        listed = "; ".join(f"{f['run_id']}: {f['error']}" for f in failed)
+        result["error"] = f"{len(failed)} run(s) were not pulled ({len(imported)} were). {listed}"
+    return result

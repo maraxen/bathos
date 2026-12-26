@@ -13,7 +13,12 @@
     <summary>Declaration {{ loop.index }}{% if rec.timestamp %} · {{ rec.timestamp }}{% endif %}</summary>
     <dl>
       {% for k, v in rec|dictsort %}
-      {% if v is string or v is number or v is boolean or v is none %}
+      {% if k == "headline" %}
+      <dt class="mono">{{ k }}</dt>
+      {% if rec.report_stale %}<dd class="mono">OUT OF DATE, do not rely on it (see report_note)</dd>
+      {% elif rec.report_check or rec.rival %}<dd class="mono">do not rely on it (see report_note)</dd>
+      {% else %}<dd class="mono">{{ v }}</dd>{% endif %}
+      {% elif v is string or v is number or v is boolean or v is none %}
       <dt class="mono">{{ k }}</dt><dd class="mono">{{ "—" if v is none else v }}</dd>
       {% endif %}
       {% endfor %}
@@ -36,7 +41,7 @@
   <h2>Imported reports that are not used</h2>
   <ul>
     {% for r in imported_rows %}
-    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if not r.verified %}; do not rely on it{% elif r.overall %}; {{ r.overall }}{% endif %}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
     {% endfor %}
   </ul>
   {% endif %}
@@ -54,12 +59,13 @@
   {% for g in report_groups %}
   <h3 class="mono">Declaration sha256 {{ g.sha[:12] }}</h3>
   <table>
-    <thead><tr><th>Version</th><th>State</th><th>Cell verdicts</th><th>File</th></tr></thead>
+    <thead><tr><th>Version</th><th>State</th><th>Verdict</th><th>Cell verdicts</th><th>File</th></tr></thead>
     <tbody>
     {% for v in g.versions %}
       <tr>
         <td><a href="{{ v.href }}">version {{ v.version }}</a></td>
         <td><span class="state-tag">{{ v.state }}</span>{% if v.note %}<br>{{ v.note }}{% endif %}</td>
+        <td>{% if v.state in ["LATEST", "NEWEST READABLE", "SUPERSEDED", "OLDER DECLARATION"] %}{{ v.overall or "—" }}{% else %}do not rely on it (see State){% endif %}</td>
         <td>{{ v.verdicts or "—" }}</td>
         <td class="mono">{{ v.file }}</td>
       </tr>

@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from bathos.errors import ParityRegradeError
+from bathos.parity.badge import display_badge
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.grader import find_stale_declaration_pooled_runs, grade_parity_record
+from bathos.parity.headline import record_headline
 from bathos.parity.record_audit import audit_parity_record
 from bathos.parity.record_config import (
     ResolvedRecordOptions,
@@ -62,7 +64,12 @@ class RegradeResult:
                 str(self.previous_report_path) if self.previous_report_path is not None else None
             ),
             "resolved": self.resolved_options.to_dict(),
-            "badge": dict(self.report.get("badge") or {}),
+            "headline": record_headline(self.report),
+            "badge": dict(
+                zip(("t0", "t1"), display_badge(self.report), strict=True),
+                t1_sha256=(self.report.get("badge") or {}).get("t1_sha256"),
+                t2_sha256=(self.report.get("badge") or {}).get("t2_sha256"),
+            ),
             "diff_summary": diff_summary,
             "blocking_changes": self.blocking_changes,
             "changes_accepted": self.changes_accepted,
@@ -78,7 +85,7 @@ class RegradeResult:
         }
 
     def format_summary(self) -> str:
-        t0 = str((self.report.get("badge") or {}).get("t0") or "")
+        t0 = display_badge(self.report)[0]
         audit_sha = str(self.audit.get("audit_sha256") or "")[:12]
         if self.previous_report_path is None:
             diff_txt = "no previous report"
@@ -155,13 +162,8 @@ def _extract_blocking_changes(
         ):
             blocking[key] = list(diff.get(key) or ())
     if prev_report is not None and new_report is not None:
-        prev_badge = prev_report.get("badge")
-        new_badge = new_report.get("badge")
-        prev_b = prev_badge if isinstance(prev_badge, Mapping) else {}
-        new_b = new_badge if isinstance(new_badge, Mapping) else {}
-        for field in ("t0", "t1"):
-            va = prev_b.get(field)
-            vb = new_b.get(field)
+        shown = zip(("t0", "t1"), display_badge(prev_report), display_badge(new_report), strict=True)
+        for field, va, vb in shown:
             if _strip_badge_trailer(va) != _strip_badge_trailer(vb):
                 blocking["badge_changes"].append({"field": field, "from": va, "to": vb})
         prev_dual = prev_report.get("dual_display_result")

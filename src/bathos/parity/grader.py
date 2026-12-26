@@ -44,9 +44,11 @@ from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
 from bathos.parity.axes import (
     ACTIVE_G_CODES,
+    cell_is_counted,
     compute_axes_and_clauses,
     extract_chained_base_axes,
 )
+from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
@@ -84,7 +86,7 @@ from bathos.parity.g21 import (
     evaluate_g21_record,
     is_bug_compatible_cell,
 )
-from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.gate_ladder import load_parity_gate_stages, mode_state_source
 from bathos.parity.grader_checks import (
     apply_default_supplementary_checks,
     apply_manifest_checks_to_eval,
@@ -155,6 +157,7 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
+from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_counts
 from bathos.parity.judgement import (
     SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
@@ -194,10 +197,12 @@ from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.raised_calls import (
     agreed_only_details,
+    port_refused_inputs,
     raise_details,
     refusal_details,
     unagreed_raises,
 )
+from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
 from bathos.parity.record_config import load_same_agent_rule
 from bathos.parity.run_order import (
     BEFORE,
@@ -496,8 +501,8 @@ def _resolve_record_project_slug(
     if portable_context is not None and portable_context.project_slug.strip():
         return portable_context.project_slug.strip()
     if parity_store is not None and record_id is not None:
-        _, sr_receipt = _load_standalone_runs(parity_store, record_id=record_id)
-        if isinstance(sr_receipt, Mapping):
+        _, sr_receipts = _load_standalone_runs(parity_store, record_id=record_id)
+        for sr_receipt in sr_receipts[:1]:
             sr_runs = sr_receipt.get("runs") or ()
             if sr_runs and isinstance(sr_runs[0], Mapping):
                 sr_slug = str(sr_runs[0].get("project_slug") or "").strip()
@@ -552,38 +557,12 @@ def _hook_identity(hook: CellOverlayHook | ContextCellHook) -> str:
 
 def _load_standalone_runs(
     parity_store: ParityStore | None,
-    record_id: str | None = None,
-) -> tuple[dict[str, Run], dict[str, Any] | None]:
+    record_id: str,
+) -> tuple[dict[str, Run], list[dict[str, Any]]]:
     """Load synthetic standalone Run objects persisted by ``bth parity ingest``."""
     if parity_store is None:
-        return {}, None
-    sr_dir = parity_store.root / "standalone_runs"
-    if not sr_dir.is_dir():
-        return {}, None
-    receipts: list[dict[str, Any]] = []
-    primary_receipt: dict[str, Any] | None = None
-    if record_id is not None:
-        try:
-            safe_rid = validate_safe_store_segment(record_id, "record_id")
-            p = sr_dir / f"{safe_rid}.json"
-            if p.is_file():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    receipts.append(data)
-                    primary_receipt = data
-        except (OSError, ValueError):
-            pass
-    else:
-        for p in sorted(sr_dir.glob("*.json")):
-            if p.name.endswith(".declaration.toml"):
-                continue
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    receipts.append(data)
-            except (OSError, ValueError):
-                continue
-
+        return {}, []
+    receipts = read_receipts(parity_store.root, record_id)
     runs_out: dict[str, Run] = {}
     for rec in receipts:
         for row in rec.get("runs") or ():
@@ -619,7 +598,7 @@ def _load_standalone_runs(
                 ),
                 env_completeness=str(row.get("env_completeness") or "complete"),
             )
-    return runs_out, primary_receipt
+    return runs_out, receipts
 
 
 def _snapshot_precedes_results(
@@ -774,7 +753,11 @@ def _qualifying_superseded_runs_for_cell(
     validity_by_id: Mapping[str, ValidityResult],
     expected_slug_norm: str,
 ) -> set[str]:
-    """Identify runs of *this cell* superseded by a strictly later run of *this cell* with a non-empty reason."""
+    """Identify runs of *this cell* superseded by a strictly later run of *this cell* with a non-empty reason.
+
+    A superseded run that cannot be found (the cell's evidence cites it, nothing holds its record)
+    has no time to compare; the edge still needs a reason and a replacement that is found.
+    """
     if not cell_all_run_ids or not run_supersession_edges:
         return set()
     adj: dict[str, list[str]] = {}
@@ -787,20 +770,46 @@ def _qualifying_superseded_runs_for_cell(
             continue
         old_run = runs_by_id.get(entity_id)
         new_run = runs_by_id.get(superseded_by_id)
-        if old_run is None or new_run is None:
+        if new_run is None:
             continue
-        if old_run.project_slug.strip().lower() != expected_slug_norm:
+        if old_run is not None and old_run.project_slug.strip().lower() != expected_slug_norm:
             continue
         if new_run.project_slug.strip().lower() != expected_slug_norm:
             continue
         new_val = validity_by_id.get(superseded_by_id)
         if new_val is not None and new_val.is_hidden and new_val.state != "superseded":
             continue
-        if not _is_strictly_later(new_run, old_run):
+        if old_run is not None and not _is_strictly_later(new_run, old_run):
             continue
         adj.setdefault(entity_id, []).append(superseded_by_id)
 
     return set(adj.keys())
+
+
+def _lost_run_may_predate(
+    manifests: Sequence[Mapping[str, Any]],
+    found_runs: Mapping[str, Run],
+    context: GradeContext,
+) -> bool:
+    """Whether a result nobody can date any more may be older than the declaration it would read as.
+
+    Cell evidence does not name a declaration version. So a run that cannot be found counts
+    against registration when the record has had more than one version, or when its evidence was
+    stored before the first one.
+    """
+    lost = [m for m in manifests if str(m.get("run_id", "")) not in found_runs]
+    declared = [
+        e
+        for e in context.ledger_entries
+        if e.kind == KIND_DECLARATION and e.record_id == context.record_id
+    ]
+    if not lost or not declared:
+        return False
+    if len({e.declaration_sha256 for e in declared}) > 1:
+        return True
+    stored = [str(m.get("created_at") or "") for m in lost]
+    first = datetime.fromisoformat(declared[0].appended_at)
+    return any(s and datetime.fromisoformat(s) < first for s in stored)
 
 
 PRECISION_BLOCKING_FLAGS = frozenset(
@@ -3602,6 +3611,57 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
+    """Drop from *replayed* what a headline reads and a result of an older version does not hold."""
+    held = {str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c}
+    for cell in replayed.get("cells") or ():
+        if str(cell.get("cell_id")) not in held:
+            cell.pop("port_refused_inputs", None)
+    marked = {str(c.get("cell_id")) for c in stored.get("cells") or () if "counted" in c}
+    for cell in replayed.get("cells") or ():
+        if str(cell.get("cell_id")) not in marked:
+            cell.pop("counted", None)
+    base = replayed.get("grade_inputs", {}).get("chained_base")
+    old = (stored.get("grade_inputs") or {}).get("chained_base") or {}
+    if isinstance(base, dict):
+        for key in BASE_HEADLINE_KEYS:
+            if key not in old:
+                base.pop(key, None)
+
+
+def _drop_headline_counts(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
+    """Drop ``headline_counts`` where the stored result, or its dual display, holds none."""
+    if "headline_counts" not in stored:
+        replayed.pop("headline_counts", None)
+    dual = replayed.get("dual_display_result")
+    if isinstance(dual, dict) and "headline_counts" not in (
+        stored.get("dual_display_result") or {}
+    ):
+        replayed["dual_display_result"] = {k: v for k, v in dual.items() if k != "headline_counts"}
+
+
+def _named_differences(
+    replayed: Mapping[str, Any], stored: Mapping[str, Any], stage_source: Callable[[], str]
+) -> list[str]:
+    """Why a regenerated result can differ although no evidence did: what was read around it."""
+    named: list[str] = []
+    old = {g.get("code"): g.get("stage") for g in stored.get("gates") or ()}
+    changed = [
+        f"{g.get('code')} {old.get(g.get('code'))} stored, {g.get('stage')} now"
+        for g in replayed.get("gates") or ()
+        if old.get(g.get("code")) != g.get("stage")
+    ]
+    if changed:
+        named.append(f"gate stages differ ({'; '.join(changed)}), read from {stage_source()}")
+    base_now = (replayed.get("grade_inputs") or {}).get("chained_base")
+    if base_now != (stored.get("grade_inputs") or {}).get("chained_base"):
+        named.append(
+            "what the store shows of the chained base changed since this result was graded "
+            "(a result removed or added); regrade the record"
+        )
+    return named
+
+
 def _evaluate_cell(
     *,
     declaration: Mapping[str, Any],
@@ -3693,6 +3753,7 @@ def _evaluate_cell(
     saw_failed_run_status = False
     saw_terminal_without_evidence = False
     saw_unknown_run = False
+    lost_runs: list[str] = []  # cell evidence whose run is in neither the catalog nor a receipt
     saw_wrong_project = False
     evidence_run_ids: list[str] = []
 
@@ -3737,6 +3798,7 @@ def _evaluate_cell(
             continue
         if run is None:
             saw_unknown_run = True
+            lost_runs.append(rid)
             continue
         if run.project_slug.strip().lower() != expected_slug_norm:
             saw_wrong_project = True
@@ -3865,6 +3927,8 @@ def _evaluate_cell(
         }
     if qualifying_superseded:
         base_row["superseded_run_ids"] = sorted(qualifying_superseded)
+        if not_found := sorted(r for r in qualifying_superseded if r not in runs_by_id):
+            base_row["superseded_runs_not_found"] = not_found
 
     per_run_evals: list[dict[str, Any]] = []
     instrumentation = str(declaration.get("parity", {}).get("instrumentation", "instrumented"))
@@ -3876,7 +3940,7 @@ def _evaluate_cell(
     if is_waived:
         base_row["verdict"] = "waived"
         base_row["flags"] = list(extra_flags)
-    elif bool(plan_cell.get("not_exposed", False)):
+    elif bool(plan_cell.get("not_exposed", False)) and not lost_runs:
         base_row["verdict"] = "not_covered"
         if instrumentation == "black_box":
             base_row["flags"] = [FLAG_NOT_EXPOSED, *extra_flags]
@@ -4406,6 +4470,11 @@ def _evaluate_cell(
         base_row["verdict"] = verdict
         base_row["flags"] = flags
 
+    if base_row.get("per_input_results"):
+        refused = port_refused_inputs(usable_manifests, base_row["per_input_results"])
+        if refused is not None:
+            base_row["port_refused_inputs"] = refused
+
     # A recorded call that raised never disappears, whatever the other calls and runs returned.
     if base_row["verdict"] not in ("waived", "not_covered"):
         raised_by_manifest = [
@@ -4507,6 +4576,21 @@ def _evaluate_cell(
             for fl in tier_flags:
                 if fl not in base_row["flags"]:
                     base_row["flags"].append(fl)
+
+    # A cell with evidence that cannot be read is not one without evidence: the lost result may have
+    # failed. Neither leaving it out nor passing on the rest is known to be right.
+    if lost_runs and base_row["verdict"] != "waived":
+        if base_row["verdict"] in ("pass", "not_run", "not_covered"):
+            base_row["verdict"] = "inconclusive"
+        named = ", ".join(sorted(set(lost_runs)))
+        base_row["reason"] = (
+            f"evidence of run {named} is in the store but the run is in neither the catalog nor "
+            "a readable receipt: ingest its bundle again (bth parity ingest), or, for a run from "
+            "a catalog, grade with the catalog that holds it. If it cannot be had again, supersede "
+            "it by a run that replaces it: bth parity supersede --record "
+            f"{declaration.get('parity', {}).get('record_id', '<record>')} --from-run "
+            f"{sorted(set(lost_runs))[0]} --to-run <run id> --reason <why>"
+        )
 
     if cell_ev_levels_out is not None:
         cell_ev_levels_out[cell_id] = tuple(str(ev["evidence_level"]) for ev in per_run_evals)
@@ -5204,6 +5288,7 @@ def _build_result_payload(
         if rid not in results_clock_run_ids:
             results_clock_run_ids.append(rid)
     unfiltered_manifest_run_ids = frozenset(str(m["run_id"]) for m in manifests if m.get("run_id"))
+    all_manifests = manifests
     if evidence_run_ids is not None:
         allowed_runs = set(evidence_run_ids)
         manifests = [m for m in manifests if m.get("run_id") in allowed_runs]
@@ -5225,29 +5310,24 @@ def _build_result_payload(
         for rid in rids:
             if str(rid) not in results_clock_run_ids:
                 results_clock_run_ids.append(str(rid))
-    standalone_runs, standalone_receipt = _load_standalone_runs(store, record_id=record_id)
-    standalone_run_ids: set[str] = {
-        str(r["id"])
-        for r in ((standalone_receipt or {}).get("runs") or ())
-        if isinstance(r, Mapping) and r.get("id")
-    }
-    standalone_not_exposed: set[str] = {
-        str(cid) for cid in ((standalone_receipt or {}).get("not_exposed_cells") or ())
-    }
-    standalone_anchor = (
-        standalone_receipt.get("bundle_anchor") if isinstance(standalone_receipt, Mapping) else None
-    )
-    standalone_canon_sha = (
-        str(standalone_receipt["canonical_declaration_sha256"])
-        if isinstance(standalone_receipt, Mapping)
-        and standalone_receipt.get("canonical_declaration_sha256")
-        else None
-    )
+    standalone_runs, standalone_receipts = _load_standalone_runs(store, record_id=record_id)
+    standalone_by_run = receipts_by_run(standalone_receipts)
+    standalone_run_ids: set[str] = set(standalone_by_run)
     graded_decl_canon_sha = hashlib.sha256(
         json.dumps(
             dict(declaration), sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
     ).hexdigest()
+
+    # A cell is not exposed only if nothing in the store is evidence for it. With several ingests, one
+    # made for another version of the declaration says nothing about this one.
+    standalone_not_exposed: set[str] = {
+        str(cid)
+        for receipt in standalone_receipts
+        if len(standalone_receipts) == 1
+        or receipt.get("canonical_declaration_sha256") == graded_decl_canon_sha
+        for cid in receipt.get("not_exposed_cells") or ()
+    } - {str(m["cell_id"]) for m in all_manifests}
 
     clock_runs_by_id = (
         _load_runs_by_id(
@@ -5501,8 +5581,10 @@ def _build_result_payload(
                 run,
                 entries_by_sha,
                 standalone_run_ids=standalone_run_ids,
-                standalone_anchor=standalone_anchor,
-                standalone_canon_sha=standalone_canon_sha,
+                standalone_anchor=standalone_by_run.get(rid, {}).get("bundle_anchor"),
+                standalone_canon_sha=standalone_by_run.get(rid, {}).get(
+                    "canonical_declaration_sha256"
+                ),
                 graded_decl_canon_sha=graded_decl_canon_sha,
                 graded_decl_sha=decl_sha,
                 ledger={e.entry_id: e for e in grade_context.ledger_entries},
@@ -5568,6 +5650,8 @@ def _build_result_payload(
         first_has_prior_runs=first_has_prior_runs,
         runs=[clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id],
     )
+    if _lost_run_may_predate(manifests, clock_runs_by_id, grade_context):
+        registered_sha = None
     registered_decl: dict[str, Any] | None = None
     if registered_sha is not None:
         if registered_sha == baseline_sha and first_decl is not None:
@@ -5990,7 +6074,9 @@ def _build_result_payload(
     if primary_ref.get("kind") == "chained_record":
         base_res_info = resolve_chained_base_result(primary_ref, store.root, env_cache)
         if base_res_info["status"] == "ok" and isinstance(base_res_info.get("result"), Mapping):
-            chained_base_axes = extract_chained_base_axes(base_res_info["result"])
+            chained_base_axes = extract_chained_base_axes(
+                with_base_gaps(base_res_info["result"], store.root)
+            )
         else:
             chained_base_axes = {"status": str(base_res_info["status"])}
             if base_res_info["status"] == "unresolved":
@@ -6184,6 +6270,17 @@ def _build_result_payload(
         registered_exploratory_cell_ids=registered_exp_cids,
         chained_base=chained_base_axes,
     )
+    # The headline counts what the clauses count: mark the cells they leave out.
+    for cell in evaluated_cells:
+        if not cell_is_counted(
+            cell,
+            badge_min_tier=str(
+                declaration.get("parity", {}).get("badge_min_tier", "production_shape")
+            ),
+            registered_exploratory=registered_exp_cids,
+            has_registered_declaration=registered_sha is not None,
+        ):
+            cell["counted"] = False
     if all_superseded_runs:
         cell_counts["superseded_runs"] = len(all_superseded_runs)
     unprobed_k = len(unprobed_assumption_ids(declaration))
@@ -6370,8 +6467,10 @@ def _build_result_payload(
                             run,
                             entries_by_sha,
                             standalone_run_ids=standalone_run_ids,
-                            standalone_anchor=standalone_anchor,
-                            standalone_canon_sha=standalone_canon_sha,
+                            standalone_anchor=standalone_by_run.get(rid, {}).get("bundle_anchor"),
+                            standalone_canon_sha=standalone_by_run.get(rid, {}).get(
+                                "canonical_declaration_sha256"
+                            ),
                             graded_decl_canon_sha=graded_decl_canon_sha,
                             graded_decl_sha=decl_sha,
                             ledger={e.entry_id: e for e in grade_context.ledger_entries},
@@ -6615,6 +6714,17 @@ def _build_result_payload(
             if mode_str == "confirmatory" or as_registered_confirmatory:
                 # The as-registered result is held by every note, of either scope.
                 apply_order_problems(first_cells, order_notes(cleared_run_ids))
+            # The headline of this evaluation counts its own cells, under its own tiers.
+            for c in first_cells:
+                if not cell_is_counted(
+                    c,
+                    badge_min_tier=str(
+                        dual_decl.get("parity", {}).get("badge_min_tier", "production_shape")
+                    ),
+                    registered_exploratory=None,
+                    has_registered_declaration=(dual_basis == "registered"),
+                ):
+                    c["counted"] = False
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6693,6 +6803,7 @@ def _build_result_payload(
                 "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
+                "headline_counts": headline_counts(first_cells),
             }
             if baseline_sup:
                 dual_display_result["runs_superseded"] = True
@@ -6857,6 +6968,7 @@ def _build_result_payload(
         "dirty_evidence_run_ids": dirty_evidence_run_ids,
         **({"implementation_weights": verified_weights} if verified_weights is not None else {}),
         "cells": evaluated_cells,
+        "headline_counts": headline_counts(evaluated_cells),
         "components": components_list,
         "consistency_flags": consistency_flags,
         "first_divergence": first_divergence,
@@ -6891,16 +7003,21 @@ def _build_result_payload(
         payload["discrepancy_adjudications"] = dict(g21_res["adjudications"])
     if isinstance(g21_res.get("attribution"), Mapping) and g21_res["attribution"].get("present"):
         payload["attribution"] = dict(g21_res["attribution"])
-    if standalone_receipt is not None and any(
-        rid in standalone_run_ids for rid in referenced_run_ids
-    ):
+    used_receipts = list(
+        {
+            id(standalone_by_run[rid]): standalone_by_run[rid]
+            for rid in referenced_run_ids
+            if rid in standalone_by_run
+        }.values()
+    )
+    if used_receipts:
         payload["provenance"] = "standalone"
-        payload["self_attested_ordering"] = bool(
-            standalone_receipt.get("self_attested_ordering", False)
+        payload["self_attested_ordering"] = any(
+            bool(r.get("self_attested_ordering", False)) for r in used_receipts
         )
-        establish_block = standalone_receipt.get("what_this_run_can_and_cannot_establish")
-        if isinstance(establish_block, Mapping):
-            payload["what_this_run_can_and_cannot_establish"] = dict(establish_block)
+        block = establish_block(used_receipts)
+        if block is not None:
+            payload["what_this_run_can_and_cannot_establish"] = block
     return payload
 
 
@@ -7750,12 +7867,15 @@ def grade_parity_record(
                 recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
                 reexec_meta_out=reexec_meta if reexecute else None,
             )
+        # A result stored without the headline's counts is not rewritten to hold them.
+        _drop_headline_counts(replayed, existing_obj)
         added_problems: list[dict[str, str]] = []
         if predates_rule:
             # Compare with what such a result holds: none of the keys added since.
             added_problems = replayed.pop("negative_control_problems", [])
             replayed.pop("negative_controls_untied", None)
             replayed.pop("raised_calls", None)
+            _drop_headline_keys(replayed, existing_obj)
             replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
         if added_problems and replayed_bytes != existing_bytes:
@@ -7810,6 +7930,12 @@ def grade_parity_record(
                 # Content differs. The cause is content, so the error is the plain verify error; any
                 # environment difference is named only as a secondary line (spec §3.11, revision 11).
                 message = f"Result verification failed: regenerated bytes differ from {out_p}"
+                for named in _named_differences(
+                    replayed,
+                    existing_obj,
+                    lambda: mode_state_source(mode_state_dir, start_dir=dpath.parent),
+                ):
+                    message += f"\n{named}"
                 if env_diffs:
                     listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
                     message += f"\nSecondary, not the cause: environment also differs ({listed})"

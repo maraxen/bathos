@@ -21,6 +21,7 @@ from bathos.parity.grader import (
     _is_strictly_later,
     _load_run_supersession_edges,
     _load_runs_by_id,
+    _load_standalone_runs,
 )
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
 from bathos.parity.record_config import ResolvedRecordOptions, resolve_record_options
@@ -358,7 +359,25 @@ def supersede_parity_runs(
                 (str(e["entity_id"]), str(e["superseded_by_id"])) for e in proposed_edges
             ]
 
+        # A run that the record's evidence cites but that nothing holds any more may be superseded
+        # when both ends are named, and the replacement is a run that can be read.
+        standalone, _receipts = _load_standalone_runs(store, eff_record_id)
         for old_rid, new_rid in pairs_to_write:
+            known: set[str] = set()
+            if (
+                clean_from
+                and clean_to
+                and old_rid in cells_by_run
+                and old_rid not in runs_by_id
+                and old_rid not in standalone
+            ):
+                new_known = new_rid in runs_by_id or new_rid in standalone
+                if not new_known or not cells_by_run[old_rid] & cells_by_run.get(new_rid, set()):
+                    raise ParitySupersedeError(
+                        f"Run {old_rid!r} cannot be found: superseding it needs --to-run to name a "
+                        "run that can be found and has evidence for the same cell"
+                    )
+                known = {old_rid, new_rid}
             edge = add_supersession_edge(
                 entity_type="run",
                 entity_id=old_rid,
@@ -367,6 +386,7 @@ def supersede_parity_runs(
                 reason=clean_reason,
                 catalog_dir=cat_dir,
                 workspace_root=ws_root,
+                known_ids=known,
             )
             recorded_edges.append(edge.to_dict())
 

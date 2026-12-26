@@ -32,6 +32,7 @@ from bathos.parity.ledger import (
     read_entries,
     verify_chain,
 )
+from bathos.parity.receipts import RECEIPTS_DIR
 from bathos.parity.store import (
     _HEX64_RE,
     ParityBundleIntegrityError,
@@ -39,6 +40,7 @@ from bathos.parity.store import (
     atomic_write_bytes,
     require_parity_store,
     resolve_start_dir,
+    validate_safe_store_segment,
 )
 from bathos.sync import _SSH_BASE, _SYNC_TIMEOUT_S, _communicate_rsync, _popen_rsync_watchdog
 from bathos.telemetry import event
@@ -332,6 +334,50 @@ def collect_evidence_referenced_blobs(evidence_root: Path) -> tuple[set[str], se
     return required, all_shas
 
 
+def _staged_receipts(
+    stage_dir: Path, local_root: Path
+) -> tuple[list[tuple[Path, str]], set[str]]:
+    """Receipts to install, and the blobs their runs name.
+
+    A receipt is never rewritten: one that differs here from the remote's copy refuses the sync.
+    """
+    to_install: list[tuple[Path, str]] = []
+    blobs: set[str] = set()
+    for staged_file, rel_posix in _collect_and_verify_staged_tree(stage_dir, label="receipts"):
+        if not rel_posix.endswith(".json"):
+            continue
+        try:
+            body = json.loads(staged_file.read_text(encoding="utf-8"))
+            runs = [r for r in body["runs"] if isinstance(r, Mapping)]
+            if "/" not in rel_posix:
+                # A remote on 0.24.0 keeps one file per record and rewrites it on each ingest:
+                # keep each version under its first run, so none replaces another here.
+                first = validate_safe_store_segment(str(runs[0]["id"]), "run_id")
+                old = local_root / RECEIPTS_DIR / rel_posix
+                if old.is_file() and old.read_bytes() == staged_file.read_bytes():
+                    continue
+                rel_posix = f"{rel_posix.removesuffix('.json')}/{first}.json"
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            raise ParityBundleIntegrityError(
+                f"Pulled run receipt {rel_posix!r} is unreadable: {exc}"
+            ) from exc
+        dest = local_root / RECEIPTS_DIR / rel_posix
+        if os.path.islink(dest):
+            raise ParityBundleIntegrityError(f"Refusing symlinked local run receipt: {dest}")
+        for named in (body.get("declaration_sha256"), *(r.get("env_blob_sha256") for r in runs)):
+            if isinstance(named, str) and _HEX64_RE.match(named):
+                blobs.add(named)
+        if dest.is_file():
+            if dest.read_bytes() != staged_file.read_bytes():
+                raise ParityBundleIntegrityError(
+                    f"Run receipt {rel_posix!r} differs between the local store and the remote; "
+                    "a run id names one run. Nothing was pulled."
+                )
+            continue
+        to_install.append((staged_file, rel_posix))
+    return to_install, blobs
+
+
 def _collect_and_verify_staged_tree(stage_dir: Path, *, label: str) -> list[tuple[Path, str]]:
     """Verify every staged entry is a regular file or real dir (no symlinks/special files)."""
     regular_files: list[tuple[Path, str]] = []
@@ -522,7 +568,11 @@ def sync_parity_store(
             missing_required_blobs=(),
         )
 
-    remote_dirs_to_create = [remote_store_path, f"{remote_store_path}/evidence"]
+    remote_dirs_to_create = [
+        remote_store_path,
+        f"{remote_store_path}/evidence",
+        f"{remote_store_path}/{RECEIPTS_DIR}",
+    ]
     remote_dirs_to_create.extend(f"{remote_store_path}/{sub}" for sub in pushed_dirs)
     remote_dirs_to_create.extend(f"{remote_store_path}/{chain}" for chain in _CHAINS)
     _ensure_remote_dirs(host, remote_dirs_to_create)
@@ -603,6 +653,20 @@ def sync_parity_store(
         )
         staged_ev_files = _collect_and_verify_staged_tree(stage_ev, label="evidence")
 
+        # Receipts of parity-run runs: without them the pulled evidence names unknown runs.
+        stage_receipts = stage_root / RECEIPTS_DIR
+        stage_receipts.mkdir(parents=True, exist_ok=True)
+        rc_src = _format_rsync_remote(host, f"{remote_store_path}/{RECEIPTS_DIR}/")
+        rc_dst = str(stage_receipts) + "/"
+        transferred += _run_rsync_cmd(
+            _build_rsync_cmd(rc_src, rc_dst),
+            direction="pull",
+            remote_name=chosen_remote,
+            src=rc_src,
+            dst=rc_dst,
+        )
+        new_receipts, receipt_blobs = _staged_receipts(stage_receipts, local_store.root)
+
         local_evidence = local_store.root / "evidence"
         if os.path.islink(local_evidence):
             raise ParityBundleIntegrityError(
@@ -610,8 +674,8 @@ def sync_parity_store(
             )
         req_stage, all_stage = collect_evidence_referenced_blobs(stage_ev)
         req_local, all_local = collect_evidence_referenced_blobs(local_evidence)
-        required_shas = req_stage | req_local
-        all_shas = all_stage | all_local
+        required_shas = req_stage | req_local | receipt_blobs
+        all_shas = all_stage | all_local | receipt_blobs
 
         blobs_to_pull = sorted(sha for sha in all_shas if not local_store.has(sha))
         verified_blobs: dict[str, bytes] = {}
@@ -676,6 +740,11 @@ def sync_parity_store(
                         f"Refusing symlink in local parity evidence: {dest_file}"
                     )
                 continue
+            atomic_write_bytes(dest_file, staged_file.read_bytes())
+
+        for staged_file, rel_posix in new_receipts:
+            dest_file = local_store.root.joinpath(RECEIPTS_DIR, *rel_posix.split("/"))
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(dest_file, staged_file.read_bytes())
 
         missing_required_blobs = sorted(

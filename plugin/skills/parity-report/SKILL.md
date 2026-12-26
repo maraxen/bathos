@@ -97,6 +97,10 @@ bth parity audit --parity-store <store_dir> --json
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
+- Ingest every run of a record, one bundle at a time: each keeps its own receipt under `<store>/standalone_runs/<record_id>/`. Ingesting a bundle again changes nothing; a run id that comes back with other content is refused.
+- `RUN NOT FOUND` (cell `inconclusive`): the store holds evidence of a run that has no readable receipt and is in no catalog. Ingest that run's bundle again, then regrade. A store ingested with 0.24.0 needs every bundle ingested again. Only if the bundle cannot be had again, supersede the run with a real replacement for the same cell (`bth parity supersede --record <id> --from-run <lost> --to-run <run> --reason <why>`); this is the user's decision, and the report says "run not found".
+- `parity-run` cannot make evidence for a `pooling_rule = "per_input"` cell, and `ingest` refuses such a cell. Write it with `write_cell_evidence(per_input=...)`.
+
 **Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs> --compared-calls <records.json>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
 
 A control counts only when all of these hold. The result lists each one that does not under `negative_control_problems`, with the reason.
@@ -175,11 +179,30 @@ bth parity audit result.parity.result.json \
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
   - Bundles from separately graded projects need one import store each, or one shared grading store.
   - A store that imported with bathos 0.24.0 is not repaired by importing again: import into a new store.
+  - Export carries the `parity-run` receipts (`portable_record.v1.1`; bathos 0.24.0 refuses such a bundle) and refuses when an evidence run is in neither the catalog nor a receipt. `bth parity sync` pulls the receipts too.
+  - Import never writes a catalog. To grade or `--verify` again on the importing machine, also move the catalog runs the record cites (such as negative-control runs) with `bth bundle export <run_id> --include-outputs` and `bth bundle import` (a log-mode catalog).
 - Check `bth parity stale <record_id> --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json` and `bth parity readiness <record_id> --bar preprint|submission --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json --report-path report.parity.report.json` before citing a report.
 
 ### 8. Run an independent subagent review (before citing)
 
 After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
+
+## Reading the headline
+
+A passing result says what is missing beside the pass word. The stored clause value stays `PASSES`; the badge, report, history, claim messages, readiness and `bth parity grade` show:
+
+| Headline | Meaning |
+|---|---|
+| `PASSES (PARTIAL: 2 not run)` | 2 required **cells** have no verdict because they never ran. A bare number means cells. |
+| `PASSES (PARTIAL: 2 inputs not run)` | No run wrote a result for 2 inputs of a counted per-input cell. |
+| `PASSES (PARTIAL: 1 not run in base chain-a-v1)` | A record further down the `chained_record` chain is partial; the name says which. |
+| `PASSES (base chain-a-v1 coverage unknown: regrade)` | A chained record graded before 0.24.1 did not keep what its base missed. Regrade it. Where the base result cannot be read from this store the text says `restore its base result, then regrade`. |
+| `PASSES (coverage unknown: regrade)` | A result of 0.24.0 or earlier that can be read two ways about which cells it counted, or the `as registered` side of any dual display graded before 0.24.1. Regrade it. |
+| `PASSES (2 inputs refused by the port)` | A passing per-input use tolerated port refusals (`refused by one side` when a 0.24.0 result cannot say which). |
+
+In a dual display each side counts its own gaps: the `as registered` text names what the registered declaration's run missed, even where an amendment dropped those inputs or cells.
+
+Only what the verdict counts is named: exploratory cells and cells below `badge_min_tier` are not, and waived or not-covered cells are not "not run". A partial record, or one whose coverage (its own or a base's) is unknown, does not satisfy a claim binding or readiness criterion C10. The `PARTIAL` verdict of `bathos-literature-parity` is a different thing (accepted deviations in a literature reproduction).
 
 ## Reference Guides (Load on Demand)
 
