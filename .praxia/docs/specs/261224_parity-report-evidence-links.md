@@ -360,7 +360,7 @@ be checked", so a gap in one planted error never hides a broken result of anothe
 | 5 | The cell already fails without the error | Not checked | "fails here without the planted error too" |
 | 6 | Result inconclusive | Not checked | "too few samples at this size" |
 | 7 | The check fails it, and no value has a ratio in either size (exact comparison, limit 0) | Met | "caught 5 changed values" |
-| 8 | The check fails it, but only must-match values show it; or the compared size is at 1 or below | Not checked | "caught only at values that must match exactly", or "failed, but the error was under the limit in the port" |
+| 8 | The check fails it, but only must-match values show it; or the compared size is at 1 or below, or empty | Not checked | "caught only at values that must match exactly", or "failed, but the error was under the limit in the port" |
 | 9 | The check fails it; planned above 1 and up to 2 | Met | "caught an error of 1.4 × the limit (1.6 in the compared outputs)" |
 | 10 | The check fails it; planned above 2 | Not checked | "smallest error caught: 3 × the limit" |
 | 11 | The check passes it; compared at 1 or below, or empty | Not checked | "masked by the port's own error" if planned minus the size of that error is at most 1. Otherwise "smaller in the port, cause unknown" |
@@ -415,7 +415,7 @@ first line that fits:
 | Caught | The verdict is `fail` in at least one cell |
 | Gap | The verdict is `inconclusive` in at least one cell |
 | Smaller in the port | In at least one cell the error was over the limit in the original (planned above 1, or a must-match value changed), the port's output did change, and the compared size is at 1 or below, or empty, with no must-match value that differs. A gap; print the wording of row 11 |
-| Gap | The planned size is not recorded, the compared size is at 1 or below or empty in every cell that counts, and no must-match value differs. Nobody can tell whether the check is blind or the error only became smaller in the port |
+| Gap | The planned size is not recorded for any cell, the compared size is at 1 or below or empty in every cell that counts, and no must-match value differs. Nobody can tell whether the check is blind or the error only became smaller in the port |
 | Unnoticed | Everything else: `pass` in every cell that counts |
 
 | For the use, first line that fits | Reads |
@@ -453,7 +453,7 @@ against this list, and so is the campaign's script.
 | Sound, only a large error tried | 3 | 0.1 | 3.1 | pass → fail | Gap (10) | Noticed |
 | Sound, port not run with the error | 1.4 | – | not recorded | – | Gap (4) | Gap |
 | Older record, exact or not | not recorded | 0.1 | 1.6 | pass → fail | Gap (4) | Noticed |
-| Older record, error passed under the limit | not recorded | 0.1 | 0.8 | pass → pass | Gap (4) | Gap |
+| Older record, small compared size | not recorded | 0.1 | 0.8 | pass → pass | Gap (4) | Gap |
 | Already fails without the error | 1.4 | 1.2 | 2.6 | fail → fail | Gap (5) | Gap |
 | Exact, the error happens to repair a wrong value | empty | empty | empty | fail → pass | Gap (5) | Gap |
 | **Noisy port,** result inconclusive | 1.4 | 0.2 | 1.2 | pass → inconclusive | Gap (6) | Gap |
@@ -467,7 +467,7 @@ against this list, and so is the campaign's script.
 | Blind: NaN only in the port, passed | 0.1 | 0 | 0.1 | pass → pass | **Broken** (2) | NE |
 | Planned file missing, error passed | listed, missing | 0.1 | 1.3 | pass → pass | **Broken** (2) | Gap |
 | Compared file missing | 0.8 | – | listed, missing | – | Gap (3) | Gap |
-| Fails although the error fell under the limit | 1.4 | 0 | 0.9 | pass → fail | Gap (8) | Noticed |
+| Fails, but the error is under the limit in the port | 1.4 | 0 | 0.9 | pass → fail | Gap (8) | Noticed |
 | Caught only because a NaN appears | 1.4 | 0 | 0.2 | pass → fail | Gap (8) | Noticed |
 | **Untried check B;** A misses the error | A: 0.02 | 0.01 | A: 0.03 | A: pass → pass | A: gap (4); B: gap (4) | NE |
 | Untried check B; A catches it | A: 1.4 | 0.1 | A: 1.5 | A: pass → fail | A: met (9); B: gap (4) | Noticed |
