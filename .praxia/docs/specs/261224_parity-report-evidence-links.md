@@ -375,7 +375,8 @@ includes behavioural uses because today any changed value counts as caught, what
   planned size recorded too late does not count. A listed file that is missing or altered is row 3.
 - **Per check,** one cell where the rule is met is enough, unless another is broken. The page prints "met in 1 of 40 cells".
 - **Per use,** each check that the conclusion rests on needs its own met cell. These are all checks in the use file, plus any
-  check of the declaration for this use that the file does not list. A check without one is a gap and gets its own
+  check of the declaration for this use that the file does not list. A check that the declaration gives to another use does not
+  count here. A check without one is a gap and gets its own
   line: "Check B: no error near the limit is recorded". A broken check makes the use "Not established", even if another is met.
 - **All recorded attempts are listed.** Only planned sizes recorded before the compared one count, so sizing again afterwards
   cannot turn a broken result into a gap. If several count, the first is used. Of several compared ones the last counts,
@@ -384,10 +385,11 @@ includes behavioural uses because today any changed value counts as caught, what
   A change to the planted error's own code is none either; it needs a new `control_id`.
   After a repair of the port or the harness, the earlier planned size still serves.
 - **A mistake in the planted error itself** can cause row 1: the error never reached the output. A corrected error replaces that
-  result, and an "unnoticed" that rests on it, if it has the same fault and scale, a new `control_id` that names the old one, and
-  both sizes recorded again. The old attempt stays listed. A row 2 result is never replaced this way.
-- **A planned size recorded after the first grade** is a gap, "sized after the results". In two cases it counts and is no gap, but
-  keeps that label: the record was graded before this format existed, or the check was repaired. Fault, scale, metric and limit must be
+  result, and an "unnoticed" that rests on it, if it has the same fault and scale, a new `control_id` whose file names the old
+  one in `corrects_control_id`, and both sizes recorded again. The old attempt stays listed. A row 2 result is never replaced this way.
+- **A planned size recorded after the first grade** is a gap, "sized after the results". In three cases it counts and is no gap,
+  but keeps that label: the record was graded before this format existed, the check was repaired, or it corrects a mistake in the
+  planted error (below). Fault, scale, metric and limit must be
   those of the stored control, and a compared entry must follow it. Such a size never clears a broken result.
 - **Each planted error has a short reason:** how the mistake could really arise, why it would go unnoticed, which decision it
   changes. It shows beside the error.
@@ -468,6 +470,7 @@ against this list, and so is the campaign's script.
 | **Blind check:** the metric hardly moves | 0.02 | 0.01 | 0.03 | pass → pass | Gap (4) | NE |
 | Blind, port not run with the error | 0.4 | – | not recorded | – | Gap (4) | NE |
 | Blind: identical output | 1.4 | 0.1 | 0.1 | pass → pass | **Broken** (1) | NE |
+| Planted error had a bug (row 1), then corrected | 1.4 | 0.1 | 1.5 | pass → fail | Met (9), "sized after the results" if a grade came first | Noticed |
 | Blind: over the limit and passed | 1.4 | 0.1 | 1.3 | pass → pass | **Broken** (2) | NE |
 | Limit in the file is not the graded one | 1.4 | 0.1 | 1.5 | pass → pass | Gap (3) | Gap |
 | Only the planned size is empty | empty | 0.1 | 1.6 | pass → fail | Gap (8) | Noticed |
@@ -496,7 +499,7 @@ writer refuses a name that exists; ids are read from the content, never from the
 This spec repeats only what the report reads. Every file holds `record_id`, `use_id`, `run_id` and `tool_version`. If the two
 specs differ on a field, the companion's wins and this one is corrected.
 
-The planned entry must come before the compared one and before the first grade, except that the two cases above may come after
+The planned entry must come before the compared one and before the first grade, except that the three cases above may come after
 the first grade. "Caught" is the
 `verdict` in the compared file, not the negative control's. Export and `bth parity sync` copy named folders only, so both need
 this one added; otherwise another machine reads "file missing".
@@ -510,6 +513,7 @@ this one added; otherwise another machine reads "file missing".
 | `measured_on` | `original`, or `port` where the original cannot be changed. For `compared` always `port` |
 | `fault`, `scale`, `metric`, `limit`; optional `planted_where` | As used |
 | `reason` | One short text. Empty: the mark "reason for this planted error not given" |
+| optional `corrects_control_id` | The `control_id` of the row 1 attempt that this one corrects. Empty: it corrects nothing |
 | optional `named_error` | The `id` of an entry in the use file |
 | `code.port`, `code.check`, `code.harness`, `code.fault` | `fault` is the planted error's own code. Each with `repository`, `commit` and `files[]` (`path`, `sha256`). Code nodes link to these |
 | `reference_…`, `unchanged_…`, `changed_…`, each with `sha256` and `run_id` | The original's output, and the same side's output without and with the error, same seeds |
@@ -532,7 +536,7 @@ this one added; otherwise another machine reads "file missing".
 
 | File | Fields read |
 |---|---|
-| Use | `use_line`, `judgement_id`, `trace`; `checks[]`: `check_id`, `metric`, `limit`, `output`; `named_errors[]`: `id`, `error`, `fault`, `decision_scale`, `unit`, `size_from`, `trace`. A check of the declaration that is not listed is a gap |
+| Use | `use_line`, `judgement_id`, `trace`; `checks[]`: `check_id`, `metric`, `limit`, `output`; `named_errors[]`: `id`, `error`, `fault`, `decision_scale`, `unit`, `size_from`, `trace`. A check that the declaration gives to this use and the file does not list is a gap |
 | Scope | `stage`, `plan_sha256`; `axes[]` with the needed and stated range; `inputs[]` with values and end state; `result[]` with the tested range, count, largest untested interval and values not tested; `pairs[]`. The last version is used. It adds "narrowed after results" if a version before the first grade stated more, or "stated after the results" if no version came before the first grade |
 | Speed | `claim`, `judgement_id` or `reasons_sha256`, `timing_run_id`, `results[]`; `cells[]` with side, `comparator`, size, conditions, times, `end_state` and `accuracy`; `extrapolated[]` |
 
@@ -632,7 +636,7 @@ the page alone. The owner judges both.
 | No worked cases | One list for both implementations | The review found cases that two rules decided differently |
 | Cells with some zero, NaN or infinite values not covered | Such values must match in per-value comparisons; one new gap | The ratio is undefined there. This adds a way to read "broken" |
 | A repair is a different commit | Changed files | An unrelated commit would have counted |
-| A late planned size is always a gap | Counts in two labelled cases | Older records could never close the gap |
+| A late planned size is always a gap | Counts in three labelled cases | Older records could never close the gap |
 | Rule 3 counts as broken for every statistical claim | A gap | Owner. The tool cannot tell, and sound ports were blocked too |
 | No reason for a planted error | Shown beside it; missing is a mark | Owner |
 | Speed as a sentence | Ratio computed from measured rows, the sentence only as "claimed" | A typed claim can contradict the rows |
