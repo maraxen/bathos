@@ -21,15 +21,18 @@ from bathos.parity.axes import extract_chained_base_axes
 from bathos.parity.badge import (
     BadgeValidationError,
     ReportLintError,
+    display_badge,
     format_impl_revision,
     format_kind_set,
     format_prior_records_on_pair,
     lint_rendered_text,
+    pins_headline,
     render_t0,
     render_t1,
     split_t1_groups,
     validate_badge,
 )
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
@@ -41,6 +44,7 @@ from bathos.parity.grader import (
 )
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.grader_registry import waiver_matches_cell
+from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_qualifier, record_headline
 from bathos.parity.judgement import (
     LOOSER_SAME_AGENT_RULES,
     SAME_AGENT_RULE_SESSION,
@@ -502,6 +506,7 @@ def build_parity_report(
     portable_context: Any = None,
     withheld_shas: Sequence[str] | frozenset[str] | None = None,
     member_status_overrides: Mapping[Any, Mapping[str, Any]] | None = None,
+    pinned_headline: bool | None = None,
 ) -> BuildReportResult:
     """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge.
 
@@ -715,6 +720,11 @@ def build_parity_report(
         "result_sha256": result_sha,
         "parity_store": store_meta,
         **({"chained_base": chained_base} if isinstance(chained_base, Mapping) else {}),
+        **(
+            {"headline_counts": dict(result["headline_counts"])}
+            if isinstance(result.get("headline_counts"), Mapping)
+            else {}
+        ),
         **({"chained_lineage": chained_lineage} if chained_lineage else {}),
         "parity_metadata": {
             "prong": parity_sec.get("prong"),
@@ -824,6 +834,10 @@ def build_parity_report(
     }
     if result.get("order_unknown"):
         report_body["order_unknown"] = list(result["order_unknown"])
+
+    # `pinned_headline=False` rebuilds, for verification, a report made before the headline rule.
+    if pinned_headline is not False and pins_headline(report_body):
+        report_body["headline"] = record_headline(report_body)
 
     h2 = hashlib.sha256(canonical_report_bytes(report_body)).hexdigest()
     t1 = render_t1(report_body, h2)
@@ -1267,6 +1281,7 @@ def verify_parity_report(
                 optional_sections=rebuild_opt,
                 write=False,
                 pinned_store_meta=recorded_env,
+                pinned_headline="headline" in report,
                 portable_context=portable_context,
                 withheld_shas=sorted(withheld_shas),
                 member_status_overrides=member_status_overrides or None,
@@ -1393,6 +1408,10 @@ def _build_chained_lineage(
             if status == "ok" and isinstance(base_res_obj, Mapping)
             else None
         )
+        if base_axes is not None:
+            # Lineage holds the five axes only; a report rebuilt for verification must match.
+            for key in BASE_HEADLINE_KEYS:
+                base_axes.pop(key, None)
         base_decl = _load_declaration_blob_by_prefix(store, base_id, base_sha12)
         raw_cur_impl = cur_decl.get("implementation")
         cur_impl: Mapping[str, Any] = raw_cur_impl if isinstance(raw_cur_impl, Mapping) else {}
@@ -2656,7 +2675,16 @@ def _overall_verdict_label(report: Mapping[str, Any]) -> str:
     counts = raw_counts if isinstance(raw_counts, Mapping) else {}
     passing = int(counts.get("passing") or 0)
     required = int(counts.get("required") or 0)
-    return f"{passing}/{required} passing"
+    counted = f"{passing}/{required} passing"
+    report = shown_with_base_gaps(report)
+    if not headline_qualifier(report):
+        return counted
+    pending = any(
+        ((c.get("axes") or {}).get("assurance") or {}).get("value") == "PROVISIONAL"
+        for c in report.get("clauses") or ()
+    )
+    prefix = "PROVISIONAL " if pending else ""
+    return f"{prefix}{record_headline(report)} · {counted}"
 
 
 def _render_t2_traceability_markdown(
@@ -2921,7 +2949,8 @@ def render_report_markdown(
 ) -> str:
     """Render deterministic Markdown summary + matrix strictly from report JSON (§9.2)."""
     verify_report_tier_chain_in_memory(report)
-    badge = report["badge"]
+    shown_t0, shown_t1 = display_badge(report)
+    badge = {**report["badge"], "t0": shown_t0, "t1": shown_t1}
     tool = report["tool"]
     impl_rev_disp = format_impl_revision(str(tool["revision"]))
     counts = report["cell_counts"]
@@ -3332,7 +3361,8 @@ def render_report_html(
 ) -> str:
     """Render deterministic self-contained HTML summary + verdict matrix strictly from report JSON (§9.2)."""
     verify_report_tier_chain_in_memory(report)
-    badge = report["badge"]
+    shown_t0, shown_t1 = display_badge(report)
+    badge = {**report["badge"], "t0": shown_t0, "t1": shown_t1}
     tool = report["tool"]
     impl_rev_disp = format_impl_revision(str(tool["revision"]))
     counts = report["cell_counts"]
@@ -4437,7 +4467,11 @@ def show_parity_report(
         cells = [c for c in cells if str(c.get("verdict")) in _PROBLEM_VERDICTS]
     blocking, exceptions = _problem_cells(cells if (cell_id or only_problems) else report.get("cells") or ())
 
-    badge = report.get("badge") if isinstance(report.get("badge"), Mapping) else {}
+    # A 0.24.0 chained report did not keep its base's counts: read them for what is shown.
+    view = shown_with_base_gaps(report, parity_store, root)  # for text only, never hashed
+    raw_badge = report.get("badge")
+    badge: Mapping[str, Any] = raw_badge if isinstance(raw_badge, Mapping) else {}
+    shown_t0, shown_t1 = display_badge(view)
     banner = _l3_verification_banner(
         t3_manifest=t3_manifest,
         store_verified=store_verified,
@@ -4456,7 +4490,7 @@ def show_parity_report(
     }
     if layer_key in {"L0", "L1", "L2", "L3", "all"}:
         slice_out["l0"] = {
-            "overall_verdict": _overall_verdict_label(report),
+            "overall_verdict": _overall_verdict_label(view),
             "evidence_level": report.get("evidence_level"),
             "integrity": banner,
             "standard_version": report.get("standard_version"),
@@ -4510,8 +4544,8 @@ def show_parity_report(
             "t1_sha256": badge.get("t1_sha256"),
             "t2_sha256": badge.get("t2_sha256"),
             "bundle_sha256": report.get("bundle_sha256"),
-            "t0": badge.get("t0"),
-            "t1": badge.get("t1"),
+            "t0": shown_t0,
+            "t1": shown_t1,
         }
         if t3_manifest is not None:
             slice_out["t3_members"] = _summarize_t3_members(

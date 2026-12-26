@@ -12,6 +12,13 @@ from bathos.parity.grader_registry import (
     waiver_matches_cell,
     waiver_target_keys_for_declaration,
 )
+from bathos.parity.headline import (
+    base_gaps,
+    cells_not_run,
+    coverage_unknown,
+    inputs_not_run,
+    port_refusals,
+)
 from bathos.parity.schema import (
     ALL_G_CODES,
     APPLICABLE_G_CODES,
@@ -184,7 +191,6 @@ def compute_axes_and_clauses(
 
     parity_cfg = declaration.get("parity", {})
     badge_min_tier = str(parity_cfg.get("badge_min_tier", "production_shape"))
-    min_rank = DATA_TIER_RANK.get(badge_min_tier, 2)
     auth_ref = resolve_authoritative_reference(declaration) if declaration.get("reference") else {}
     is_experimental = auth_ref.get("kind") == "experimental_data"
 
@@ -236,14 +242,12 @@ def compute_axes_and_clauses(
     all_counted: list[dict[str, Any]] = []
     for raw_cell in cells:
         cell = dict(raw_cell)
-        cell_tier = str(cell.get("data_tier", "toy"))
-        tier_rank = DATA_TIER_RANK.get(cell_tier, 0)
-        is_exp_flag = (
-            str(cell.get("cell_id", "")) in reg_exp_set
-            if reg_exp_set is not None
-            else bool(cell.get("exploratory", False))
-        ) and has_registered_declaration
-        if tier_rank < min_rank or is_exp_flag:
+        if not cell_is_counted(
+            cell,
+            badge_min_tier=badge_min_tier,
+            registered_exploratory=reg_exp_set,
+            has_registered_declaration=has_registered_declaration,
+        ):
             continue
         all_counted.append(cell)
         fallback_from = cell.get("fallback_from")
@@ -703,7 +707,45 @@ def extract_chained_base_axes(base_result: Mapping[str, Any]) -> dict[str, Any]:
         "assurance": weakest_assur,
         "freshness": weakest_fresh,
         "registration": weakest_reg,
+        **_missing_from_base(base_result),
     }
+
+
+def _missing_from_base(base_result: Mapping[str, Any]) -> dict[str, Any]:
+    """What a headline over this base must name, for it and every link below it.
+
+    ``not_run`` is always present: a chained base without it was graded before 0.24.1.
+    """
+    refused, one_side = port_refusals(base_result)
+    not_run = cells_not_run(base_result)
+    own = {"not_run": not_run, "inputs_not_run": inputs_not_run(base_result)}
+    if coverage_unknown(base_result):
+        own["unknown"] = True
+    gaps = [{"record_id": base_result.get("record_id"), **{k: v for k, v in own.items() if v}}]
+    gaps = [g for g in gaps if len(g) > 1] + [dict(g) for g in base_gaps(base_result)]
+    counts = {"gaps": gaps, "port_refusals": refused, "one_side_refusals": one_side}
+    return {"not_run": not_run, **{k: v for k, v in counts.items() if v}}
+
+
+def cell_is_counted(
+    cell: Mapping[str, Any],
+    *,
+    badge_min_tier: str,
+    registered_exploratory: frozenset[str] | None,
+    has_registered_declaration: bool,
+) -> bool:
+    """Whether the clauses count *cell*: its tier reaches the badge's, and it was not registered
+    as exploratory."""
+    if DATA_TIER_RANK.get(str(cell.get("data_tier", "toy")), 0) < DATA_TIER_RANK.get(
+        badge_min_tier, 2
+    ):
+        return False
+    flagged = (
+        str(cell.get("cell_id", "")) in registered_exploratory
+        if registered_exploratory is not None
+        else bool(cell.get("exploratory", False))
+    )
+    return not (flagged and has_registered_declaration)
 
 
 def _apply_chained_floor_to_clauses(

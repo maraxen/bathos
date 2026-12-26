@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.config import default_catalog_dir
+from bathos.parity.badge import display_badge
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
@@ -1841,8 +1842,8 @@ def _import_portable_record(
         "report_path": str(installed_record_paths["report"]),
         "result_path": str(installed_record_paths["result"]),
         "decl_path": str(installed_record_paths["declaration"]),
-        "t0": str(report_obj["badge"]["t0"]),
-        "t1": str(report_obj["badge"]["t1"]),
+        "t0": display_badge(report_obj)[0],
+        "t1": display_badge(report_obj)[1],
         "t1_sha256": str(verify_info["t1_sha256"]),
         "t2_sha256": str(verify_info["t2_sha256"]),
         "bundle_sha256": str(verify_info["bundle_sha256"]),

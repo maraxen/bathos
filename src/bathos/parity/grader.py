@@ -44,9 +44,11 @@ from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
 from bathos.parity.axes import (
     ACTIVE_G_CODES,
+    cell_is_counted,
     compute_axes_and_clauses,
     extract_chained_base_axes,
 )
+from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
@@ -84,7 +86,7 @@ from bathos.parity.g21 import (
     evaluate_g21_record,
     is_bug_compatible_cell,
 )
-from bathos.parity.gate_ladder import load_parity_gate_stages
+from bathos.parity.gate_ladder import load_parity_gate_stages, mode_state_source
 from bathos.parity.grader_checks import (
     apply_default_supplementary_checks,
     apply_manifest_checks_to_eval,
@@ -155,6 +157,7 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
+from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_counts
 from bathos.parity.judgement import (
     SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
@@ -194,6 +197,7 @@ from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.raised_calls import (
     agreed_only_details,
+    port_refused_inputs,
     raise_details,
     refusal_details,
     unagreed_raises,
@@ -3602,6 +3606,59 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
+    """Drop from *replayed* what a headline reads and a result of an older version does not hold."""
+    held = {
+        str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c
+    }
+    for cell in replayed.get("cells") or ():
+        if str(cell.get("cell_id")) not in held:
+            cell.pop("port_refused_inputs", None)
+    marked = {str(c.get("cell_id")) for c in stored.get("cells") or () if "counted" in c}
+    for cell in replayed.get("cells") or ():
+        if str(cell.get("cell_id")) not in marked:
+            cell.pop("counted", None)
+    base = replayed.get("grade_inputs", {}).get("chained_base")
+    old = (stored.get("grade_inputs") or {}).get("chained_base") or {}
+    if isinstance(base, dict):
+        for key in BASE_HEADLINE_KEYS:
+            if key not in old:
+                base.pop(key, None)
+
+
+def _drop_headline_counts(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
+    """Drop ``headline_counts`` where the stored result, or its dual display, holds none."""
+    if "headline_counts" not in stored:
+        replayed.pop("headline_counts", None)
+    dual = replayed.get("dual_display_result")
+    if isinstance(dual, dict) and "headline_counts" not in (
+        stored.get("dual_display_result") or {}
+    ):
+        replayed["dual_display_result"] = {k: v for k, v in dual.items() if k != "headline_counts"}
+
+
+def _named_differences(
+    replayed: Mapping[str, Any], stored: Mapping[str, Any], stage_source: Callable[[], str]
+) -> list[str]:
+    """Why a regenerated result can differ although no evidence did: what was read around it."""
+    named: list[str] = []
+    old = {g.get("code"): g.get("stage") for g in stored.get("gates") or ()}
+    changed = [
+        f"{g.get('code')} {old.get(g.get('code'))} stored, {g.get('stage')} now"
+        for g in replayed.get("gates") or ()
+        if old.get(g.get("code")) != g.get("stage")
+    ]
+    if changed:
+        named.append(f"gate stages differ ({'; '.join(changed)}), read from {stage_source()}")
+    base_now = (replayed.get("grade_inputs") or {}).get("chained_base")
+    if base_now != (stored.get("grade_inputs") or {}).get("chained_base"):
+        named.append(
+            "what the store shows of the chained base changed since this result was graded "
+            "(a result removed or added); regrade the record"
+        )
+    return named
+
+
 def _evaluate_cell(
     *,
     declaration: Mapping[str, Any],
@@ -4405,6 +4462,11 @@ def _evaluate_cell(
         base_row["achieved_kinds"] = achieved_kinds
         base_row["verdict"] = verdict
         base_row["flags"] = flags
+
+    if base_row.get("per_input_results"):
+        refused = port_refused_inputs(usable_manifests, base_row["per_input_results"])
+        if refused is not None:
+            base_row["port_refused_inputs"] = refused
 
     # A recorded call that raised never disappears, whatever the other calls and runs returned.
     if base_row["verdict"] not in ("waived", "not_covered"):
@@ -5990,7 +6052,9 @@ def _build_result_payload(
     if primary_ref.get("kind") == "chained_record":
         base_res_info = resolve_chained_base_result(primary_ref, store.root, env_cache)
         if base_res_info["status"] == "ok" and isinstance(base_res_info.get("result"), Mapping):
-            chained_base_axes = extract_chained_base_axes(base_res_info["result"])
+            chained_base_axes = extract_chained_base_axes(
+                with_base_gaps(base_res_info["result"], store.root)
+            )
         else:
             chained_base_axes = {"status": str(base_res_info["status"])}
             if base_res_info["status"] == "unresolved":
@@ -6184,6 +6248,17 @@ def _build_result_payload(
         registered_exploratory_cell_ids=registered_exp_cids,
         chained_base=chained_base_axes,
     )
+    # The headline counts what the clauses count: mark the cells they leave out.
+    for cell in evaluated_cells:
+        if not cell_is_counted(
+            cell,
+            badge_min_tier=str(
+                declaration.get("parity", {}).get("badge_min_tier", "production_shape")
+            ),
+            registered_exploratory=registered_exp_cids,
+            has_registered_declaration=registered_sha is not None,
+        ):
+            cell["counted"] = False
     if all_superseded_runs:
         cell_counts["superseded_runs"] = len(all_superseded_runs)
     unprobed_k = len(unprobed_assumption_ids(declaration))
@@ -6615,6 +6690,17 @@ def _build_result_payload(
             if mode_str == "confirmatory" or as_registered_confirmatory:
                 # The as-registered result is held by every note, of either scope.
                 apply_order_problems(first_cells, order_notes(cleared_run_ids))
+            # The headline of this evaluation counts its own cells, under its own tiers.
+            for c in first_cells:
+                if not cell_is_counted(
+                    c,
+                    badge_min_tier=str(
+                        dual_decl.get("parity", {}).get("badge_min_tier", "production_shape")
+                    ),
+                    registered_exploratory=None,
+                    has_registered_declaration=(dual_basis == "registered"),
+                ):
+                    c["counted"] = False
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6693,6 +6779,7 @@ def _build_result_payload(
                 "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
+                "headline_counts": headline_counts(first_cells),
             }
             if baseline_sup:
                 dual_display_result["runs_superseded"] = True
@@ -6857,6 +6944,7 @@ def _build_result_payload(
         "dirty_evidence_run_ids": dirty_evidence_run_ids,
         **({"implementation_weights": verified_weights} if verified_weights is not None else {}),
         "cells": evaluated_cells,
+        "headline_counts": headline_counts(evaluated_cells),
         "components": components_list,
         "consistency_flags": consistency_flags,
         "first_divergence": first_divergence,
@@ -7750,12 +7838,15 @@ def grade_parity_record(
                 recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
                 reexec_meta_out=reexec_meta if reexecute else None,
             )
+        # A result stored without the headline's counts is not rewritten to hold them.
+        _drop_headline_counts(replayed, existing_obj)
         added_problems: list[dict[str, str]] = []
         if predates_rule:
             # Compare with what such a result holds: none of the keys added since.
             added_problems = replayed.pop("negative_control_problems", [])
             replayed.pop("negative_controls_untied", None)
             replayed.pop("raised_calls", None)
+            _drop_headline_keys(replayed, existing_obj)
             replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
         if added_problems and replayed_bytes != existing_bytes:
@@ -7810,6 +7901,12 @@ def grade_parity_record(
                 # Content differs. The cause is content, so the error is the plain verify error; any
                 # environment difference is named only as a secondary line (spec §3.11, revision 11).
                 message = f"Result verification failed: regenerated bytes differ from {out_p}"
+                for named in _named_differences(
+                    replayed,
+                    existing_obj,
+                    lambda: mode_state_source(mode_state_dir, start_dir=dpath.parent),
+                ):
+                    message += f"\n{named}"
                 if env_diffs:
                     listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
                     message += f"\nSecondary, not the cause: environment also differs ({listed})"

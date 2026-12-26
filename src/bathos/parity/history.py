@@ -26,10 +26,14 @@ from typing import Any
 from bathos import __version__
 from bathos.errors import ParityRecordConfigError
 from bathos.parity.badge import (
+    display_badge,
     format_reference_qualifier,
+    pins_headline,
     render_t0,
     render_t1,
 )
+from bathos.parity.base_gaps import shown_with_base_gaps
+from bathos.parity.headline import safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
@@ -205,6 +209,7 @@ def _summarise_result(path: Path) -> ResultSummary | None:
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         return None
     counts = ", ".join(f"{v} {cells.count(v)}" for v in sorted(set(cells)))
+    counts += safe_qualifier(obj)  # "pass 2" alone would hide what never ran
     return rid, sha, hashlib.sha256(raw).hexdigest(), counts, _graded_at(obj)
 
 
@@ -458,6 +463,30 @@ def _matches_reference(references: Sequence[Mapping[str, Any]], target: str) -> 
     return False
 
 
+def _shown_badge(
+    report: Mapping[str, Any] | None, badge: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """*badge* with the T0 and T1 a person should read."""
+    if badge is None:
+        return None
+    shown = dict(badge)
+    if report is not None and isinstance(report.get("badge"), Mapping):
+        try:
+            shown["t0"], shown["t1"] = display_badge(report)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            shown["t0"] = shown["t1"] = "(badge not shown: this report cannot be rendered)"
+    return shown
+
+
+def _shown_t0(report: Mapping[str, Any]) -> str:
+    """The T0 a note quotes, under the headline rule; a report that cannot be rendered quotes none."""
+    try:
+        t0 = display_badge(report)[0]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "(badge not shown: this report cannot be rendered)"
+    return t0 or "(no badge)"
+
+
 def _synthesize_report_from_result(
     *,
     result_obj: Mapping[str, Any],
@@ -550,6 +579,11 @@ def _synthesize_report_from_result(
     raw_cb = gi.get("chained_base")
     if isinstance(raw_cb, Mapping):
         body["chained_base"] = dict(raw_cb)
+    if isinstance(result_obj.get("headline_counts"), Mapping):
+        body["headline_counts"] = dict(result_obj["headline_counts"])
+
+    if pins_headline(body):
+        body["headline"] = safe_record_headline(body)
 
     h2 = hashlib.sha256(canonical_report_bytes(body)).hexdigest()
     t1 = render_t1(body, h2)
@@ -1088,12 +1122,12 @@ def _collect_versions(
                 and imported_entry is not None
                 and imported_entry[0] != rep_obj
             ):
-                t0 = (imported_entry[0].get("badge") or {}).get("t0") or "(no badge)"
+                t0 = _shown_t0(imported_entry[0])
                 notes.append(f"an imported report for this version is not used: {t0}")
             if report_source != "imported" and local_reports:
                 newest_version, _p, newest, _m, _raw = local_reports[-1]
                 if newest != rep_obj:
-                    t0 = (newest.get("badge") or {}).get("t0") or "(no badge)"
+                    t0 = _shown_t0(newest)
                     notes.append(
                         "this row does not show the newest local report beside the declaration "
                         f"(version {newest_version}): {t0}"
@@ -1142,7 +1176,7 @@ def _collect_versions(
                 else ((rep_obj or {}).get("reference_set") if isinstance((rep_obj or {}).get("reference_set"), Mapping) else None)
             )
             auth_ref = resolve_authoritative_reference_from_list(refs, rset) if refs else {}
-            ref_qual = format_reference_qualifier(refs, reference_set=rset) if refs else ""
+            ref_qual = format_reference_qualifier(refs, reference_set=rset, headline=True) if refs else ""
 
             raw_gi = (res_obj or {}).get("grade_inputs")
             gi: Mapping[str, Any] = raw_gi if isinstance(raw_gi, Mapping) else {}
@@ -1216,7 +1250,13 @@ def _collect_versions(
                     "schema_label": eff_meta["label"],
                     "upgraded": bool(eff_meta["upgraded"]),
                     "upgraded_from": eff_meta["upgraded_from"],
-                    "badge": dict(badge_obj) if badge_obj is not None else None,
+                    "badge": _shown_badge(
+                        shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj, badge_obj
+                    ),
+                    "headline": safe_record_headline(
+                        shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
+                    ),
+                    "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
                     "report_source": report_source,

@@ -454,6 +454,14 @@ def _resolve_mdir(
     return mdir
 
 
+def mode_state_source(
+    mode_state_dir: Path | str | None = None, *, start_dir: Path | None = None
+) -> str:
+    """Where :func:`load_parity_gate_stages` reads from, for a message."""
+    mdir = _resolve_mdir(mode_state_dir, start_dir=start_dir)
+    return str(mdir) if mdir else "no mode-state directory, so every gate is shadow"
+
+
 def load_parity_gate_stages(
     mode_state_dir: Path | str | None = None,
     *,

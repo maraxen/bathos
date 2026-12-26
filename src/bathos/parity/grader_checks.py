@@ -37,6 +37,7 @@ from bathos.parity.components import (
 )
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader_core import GradeContext
+from bathos.parity.headline import headline_counts
 from bathos.parity.metric_ledger import lookup_g18_precedent_data
 from bathos.parity.npy_stdlib import StringArray
 from bathos.parity.rng import resolve_rng_for_use
@@ -1192,6 +1193,8 @@ def run_reexecution(
         merged_counts["unprobed_assumptions"] = unprobed_cnt
 
     updated_payload["cells"] = cells
+    if "headline_counts" in updated_payload:  # a changed verdict changes what is counted
+        updated_payload["headline_counts"] = headline_counts(cells)
     updated_payload["clauses"] = clauses
     updated_payload["gates"] = gates
     updated_payload["cell_counts"] = merged_counts
