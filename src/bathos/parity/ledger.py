@@ -209,6 +209,15 @@ def read_entries(store_root: Path | str, *, up_to: str | None = None) -> list[Pa
     return entries
 
 
+def readable_entries(store_root: Path | str) -> Iterator[ParityLedgerEntry]:
+    """Every entry that can be read, in id order. An unreadable one is skipped, not raised."""
+    for entry_id in _listed_ids(store_root):
+        try:
+            yield _read_entry_file(_entry_path(store_root, entry_id))
+        except Exception:  # noqa: BLE001 - a damaged entry can raise many things
+            continue
+
+
 def high_water_mark(store_root: Path | str) -> str | None:
     """Return the id of the newest entry, or ``None`` for an empty ledger."""
     ids = _listed_ids(store_root)

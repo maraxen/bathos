@@ -29,6 +29,7 @@
 {% endif %}
 {% if view.status == "ok" %}
   <p class="mono">Report version {{ view.version }} · file {{ view.file }} · declaration sha256 {{ view.record_sha256 }}</p>
+  {% if chosen and chosen.graded_by %}<p class="graded-by">{{ chosen.graded_by }}</p>{% endif %}
   {% if chosen and chosen.source == "imported" %}
   <p class="banner" role="status">IMPORTED REPORT: this report came from a bundle; it was not graded in this store.</p>
   {% endif %}

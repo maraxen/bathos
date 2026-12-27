@@ -33,6 +33,7 @@ from bathos.parity.badge import (
     render_t1,
 )
 from bathos.parity.base_gaps import shown_with_base_gaps
+from bathos.parity.graded_by import graded_line
 from bathos.parity.headline import safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -463,13 +464,25 @@ def _matches_reference(references: Sequence[Mapping[str, Any]], target: str) -> 
     return False
 
 
+def _report_versions(
+    reports: Sequence[tuple[int, Path, dict[str, Any], dict[str, Any], bytes]],
+    results: Sequence[tuple[int, Path, dict[str, Any], dict[str, Any], bytes]],
+) -> list[dict[str, Any]]:
+    """Who graded each local report version (a result stands in where there is no report)."""
+    found: dict[int, str] = {}
+    for version, _p, obj, _m, _raw in [*results, *reports]:
+        found[version] = graded_line(obj)
+    return [{"report_version": v, "graded_by": found[v]} for v in sorted(found)]
+
+
 def _shown_badge(
-    report: Mapping[str, Any] | None, badge: Mapping[str, Any] | None
+    report: Mapping[str, Any] | None, badge: Mapping[str, Any] | None, graded_by: str
 ) -> dict[str, Any] | None:
     """*badge* with the T0 and T1 a person should read."""
     if badge is None:
         return None
     shown = dict(badge)
+    shown["graded_by"] = graded_by
     if report is not None and isinstance(report.get("badge"), Mapping):
         try:
             shown["t0"], shown["t1"] = display_badge(report)
@@ -849,6 +862,7 @@ def _collect_versions(
                 "result_path": None,
                 "result_sha256": "",
                 "head_commit": "",
+                "stamp": {},
                 "registered": False,
                 "grade_run_id": None,
             }
@@ -901,6 +915,9 @@ def _collect_versions(
             slot["grade_run_id"] = str(payload["grade_run_id"])
         if le.kind == KIND_REGISTRATION:
             slot["registered"] = True
+            slot["stamp"] = {
+                k: payload[k] for k in ("grader_version", "grader_build") if payload.get(k)
+            }
 
     decl_root = store.root / "declarations"
     if decl_root.is_dir():
@@ -1210,6 +1227,12 @@ def _collect_versions(
                 # Preserve canonical badge hashes while exposing the upgrade label on the view
                 pass
 
+            # A synthesized report does not name its grader: its result does. With neither on
+            # disk, the registration still does.
+            stamped = res_obj if report_source == "local_result" else (rep_obj or res_obj)
+            stamped = stamped or slot["stamp"]
+            graded_by = graded_line(stamped)
+
             # Withheld members describe the imported bundle, so show them only with its report.
             from_import = report_source == "imported" or (
                 imported_entry is not None and imported_entry[0] == rep_obj
@@ -1251,8 +1274,12 @@ def _collect_versions(
                     "upgraded": bool(eff_meta["upgraded"]),
                     "upgraded_from": eff_meta["upgraded_from"],
                     "badge": _shown_badge(
-                        shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj, badge_obj
+                        shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj,
+                        badge_obj,
+                        graded_by,
                     ),
+                    "graded_by": graded_by,
+                    "report_versions": _report_versions(local_reports, local_results),
                     "headline": safe_record_headline(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
                     ),

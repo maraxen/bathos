@@ -87,6 +87,7 @@ from bathos.parity.g21 import (
     is_bug_compatible_cell,
 )
 from bathos.parity.gate_ladder import load_parity_gate_stages, mode_state_source
+from bathos.parity.graded_by import BUILD_KEY, current_build
 from bathos.parity.grader_checks import (
     apply_default_supplementary_checks,
     apply_manifest_checks_to_eval,
@@ -167,6 +168,7 @@ from bathos.parity.judgement import (
 )
 from bathos.parity.ledger import (
     KIND_DECLARATION,
+    KIND_REGISTRATION,
     ParityLedgerError,
     PriorDeclarationBlobError,
     high_water_mark,
@@ -175,6 +177,7 @@ from bathos.parity.ledger import (
     pair_key_string,
     prior_blob_error_message,
     read_entries,
+    readable_entries,
     verify_chain,
 )
 from bathos.parity.metrics import (
@@ -454,6 +457,75 @@ def _package_version() -> str:
     if not ver:
         raise RuntimeError("bathos.__version__ is empty")
     return ver
+
+
+def _grader_build_fields(replay: bool, stored_result: Any) -> dict[str, Any]:
+    """``grader_build`` for a payload. A replay carries the stored value over and computes none."""
+    if not replay:
+        build = current_build()
+        return {BUILD_KEY: build} if build is not None else {}
+    if not isinstance(stored_result, Mapping) or BUILD_KEY not in stored_result:
+        return {}
+    stored = stored_result[BUILD_KEY]
+    if not isinstance(stored, Mapping):
+        raise ParityVerifyError(f"Result JSON has an invalid {BUILD_KEY}: it must be an object")
+    return {BUILD_KEY: dict(stored)}
+
+
+def _refuse_edited_stamp(
+    store: ParityStore,
+    *,
+    record_id: str,
+    decl_sha: str,
+    stored: Mapping[str, Any],
+    stored_bytes: bytes,
+    stored_path: Path,
+) -> None:
+    """Refuse a result that differs from a registered one only in who graded it.
+
+    A replay carries ``grader_build`` over, so it cannot see that value edited. The ledger names
+    the registered result's sha256 and the store holds its bytes. A real regrade after a
+    registration records a later ledger mark, so it differs in more than these two fields.
+    """
+    registered: list[str] = []
+    # Registrations come after the grade's ledger mark, so this reads past it: an entry
+    # that cannot be read must not fail the replay.
+    for entry in readable_entries(store.root):
+        if (
+            entry.kind != KIND_REGISTRATION
+            or entry.record_id != record_id
+            or entry.declaration_sha256 != decl_sha
+        ):
+            continue
+        try:
+            sha = str(json.loads(entry.payload).get("result_sha256") or "")
+        except (ValueError, AttributeError):
+            continue
+        registered.append(sha)
+    if hashlib.sha256(stored_bytes).hexdigest() in registered:
+        return
+    stamp_keys = ("grader_version", BUILD_KEY)
+
+    def _rest(obj: Mapping[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in obj.items() if k not in stamp_keys}
+
+    for sha in registered:
+        if not is_sha256_hex(sha) or not store.has(sha):
+            continue
+        try:
+            original = json.loads(store.get_bytes(sha).decode("utf-8"))
+            same_rest = _rest(original) == _rest(stored)
+        except Exception:  # noqa: BLE001 - a damaged older result cannot fail this replay
+            continue
+        # The stored values are compared, not the line shown: that shortens the commit.
+        was = {k: original.get(k) for k in stamp_keys}
+        now = {k: stored.get(k) for k in stamp_keys}
+        if same_rest and was != now:
+            raise ParityVerifyError(
+                f"Result JSON at {stored_path} was edited after registration: it records "
+                f"{json.dumps(now, sort_keys=True)}, the registered result (sha256 {sha[:12]}) "
+                f"records {json.dumps(was, sort_keys=True)}"
+            )
 
 
 def _run_can_carry_control(run: Any, expected_project_slug: str, validity: Any) -> bool:
@@ -6936,6 +7008,7 @@ def _build_result_payload(
         "record_sha256": decl_sha,
         "ledger_entry_id": None,
         "grader_version": _package_version(),
+        **_grader_build_fields(replay, stored_result),
         "results_seen": results_seen,
         "parity_store": store_meta,
         "grade_inputs": grade_inputs,
@@ -7849,6 +7922,14 @@ def grade_parity_record(
             _drop_headline_keys(replayed, existing_obj)
             replayed["grade_inputs"].pop("same_agent_rule", None)
         replayed_bytes = serialize_result(replayed)
+        _refuse_edited_stamp(
+            store,
+            record_id=record_id,
+            decl_sha=decl_sha,
+            stored=existing_obj,
+            stored_bytes=existing_bytes,
+            stored_path=out_p,
+        )
         if added_problems and replayed_bytes != existing_bytes:
             why = "; ".join(f"{p['use_id']}: {p['detail']}" for p in added_problems)
             raise ParityVerifyError(

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import bathos
 from bathos.parity.axes import extract_chained_base_axes
 from bathos.parity.badge import (
     BadgeValidationError,
@@ -36,6 +37,16 @@ from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
+from bathos.parity.graded_by import (
+    BUILD_KEY,
+    REPORT_BUILDER_KEY,
+    RUN_BY_KEY,
+    RUNNER_ADAPTER_NAME,
+    current_stamp,
+    graded_line,
+    run_by_lines,
+    stamp_of,
+)
 from bathos.parity.grader import (
     CellOverlayHook,
     environment_note,
@@ -488,6 +499,29 @@ def _default_decl_path(result_path: Path) -> Path:
     )
 
 
+def _runner_versions(store: ParityStore, result: Mapping[str, Any]) -> list[str]:
+    """Versions of the standalone runner behind the evidence runs of *result*.
+
+    Ingest keeps the runner's own version in each cell's ``adapter``.
+    """
+    run_ids = {
+        str(r.get("run_id"))
+        for r in result.get("evidence_runs") or ()
+        if isinstance(r, Mapping) and r.get("run_id")
+    }
+    versions: set[str] = set()
+    for evidence in load_cell_evidence_for_record(store, str(result.get("record_id") or "")):
+        adapter = evidence.get("adapter")
+        if (
+            str(evidence.get("run_id")) in run_ids
+            and isinstance(adapter, Mapping)
+            and adapter.get("name") == RUNNER_ADAPTER_NAME
+            and adapter.get("version")
+        ):
+            versions.add(str(adapter["version"]))
+    return sorted(versions)
+
+
 def build_parity_report(
     result_path: Path | str,
     *,
@@ -507,6 +541,7 @@ def build_parity_report(
     withheld_shas: Sequence[str] | frozenset[str] | None = None,
     member_status_overrides: Mapping[Any, Mapping[str, Any]] | None = None,
     pinned_headline: bool | None = None,
+    pinned_report: Mapping[str, Any] | None = None,
 ) -> BuildReportResult:
     """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge.
 
@@ -823,6 +858,7 @@ def build_parity_report(
         ),
         "dual_display_result": result.get("dual_display_result"),
         "gates": result["gates"],
+        **({BUILD_KEY: dict(result[BUILD_KEY])} if isinstance(result.get(BUILD_KEY), Mapping) else {}),
         "prior_records_on_pair": result["prior_records_on_pair"],
         "evidence_level": evidence_level,
         "bundle_sha256": bundle_sha,
@@ -834,6 +870,20 @@ def build_parity_report(
     }
     if result.get("order_unknown"):
         report_body["order_unknown"] = list(result["order_unknown"])
+
+    # `pinned_report` is the report being verified. Who built it is a fact of the build time, so
+    # it is carried over. The runner versions are read again from the store, but only for a report
+    # that records them: an older report has none.
+    if pinned_report is None:
+        builder = current_stamp(str(bathos.__version__))
+        if builder != stamp_of(result):
+            report_body[REPORT_BUILDER_KEY] = builder
+    elif REPORT_BUILDER_KEY in pinned_report:
+        report_body[REPORT_BUILDER_KEY] = pinned_report[REPORT_BUILDER_KEY]
+    if pinned_report is None or RUN_BY_KEY in pinned_report:
+        run_by = _runner_versions(store, result)
+        if run_by:
+            report_body[RUN_BY_KEY] = run_by
 
     # `pinned_headline=False` rebuilds, for verification, a report made before the headline rule.
     if pinned_headline is not False and pins_headline(report_body):
@@ -1282,6 +1332,7 @@ def verify_parity_report(
                 write=False,
                 pinned_store_meta=recorded_env,
                 pinned_headline="headline" in report,
+                pinned_report=report,
                 portable_context=portable_context,
                 withheld_shas=sorted(withheld_shas),
                 member_status_overrides=member_status_overrides or None,
@@ -2988,6 +3039,8 @@ def render_report_markdown(
     l0_lines: list[str] = [
         f"# Comparison Report: `{report['record_id']}`",
         "",
+        *(f"**{line}**  " for line in (graded_line(report), *run_by_lines(report))),
+        "",
         f"- **L0 verdict:** {_overall_verdict_label(report)}",
         f"- **L0 evidence level:** {report.get('evidence_level', 'self_reported')}",
         *(
@@ -3871,6 +3924,7 @@ details {{ margin: 0.75rem 0; }}
 <body data-bth-record-id="{_e(report["record_id"])}" data-bth-t1-sha256="{_e(t1_sha)}" data-bth-t2-sha256="{_e(t2_sha)}" data-bth-t3-sha256="{_e(t3_sha)}">
 <section id="bth-sec-top" data-bth-layer="L0">
 <h1>Comparison Report: <code>{_e(report["record_id"])}</code></h1>
+<p class="bth-graded-by">{"<br>".join(_e(ln) for ln in (graded_line(report), *run_by_lines(report)))}</p>
 <div class="bth-l0-pills">{l0_pills} {_short_hash_pill_html(t1_sha, _e, label="T1")}</div>
 <details><summary>Full T0/T1 badge</summary>
 <div class="badge"><strong>T0:</strong> {_e(badge["t0"])}</div>
@@ -4491,6 +4545,8 @@ def show_parity_report(
     if layer_key in {"L0", "L1", "L2", "L3", "all"}:
         slice_out["l0"] = {
             "overall_verdict": _overall_verdict_label(view),
+            "graded_by": graded_line(report),
+            **({"run_by": run_by_lines(report)} if run_by_lines(report) else {}),
             "evidence_level": report.get("evidence_level"),
             "integrity": banner,
             "standard_version": report.get("standard_version"),

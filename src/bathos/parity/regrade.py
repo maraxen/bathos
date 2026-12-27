@@ -20,6 +20,7 @@ from typing import Any
 from bathos.errors import ParityRegradeError
 from bathos.parity.badge import display_badge
 from bathos.parity.declare import load_parsed_declaration
+from bathos.parity.graded_by import graded_line
 from bathos.parity.grader import find_stale_declaration_pooled_runs, grade_parity_record
 from bathos.parity.headline import record_headline
 from bathos.parity.record_audit import audit_parity_record
@@ -101,6 +102,7 @@ class RegradeResult:
         return (
             f"regraded {self.record_id}: result={self.result_path}, report={self.report_path}, "
             f"diff={diff_txt}, audit=ok (sha256={audit_sha}) | {t0}"
+            f"\n{graded_line(self.report)}"
         )
 
 

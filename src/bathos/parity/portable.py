@@ -33,11 +33,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import bathos
 from bathos.config import default_catalog_dir
 from bathos.parity.badge import display_badge
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
+from bathos.parity.graded_by import current_stamp, describe, graded_line, stamp_of
 from bathos.parity.grader import (
     PortableReplayContext,
     _load_run_supersession_edges,
@@ -1185,6 +1187,9 @@ def export_portable_record(
         "bundle_sha256": bundle_sha,
         "project_slug": project_slug,
         "exporter_statement": True,
+        # Optional keys, so importers that do not know them still read the manifest.
+        "exported_by_bathos": current_stamp(str(bathos.__version__)),
+        "graded_by_bathos": stamp_of(json.loads(res_bytes.decode("utf-8"))),
         "exporter_parity_store": dict(report_obj.get("parity_store", {})),
         "ledger_high_water_mark": ledger_mark,
         "judgement_high_water_mark": judgement_mark,
@@ -1820,6 +1825,14 @@ def _import_portable_record(
     else:
         replay_statement = "replayed from stored arrays; runs not re-executed"
 
+    # The result decides who graded; the manifest is the exporter's statement about it.
+    stated = describe(manifest.get("graded_by_bathos"))
+    if stated and stated != describe(stamp_of(result_obj)):
+        unrepeatable_checks.append(
+            f"the manifest says the result was graded by bathos {stated}; "
+            "the result itself is what is shown"
+        )
+
     recorded_store = report_obj.get("parity_store", {})
     recorded_store_path = (
         recorded_store.get("path", "") if isinstance(recorded_store, Mapping) else ""
@@ -1844,6 +1857,8 @@ def _import_portable_record(
         "decl_path": str(installed_record_paths["declaration"]),
         "t0": display_badge(report_obj)[0],
         "t1": display_badge(report_obj)[1],
+        "graded_by": graded_line(report_obj),
+        "exported_by": describe(manifest.get("exported_by_bathos")) or "unknown version",
         "t1_sha256": str(verify_info["t1_sha256"]),
         "t2_sha256": str(verify_info["t2_sha256"]),
         "bundle_sha256": str(verify_info["bundle_sha256"]),

@@ -4121,6 +4121,7 @@ def parity_grade_cmd(
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.graded_by import graded_line
     from bathos.parity.grader import (
         ParityGradeError,
         ParityVerifyError,
@@ -4219,6 +4220,7 @@ def parity_grade_cmd(
         else:
             print(f"VERIFIED: {res.result_path}")
             print("result_verified: true")
+        print(graded_line(res.stored_result or res.result))
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -4244,6 +4246,7 @@ def parity_grade_cmd(
         if not_run_total > 0:
             summary += f" · partial ({not_run_total} not run)"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
+        print(graded_line(res.result))
         rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
         if rule in LOOSER_SAME_AGENT_RULES:
             print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
@@ -4825,6 +4828,7 @@ def parity_report_build_cmd(
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.graded_by import graded_line, run_by_lines
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.record_config import discover_record_results
     from bathos.parity.report import ParityReportVerifyError, build_parity_report
@@ -4895,6 +4899,8 @@ def parity_report_build_cmd(
         for line in display_badge(report):
             print(line)
         print(f"report: {out_p}")
+        for line in (graded_line(report), *run_by_lines(report)):
+            print(line)
 
 
 @parity_report_app.command(name="verify")
@@ -5376,6 +5382,8 @@ def parity_import_cmd(
             print(info["environment_note"])
         print(info["t0"])
         print(info["t1"])
+        print(info["graded_by"])
+        print(f"exported by bathos {info['exported_by']}")
         print(info["replay_statement"])
         print(info["store_statement"])
         for chk in info.get("unrepeatable_checks", ()):
@@ -6306,6 +6314,11 @@ def parity_history_cmd(
             f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel})"
             f"{label_suffix}{source}: {_one_line(badge_t0)}"
         )
+        print(f"    {rec['graded_by']}")
+        versions = rec.get("report_versions") or []
+        if len({v["graded_by"] for v in versions} | {rec["graded_by"]}) > 1:
+            for v in versions:
+                print(f"    report version {v['report_version']}: {v['graded_by']}")
         if rec.get("report_note"):
             print(f"    note: {_one_line(rec['report_note'])}")
         for member in rec.get("withheld") or ():

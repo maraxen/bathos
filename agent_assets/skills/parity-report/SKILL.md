@@ -181,6 +181,20 @@ bth parity audit result.parity.result.json \
 
 After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
 
+## Who graded a record
+
+Grades from different bathos versions can differ, so read this line first. `bth parity grade`, the report (Markdown and HTML), `report show`, `parity history` (one line per report version when they differ), `parity import`, the viz pages and the badge (history JSON `badge.graded_by`, and hover text in the viz record list) say:
+
+| Line | Meaning |
+|------|---------|
+| `graded by bathos 0.24.1` | A release graded it. |
+| `graded by bathos 0.24.1rc1 (commit abc1234, uncommitted changes)` | An editable or git install. The commit is bathos's own, not the code under test. |
+| `…; report built by bathos 0.24.1` | The report was built by another bathos than the one that graded. |
+| `graded by an unknown bathos version` | The file records no version. |
+| `run by parity-run 0.1.0` | A second line in the report: the standalone runner that produced the evidence. It did not grade. |
+
+The result stores `grader_version`, plus `grader_build` for a build that is not a release. `--verify` keeps the stored build and computes none. An edit to it is refused once the result is registered; a result that is neither registered nor named by a report cannot be checked. A wheel or folder install that is not editable looks like a release and shows the version only. An imported record shows the exporter's grade version.
+
 ## Reading the headline
 
 A passing result says what is missing beside the pass word. The stored clause value stays `PASSES`; the badge, report, history, claim messages, readiness and `bth parity grade` show:

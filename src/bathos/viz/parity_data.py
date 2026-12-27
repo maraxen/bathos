@@ -36,6 +36,7 @@ from typing import Any, NotRequired, TypedDict
 
 from bathos.errors import ParityStoreError
 from bathos.parity.base_gaps import shown_with_base_gaps
+from bathos.parity.graded_by import graded_line
 from bathos.parity.headline import qualify, safe_qualifier
 from bathos.parity.history import (
     _name_version,
@@ -127,6 +128,7 @@ class ParityRecordRow(TypedDict):
     overall: str  # the report's own result, e.g. "INCONCLUSIVE"
     stale: str  # why the report is not of the newest local result
     other_store: str  # the report records a different parity store
+    graded_by: str  # "graded by bathos X"; "" when no report was read
 
 
 class ParityRecordListing(TypedDict):
@@ -360,6 +362,7 @@ def _row(
     overall: str = "",
     stale: str = "",
     other_store: str = "",
+    graded_by: str = "",
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -380,6 +383,7 @@ def _row(
         overall=overall,
         stale=stale,
         other_store=other_store,
+        graded_by=graded_by,
     )
 
 
@@ -522,6 +526,7 @@ def _read_report(
         overall=_overall_text(view),
         verified=verified,
         verify_reason=verify_reason,
+        graded_by=graded_line(view),
     )
     return row, (rid, rsha)
 
