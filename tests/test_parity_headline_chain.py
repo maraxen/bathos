@@ -69,7 +69,6 @@ from tests._parity_judgements import install_declare_seed
 from tests.test_parity_headline import _two_cell_record
 
 
-@pytest.fixture(autouse=True)
 @pytest.fixture
 def bathos_0240(monkeypatch: pytest.MonkeyPatch) -> None:
     """Grade as 0.24.0: from 0.24.1 on, a result without its newer keys counts as edited."""
@@ -78,6 +77,7 @@ def bathos_0240(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bathos, "__version__", "0.24.0")
 
 
+@pytest.fixture(autouse=True)
 def _seeds(monkeypatch: pytest.MonkeyPatch) -> None:
     install_declare_seed(monkeypatch, sys.modules[__name__])
     install_declare_seed(monkeypatch, sys.modules["tests.test_parity_headline"])
