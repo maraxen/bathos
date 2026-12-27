@@ -197,6 +197,22 @@ def run_vs_entry(
     return Order(timestamp_order(run, entry))
 
 
+def started_after_stored(run: Run, stored_at: str) -> str:
+    """Where *run* started against cell evidence stored at *stored_at*: after, before or unknown.
+
+    Cell evidence has no ledger position, so only the timestamps can say, under the same rule as
+    for a ledger entry: not when the run saw its clock step by about as much as they differ.
+    """
+    try:
+        gap = (_aware(run.timestamp) - _aware(stored_at)).total_seconds()
+    except ValueError:
+        return UNKNOWN
+    jump = _stamp_jump(run_facts(run))
+    if jump and abs(gap) <= jump + JUMP_MARGIN_S:
+        return UNKNOWN
+    return AFTER if gap > 0 else BEFORE
+
+
 def entry_registered_before(
     entry: ParityLedgerEntry,
     runs: Sequence[Run],

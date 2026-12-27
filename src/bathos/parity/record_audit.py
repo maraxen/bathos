@@ -36,6 +36,7 @@ from bathos.git import capture_git_state
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import (
+    _evidence_stored_at,
     _load_run_supersession_edges,
     _load_runs_by_id,
     _load_standalone_runs,
@@ -764,6 +765,9 @@ def _check_runs_env_inputs_and_order(
             runs_by_id=all_runs_by_id,
             validity_by_id=validity_by_id,
             expected_slug_norm=slug_norm,
+            evidence_stored_at=_evidence_stored_at(
+                m for m in manifests if str(m.get("cell_id", "")) == cid
+            ),
         )
         cell_superseded_by_cell[cid] = qual_sup
         for old_id, new_id, reason in run_supersession_edges:

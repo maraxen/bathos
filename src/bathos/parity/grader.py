@@ -26,7 +26,7 @@ import re
 import shlex
 import tomllib
 import zipfile
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
@@ -205,6 +205,7 @@ from bathos.parity.raised_calls import (
 from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
 from bathos.parity.record_config import load_same_agent_rule
 from bathos.parity.run_order import (
+    AFTER,
     BEFORE,
     UNKNOWN,
     add_stored_notes,
@@ -223,6 +224,7 @@ from bathos.parity.run_order import (
     result_known_before,
     run_vs_entry,
     set_cell_runs,
+    started_after_stored,
     strictly_later,
 )
 from bathos.parity.schema import (
@@ -752,11 +754,13 @@ def _qualifying_superseded_runs_for_cell(
     runs_by_id: Mapping[str, Run],
     validity_by_id: Mapping[str, ValidityResult],
     expected_slug_norm: str,
+    evidence_stored_at: Mapping[str, str],
 ) -> set[str]:
     """Identify runs of *this cell* superseded by a strictly later run of *this cell* with a non-empty reason.
 
     A superseded run that cannot be found (the cell's evidence cites it, nothing holds its record)
-    has no time to compare; the edge still needs a reason and a replacement that is found.
+    has no start to compare. Its replacement must have started after the run's evidence was stored
+    (:func:`started_after_stored`): an earlier run does not replace a later result.
     """
     if not cell_all_run_ids or not run_supersession_edges:
         return set()
@@ -779,37 +783,22 @@ def _qualifying_superseded_runs_for_cell(
         new_val = validity_by_id.get(superseded_by_id)
         if new_val is not None and new_val.is_hidden and new_val.state != "superseded":
             continue
-        if old_run is not None and not _is_strictly_later(new_run, old_run):
+        if old_run is not None:
+            if not _is_strictly_later(new_run, old_run):
+                continue
+        elif started_after_stored(new_run, evidence_stored_at.get(entity_id, "")) != AFTER:
             continue
         adj.setdefault(entity_id, []).append(superseded_by_id)
 
     return set(adj.keys())
 
 
-def _lost_run_may_predate(
-    manifests: Sequence[Mapping[str, Any]],
-    found_runs: Mapping[str, Run],
-    context: GradeContext,
-) -> bool:
-    """Whether a result nobody can date any more may be older than the declaration it would read as.
-
-    Cell evidence does not name a declaration version. So a run that cannot be found counts
-    against registration when the record has had more than one version, or when its evidence was
-    stored before the first one.
-    """
-    lost = [m for m in manifests if str(m.get("run_id", "")) not in found_runs]
-    declared = [
-        e
-        for e in context.ledger_entries
-        if e.kind == KIND_DECLARATION and e.record_id == context.record_id
-    ]
-    if not lost or not declared:
-        return False
-    if len({e.declaration_sha256 for e in declared}) > 1:
-        return True
-    stored = [str(m.get("created_at") or "") for m in lost]
-    first = datetime.fromisoformat(declared[0].appended_at)
-    return any(s and datetime.fromisoformat(s) < first for s in stored)
+def _evidence_stored_at(manifests: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """run id -> when the last of its cell evidence was stored; "" when that is not recorded."""
+    stamps: dict[str, list[str]] = {}
+    for m in manifests:
+        stamps.setdefault(str(m.get("run_id", "")), []).append(str(m.get("created_at") or ""))
+    return {rid: "" if "" in found else max(found) for rid, found in stamps.items()}
 
 
 PRECISION_BLOCKING_FLAGS = frozenset(
@@ -3786,6 +3775,7 @@ def _evaluate_cell(
         runs_by_id=runs_by_id,
         validity_by_id=validity_by_id,
         expected_slug_norm=expected_slug_norm,
+        evidence_stored_at=_evidence_stored_at(cell_manifests),
     )
     for m in cell_manifests:
         rid = str(m["run_id"])
@@ -4587,7 +4577,8 @@ def _evaluate_cell(
             f"evidence of run {named} is in the store but the run is in neither the catalog nor "
             "a readable receipt: ingest its bundle again (bth parity ingest), or, for a run from "
             "a catalog, grade with the catalog that holds it. If it cannot be had again, supersede "
-            "it by a run that replaces it: bth parity supersede --record "
+            "it by a run of this cell made after its evidence was stored (run the cell again and "
+            "use the new run): bth parity supersede --record "
             f"{declaration.get('parity', {}).get('record_id', '<record>')} --from-run "
             f"{sorted(set(lost_runs))[0]} --to-run <run id> --reason <why>"
         )
@@ -5650,7 +5641,9 @@ def _build_result_payload(
         first_has_prior_runs=first_has_prior_runs,
         runs=[clock_runs_by_id[rid] for rid in results_clock_run_ids if rid in clock_runs_by_id],
     )
-    if _lost_run_may_predate(manifests, clock_runs_by_id, grade_context):
+    # Nobody can show when a run that cannot be found took place, so no declaration version can be
+    # shown to precede it.
+    if any(str(m.get("run_id", "")) not in clock_runs_by_id for m in all_manifests):
         registered_sha = None
     registered_decl: dict[str, Any] | None = None
     if registered_sha is not None:

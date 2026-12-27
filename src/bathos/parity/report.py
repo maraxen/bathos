@@ -2931,15 +2931,12 @@ def _not_found_notes(report: Mapping[str, Any]) -> list[tuple[str, str]]:
         )
         for c in cells
     ]
-    if cells and any(
-        ((cl.get("axes") or {}).get("registration") or {}).get("value") != "prospective"
-        for cl in report.get("clauses") or ()
-    ):
+    if cells:
         notes.append(
             (
                 "Registration",
-                "a result of a run that cannot be found may be older than the declaration, so "
-                "this does not read prospective.",
+                "nobody can show when a run that cannot be found took place, so this record does "
+                "not read prospective; a new record version (new record_id) clears it.",
             )
         )
     return notes

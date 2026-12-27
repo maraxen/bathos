@@ -883,10 +883,13 @@ class _RunRecord:
         if self.failed and self.older_than_run(mtime):
             return f"{_NOT_WRITTEN} (the run failed and the file there is older than the run)"
         now = target.stat()
-        # Exactly the listed time, or that time cut to whole seconds as some archives keep it.
-        if now.st_size != size or now.st_mtime not in (mtime, math.floor(mtime)):
+        # The listed time, or that time cut as a copy or an archive may: to the microsecond or
+        # finer, or to whole seconds. A later rewrite reads later, never earlier.
+        cut = 0.0 <= mtime - now.st_mtime < 2e-6
+        if now.st_size != size or not (cut or now.st_mtime == math.floor(mtime)):
             return (
-                f"{_CHANGED}: its size or modification time is not the one listed as the run ended"
+                f"{_CHANGED}: its size or modification time is not the one listed as the run "
+                "ended (or another task was still writing it)"
             )
         return None
 

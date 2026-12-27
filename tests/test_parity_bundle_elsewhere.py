@@ -8,7 +8,9 @@ import os
 import shutil
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -20,6 +22,9 @@ from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import load_cell_evidence_for_record, write_cell_evidence
 from bathos.parity.ingest import ParityIngestError, ingest_parity_bundle
+from bathos.parity.run_order import AFTER, BEFORE, UNKNOWN, started_after_stored
+from bathos.run_clock import RUN_ORDER_KEY
+from bathos.supersession import add_supersession_edge
 from tests import test_parity_raised_calls as raised_calls
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_compared_calls import matching_both_sides
@@ -552,8 +557,10 @@ def test_a_lost_run_can_be_superseded_by_a_real_one_and_stays_visible(
     assert "superseded runs (1)" in text, text[:3000]
     code, html = _bth(capsys, "parity", "report", "render", report, "--format", "html")
     assert code == 0 and "run not found" in html and lost in html, html[:3000]
-    # One declaration version: a lost result cannot have been made under another.
-    assert [c["axes"]["registration"]["value"] for c in result["clauses"]] == ["prospective"]
+    # Nobody can show when the lost run took place, even with one declaration version.
+    assert [c["axes"]["registration"]["value"] for c in result["clauses"]] == ["retrospective"]
+    for shown in (text, html):
+        assert "new record version" in shown, shown[:3000]
 
     result_path = tmp_path / "result.json"
     code, out = _bth(
@@ -620,3 +627,114 @@ def _cell_of(env_store: Any, run_id: str) -> set[str]:
         for m in load_cell_evidence_for_record(env_store, REC)
         if m["run_id"] == run_id
     }
+
+
+def _ingest_new(env: dict[str, Any], name: str, out: str) -> tuple[str, Path, Path]:
+    """Run one adapter, ingest the bundle: the run that added, its receipt and its bundle."""
+    store = env["store"].root
+    folder = store / "standalone_runs" / REC
+    before = set(folder.glob("*.json")) if folder.is_dir() else set()
+    bundle = _parity_run(env, name, out)
+    ingest_parity_bundle(bundle, parity_store=store)
+    (receipt,) = set(folder.glob("*.json")) - before
+    return json.loads(receipt.read_text(encoding="utf-8"))["runs"][0]["id"], receipt, bundle
+
+
+def _ingest_wrong(env: dict[str, Any], out: str) -> tuple[str, Path, Path]:
+    """The precision adapter again, while the program it runs gives answers that are off."""
+    program = env["tmp"] / "targets" / "ref_cli.py"
+    adapter = env["adapters"]["precision"]
+    right, pinned = program.read_text(encoding="utf-8"), adapter.read_text(encoding="utf-8")
+    program.write_text(right.replace("* 2.0 for", "* 2.0 + 0.5 for"), encoding="utf-8")
+    shas = [hashlib.sha256(t.encode("utf-8")).hexdigest() for t in (right, program.read_text())]
+    adapter.write_text(pinned.replace(*shas), encoding="utf-8")
+    try:
+        return _ingest_new(env, "precision", out)
+    finally:
+        program.write_text(right, encoding="utf-8")
+        adapter.write_text(pinned, encoding="utf-8")
+
+
+def _require_order(env: dict[str, Any], start_of: Path, stored_of: str, *, after: bool) -> None:
+    """The clock of some machines steps by half a minute; a step here would invert the case."""
+    started = json.loads(start_of.read_text(encoding="utf-8"))["runs"][0]["timestamp"]
+    stored = max(
+        m["created_at"]
+        for m in load_cell_evidence_for_record(env["store"], REC)
+        if m["run_id"] == stored_of
+    )
+    if (datetime.fromisoformat(started) > datetime.fromisoformat(stored)) is not after:
+        pytest.skip("the wall clock stepped during the test")
+
+
+def test_a_lost_failing_run_is_not_superseded_by_an_earlier_passing_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    earlier, earlier_receipt, _ = _ingest_new(env, "precision", "out_g")
+    _ingest_new(env, "seed", "out_s")
+    failed, failed_receipt, failed_bundle = _ingest_wrong(env, "out_f")
+    _code, out = _grade(capsys, env, store, env["cat"])
+    assert "FAILS" in out, out
+    _require_order(env, earlier_receipt, failed, after=False)
+    failed_receipt.unlink()
+
+    pair = ("--from-run", failed, "--to-run", earlier, "--reason", "bundle deleted")
+    code, out = _supersede(capsys, env, *pair)
+    assert code != 0 and "run the cell again" in out, out
+
+    # An edge that is stored already (imported, or written by hand) gets the same check.
+    add_supersession_edge(
+        "run",
+        failed,
+        "run",
+        earlier,
+        "by hand",
+        catalog_dir=env["cat"],
+        known_ids={failed, earlier},
+    )
+    _code, out = _grade(capsys, env, store, env["cat"])
+    assert "PASSES" not in out and "RUN NOT FOUND" in out, out
+    assert "made after its evidence was stored" in out, out
+    result = _result(env)
+    assert failed not in (result.get("superseded_run_ids") or []), result["superseded_run_ids"]
+
+    # The bundle is found after all, with that edge stored: the truth is read again.
+    ingest_parity_bundle(failed_bundle, parity_store=store)
+    _code, out = _grade(capsys, env, store, env["cat"])
+    assert "FAILS" in out, out
+    failed_receipt.unlink()
+
+    again, again_receipt, _ = _ingest_new(env, "precision", "out_h")
+    _require_order(env, again_receipt, failed, after=True)
+    code, out = _supersede(
+        capsys, env, "--from-run", failed, "--to-run", again, "--reason", "bundle deleted"
+    )
+    assert code == 0, out
+    _code, out = _grade(capsys, env, store, env["cat"])
+    assert "PASSES" in out and "new record version" in out, out
+    values = [c["axes"]["registration"]["value"] for c in _result(env)["clauses"]]
+    assert "prospective" not in values, values
+
+    # Found again, it is an ordinary run that a later one replaced, and it says so.
+    ingest_parity_bundle(failed_bundle, parity_store=store)
+    _code, out = _grade(capsys, env, store, env["cat"])
+    result = _result(env)
+    assert failed in result["superseded_run_ids"] and "run not found" not in out, out
+
+
+@pytest.mark.parametrize(
+    ("after_s", "step_s", "want"),
+    [(5.0, 0.0, AFTER), (-5.0, 0.0, BEFORE), (0.0, 0.0, BEFORE), (5.0, 31.0, UNKNOWN)],
+)
+def test_order_of_a_replacement_against_stored_evidence(
+    after_s: float, step_s: float, want: str
+) -> None:
+    stored = datetime(2026, 1, 1, tzinfo=UTC)
+    facts = {RUN_ORDER_KEY: {"stamp_jump_s": step_s}} if step_s else {}
+    run = SimpleNamespace(
+        id="r", timestamp=stored + timedelta(seconds=after_s), metadata=json.dumps(facts)
+    )
+    assert started_after_stored(run, stored.isoformat()) == want
+    assert started_after_stored(run, "") == UNKNOWN

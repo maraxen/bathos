@@ -18,6 +18,7 @@ from bathos.errors import ParitySupersedeError
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import (
+    _evidence_stored_at,
     _is_strictly_later,
     _load_run_supersession_edges,
     _load_runs_by_id,
@@ -25,6 +26,7 @@ from bathos.parity.grader import (
 )
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
 from bathos.parity.record_config import ResolvedRecordOptions, resolve_record_options
+from bathos.parity.run_order import AFTER, started_after_stored
 from bathos.parity.schema import evidence_run_counts_as_dirty
 from bathos.parity.store import require_parity_store, resolve_start_dir
 from bathos.schema import Run
@@ -376,6 +378,14 @@ def supersede_parity_runs(
                     raise ParitySupersedeError(
                         f"Run {old_rid!r} cannot be found: superseding it needs --to-run to name a "
                         "run that can be found and has evidence for the same cell"
+                    )
+                stored = _evidence_stored_at(manifests).get(old_rid, "")
+                replacement = runs_by_id.get(new_rid) or standalone[new_rid]
+                if started_after_stored(replacement, stored) != AFTER:
+                    raise ParitySupersedeError(
+                        f"Run {new_rid!r} cannot replace {old_rid!r}, which cannot be found: it "
+                        "did not start after the evidence of that run was stored (or the order "
+                        "cannot be known); run the cell again and use the new run."
                     )
                 known = {old_rid, new_rid}
             edge = add_supersession_edge(

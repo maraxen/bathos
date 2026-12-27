@@ -653,6 +653,10 @@ def test_a_rewrite_half_a_second_later_is_a_change(tmp_path: Path) -> None:
     os.utime(own, ns=(was.st_atime_ns, was.st_mtime_ns + 500_000_000))
     refused = _export(repo, home, ids[0], tmp_path / "0.tar", "--include-outputs")
     assert refused.returncode != 0 and "results/task_0.txt (changed" in _said(refused)
+    # A copy that keeps microseconds is not a change either.
+    own.write_text("0")
+    os.utime(own, ns=(was.st_atime_ns, was.st_mtime_ns // 1000 * 1000))
+    _ok(_export(repo, home, ids[0], tmp_path / "us.tar", "--include-outputs"))
     # Whole seconds are what some archives keep: that alone is not a change.
     own.write_text("0")
     os.utime(own, ns=(was.st_atime_ns, was.st_mtime_ns // 10**9 * 10**9))

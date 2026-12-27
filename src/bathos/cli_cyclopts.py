@@ -4258,7 +4258,11 @@ def parity_grade_cmd(
             if cell.get("reason"):
                 print(f"RUN NOT FOUND [{cell['cell_id'][:12]}]: {cell['reason']}")
             if gone := cell.get("superseded_runs_not_found"):
-                print(f"SUPERSEDED, run not found [{cell['cell_id'][:12]}]: {', '.join(gone)}")
+                print(
+                    f"SUPERSEDED, run not found [{cell['cell_id'][:12]}]: {', '.join(gone)}. "
+                    "Nobody can show when it took place, so this record does not read "
+                    "prospective; a new record version (new record_id) clears it."
+                )
         for sp in find_stale_declaration_pooled_runs(res.result):
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "
