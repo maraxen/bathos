@@ -557,6 +557,9 @@ def _resolve_record_project_slug(
     from bathos.config import find_project_config
 
     _ = declaration
+    # An imported result belongs to its exporter's project, whatever folder it is replayed in.
+    if portable_context is not None and portable_context.project_slug.strip():
+        return portable_context.project_slug.strip()
     cfg_path = find_project_config(dpath.parent)
     if cfg_path is not None:
         if not cfg_path.is_file():
@@ -576,8 +579,6 @@ def _resolve_record_project_slug(
     env_slug = os.environ.get("BTH_PROJECT_SLUG", "").strip()
     if env_slug:
         return env_slug
-    if portable_context is not None and portable_context.project_slug.strip():
-        return portable_context.project_slug.strip()
     if parity_store is not None and record_id is not None:
         _, sr_receipts = _load_standalone_runs(parity_store, record_id=record_id)
         for sr_receipt in sr_receipts[:1]:
@@ -7833,6 +7834,10 @@ def grade_parity_record(
     # The grade reads each ledger only up to these marks, and records them (spec §3.11). A verify
     # replays with the recorded marks, so appends made after the grade do not change its bytes.
     ledger_mark = high_water_mark(store.root)
+    if verify and portable_context is None:
+        from bathos.parity.portable import imported_replay_context
+
+        portable_context = imported_replay_context(out_p, store.root)
     judgement_mark = high_water_mark(judgement_root(store.root))
     cat_dir: Path | None = None
     if catalog_dir is not None:

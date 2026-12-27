@@ -22,7 +22,11 @@ from bathos.parity.ledger import (
     verify_chain,
 )
 from bathos.parity.record_audit import record_dispatch_actor
-from bathos.parity.report import build_parity_report, verify_parity_report
+from bathos.parity.report import (
+    build_parity_report,
+    render_report_markdown,
+    verify_parity_report,
+)
 from bathos.parity.store import ParityStore
 from bathos.runtime_info import BathosIdentity
 from tests._cyclopts_runner import CyclopticRunner
@@ -246,6 +250,11 @@ def test_regrade_after_a_version_change_shows_old_and_new(
     history_page = _pages(rec)[2]
     assert "graded by bathos 0.24.0" in history_page
     assert "graded by bathos 0.24.1" in history_page
+    again = _bth(
+        rec, monkeypatch, "regrade", "--decl-path", str(rec["decl_path"]), *_stores(rec),
+        "--no-track", "--json",
+    )  # fmt: skip
+    assert json.loads(again)["graded_by"] == "graded by bathos 0.24.1"
 
 
 @pytest.mark.parametrize("edit", ["commit", "commit_tail", "source", "dirty", "drop", "version"])
@@ -421,3 +430,57 @@ def test_result_hash_is_what_the_ledger_registered(
     assert json.loads(entry.payload)["result_sha256"] == hashlib.sha256(
         rec["result_path"].read_bytes()
     ).hexdigest()
+
+
+def test_a_record_never_graded_has_no_grader_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = _make_graded_record(tmp_path, num_cells=1)
+    fresh = tmp_path / "declared_only_store"
+    # A folder with the declaration and no result or report beside it.
+    clean = rec["decl_path"].parent / "clean"
+    clean.mkdir()
+    decl = clean / "clean.parity.bth.toml"
+    decl.write_bytes(rec["decl_path"].read_bytes())
+    _bth(rec, monkeypatch, "declare", str(decl), "--parity-store", str(fresh))
+    out = _bth(rec, monkeypatch, "history", "--parity-store", str(fresh))
+    assert rec["record_id"] in out
+    assert "graded by" not in out
+    as_json = json.loads(
+        _bth(rec, monkeypatch, "history", "--parity-store", str(fresh), "--json")
+    )
+    assert [r["graded_by"] for r in as_json["records"]] == [None]
+    pages = _pages({**rec, "store_dir": fresh})
+    assert not any("graded by" in page for page in pages)
+
+
+def test_a_new_declaration_beside_a_graded_one_has_no_grader_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_build(monkeypatch, "0.24.1", "wheel_release", None)
+    rec = _make_graded_record(tmp_path, num_cells=1)
+    decl = rec["decl_path"]
+    decl.write_text(decl.read_text(encoding="utf-8") + "\n# amended\n", encoding="utf-8")
+    _bth(rec, monkeypatch, "declare", str(decl), "--parity-store", str(rec["store_dir"]))
+    out = _history(rec, monkeypatch)
+    assert UNKNOWN_LINE not in out
+    assert out.count("graded by") == 1
+
+
+def test_a_chained_report_also_names_who_graded_the_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests import test_parity_headline_chain as chain
+
+    chain._seeds.__wrapped__(monkeypatch)
+    _set_build(monkeypatch, "0.24.0", "wheel_release", None)
+    ws = chain._two_cell_record(tmp_path)
+    _set_build(monkeypatch, "0.24.1", "wheel_release", None)
+    graded = chain._chain_link(ws, "link-0", "headline-v1", ws["graded"], 1)
+    path, report = build_parity_report(
+        graded.result_path, parity_store=ws["store"], catalog_dir=ws["cat"]
+    )
+    line = "graded by bathos 0.24.1; base headline-v1 graded by bathos 0.24.0"
+    assert graded_line(report) == line
+    assert f"**{line}**" in render_report_markdown(report)
+    assert verify_parity_report(path, parity_store=ws["store"], catalog_dir=ws["cat"])["verified"]

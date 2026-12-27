@@ -19,10 +19,12 @@ from bathos import runtime_info
 BUILD_KEY = "grader_build"
 REPORT_BUILDER_KEY = "report_built_by"
 RUN_BY_KEY = "run_by"
+BASE_GRADERS_KEY = "base_graded_by"
 UNKNOWN_LINE = "graded by an unknown bathos version"
 RUNNER_ADAPTER_NAME = "bathos-parity-runner"
 
 _VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+!_-]{0,63}")
+_RECORD_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,127}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{7,64}")
 
 
@@ -86,11 +88,21 @@ def describe(stamp: Any) -> str:
 
 
 def graded_line(obj: Mapping[str, Any] | None) -> str:
-    """One line for a result or report: who graded it, and who built the report if different."""
+    """One line for a result or report: who graded it, who built the report if different, and
+    who graded the base records of a chain."""
     text = describe(stamp_of(obj)) if isinstance(obj, Mapping) else ""
     line = f"graded by bathos {text}" if text else UNKNOWN_LINE
     built = describe(obj.get(REPORT_BUILDER_KEY)) if isinstance(obj, Mapping) else ""
-    return f"{line}; report built by bathos {built}" if built else line
+    if built:
+        line += f"; report built by bathos {built}"
+    bases = obj.get(BASE_GRADERS_KEY) if isinstance(obj, Mapping) else None
+    for base in bases if isinstance(bases, list) else ():
+        if not isinstance(base, Mapping):
+            continue
+        record_id, graded = base.get("record_id"), describe(base.get("grader"))
+        if graded and isinstance(record_id, str) and _RECORD_RE.fullmatch(record_id):
+            line += f"; base {record_id} graded by bathos {graded}"
+    return line
 
 
 def run_by_lines(report: Mapping[str, Any]) -> list[str]:

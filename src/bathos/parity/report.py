@@ -38,6 +38,7 @@ from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_
 from bathos.parity.discrepancy import parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.graded_by import (
+    BASE_GRADERS_KEY,
     BUILD_KEY,
     REPORT_BUILDER_KEY,
     RUN_BY_KEY,
@@ -575,6 +576,14 @@ def build_parity_report(
             f"Result record_sha256 {result.get('record_sha256')!r} does not match declaration sha256 {decl_sha!r}"
         )
 
+    if portable_context is None:
+        from bathos.parity.portable import imported_replay_context
+
+        found_store, _ = require_parity_store(
+            explicit=parity_store, start_dir=resolve_start_dir(dpath)
+        )
+        portable_context = imported_replay_context(rpath, found_store.root)
+
     # B2: Refuse forged/stale result.json by replaying deterministic verification before building T2/T3
     replay = grade_parity_record(
         dpath,
@@ -691,7 +700,13 @@ def build_parity_report(
     chained_base = result.get("grade_inputs", {}).get("chained_base")
     refs_list = [r for r in declaration.get("reference", []) if isinstance(r, Mapping)]
     in_house_only = bool(refs_list) and all(r.get("in_house") is True for r in refs_list)
-    chained_lineage = _build_chained_lineage(declaration, store, result=result)
+    base_stamps: list[dict[str, Any]] = []
+    chained_lineage = _build_chained_lineage(
+        declaration, store, result=result, base_stamps=base_stamps
+    )
+    # A report built before this key existed is rebuilt without it, so that it still verifies.
+    if pinned_report is not None and BASE_GRADERS_KEY not in pinned_report:
+        base_stamps = []
     discrepancies_t2 = (
         opt["discrepancies"]
         if "discrepancies" in opt
@@ -762,6 +777,7 @@ def build_parity_report(
             else {}
         ),
         **({"chained_lineage": chained_lineage} if chained_lineage else {}),
+        **({BASE_GRADERS_KEY: base_stamps} if base_stamps else {}),
         "parity_metadata": {
             "prong": parity_sec.get("prong"),
             "layer_under_test": parity_sec.get("layer_under_test"),
@@ -1104,6 +1120,10 @@ def verify_parity_report(
 
     store_anchor = resolve_start_dir(dpath if dpath is not None else rpath)
     store, _store_res = require_parity_store(explicit=parity_store, start_dir=store_anchor)
+    if portable_context is None:
+        from bathos.parity.portable import imported_replay_context
+
+        portable_context = imported_replay_context(res_p, store.root)
 
     bundle_sha = str(report["bundle_sha256"])
     try:
@@ -1408,6 +1428,7 @@ def _build_chained_lineage(
     store: ParityStore,
     *,
     result: Mapping[str, Any] | None = None,
+    base_stamps: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build transitive ``chained_record`` lineage hops with repo/commit agreement notes (T2)."""
     if not declaration.get("reference"):
@@ -1455,6 +1476,10 @@ def _build_chained_lineage(
         res_info = resolve_chained_base_result(cur_ref, store.root, env_cache)
         status = str(res_info.get("status", "unresolved"))
         base_res_obj = res_info.get("result")
+        if base_stamps is not None and status == "ok" and isinstance(base_res_obj, Mapping):
+            stamp = stamp_of(base_res_obj)
+            if stamp is not None:
+                base_stamps.append({"record_id": base_id, "grader": stamp})
         base_axes = (
             extract_chained_base_axes(base_res_obj)
             if status == "ok" and isinstance(base_res_obj, Mapping)

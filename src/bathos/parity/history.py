@@ -33,7 +33,7 @@ from bathos.parity.badge import (
     render_t1,
 )
 from bathos.parity.base_gaps import shown_with_base_gaps
-from bathos.parity.graded_by import graded_line
+from bathos.parity.graded_by import graded_line, run_by_lines
 from bathos.parity.headline import safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -1509,7 +1509,10 @@ def _collect_versions(
             # disk, the registration still does.
             stamped = res_obj if report_source == "local_result" else (rep_obj or res_obj)
             stamped = stamped or slot["stamp"]
-            graded_by = graded_line(stamped)
+            # Declared or amended and never graded: there is no grade to name.
+            graded = bool(rep_obj or res_obj or slot["registered"])
+            graded_by = graded_line(stamped) if graded else None
+            run_by = run_by_lines(rep_obj or {})
 
             # Withheld members describe the imported bundle, so show them only with its report.
             from_import = report_source == "imported" or (
@@ -1554,9 +1557,10 @@ def _collect_versions(
                     "badge": _shown_badge(
                         shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj,
                         badge_obj,
-                        graded_by,
+                        graded_by or "",
                     ),
                     "graded_by": graded_by,
+                    "run_by": run_by,
                     "report_versions": _report_versions(local_reports, local_results),
                     "headline": safe_record_headline(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)

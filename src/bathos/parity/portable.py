@@ -14,6 +14,7 @@ no external ledger, and no live run catalog.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import fcntl
 import hashlib
 import io
@@ -39,7 +40,13 @@ from bathos.parity.badge import display_badge
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
-from bathos.parity.graded_by import current_stamp, describe, graded_line, stamp_of
+from bathos.parity.graded_by import (
+    current_stamp,
+    describe,
+    graded_line,
+    run_by_lines,
+    stamp_of,
+)
 from bathos.parity.grader import (
     PortableReplayContext,
     _load_run_supersession_edges,
@@ -310,6 +317,43 @@ def _deserialize_validity(obj: Mapping[str, Any]) -> ValidityResult:
         defect_revision=obj.get("defect_revision"),
         estimand_marker=obj.get("estimand_marker"),
     )
+
+
+def _exported_by_line(stamp: Any) -> str:
+    text = describe(stamp)
+    return f"exported by bathos {text}" if text else "exported by an unknown bathos version"
+
+
+def imported_replay_context(
+    result_path: Path | str, store_root: Path
+) -> PortableReplayContext | None:
+    """What ``parity import`` replayed *result_path* with, so that a later replay agrees with it.
+
+    ``None`` unless the file came from a bundle (:func:`~bathos.parity.history.is_imported_file`)
+    and is still, byte for byte, the result its saved manifest names. A result graded or edited
+    in this store is replayed as a local one.
+    """
+    path = Path(result_path).resolve()
+    if not path.is_file() or not is_imported_file(path, Path(store_root) / IMPORTED_DIR):
+        return None
+    try:
+        manifest = read_imported_manifest(path.parent)
+    except PortableRecordError:
+        return None
+    if manifest is None:
+        return None
+    if str(manifest["result_sha256"]).lower() != hashlib.sha256(path.read_bytes()).hexdigest():
+        return None
+    weights = manifest.get("weights")
+    weights_path: Path | None = None
+    if isinstance(weights, Mapping) and weights.get("included"):
+        # The expected place, present or not: a lost weights file is refused, not waved through.
+        name = posixpath.basename(str(weights.get("tar_path") or ""))
+        weights_path = path.parent / "weights" / _safe_filename(name, "weights")
+    ctx = portable_replay_context_from_manifest(manifest, weights_local_path=weights_path)
+    # Only an import replays around withheld members, and it says which. A later replay
+    # still needs their bytes.
+    return dataclasses.replace(ctx, withheld_shas=frozenset(), withheld_reasons={})
 
 
 def portable_replay_context_from_manifest(
@@ -1998,7 +2042,8 @@ def _import_portable_record(
         "t0": display_badge(report_obj)[0],
         "t1": display_badge(report_obj)[1],
         "graded_by": graded_line(report_obj),
-        "exported_by": describe(manifest.get("exported_by_bathos")) or "unknown version",
+        "run_by": run_by_lines(report_obj),
+        "exported_by": _exported_by_line(manifest.get("exported_by_bathos")),
         "t1_sha256": str(verify_info["t1_sha256"]),
         "t2_sha256": str(verify_info["t2_sha256"]),
         "bundle_sha256": str(verify_info["bundle_sha256"]),

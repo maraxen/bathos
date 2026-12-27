@@ -5398,7 +5398,9 @@ def parity_import_cmd(
         print(info["t0"])
         print(info["t1"])
         print(info["graded_by"])
-        print(f"exported by bathos {info['exported_by']}")
+        for line in info.get("run_by", ()):
+            print(line)
+        print(info["exported_by"])
         print(info["replay_statement"])
         print(info["store_statement"])
         for chk in info.get("unrepeatable_checks", ()):
@@ -6329,7 +6331,10 @@ def parity_history_cmd(
             f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel})"
             f"{label_suffix}{source}: {_one_line(badge_t0)}"
         )
-        print(f"    {rec['graded_by']}")
+        if rec["graded_by"]:
+            print(f"    {rec['graded_by']}")
+        for line in rec["run_by"]:
+            print(f"    {line}")
         versions = rec.get("report_versions") or []
         if len({v["graded_by"] for v in versions} | {rec["graded_by"]}) > 1:
             for v in versions:

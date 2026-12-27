@@ -67,7 +67,7 @@
         <td><span class="state-tag">{{ v.state }}</span>{% if v.note %}<br>{{ v.note }}{% endif %}</td>
         <td>{% if v.state in ["LATEST", "NEWEST READABLE", "SUPERSEDED", "OLDER DECLARATION"] %}{{ v.overall or "—" }}{% else %}do not rely on it (see State){% endif %}</td>
         <td>{{ v.verdicts or "—" }}</td>
-        <td>{{ v.graded_by or "—" }}</td>
+        <td>{{ v.graded_by or "—" }}{% for line in v.run_by %}<br>{{ line }}{% endfor %}</td>
         <td class="mono">{{ v.file }}</td>
       </tr>
     {% endfor %}

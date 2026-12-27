@@ -66,6 +66,7 @@ class RegradeResult:
             ),
             "resolved": self.resolved_options.to_dict(),
             "headline": record_headline(self.report),
+            "graded_by": graded_line(self.report),
             "badge": dict(
                 zip(("t0", "t1"), display_badge(self.report), strict=True),
                 t1_sha256=(self.report.get("badge") or {}).get("t1_sha256"),
