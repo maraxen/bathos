@@ -56,7 +56,7 @@ shows the gap until its planned size is recorded; each planted error gets a shor
 in the port is a gap, whatever the cause; a named error with a planned size at 1 or below and no port run counts as unnoticed;
 a check that passes although values that must match differ is broken; "Matches the original" needs a pass; a cell that already
 fails without the planted error proves nothing; rule 3 is a gap, not broken, while the grader does not use the declared unit.
-An untried check does not keep a use from "Not established"; a missed named error stands until a repair; a planted error that had
+An untried check does not keep a use from "Not established"; a missed named error stands until it is caught; a planted error that had
 a bug can be corrected, with proof of the bug; a named error that no tested input can show is a gap; if several planted errors
 stand for one named error, every one must be caught, and one added after a miss does not lift "Not established".
 
@@ -106,7 +106,7 @@ could drop out. [V] The first row that fits decides:
 | 2 | No counted cell of the use has a result, for example when every cell is waived or none ran | No result |
 | 3 | A counted cell fails | Not supported |
 | 4 | A counted cell is inconclusive or contested | Inconclusive |
-| 5 | A hard rule of section 9 is broken, or an error the owner named went unnoticed in every check where it was tried and was noticed in none (section 9) | Not established, and which rule or error |
+| 5 | A hard rule of section 9 is broken, or an error the owner named was missed and has not been caught since (section 9) | Not established, and which rule or error |
 | 6 | Anything is missing: cells not run, not covered or waived, declared deviations, stale results, a hard rule the tool could not check, or an error the owner named with outcome "gap" (section 9) | Supported, with gaps, and each gap named |
 | 7 | None of the above | Supported |
 
@@ -444,11 +444,12 @@ first line that fits:
 | Unnoticed | Everything else: `pass` in every cell that counts |
 
 If one check has several attempts for the same entry of `planted_errors[]` at that scale, the least favourable outcome decides: unnoticed, then gap, then caught.
+An attempt that is caught after a repair (changed files of the port, the check or the harness) replaces the earlier ones.
 
 | For each planted error, first line that fits | Outcome |
 |---|---|
 | Caught in some check at exactly `decision_scale` | Noticed |
-| *Unnoticed* in every check where it was tried, and tried in at least one | Missed. Trying it in an untried check, and catching it there, resolves this |
+| *Unnoticed* in at least one check, now or in an earlier run | Missed, until some check catches it or a proven correction replaces it. A gap in another check, or after a repair, does not resolve it |
 | Everything else | Gap, and which: "masked by the port's own error", "smaller in the port, cause unknown", "no tested input can show this error", "caught only above the size that matters", "not planted at that size", or what is missing |
 
 Several planted errors can stand for one named error, such as "directions swapped" planted once for each of two scores. The page
@@ -463,16 +464,18 @@ shows each with its own outcome.
 **A planted error added after a miss does not lift "Not established".** The table is read twice: once with only the planted errors
 that were in the use file before the first miss was recorded, and once with all. The less favourable result counts. The order
 comes from the parity ledger: the entry of the use file that first lists the planted error, and the entry of the size file that
-shows the miss. If the order cannot be read, the planted error counts as added after the miss, and the page says so. The use
+shows the miss; if several show it, such as a planned size and later a port run, the earliest counts. If the order cannot be read, the planted error counts as added after the miss, and the page says so. The use
 changes only when the missed one is caught after a repair or in another check, or is corrected with
 proof.
 
 A failing or inconclusive cell still comes first (section 3). "Unnoticed" that rests on a port run stands until a later run of
-the same control after a repair, as "broken" does. Without a port run, a later run simply decides.
+the same control after a repair, as "broken" does. Without a port run, a later run simply decides. Both are about the outcome of
+that one check; for the planted error, only a catch or a proven correction ends the miss.
 
-**Versions of the use file.** The last version is read, with three limits, so that nothing disappears unseen:
+**Versions of the use file.** The last version is read, with four limits, so that nothing disappears unseen:
 
 - A named error stays in force until the owner withdraws it, with its own `trace`. Entries are matched by `id`.
+- An entry of `planted_errors[]` stays in force as long as its named error. Leaving it out of a later version changes nothing.
 - A changed `decision_scale` needs its own `trace` and prints "changed after results" if a grade came first. Without a `trace`
   the old one holds.
 - A check removed after the first grade still counts.
@@ -517,6 +520,8 @@ against this list, and so is the campaign's script.
 | Caught only because a NaN appears | 1.4 | 0 | 0.2 | pass → fail | Gap (8) | Noticed |
 | **Untried check B;** A misses the error | A: 0.02 | 0.01 | A: 0.03 | A: pass → pass | A: gap (4); B: gap (4) | NE |
 | Untried check B; A catches it | A: 1.4 | 0.1 | A: 1.5 | A: pass → fail | A: met (9); B: gap (4) | Noticed |
+| A misses the error; B is inconclusive | A: 0.02; B: 1.4 | A: 0.01; B: 0.2 | A: 0.03; B: 1.2 | A: pass → pass; B: pass → inconclusive | A: gap (4); B: gap (6) | NE |
+| Missed (row 2), then a repair; the new run is inconclusive | 1.4 | 0.2 | 1.2 | pass → inconclusive | Gap (6) | NE |
 | Planted errors X and Y stand for one named error; X caught, Y missed | X: 1.4; Y: 0.02 | X: 0.1; Y: 0.01 | X: 1.5; Y: 0.03 | X: pass → fail; Y: pass → pass | X: met (9); Y: gap (4) | Gap |
 | Y missed first; X added afterwards and caught | X: 1.4; Y: 0.02 | X: 0.1; Y: 0.01 | X: 1.5; Y: 0.03 | X: pass → fail; Y: pass → pass | X: met (9); Y: gap (4) | NE |
 | Cell 1 identical; cell 2 changed, but fails without the error too | 1: 1.4; 2: 1.4 | 1: 0.1; 2: 1.2 | 1: 0.1; 2: 2.6 | 1: pass → pass; 2: fail → fail | 1: gap (11); 2: gap (5) | Gap |
@@ -624,7 +629,8 @@ page can read the pack later (7336).
    view is unchanged.
 7. With scripts off, every node is readable. With keyboard only, every step can be reached.
 8. Every worked case in section 9 has a fixture and gives the listed outcome. So do a use with one met check and one without,
-   and an older record before and after its planned size is recorded. A sound port never reads "Not established".
+   and an older record before and after its planned size is recorded. A sound port without an
+   earlier miss never reads "Not established".
 9. A feature without a linked, passed run never reads "Same result, new route".
 
 **Trial before release.** A fresh agent does a real port with the new messages and skills; we record what it
@@ -678,6 +684,7 @@ the page alone. The owner judges both.
 | "Met" at any compared size | At most 3 | An error hundreds of times the limit passed for one near it |
 | A named error that no input can show: "Not established" | A gap | Owner. Trying an error cost more than leaving it untried |
 | One catch was enough for a named error | Every planted error that stands for it; one added after a miss does not help | Owner |
+| A gap in another check, or after a repair, lifted a miss | Only a catch or a proven correction does | Follows from the owner's answer: "until the missed version is caught" |
 | No worked cases | One list for both implementations | The review found cases that two rules decided differently |
 | Cells with some zero, NaN or infinite values not covered | Such values must match in per-value comparisons; one new gap | The ratio is undefined there. This adds a way to read "broken" |
 | A repair is a different commit | Changed files | An unrelated commit would have counted |
