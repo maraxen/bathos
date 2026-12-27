@@ -1151,6 +1151,13 @@ def verify_parity_report(
             if isinstance(s, str) and s.strip():
                 portable_withheld_reasons.setdefault(s.strip().lower(), "")
 
+    from bathos.parity.portable import (
+        imported_withheld_line,
+        imported_withheld_reasons,
+        not_checked_in_store,
+    )
+
+    import_withheld = imported_withheld_reasons(res_p or rpath, store.root)
     present_count = 0
     absent_count = 0
     withheld_shas: set[str] = set()
@@ -1255,10 +1262,27 @@ def verify_parity_report(
                     try:
                         store.get_bytes(norm_sha)
                     except (FileNotFoundError, ValueError) as exc:
-                        raise ParityReportVerifyError(
-                            f"TIER_LINK_BROKEN:T3 present member {section}[{idx}] ({norm_sha}) missing or corrupt: {exc}"
-                        ) from exc
-                    present_count += 1
+                        # As grade --verify does: an import may lack a member its exporter
+                        # withheld. The replay below still needs every array.
+                        why = (
+                            import_withheld.get(norm_sha)
+                            if section == "inputs" and isinstance(exc, FileNotFoundError)
+                            else None
+                        )
+                        if why is None:
+                            named = imported_withheld_line(res_p or rpath, store.root)
+                            raise ParityReportVerifyError(
+                                f"TIER_LINK_BROKEN:T3 present member {section}[{idx}] ({norm_sha}) missing or corrupt: {exc}"
+                                + (f"\n{named}" if named else "")
+                            ) from exc
+                        if (section, norm_sha) not in withheld_counted_keys:
+                            withheld_counted_keys.add((section, norm_sha))
+                            withheld_details.append(
+                                {"section": section, "sha256": norm_sha, "reason": why}
+                            )
+                        member_status_overrides[(section, norm_sha)] = {"status": "present"}
+                    else:
+                        present_count += 1
             else:
                 raise ParityReportVerifyError(
                     f"TIER_LINK_BROKEN:T3 manifest {section}[{idx}] has invalid status {status!r}"
@@ -1386,6 +1410,12 @@ def verify_parity_report(
         "absent_members": absent_count,
         "withheld_members": len(withheld_counted_keys),
         "withheld_details": withheld_details,
+        # By the result, which is what was replayed: the report may be kept elsewhere.
+        **(
+            {"not_checked": gaps}
+            if (gaps := not_checked_in_store(res_p or rpath, store.root))
+            else {}
+        ),
         "skipped_cells": skipped_cells,
         "result_verified": result_verified,
         "environment_differs": environment_differs,

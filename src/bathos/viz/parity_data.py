@@ -57,6 +57,7 @@ from bathos.parity.ledger import (
     latest_per_record,
     read_entries,
 )
+from bathos.parity.portable import not_checked_in_store
 from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
@@ -130,6 +131,7 @@ class ParityRecordRow(TypedDict):
     other_store: str  # the report records a different parity store
     graded_by: str  # "graded by bathos X"; "" when no report was read
     run_by: list[str]  # "run by parity-run X" for each standalone runner behind the report
+    not_checked: list[str]  # what an imported record left unchecked, as ``parity import`` words it
 
 
 class ParityRecordListing(TypedDict):
@@ -387,6 +389,7 @@ def _row(
         other_store=other_store,
         graded_by=graded_by,
         run_by=list(run_by),
+        not_checked=[],
     )
 
 
@@ -764,6 +767,7 @@ def _build_index_uncached(
             continue
         row, key = _read_report(path, expected, version)
         row["source"] = "local" if key_str in local else "imported"
+        row["not_checked"] = not_checked_in_store(path, store.root)
         if key is None:
             rows.append(row)
             if key_str in local and row["record_id"]:

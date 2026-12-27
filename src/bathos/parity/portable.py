@@ -344,17 +344,150 @@ def imported_replay_context(
         return None
     if str(manifest["result_sha256"]).lower() != hashlib.sha256(path.read_bytes()).hexdigest():
         return None
-    weights = manifest.get("weights")
-    weights_path: Path | None = None
-    if isinstance(weights, Mapping) and weights.get("included"):
+    # A weights file that is here is hashed, whatever the manifest says about sending it.
+    weights_path = _imported_weights_file(path.parent, manifest)
+    if weights_path is None and _weights_were_sent(manifest):
         # The expected place, present or not: a lost weights file is refused, not waved through.
-        name = posixpath.basename(str(weights.get("tar_path") or ""))
+        name = posixpath.basename(str(manifest["weights"].get("tar_path") or ""))
         weights_path = path.parent / "weights" / _safe_filename(name, "weights")
-    ctx = portable_replay_context_from_manifest(manifest, weights_local_path=weights_path)
+    ctx = portable_replay_context_from_manifest(
+        manifest, weights_included=weights_path is not None, weights_local_path=weights_path
+    )
     # Only an import replays around withheld members, and it says which. A later replay
     # still needs their bytes.
     return dataclasses.replace(ctx, withheld_shas=frozenset(), withheld_reasons={})
 
+
+
+#: What ``parity import`` and every later command say about weights that no one could hash.
+WEIGHTS_NOT_CHECKED = (
+    "weights artifact hash check skipped (weights omitted on export; digests kept)"
+)
+
+
+def _weights_were_sent(manifest: Mapping[str, Any]) -> bool:
+    weights = manifest.get("weights")
+    return isinstance(weights, Mapping) and bool(weights.get("included"))
+
+
+def _imported_declaration_weights(record_dir: Path, manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+    """``[implementation.weights]`` of the declaration saved beside an import, or ``{}``."""
+    try:
+        name = str(manifest["record_files"]["declaration"]["filename"])
+        decl_path = record_dir / _safe_filename(name, "declaration")
+        decl = tomllib.loads(decl_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError, PortableRecordError):
+        return {}
+    impl = decl.get("implementation")
+    weights = impl.get("weights") if isinstance(impl, Mapping) else None
+    return weights if isinstance(weights, Mapping) else {}
+
+
+def _imported_weights_file(record_dir: Path, manifest: Mapping[str, Any]) -> Path | None:
+    """The weights file among an import's files, whether or not the manifest says one was sent."""
+    folder = record_dir / "weights"
+    if not folder.is_dir():
+        return None
+    weights = manifest.get("weights")
+    named = [
+        weights.get("tar_path") if isinstance(weights, Mapping) else None,
+        _imported_declaration_weights(record_dir, manifest).get("artifact_path"),
+    ]
+    for raw in named:
+        base = posixpath.basename(str(raw or ""))
+        if base and base not in (".", "..") and (folder / base).is_file():
+            return folder / base
+    return next((p for p in sorted(folder.iterdir()) if p.is_file()), None)
+
+
+def weights_not_checked(record_dir: Path, manifest: Mapping[str, Any]) -> bool:
+    """True when the record declares weights and the import holds none to hash."""
+    weights = manifest.get("weights")
+    declared = bool(isinstance(weights, Mapping) and weights.get("present")) or bool(
+        _imported_declaration_weights(record_dir, manifest)
+    )
+    return (
+        declared
+        and not _weights_were_sent(manifest)
+        and _imported_weights_file(record_dir, manifest) is None
+    )
+
+
+def withheld_line(manifest: Mapping[str, Any]) -> str | None:
+    """One line naming what the exporter withheld, or ``None``."""
+    named: dict[tuple[str, str], str] = {}
+    for w in manifest.get("withheld") or ():
+        if not isinstance(w, Mapping) or w.get("section") == "weights":
+            continue  # weights have their own line, when no file of them is here to hash
+        section = str(w.get("section") or "member")
+        sha = str(w.get("sha256") or "")[:12]
+        # The words come from an imported bundle: keep them on one line.
+        text = f"{section} {sha} ({w.get('reason') or ''})"
+        named[(section, sha)] = "".join(c if c.isprintable() else " " for c in text)
+    return f"withheld on export: {'; '.join(named.values())}" if named else None
+
+
+def _import_beside(record_file: Path | str, store_root: Path | str) -> tuple[Path, dict[str, Any]] | None:
+    """``(folder, manifest)`` when *record_file* sits in an import whose result is unchanged."""
+    path = Path(record_file).resolve()
+    if not path.is_file() or not is_imported_file(path, Path(store_root) / IMPORTED_DIR):
+        return None
+    try:
+        manifest = read_imported_manifest(path.parent)
+        if manifest is None:
+            return None
+        name = str(manifest["record_files"]["result"]["filename"])
+        result = path.parent / _safe_filename(name, "result")
+        same = str(manifest["result_sha256"]).lower() == hashlib.sha256(result.read_bytes()).hexdigest()
+    except (OSError, KeyError, TypeError, PortableRecordError):
+        return None
+    return (path.parent, manifest) if same else None
+
+
+def not_checked_lines(
+    record_file: Path | str,
+    *,
+    parity_store: Path | str | None = None,
+    start_dir: Path | str | None = None,
+) -> list[str]:
+    """What a check of an imported record could not cover, in the words ``parity import`` uses.
+
+    *record_file* is the record's result or report. Empty for a record this store graded
+    itself, and for an import that sent everything.
+    """
+    store, _ = require_parity_store(
+        explicit=parity_store, start_dir=resolve_start_dir(Path(start_dir or record_file))
+    )
+    return not_checked_in_store(record_file, store.root)
+
+
+def not_checked_in_store(record_file: Path | str, store_root: Path | str) -> list[str]:
+    """:func:`not_checked_lines` for a caller that has the store already."""
+    found = _import_beside(record_file, store_root)
+    if found is None:
+        return []
+    record_dir, manifest = found
+    lines = [WEIGHTS_NOT_CHECKED] if weights_not_checked(record_dir, manifest) else []
+    line = withheld_line(manifest)
+    return lines + ([line] if line else [])
+
+
+def imported_withheld_reasons(record_file: Path | str, store_root: Path | str) -> dict[str, str]:
+    """``{sha256: reason}`` for the members withheld from the import that *record_file* is in."""
+    found = _import_beside(record_file, store_root)
+    if found is None:
+        return {}
+    return {
+        str(w.get("sha256") or "").lower(): str(w.get("reason") or "").strip()
+        for w in found[1].get("withheld") or ()
+        if isinstance(w, Mapping) and w.get("sha256") and str(w.get("reason") or "").strip()
+    }
+
+
+def imported_withheld_line(record_file: Path | str, store_root: Path | str) -> str | None:
+    """:func:`withheld_line` for the import that *record_file* is in, to name in a refusal."""
+    found = _import_beside(record_file, store_root)
+    return withheld_line(found[1]) if found else None
 
 def portable_replay_context_from_manifest(
     manifest: Mapping[str, Any],
@@ -1883,9 +2016,19 @@ def _import_portable_record(
                             raise PortableSecurityError(f"Existing non-file at store destination: {dst}")
                         existing_sha = _sha256_bytes(dst.read_bytes())
                         if existing_sha != exp_sha:
+                            advice = ""
+                            if LEDGER_DIRNAME in Path(norm_rel).parts:
+                                advice = (
+                                    ". This store's ledger has entries of its own where the "
+                                    "bundle's ledger has others (from another store, or from "
+                                    "registering an earlier import), so the bundle's entries "
+                                    "cannot be added. For records of one exporter store, import "
+                                    "them all before registering any; otherwise import into a "
+                                    "new store"
+                                )
                             raise PortableSecurityError(
                                 f"Existing store member {norm_rel!r} conflicts with imported sha256 "
-                                f"({existing_sha} != {exp_sha})"
+                                f"({existing_sha} != {exp_sha}){advice}"
                             )
                     else:
                         store_writes.append((staged_path, dst, exp_sha))
@@ -1987,9 +2130,9 @@ def _import_portable_record(
             "(exporter's statement; no catalog holds them)"
         )
     if weights_obj.get("present") and not weights_included:
-        unrepeatable_checks.append(
-            "weights artifact hash check skipped (weights omitted on export; digests kept)"
-        )
+        unrepeatable_checks.append(WEIGHTS_NOT_CHECKED)
+    if named_withheld := withheld_line(manifest):
+        unrepeatable_checks.append(named_withheld)
     if skipped_cells:
         unrepeatable_checks.append(
             f"array replay skipped (no replay claimed) for {len(skipped_cells)} cell(s) "
