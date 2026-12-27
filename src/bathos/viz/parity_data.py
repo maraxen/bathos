@@ -38,7 +38,6 @@ from bathos.errors import ParityStoreError
 from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.headline import qualify, safe_qualifier
 from bathos.parity.history import (
-    _name_version,
     _parse_json_obj,
     _upgrade_if_needed,
     brought_by_import,
@@ -49,6 +48,7 @@ from bathos.parity.history import (
     query_parity_history,
     report_check,
     stale_result_note,
+    this_store_results,
 )
 from bathos.parity.ledger import (
     LEDGER_DIRNAME,
@@ -778,11 +778,6 @@ def _build_index_uncached(
             )
     own_results.update(stored_results)
     result_files: dict[str, list[tuple[int, Path]]] = {}
-    stored_files = [
-        (_name_version(p.name), p)
-        for p in sorted((store.root / "results").glob("*.json"))
-        if not (is_imported_file(p, imp) or brought(p))
-    ]
     for rid in sorted(set(decl_paths) | set(result_paths) | {k[0] for _p, _r, k in entries}):
         _reports, found_results = local_record_files(
             rid, decl_paths.get(rid, []), result_paths.get(rid, [])
@@ -813,6 +808,10 @@ def _build_index_uncached(
         return str(obj.get("result_sha256") or "").lower() != recorded
 
     result_cache: dict[Path, Any] = {}
+    try:
+        entries_for_results = read_entries(store.root)
+    except Exception:  # history reports a damaged ledger; the files still say something
+        entries_for_results = []
     newest_decl, listed, ledger_problem = _newest_declarations(store)
     unledgered = {rid for rid, _sha in declared - listed}
     first_path: dict[tuple[str, str, int], Path] = {}
@@ -869,7 +868,15 @@ def _build_index_uncached(
                     report_obj = {}
                 row["stale"] = stale_result_note(
                     str(report_obj.get("result_sha256") or ""),
-                    result_files.get(key[0], []) + stored_files,
+                    this_store_results(
+                        store,
+                        entries_for_results,
+                        key[0],
+                        key[1],
+                        result_files.get(key[0], []),
+                        brought,
+                        result_cache,
+                    ),
                     key[0],
                     key[1],
                     result_cache,

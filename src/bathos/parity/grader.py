@@ -124,9 +124,11 @@ from bathos.parity.grader_env import (
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.grader_kinds import (
+    STORED_MASK_FLAG,
     _is_custom_metric_use,
     _is_nc_snapshot_path,
     _mask_keys_from_use,
+    _metric_id_and_impl,
     apply_holm_multiplicity_to_cells,
     check_fallback_declared_after_results,
     check_g23_use_discrimination,
@@ -144,6 +146,8 @@ from bathos.parity.grader_kinds import (
     pool_arrays_for_use,
     resolve_decision_fn,
     resolve_precision_amplification,
+    stored_mask_keys,
+    stored_mask_text,
     validate_arrays_for_kind,
     validate_kind_declaration_rules,
     verify_entry_point_metric_installed,
@@ -1080,6 +1084,13 @@ def evaluate_tensor_dtypes(
             flags.append("tensor_dtype_mismatch")
 
     return {"flags": flags, "upcast_keys": upcast_keys}
+
+
+def _allowed_mask_keys(declared_kind: str, use: Mapping[str, Any]) -> tuple[str, ...]:
+    """``mask_key`` of a declared metric; also of a built-in one that refuses stored masks."""
+    if _is_custom_metric_use(use) or declared_kind in ("distributional", "association"):
+        return _mask_keys_from_use(use)
+    return ()
 
 
 def _reject_non_float_for_kind(
@@ -2274,7 +2285,7 @@ def _evaluate_per_input_manifest(
             per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
             continue
 
-        mask_keys_pi = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
+        mask_keys_pi = _allowed_mask_keys(declared_kind, use_obj)
         allow_cat_pi = declared_kind == "approximate" and is_agreement_approximate_use(use_obj)
         _reject_non_float_for_kind(
             declared_kind,
@@ -2862,7 +2873,7 @@ def _evaluate_single_manifest(
 
     missing_ref = [k for k in ours_arrays if k not in ref_arrays]
     if missing_ref or missing_ours:
-        return {
+        refused = {
             "run_id": rid,
             "manifest_sha256": m_sha,
             "verdict": "fail",
@@ -2881,6 +2892,15 @@ def _evaluate_single_manifest(
             "reference_source": ref_source,
             "evidence_level": manifest_ev_level,
         }
+        masks = stored_mask_keys(declared_kind, effective_use or {}, [ours_arrays, ref_arrays])
+        if not missing_ours and masks and set(missing_ref) <= set(masks):
+            # The port's side stores a mask and the reference does not: same refusal as both sides.
+            refused |= {
+                "verdict": "inconclusive",
+                "flags": [STORED_MASK_FLAG],
+                "_raw_pair": (dict(ours_arrays), dict(ref_arrays)),
+            }
+        return refused
 
     use_id = str(plan_cell["use_id"])
     use_obj = effective_use or next(
@@ -2957,7 +2977,7 @@ def _evaluate_single_manifest(
         {"upcast_keys": list(dt_check["upcast_keys"])} if dt_check["upcast_keys"] else None
     )
 
-    mask_keys_sm = _mask_keys_from_use(use_obj) if _is_custom_metric_use(use_obj) else ()
+    mask_keys_sm = _allowed_mask_keys(declared_kind, use_obj)
     allow_cat_sm = declared_kind == "approximate" and is_agreement_approximate_use(use_obj)
     _reject_non_float_for_kind(
         declared_kind,
@@ -3545,6 +3565,10 @@ def _evaluate_single_manifest(
         allow_all_nonfinite_matching_masks=bug_compatible,
     )
     return apply_manifest_checks_to_eval(out_exact, checks_ex)
+
+
+# Numbers a built-in metric computed; meaningless once a mask was among the values.
+_MASK_POLLUTED_VALUES = ("value", "ci_low", "ci_high", "mde", "p_value", "n_ours", "n_ref", "n")
 
 
 def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -4459,6 +4483,31 @@ def _evaluate_cell(
         if (saw_unknown_run or saw_wrong_project) and verdict == "pass":
             verdict = "inconclusive"
 
+        masks = stored_mask_keys(
+            declared_kind,
+            effective_use,
+            [side for ev in raw_evals for side in ev["_raw_pair"]],
+        )
+        # A failure that is not the metric's own (digest, fixture, ...) stays a failure.
+        if masks and (
+            verdict != "fail"
+            or set(flags) <= {"kind_shortfall", "pooled_run_failure", STORED_MASK_FLAG}
+        ):
+            verdict = "inconclusive"
+            achieved_kinds = []
+            flags = sorted(
+                (set(flags) - {"kind_shortfall", "pooled_run_failure"}) | {STORED_MASK_FLAG}
+            )
+            for key in _MASK_POLLUTED_VALUES:
+                base_row["metric_values"].pop(key, None)
+            for out in (raw_pairs_out, p_values_out):
+                if out is not None:
+                    out.pop(cell_id, None)
+
+        # Every flagged cell says why, also one that a different fault keeps at fail.
+        if STORED_MASK_FLAG in flags:
+            base_row["metric_values"]["reason"] = f"`{cell_id}` {stored_mask_text(masks)}"
+
         base_row["achieved_kinds"] = achieved_kinds
         base_row["verdict"] = verdict
         base_row["flags"] = flags
@@ -5190,6 +5239,7 @@ def _build_result_payload(
     recorded_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     recorded_first_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     reexec_meta_out: dict[str, Any] | None = None,
+    scope_notes: bool = True,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     disc_sha: str | None = None
@@ -6989,7 +7039,115 @@ def _build_result_payload(
         establish_block = standalone_receipt.get("what_this_run_can_and_cannot_establish")
         if isinstance(establish_block, Mapping):
             payload["what_this_run_can_and_cannot_establish"] = dict(establish_block)
+    scope_lines = (
+        _distributional_scope_lines(
+            evaluated_cells, uses_by_id, effective_uses_by_cell_id, declaration
+        )
+        if scope_notes
+        else []
+    )
+    if scope_lines:
+        block = dict(payload.get("what_this_run_can_and_cannot_establish") or {})
+        block["cannot_establish"] = [*(block.get("cannot_establish") or ()), *scope_lines]
+        payload["what_this_run_can_and_cannot_establish"] = block
     return payload
+
+
+def _effective_use_of_row(
+    row: Mapping[str, Any],
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]],
+    declaration: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """The use a cell was graded under; a replayed, withheld cell is looked up from its row."""
+    found = effective_uses_by_cell_id.get(str(row.get("cell_id", "")))
+    if found:
+        return found
+    use = uses_by_id.get(str(row.get("use_id", ""))) or {}
+    if not row.get("fallback_from"):
+        return use
+    holders = [
+        cell.get("incompatibility")
+        for cell in declaration.get("cell_plan") or ()
+        if cell.get("use_id") == row.get("use_id")
+    ]
+    for holder in [*holders, use.get("precision_amplification"), use.get("incompatibility")]:
+        if isinstance(holder, Mapping) and isinstance(holder.get("fallback_use"), Mapping):
+            return holder["fallback_use"]
+    return use
+
+
+def _distributional_scope_lines(
+    cells: Sequence[Mapping[str, Any]],
+    uses_by_id: Mapping[str, Mapping[str, Any]],
+    effective_uses_by_cell_id: Mapping[str, Mapping[str, Any]],
+    declaration: Mapping[str, Any],
+) -> list[str]:
+    """One "cannot establish" line for each distributional use."""
+    by_use: dict[str, tuple[Mapping[str, Any], list[Mapping[str, Any]]]] = {}
+    for row in cells:
+        if row.get("declared_kind") != "distributional":
+            continue
+        use = _effective_use_of_row(row, uses_by_id, effective_uses_by_cell_id, declaration)
+        uid = str(use.get("id") or row.get("use_id"))
+        by_use.setdefault(uid, (use, []))[1].append(row.get("metric_values") or {})
+
+    lines: list[str] = []
+    for uid, (use, values) in sorted(by_use.items()):
+        unit = str(use.get("independent_unit") or "").strip()
+        if _is_custom_metric_use(use):
+            metric_id = _metric_id_and_impl(use)[0]
+            ran = any("value" in mv or "ci_low" in mv for mv in values)
+            start = (
+                "this result comes from" if ran else "no value was computed for this use, which names"
+            )
+            check = (
+                f'Bathos did not check that the metric counts "{unit}" as the independent unit.'
+                if unit
+                else "No independent unit was declared."
+            )
+            lines.append(
+                f"`{uid}`: {start} the project's own metric, `{metric_id}`. {check} "
+                "Bathos holds no statement of what this metric cannot detect."
+            )
+            continue
+        declared = (
+            f'The declared unit, "{unit}", was not used.'
+            if unit
+            else "No independent unit was declared."
+        )
+        # An undefined procedure (one value a side, say) records n but compares nothing.
+        counts = sorted(
+            {
+                (mv["n_ours"], mv["n_ref"])
+                for mv in values
+                if "n_ours" in mv
+                and "n_ref" in mv
+                and (mv.get("value") is not None or mv.get("ci_low") is not None)
+            }
+        )
+        if not counts:
+            subject = "the built-in metric compares"
+            taken = f"No values were compared. {declared}"
+        else:
+            subject = "this result compares"
+            if len(counts) == 1:
+                seen = f"It treated all {counts[0][0]} and {counts[0][1]} stored values as independent."
+            else:
+                listed = ", ".join(f"{ours} and {ref}" for ours, ref in counts)
+                seen = (
+                    "It treated all stored values in each cell as independent "
+                    f"(n_ours and n_ref by cell: {listed})."
+                )
+            taken = (
+                f"{seen} {declared} If one unit supplied several values, the interval is probably "
+                "too narrow, and a pass or a fail may be wrong."
+            )
+        lines.append(
+            f"`{uid}`: {subject} averages only. It does not show that the port and the "
+            f"reference have the same spread, shape or extremes. {taken}"
+        )
+    return lines
 
 
 def serialize_result(result: Mapping[str, Any]) -> bytes:
@@ -7495,6 +7653,18 @@ def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) 
     return "; ".join(reasons)
 
 
+def _newly_masked_cells(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
+    """Name the cells that counted a stored mask as data when *stored* was graded."""
+    old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
+    return " ".join(
+        str(cell["metric_values"]["reason"])
+        for cell in replayed.get("cells") or ()
+        if STORED_MASK_FLAG in (cell.get("flags") or ())
+        and (before := old.get(cell.get("cell_id"))) is not None
+        and STORED_MASK_FLAG not in (before.get("flags") or ())
+    )
+
+
 def _under_same_agent_rule(fn: Callable[..., GradeResult]) -> Callable[..., GradeResult]:
     """Run a grade under the ``[parity] same_agent_rule`` of the declaration's project."""
 
@@ -7837,6 +8007,13 @@ def grade_parity_record(
                 recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
                 recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
                 reexec_meta_out=reexec_meta if reexecute else None,
+                # A result from before the rule field also predates these lines.
+                scope_notes=not predates_rule,
+            )
+        masked = _newly_masked_cells(existing_obj, replayed)
+        if masked:
+            raise ParityVerifyError(
+                f"result at {out_p} was graded under an older rule: {masked} Regrade the record"
             )
         # A result stored without the headline's counts is not rewritten to hold them.
         _drop_headline_counts(replayed, existing_obj)
