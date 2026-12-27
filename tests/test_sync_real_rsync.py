@@ -26,7 +26,7 @@ from bathos.parity.ledger import (
     read_entries,
     verify_chain,
 )
-from bathos.parity.store import ParityStore
+from bathos.parity.store import ParityBundleIntegrityError, ParityStore
 from bathos.parity.sync import ParitySyncResult, sync_parity_store
 from bathos.sync import SyncResult, sync_catalog
 
@@ -381,3 +381,38 @@ def test_cli_warns_when_the_remote_chain_is_ahead(
     assert "1 ledger entry on box is not in the local store" in capsys.readouterr().err
 
 
+
+
+def test_parity_pull_brings_run_receipts_and_never_rewrites_one(
+    tmp_path: Path, stores: tuple[ParityStore, ParityStore]
+) -> None:
+    ours, theirs = stores
+    env = theirs.put_bytes(b"env of a parity-run run")
+    receipt = theirs.root / "standalone_runs" / "rec" / "run_a.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps({"runs": [{"id": "run_a", "env_blob_sha256": env}]}), "utf-8")
+
+    assert _sync(tmp_path, ours, theirs).ok
+    pulled = ours.root / "standalone_runs" / "rec" / "run_a.json"
+    assert pulled.read_bytes() == receipt.read_bytes()
+    assert ours.get_bytes(env) == b"env of a parity-run run"
+
+    receipt.write_text(json.dumps({"runs": [{"id": "run_a"}]}), "utf-8")
+    before = pulled.read_bytes()
+    with pytest.raises(ParityBundleIntegrityError, match="differs between"):
+        _sync(tmp_path, ours, theirs)
+    assert pulled.read_bytes() == before
+
+
+def test_a_rewritten_single_receipt_on_the_remote_does_not_block_the_pull(
+    tmp_path: Path, stores: tuple[ParityStore, ParityStore]
+) -> None:
+    """A remote on 0.24.0 rewrites ``<record>.json`` on every ingest."""
+    ours, theirs = stores
+    single = theirs.root / "standalone_runs" / "rec.json"
+    single.parent.mkdir(parents=True)
+    for run_id in ("run_a", "run_b", "run_b"):
+        single.write_text(json.dumps({"runs": [{"id": run_id}]}), "utf-8")
+        assert _sync(tmp_path, ours, theirs).ok
+    pulled = sorted(p.name for p in (ours.root / "standalone_runs" / "rec").glob("*.json"))
+    assert pulled == ["run_a.json", "run_b.json"]

@@ -46,7 +46,9 @@ runner = CyclopticRunner()
 def _init_log_catalog(cat_dir: Path) -> None:
     cat_dir.mkdir(parents=True, exist_ok=True)
     cutover_marker_path(cat_dir).write_text(
-        json.dumps({"at": "2026-11-25T00:00:00Z", "bathos": "test", "attempt": "1", "segments": []}),
+        json.dumps(
+            {"at": "2026-11-25T00:00:00Z", "bathos": "test", "attempt": "1", "segments": []}
+        ),
         encoding="utf-8",
     )
 
@@ -250,9 +252,15 @@ def test_selective_pull_primary_single_and_multi_run_with_project_and_since(
     # Colliding prefix in proj_b!
     rid_b1 = "aaaa1111-0000-4000-8000-000000000099"
 
-    _write_run_seg(repo=rem_a, slug="proj_a", pid=pid_a, run_id=rid_a1, ts_start=t_recent, ts_end=t_recent)
-    _write_run_seg(repo=rem_a, slug="proj_a", pid=pid_a, run_id=rid_a2, ts_start=t_old, ts_end=t_old)
-    _write_run_seg(repo=rem_b, slug="proj_b", pid=pid_b, run_id=rid_b1, ts_start=t_recent, ts_end=t_recent)
+    _write_run_seg(
+        repo=rem_a, slug="proj_a", pid=pid_a, run_id=rid_a1, ts_start=t_recent, ts_end=t_recent
+    )
+    _write_run_seg(
+        repo=rem_a, slug="proj_a", pid=pid_a, run_id=rid_a2, ts_start=t_old, ts_end=t_old
+    )
+    _write_run_seg(
+        repo=rem_b, slug="proj_b", pid=pid_b, run_id=rid_b1, ts_start=t_recent, ts_end=t_recent
+    )
 
     # Local host has its own HOME, projects.toml, and catalog
     monkeypatch.setenv("HOME", str(loc_home))
@@ -298,7 +306,11 @@ def test_selective_pull_primary_single_and_multi_run_with_project_and_since(
             runs = [r for r in runs if r["project_slug"] == cfg["project"]]
         if cfg["since_iso"]:
             sdt = datetime.fromisoformat(cfg["since_iso"])
-            runs = [r for r in runs if datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00")) >= sdt]
+            runs = [
+                r
+                for r in runs
+                if datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00")) >= sdt
+            ]
         if cfg["run_ids"]:
             matched = []
             for pfx in cfg["run_ids"]:
@@ -725,14 +737,20 @@ def test_submit_then_sync_in_linked_worktree_uses_main_root_and_ingests(
     with (
         patch("bathos.cluster.push_project"),
         patch("bathos.cluster.submit_job", return_value={"slurm_job_id": "12345"}),
-        patch("bathos.cluster.job_wait", return_value={"wait_result": "COMPLETED", "failure_class": "SUCCESS"}),
+        patch(
+            "bathos.cluster.job_wait",
+            return_value={"wait_result": "COMPLETED", "failure_class": "SUCCESS"},
+        ),
         patch("bathos.cluster.pull_project"),
         patch("bathos.cluster_catalog.check_env_catalog_matches_remote"),
         patch("bathos.cluster_catalog.ensure_remote_catalog_dir"),
         patch("bathos.sync.sync_catalog", return_value=fake_sync),
         patch(
             "bathos.sync.pull_cluster_log",
-            side_effect=lambda r, _c, root, p: (pull_calls.append((r, root.resolve(), p)), fake_pull_res)[1],
+            side_effect=lambda r, _c, root, p: (
+                pull_calls.append((r, root.resolve(), p)),
+                fake_pull_res,
+            )[1],
         ),
         patch("bathos.runlog.ingest.run_ingest", wraps=run_ingest) as mock_ingest,
     ):
@@ -825,7 +843,10 @@ def test_cli_and_mcp_bundle_and_import_alias_and_sync_flags(tmp_path: Path, monk
     with patch(
         "bathos.sync.subprocess.run",
         return_value=subprocess.CompletedProcess(
-            ["ssh"], 0, stdout=json.dumps({"mode": "bundle", "dry_run": True, "matched_runs": [rid]}), stderr=""
+            ["ssh"],
+            0,
+            stdout=json.dumps({"mode": "bundle", "dry_run": True, "matched_runs": [rid]}),
+            stderr="",
         ),
     ):
         res_sync_cli = runner.invoke(
@@ -1002,3 +1023,67 @@ def test_mirror_fallback_rejects_unsafe_run_id_and_collects_json_string_run_ids(
             project_root=local_repo,
         )
     assert not list(tmp_path.glob("outside_escape*"))
+
+
+def test_mirror_fallback_goes_on_past_a_run_that_cannot_be_pulled(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BTH_PROJECTS_FILE", str(tmp_path / "home" / ".bth" / "projects.toml"))
+
+    rem_repo, pid = _setup_repo(tmp_path / "rem_repo", slug="proj_m3")
+    good = "1111aaaa-0000-4000-8000-000000000001"
+    bad = "2222bbbb-0000-4000-8000-000000000002"
+    ts = "2026-11-25T10:00:00.000000Z"
+    # ``bad`` needs a sidecar that this checkout does not have.
+    for rid, sidecar in ((good, True), (bad, False)):
+        _write_run_seg(
+            repo=rem_repo,
+            slug="proj_m3",
+            pid=pid,
+            run_id=rid,
+            ts_start=ts,
+            ts_end=ts,
+            with_sidecar=sidecar,
+        )
+    remote_mirror = tmp_path / "remote_mirror"
+    remote_mirror.mkdir()
+    for seg in (rem_repo / ".bth" / "log").glob("*.jsonl"):
+        shutil.copy2(seg, remote_mirror / seg.name)
+
+    # The importing machine does not know the source checkout.
+    (tmp_path / "home" / ".bth" / "projects.toml").unlink(missing_ok=True)
+    local_cat = tmp_path / "local_cat"
+    _init_log_catalog(local_cat)
+    local_repo = make_git_repo(tmp_path / "local_repo")
+    (local_repo / ".bth.toml").write_text(
+        f'[project]\nslug = "proj_m3"\nid = "{pid}"\n', encoding="utf-8"
+    )
+    register_main_root(local_repo)
+    shutil.copytree(rem_repo / "scripts", local_repo / "scripts")  # holds ``good``'s sidecar
+    config = ProjectConfig(
+        slug="proj_m3",
+        root=local_repo,
+        remotes={"titanix": {"host": "titanix", "remote_root": "~/projects/proj_m3"}},
+    )
+
+    def ssh_no_bundle(argv, **_kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"mode": "no_bundle_cmd"}), stderr=""
+        )
+
+    def pull_mirror(_host, remote_path, local_dest):
+        if "log-mirror" not in remote_path:
+            raise RuntimeError("not present")
+        for seg in remote_mirror.glob("*.jsonl"):
+            shutil.copy2(seg, Path(local_dest) / seg.name)
+
+    with (
+        patch("bathos.sync.subprocess.run", side_effect=ssh_no_bundle),
+        patch("bathos.cluster.pull_path", side_effect=pull_mirror),
+    ):
+        res = selective_pull_runs(
+            "titanix", config, local_cat, run_ids=[bad, good], project_root=local_repo
+        )
+    assert res["ok"] is False
+    assert [f["run_id"] for f in res["failed"]] == [bad]
+    assert bad in res["error"] and "missing locally" in res["error"]
+    assert get_run(good, local_cat) is not None and get_run(bad, local_cat) is None

@@ -18,12 +18,15 @@ from bathos.errors import ParitySupersedeError
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import (
+    _evidence_stored_at,
     _is_strictly_later,
     _load_run_supersession_edges,
     _load_runs_by_id,
+    _load_standalone_runs,
 )
 from bathos.parity.ledger import KIND_DECLARATION, read_entries
 from bathos.parity.record_config import ResolvedRecordOptions, resolve_record_options
+from bathos.parity.run_order import AFTER, started_after_stored
 from bathos.parity.schema import evidence_run_counts_as_dirty
 from bathos.parity.store import require_parity_store, resolve_start_dir
 from bathos.schema import Run
@@ -358,7 +361,33 @@ def supersede_parity_runs(
                 (str(e["entity_id"]), str(e["superseded_by_id"])) for e in proposed_edges
             ]
 
+        # A run that the record's evidence cites but that nothing holds any more may be superseded
+        # when both ends are named, and the replacement is a run that can be read.
+        standalone, _receipts = _load_standalone_runs(store, eff_record_id)
         for old_rid, new_rid in pairs_to_write:
+            known: set[str] = set()
+            if (
+                clean_from
+                and clean_to
+                and old_rid in cells_by_run
+                and old_rid not in runs_by_id
+                and old_rid not in standalone
+            ):
+                new_known = new_rid in runs_by_id or new_rid in standalone
+                if not new_known or not cells_by_run[old_rid] & cells_by_run.get(new_rid, set()):
+                    raise ParitySupersedeError(
+                        f"Run {old_rid!r} cannot be found: superseding it needs --to-run to name a "
+                        "run that can be found and has evidence for the same cell"
+                    )
+                stored = _evidence_stored_at(manifests).get(old_rid, "")
+                replacement = runs_by_id.get(new_rid) or standalone[new_rid]
+                if started_after_stored(replacement, stored) != AFTER:
+                    raise ParitySupersedeError(
+                        f"Run {new_rid!r} cannot replace {old_rid!r}, which cannot be found: it "
+                        "did not start after the evidence of that run was stored (or the order "
+                        "cannot be known); run the cell again and use the new run."
+                    )
+                known = {old_rid, new_rid}
             edge = add_supersession_edge(
                 entity_type="run",
                 entity_id=old_rid,
@@ -367,6 +396,7 @@ def supersede_parity_runs(
                 reason=clean_reason,
                 catalog_dir=cat_dir,
                 workspace_root=ws_root,
+                known_ids=known,
             )
             recorded_edges.append(edge.to_dict())
 

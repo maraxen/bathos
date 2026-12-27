@@ -4254,6 +4254,15 @@ def parity_grade_cmd(
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
         for p in res.result.get("raised_calls") or ():
             print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
+        for cell in res.result.get("cells") or ():
+            if cell.get("reason"):
+                print(f"RUN NOT FOUND [{cell['cell_id'][:12]}]: {cell['reason']}")
+            if gone := cell.get("superseded_runs_not_found"):
+                print(
+                    f"SUPERSEDED, run not found [{cell['cell_id'][:12]}]: {', '.join(gone)}. "
+                    "Nobody can show when it took place, so this record does not read "
+                    "prospective; a new record version (new record_id) clears it."
+                )
         establish = res.result.get("what_this_run_can_and_cannot_establish") or {}
         for line in establish.get("cannot_establish") or ():
             print(f"Cannot establish: {line}")
