@@ -8,15 +8,18 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from bathos_parity_runner.bundle import run_standalone_bundle
 from fastapi.testclient import TestClient
 
-from bathos.catalog import init_catalog
+from bathos.catalog import init_catalog, write_run
 from bathos.cli_cyclopts import app
 from bathos.compact import compact
 from bathos.parity.grader import serialize_result
+from bathos.parity.grader_kinds import write_negative_control_evidence
 from bathos.parity.portable import imported_replay_context
+from bathos.schema import Run
 from bathos.viz.server import create_app
 from tests import test_parity_portable as portable_fixture
 from tests import test_parity_wp32 as wp32
@@ -47,46 +50,87 @@ def _side(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, slug: str 
     return folder
 
 
-def _export_runner_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _negative_control(store: Any, cat: Path, record_id: str, run_id: str) -> None:
+    ref_commit = "a" * 40
+    run = Run(
+        id=run_id,
+        project_slug=SLUG,
+        command="parity-nc-mutant",
+        argv=["mutant"],
+        git_hash=ref_commit,
+        git_branch="main",
+        git_dirty=False,
+        exit_code=0,
+        status="completed",
+    )
+    write_run(run, catalog_dir=cat)
+    ours = {"scores": np.array([999.0, 999.0, 999.0], dtype=np.float64)}
+    reference = {"scores": np.array([2.0, 4.0, 6.0], dtype=np.float64)}
+    write_negative_control_evidence(
+        store=store,
+        record_id=record_id,
+        use_id="use_main",
+        run_id=run_id,
+        actor={"kind": "person", "name": "Independent Reviewer"},
+        ours_arrays=ours,
+        reference_arrays=reference,
+        compared_calls=wp32.matching_both_sides(ours, reference),
+    )
+
+
+def _export_runner_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *more: str) -> Any:
+    """Export a runner record, or with *more* record ids one tar for each, from one store."""
     work = _side(tmp_path, monkeypatch, "exporter", slug=SLUG)
     store = wp32._setup_store(work)
     ours, ref, _cli_sha, py_sha = wp32._install_reference_targets(work)
-    decl = wp32._make_control_declaration(
-        record_id=RECORD,
-        instrumentation="black_box",
-        parity_kind="within_tolerance",
-        control=True,
-        ref_exe_sha=py_sha,
-    )
     cat = work / "cat"
-    wp32._seed_registry_and_nc(store, decl, cat)
-    store.put_bytes(b"wp32-tol-dump-seed")  # the tolerance's dump; export ships it
-    judgements = wp32._write_judgements_jsonl(work / "j.jsonl", wp32._default_judgements())
-    decl_toml = work / "runner.parity.bth.toml"
-    decl_toml.write_text(wp32.tomlkit.dumps(decl), encoding="utf-8")
-    wp32.declare_parity_record(decl_toml, parity_store=store.root, repo_root=wp32.REPO_ROOT)
-    bundle = run_standalone_bundle(
-        declaration=decl_toml,
-        adapter=ours,
-        reference_adapter=ref,
-        out_dir=work / "runner_out",
-        judgements_path=judgements,
-        base_dir=work,
-    )
     stores = ["--parity-store", str(store.root), "--catalog-dir", str(cat)]
-    report = work / "runner.parity.report.json"
-    result = work / "runner.parity.result.json"
-    _bth(work, monkeypatch, "parity", "ingest", str(bundle.bundle_dir), *stores[:2])
-    _bth(work, monkeypatch, "parity", "grade", str(decl_toml), *stores)
-    _bth(
-        work, monkeypatch, "parity", "report", "build", str(result),
-        "--decl-path", str(decl_toml), "--out", str(report), *stores,
-    )  # fmt: skip
-    tar = tmp_path / "runner.tar"
-    _bth(work, monkeypatch, "parity", "export", str(report), "--out", str(tar), *stores)
+    store.put_bytes(b"wp32-tol-dump-seed")  # the tolerance's dump; export ships it
+    tars: list[Path] = []
+    for number, record_id in enumerate((RECORD, *more)):
+        decl = wp32._make_control_declaration(
+            record_id=record_id,
+            instrumentation="black_box",
+            parity_kind="within_tolerance",
+            control=True,
+            ref_exe_sha=py_sha,
+        )
+        if number == 0:
+            wp32._seed_registry_and_nc(store, decl, cat)
+            registry_id = decl["registry"]["registry_id"]
+        else:
+            # The registry is the store's, so only the negative control is the record's own.
+            decl["registry"]["registry_id"] = registry_id
+            _negative_control(store, cat, record_id, f"run_nc_{number}")
+        judgements = wp32._write_judgements_jsonl(
+            work / f"j{number}.jsonl", wp32._default_judgements()
+        )
+        decl_toml = work / f"runner{number}.parity.bth.toml"
+        decl_toml.write_text(wp32.tomlkit.dumps(decl), encoding="utf-8")
+        wp32.declare_parity_record(decl_toml, parity_store=store.root, repo_root=wp32.REPO_ROOT)
+        bundle = run_standalone_bundle(
+            declaration=decl_toml,
+            adapter=ours,
+            reference_adapter=ref,
+            out_dir=work / f"runner_out{number}",
+            judgements_path=judgements,
+            base_dir=work,
+        )
+        report = work / f"runner{number}.parity.report.json"
+        result = work / f"runner{number}.parity.result.json"
+        _bth(work, monkeypatch, "parity", "ingest", str(bundle.bundle_dir), *stores[:2])
+        _bth(work, monkeypatch, "parity", "grade", str(decl_toml), *stores)
+        _bth(
+            work, monkeypatch, "parity", "report", "build", str(result),
+            "--decl-path", str(decl_toml), "--out", str(report), *stores,
+        )  # fmt: skip
+        tars.append(tmp_path / f"runner{number}.tar")
+        _bth(
+            work, monkeypatch, "parity", "export", str(report), "--out", str(tars[-1]), *stores
+        )
     # Nothing on the importing side may resolve back to the exporter's folder.
     shutil.move(str(work.parent), str(tmp_path / "exporter_gone"))
-    return tar
+    return tars if more else tars[0]
 
 
 @pytest.mark.parametrize(
@@ -305,3 +349,160 @@ def test_a_store_with_unrelated_ledger_entries_refuses_the_import(
         work, monkeypatch, "parity", "import", str(tar), "--parity-store", str(store), ok=False
     )
     assert "conflicts with imported" in out
+
+
+_WEIGHTS_SKIPPED = "weights artifact hash check skipped"
+_REASON = "not redistributable"
+
+
+def _later_commands(work: Path, store: Path, rec_dir: Path) -> list[tuple[str, ...]]:
+    decl = str(next(rec_dir.glob("*.parity.bth.toml")))
+    result = str(next(rec_dir.glob("*.parity.result.json")))
+    report = str(next(rec_dir.glob("*.parity.report.json")))
+    stores = ("--parity-store", str(store), "--catalog-dir", str(work / "cat"))
+    return [
+        ("parity", "grade", decl, "--verify", *stores),
+        ("parity", "report", "verify", report, *stores),
+        ("parity", "report", "build", result, "--decl-path", decl,
+         "--out", str(work / "again.parity.report.json"), *stores),
+        ("parity", "register", decl, "--result-path", result, *stores),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("json_out", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("gap", ["weights", "input", "none"])
+def test_later_commands_say_what_an_import_left_unchecked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str, json_out: bool
+) -> None:
+    export = ["--withheld", "{input_sha}=" + _REASON] if gap == "input" else []
+    if gap == "none":
+        export = ["--include-weights"]
+    work, store, rec_dir = _imported_portable(
+        tmp_path, monkeypatch, *export, with_weights=True, num_cells=1
+    )
+    for args in _later_commands(work, store, rec_dir):
+        extra = ("--json",) if json_out else ()
+        out = _bth(work, monkeypatch, *args, *extra)
+        if json_out:  # stderr notes follow the JSON in this runner's output
+            printed, _end = json.JSONDecoder().raw_decode(out[out.index("{") :])
+            text = "\n".join(printed.get("not_checked", []))
+        else:
+            text = out
+        assert (_WEIGHTS_SKIPPED in text) == (gap != "none"), (args[:3], out)
+        assert (_REASON in text) == (gap == "input"), (args[:3], out)
+        if gap == "none":
+            assert "unrepeatable:" not in out and "not_checked" not in out, (args[:3], out)
+
+
+@pytest.mark.parametrize("json_out", [False, True], ids=["text", "json"])
+def test_report_verify_of_a_report_kept_elsewhere_says_it_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, json_out: bool
+) -> None:
+    work, store, rec_dir = _imported_portable(
+        tmp_path, monkeypatch, with_weights=True, num_cells=1
+    )
+    commands = _later_commands(work, store, rec_dir)
+    _bth(work, monkeypatch, *commands[2])  # report build, into the project folder
+    result, decl = commands[2][3], commands[2][5]
+    out = _bth(
+        work, monkeypatch, "parity", "report", "verify", str(work / "again.parity.report.json"),
+        "--result-path", result, "--decl-path", decl, "--parity-store", str(store),
+        "--catalog-dir", str(work / "cat"), *(["--json"] if json_out else []),
+    )  # fmt: skip
+    assert _WEIGHTS_SKIPPED in out, out
+
+
+def test_an_altered_withheld_input_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, store, rec_dir = _imported_portable(
+        tmp_path, monkeypatch, "--withheld", "{input_sha}=" + _REASON, num_cells=1
+    )
+    manifest = json.loads((rec_dir / "portable_manifest.json").read_text(encoding="utf-8"))
+    sha = manifest["withheld"][0]["sha256"]
+    (store / sha[:2]).mkdir(exist_ok=True)
+    (store / sha[:2] / sha).write_bytes(b"not the withheld input")
+    out = _bth(work, monkeypatch, *_later_commands(work, store, rec_dir)[1], ok=False)
+    assert "missing or corrupt" in out, out
+
+
+def test_history_says_the_weights_were_not_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, store, _rec_dir = _imported_portable(
+        tmp_path, monkeypatch, with_weights=True, num_cells=1
+    )
+    out = _bth(work, monkeypatch, "parity", "history", "--parity-store", str(store))
+    assert _WEIGHTS_SKIPPED in out, out
+    out = _bth(work, monkeypatch, "parity", "history", "--parity-store", str(store), "--json")
+    assert _WEIGHTS_SKIPPED in out, out
+    client = TestClient(create_app([], workspace_root=work, parity_store=str(store)))
+    assert _WEIGHTS_SKIPPED in client.get("/parity/records/portable-demo-v1").text
+
+
+@pytest.mark.parametrize("included", [True, False], ids=["sent", "left-out"])
+def test_a_weights_file_in_the_import_is_hashed_whatever_the_manifest_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, included: bool
+) -> None:
+    export = ["--include-weights"] if included else []
+    work, store, rec_dir = _imported_portable(
+        tmp_path, monkeypatch, *export, with_weights=True, num_cells=1
+    )
+    (rec_dir / "weights").mkdir(exist_ok=True)
+    (rec_dir / "weights" / "model.bin").write_bytes(b"other weights")
+    manifest_path = rec_dir / "portable_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["weights"]["included"] = False
+    manifest["weights"].pop("tar_path", None)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for args in _later_commands(work, store, rec_dir):
+        out = _bth(work, monkeypatch, *args, ok=False)
+        assert "artifact_sha256 mismatch" in out, (args[:3], out)
+
+
+def test_a_withheld_array_is_named_on_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, store, rec_dir = _imported_portable(
+        tmp_path, monkeypatch, "--withheld", "{array_sha}=" + _REASON
+    )
+    for args in _later_commands(work, store, rec_dir):
+        out = _bth(work, monkeypatch, *args, ok=False)
+        assert "withheld on export" in out and _REASON in out, (args[:3], out)
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered-between", "imports-first"])
+def test_a_second_record_from_the_same_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered: bool
+) -> None:
+    monkeypatch.setenv("BTH_DISABLE_GLOBAL_CONFIG", "1")
+    first, second = _export_runner_record(tmp_path, monkeypatch, "second-record-v1")
+    work = _side(tmp_path, monkeypatch, "importer", slug=SLUG)
+    store = work.parent / "store"
+    stores = ["--parity-store", str(store), "--catalog-dir", str(work / "cat")]
+    _bth(work, monkeypatch, "parity", "import", str(first), "--parity-store", str(store))
+    if registered:
+        rec_dir = store / "imported" / RECORD
+        _bth(
+            work, monkeypatch, "parity", "register",
+            str(next(rec_dir.glob("*.parity.bth.toml"))),
+            "--result-path", str(next(rec_dir.glob("*.parity.result.json"))), *stores,
+        )  # fmt: skip
+
+    def _tree() -> dict[str, bytes]:
+        return {
+            str(p.relative_to(store)): p.read_bytes()
+            for p in store.rglob("*")
+            if p.is_file() and p.name != ".lock"
+        }
+
+    before = _tree()
+    out = _bth(
+        work, monkeypatch, "parity", "import", str(second), "--parity-store", str(store),
+        ok=not registered,
+    )  # fmt: skip
+    if registered:
+        assert "conflicts with imported" in out
+        assert "entries of its own" in out and "before registering" in out, out
+        assert "new store" in out, out
+        assert _tree() == before

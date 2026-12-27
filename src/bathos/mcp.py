@@ -12082,6 +12082,7 @@ def parity_register_tool(
     record: str = "",
 ) -> dict:
     """Validate, verify (``grade --verify``), and durably anchor a parity record (WP04)."""
+    from bathos.parity.portable import not_checked_lines
     from bathos.parity.record_config import resolve_record_options
     from bathos.parity.register import register_parity_record
 
@@ -12140,6 +12141,17 @@ def parity_register_tool(
             "`bth parity grade --verify` replay invariants; query via `parity_where_registered`."
         ),
         "environment_differences": list(res.environment_differences),
+        **(
+            {"not_checked": unchecked}
+            if (
+                unchecked := not_checked_lines(
+                    res.result_path,
+                    parity_store=pstore if eff_store else None,
+                    start_dir=res.decl_path,
+                )
+            )
+            else {}
+        ),
         **({"resolved": resolved.to_dict()} if record.strip() or resolved.from_config else {}),
     }
 

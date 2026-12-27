@@ -1072,6 +1072,30 @@ def _imported_withheld(
     return [dict(w) for w in manifest.get("withheld") or () if isinstance(w, Mapping)]
 
 
+def _imported_weights_note(store: ParityStore, rec_id: str, decl_sha: str) -> list[str]:
+    """``parity import``'s weights line for an import that holds no weights to hash.
+
+    Withheld members are listed on their own, by :func:`_imported_withheld`.
+    """
+    from bathos.parity.portable import (
+        WEIGHTS_NOT_CHECKED,
+        PortableRecordError,
+        read_imported_manifest,
+        weights_not_checked,
+    )
+
+    if not rec_id or rec_id in (".", "..") or "/" in rec_id or "\\" in rec_id:
+        return []
+    rec_dir = store.root / IMPORTED_DIR / rec_id
+    try:
+        manifest = read_imported_manifest(rec_dir)
+    except (OSError, ValueError, PortableRecordError):
+        return []  # _imported_withheld already says the manifest cannot be read
+    if manifest is None or str(manifest.get("record_sha256") or "").lower() != decl_sha:
+        return []
+    return [WEIGHTS_NOT_CHECKED] if weights_not_checked(rec_dir, manifest) else []
+
+
 def _read_local(
     found: Sequence[tuple[int, Path]],
     *,
@@ -1525,8 +1549,11 @@ def _collect_versions(
                     "two different reports claim the version shown; do not rely on this badge"
                 )
             withheld = _imported_withheld(store, rec_id, decl_sha, skips)
+            unchecked: list[str] = []
             if not from_import:
                 withheld = []
+            else:
+                unchecked = _imported_weights_note(store, rec_id, decl_sha)
             records.append(
                 {
                     "revision": f"{rec_id}@{decl_sha[:12]}" if decl_sha else rec_id,
@@ -1570,6 +1597,7 @@ def _collect_versions(
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
+                    **({"not_checked": unchecked} if unchecked else {}),
                     "report_source": report_source,
                     "report_note": "; ".join(notes),
                     "report_check": check,
