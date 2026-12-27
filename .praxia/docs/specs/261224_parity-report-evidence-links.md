@@ -56,6 +56,9 @@ shows the gap until its planned size is recorded; each planted error gets a shor
 in the port is a gap, whatever the cause; a named error with a planned size at 1 or below and no port run counts as unnoticed;
 a check that passes although values that must match differ is broken; "Matches the original" needs a pass; a cell that already
 fails without the planted error proves nothing; rule 3 is a gap, not broken, while the grader does not use the declared unit.
+An untried check does not keep a use from "Not established"; a missed named error stands until a repair; a planted error that had
+a bug can be corrected, with proof of the bug; a named error that no tested input can show is a gap; if several planted errors
+stand for one named error, every one must be caught.
 
 **Reported by the campaign's session as the owner's wish:** features beyond the original carry one of three labels, and every
 benchmark covers speed.
@@ -83,7 +86,8 @@ reader explains it, because it keeps only lines that start with `ATOM` [V]. No t
 
 In this order:
 
-1. **The existing badge**, unchanged, including "provisional" and "stale".
+1. **The existing badge**, unchanged, including "provisional" and "stale". Its text and counts come from
+   `src/bathos/parity/headline.py`; the reader view does not work them out again.
 2. **Answer per use:** status, one or two sentences, marks, the speed line, "Show the evidence".
 3. **Where it differs, and what that means for you.** Silent differences first.
 4. **What was not tested**, and **how far to trust this**.
@@ -353,17 +357,17 @@ be checked", so a gap in one planted error never hides a broken result of anothe
 
 | | What happened | Rule 2 | Printed |
 |---|---|---|---|
-| 1 | Planned above 1, or a must-match value changed in the original; but the port's graded output is **identical** with and without the error | **Broken** | "the planted error never reached the comparison" |
+| 1 | Planned above 1, or a must-match value changed in the original; but the port's graded output is **identical** with and without the error, in this cell and in every other cell of this planted error where that holds | **Broken** | "the planted error never reached the comparison" |
 | 2 | Compared above 1, or a must-match value differs from the original; but the check passes it | **Broken** | "passed an error of 1.3 × the limit", or "3 values that must match differ, and the check passed" |
 | 3 | File missing or altered; output without a finished run; limit or alpha not as graded; planned sizes on both sides of 1; behavioural use with stored arrays | Not checked | Which one |
 | 4 | A size is not recorded; or planned at 1 or below; or nothing changed in the original | Not checked | "no error near the limit is recorded"; "was tried" if a planned size at 1 or below exists. First among the gaps |
 | 5 | The cell already fails without the error | Not checked | "fails here without the planted error too" |
 | 6 | Result inconclusive | Not checked | "too few samples at this size" |
-| 7 | The check fails it, and no value has a ratio in either size (exact comparison, limit 0) | Met | "caught 5 changed values" |
+| 7 | The check fails it, and the comparison is exact or its limit is 0 | Met | "caught 5 changed values" |
 | 8 | The check fails it, but only must-match values show it; or the compared size is at 1 or below, or empty; or only the planned size is empty | Not checked | "caught only at values that must match exactly", "failed, but the error was under the limit in the port", or "the size in the original could not be measured" |
-| 9 | The check fails it; planned above 1 and up to 2 | Met | "caught an error of 1.4 × the limit (1.6 in the compared outputs)" |
-| 10 | The check fails it; planned above 2 | Not checked | "smallest error caught: 3 × the limit" |
-| 11 | The check passes it; compared at 1 or below, or empty | Not checked | "masked by the port's own error" if planned minus the size of that error is at most 1. Otherwise "smaller in the port, cause unknown" |
+| 9 | The check fails it; planned above 1 and up to 2, compared at most 3 | Met | "caught an error of 1.4 × the limit (1.6 in the compared outputs)" |
+| 10 | The check fails it; planned above 2, or compared above 3 | Not checked | "smallest error caught: 3 × the limit", or "far larger in the port than planned" |
+| 11 | The check passes it; compared at 1 or below, or empty | Not checked | "masked by the port's own error" if planned minus the size of that error is at most 1. Otherwise "smaller in the port, cause unknown", or "identical in the port in this cell" |
 
 "Not checked" means "could not be checked", a gap. Rows 1 and 2 need only the files they use, so another missing file cannot
 hide a broken result. Those files must be sound: present, unaltered, from a finished run, with the limit and alpha of the grade.
@@ -385,8 +389,13 @@ includes behavioural uses because today any changed value counts as caught, what
   A change to the planted error's own code is none either; it needs a new `control_id`.
   After a repair of the port or the harness, the earlier planned size still serves.
 - **A mistake in the planted error itself** can cause row 1: the error never reached the output. A corrected error replaces that
-  result, and an "unnoticed" that rests on it, if it has the same fault and scale, a new `control_id` whose file names the old
-  one in `corrects_control_id`, and both sizes recorded again. The old attempt stays listed. A row 2 result is never replaced this way.
+  result, and an "unnoticed" that rests on it, if all of this holds:
+    - the same fault, scale and `planted_where`, and both sizes recorded again;
+    - a new `control_id`, whose file names the old one in `corrects_control_id`;
+    - a written cause, and a recorded direct call of the port in which the old error changes nothing. If it does change the output
+      there, the harness or the check is at fault, and the result stands.
+
+  The old attempt stays listed. A row 2 result is never replaced this way.
 - **A planned size recorded after the first grade** is a gap, "sized after the results". In three cases it counts and is no gap,
   but keeps that label: the record was graded before this format existed, the check was repaired, or it corrects a mistake in the
   planted error (below). Fault, scale, metric and limit must be
@@ -394,7 +403,12 @@ includes behavioural uses because today any changed value counts as caught, what
 - **Each planted error has a short reason:** how the mistake could really arise, why it would go unnoticed, which decision it
   changes. It shows beside the error.
 - **An error added to the final output** counts, and is printed as "tests the comparison only".
-- **Up to 2** in row 9 is a default that the owner can change.
+- **Up to 2** in row 9 is a default that the owner can change. The 3 follows from it: a planned size of at most 2, plus the port's
+  own error of at most 1.
+- **One identical cell among others that changed** is a gap for that cell (row 11), because a port that rounds its output can give
+  identical values for an error just over the limit.
+- **The page lists every check of the declaration** with the use it belongs to, or "none", so that a dropped check is visible. Once
+  a check has a size, it stays with its use.
 - **What a check did not see gets its own line,** with the size: "Fault X moved this metric by 0.02 × the limit". It stays even
   if another error was caught. There is no cutoff for "near zero".
 - **An error the owner named** is judged separately; see "Errors the owner named" below.
@@ -416,6 +430,7 @@ first line that fits:
 | | When |
 |---|---|
 | Gap | Row 3 applies to a file of this attempt: missing or altered, no finished run, another limit or alpha than graded, planned sizes on both sides of 1, a behavioural use with stored arrays |
+| Gap | The error leaves the original's full output unchanged on every input: "no tested input can show this error". If the output changes and only the metric does not move, this line does not apply |
 | Compared size not recorded | *Unnoticed* if in **every** cell the planned size is at 1 or below or empty, and no must-match value changed; so leaving out the port run does not help (owner, 26 December). Otherwise a gap |
 | Gap | No cell counts. A cell with `unchanged_verdict` `fail` does not count, here and below |
 | Caught | The verdict is `fail` in at least one cell |
@@ -424,18 +439,25 @@ first line that fits:
 | Gap | The planned size is not recorded for any cell, the compared size is at 1 or below or empty in every cell that counts, and no must-match value differs. Nobody can tell whether the check is blind or the error only became smaller in the port |
 | Unnoticed | Everything else: `pass` in every cell that counts |
 
-| For the use, first line that fits | Reads |
+If one check has several attempts at that scale, the least favourable outcome decides: unnoticed, then gap, then caught.
+
+| For each planted error, first line that fits | Outcome |
 |---|---|
-| Caught in some check at exactly `decision_scale` | Noticed: no gap from this error |
-| *Unnoticed* in every check where it was tried, and tried in at least one | "Not established". Trying it in an untried check, and catching it there, resolves this |
-| Everything else | "Supported, with gaps", and which: "masked by the port's own error", "smaller in the port, cause unknown", "caught only above the size that matters", "not planted at that size", or what is missing |
+| Caught in some check at exactly `decision_scale` | Noticed |
+| *Unnoticed* in every check where it was tried, and tried in at least one | Missed. Trying it in an untried check, and catching it there, resolves this |
+| Everything else | Gap, and which: "masked by the port's own error", "smaller in the port, cause unknown", "no tested input can show this error", "caught only above the size that matters", "not planted at that size", or what is missing |
+
+Several planted errors can stand for one named error, such as "directions swapped" planted once for each of two scores. The page
+shows each with its own outcome.
+
+| For the named error, first line that fits | The use reads |
+|---|---|
+| Every planted error that stands for it is noticed | No gap from this error |
+| Every one that was tried is missed, and at least one was tried | "Not established" |
+| Everything else | "Supported, with gaps", naming those that were not noticed |
 
 A failing or inconclusive cell still comes first (section 3). "Unnoticed" that rests on a port run stands until a later run of
 the same control after a repair, as "broken" does. Without a port run, a later run simply decides.
-
-**Three rules in this section are not the owner's rulings:** that an untried check does not help (the campaign's coordinator), that
-"unnoticed" stands until a repair (the companion's author), and that a corrected planted error can replace a row 1 result (this
-spec's second review).
 
 **Versions of the use file.** The last version is read, with three limits, so that nothing disappears unseen:
 
@@ -469,6 +491,9 @@ against this list, and so is the campaign's script.
 | **Port better than the original,** one-sided metric | 1.3 | −0.5 | 0.8 | pass → pass | Gap (11), "masked" | Gap |
 | **Blind check:** the metric hardly moves | 0.02 | 0.01 | 0.03 | pass → pass | Gap (4) | NE |
 | Blind, port not run with the error | 0.4 | – | not recorded | – | Gap (4) | NE |
+| Values all turn NaN, limit above 0 | 1.4 | 0 | empty | pass → fail | Gap (8) | Noticed |
+| Far larger in the port than planned | 1.4 | 0.1 | 900 | pass → fail | Gap (10) | Noticed |
+| No tested input can show it: the original's full output is unchanged | 0 | 0.1 | 0.1 | pass → pass | Gap (4) | Gap |
 | Blind: identical output | 1.4 | 0.1 | 0.1 | pass → pass | **Broken** (1) | NE |
 | Planted error had a bug (row 1), then corrected | 1.4 | 0.1 | 1.5 | pass → fail | Met (9), "sized after the results" if a grade came first | Noticed |
 | Blind: over the limit and passed | 1.4 | 0.1 | 1.3 | pass → pass | **Broken** (2) | NE |
@@ -481,6 +506,7 @@ against this list, and so is the campaign's script.
 | Caught only because a NaN appears | 1.4 | 0 | 0.2 | pass → fail | Gap (8) | Noticed |
 | **Untried check B;** A misses the error | A: 0.02 | 0.01 | A: 0.03 | A: pass → pass | A: gap (4); B: gap (4) | NE |
 | Untried check B; A catches it | A: 1.4 | 0.1 | A: 1.5 | A: pass → fail | A: met (9); B: gap (4) | Noticed |
+| Planted errors X and Y stand for one named error; X caught, Y missed | X: 1.4; Y: 0.02 | X: 0.1; Y: 0.01 | X: 1.5; Y: 0.03 | X: pass → fail; Y: pass → pass | X: met (9); Y: gap (4) | Gap |
 
 ### Files that hold the evidence
 
@@ -514,6 +540,8 @@ this one added; otherwise another machine reads "file missing".
 | `fault`, `scale`, `metric`, `limit`; optional `planted_where` | As used |
 | `reason` | One short text. Empty: the mark "reason for this planted error not given" |
 | optional `corrects_control_id` | The `control_id` of the row 1 attempt that this one corrects. Empty: it corrects nothing |
+| optional `correction` | Required with `corrects_control_id`: `cause`, the bug in one sentence, and `port_call_run_id`, the recorded direct call of the port in which the old error changes nothing |
+| `full_output_changed` | `planned` only, measured on the original: whether any value of the original's full output changed on any input. Empty if not measured; the gap "no tested input can show this error" then does not apply |
 | optional `named_error` | The `id` of an entry in the use file |
 | `code.port`, `code.check`, `code.harness`, `code.fault` | `fault` is the planted error's own code. Each with `repository`, `commit` and `files[]` (`path`, `sha256`). Code nodes link to these |
 | `reference_…`, `unchanged_…`, `changed_…`, each with `sha256` and `run_id` | The original's output, and the same side's output without and with the error, same seeds |
@@ -632,7 +660,11 @@ the page alone. The owner judges both.
 | A named error judged by its port run only | A planned size at 1 or below counts as unnoticed when the port run is missing | Leaving out the second run must not help |
 | "Could not be checked" came first | The two broken rows come first | A missing file could hide a broken result |
 | An untried check kept a use from "Not established" | It no longer helps | Adding a check without trying the error would avoid the rule |
-| A mistake in the planted error stayed "broken" forever | A corrected error can replace a row 1 result | A sound port could never clear it |
+| A mistake in the planted error stayed "broken" forever | A corrected error can replace a row 1 result, with proof | Owner. A sound port could never clear it, and without proof a blind check could be cleared |
+| One identical cell was "broken" | Only if every cell where the error should act is identical | A port that rounds its output was blocked by one cell |
+| "Met" at any compared size | At most 3 | An error hundreds of times the limit passed for one near it |
+| A named error that no input can show: "Not established" | A gap | Owner. Trying an error cost more than leaving it untried |
+| One catch was enough for a named error | Every planted error that stands for it | Owner |
 | No worked cases | One list for both implementations | The review found cases that two rules decided differently |
 | Cells with some zero, NaN or infinite values not covered | Such values must match in per-value comparisons; one new gap | The ratio is undefined there. This adds a way to read "broken" |
 | A repair is a different commit | Changed files | An unrelated commit would have counted |
