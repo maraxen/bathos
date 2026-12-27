@@ -193,13 +193,14 @@ Grades from different bathos versions can differ, so read this line first. `bth 
 
 | Line | Meaning |
 |------|---------|
-| `graded by bathos 0.24.1` | A release graded it. |
+| `graded by bathos 0.24.1` | A release graded it, or a build that looks like one: a local wheel or folder install without a commit. |
 | `graded by bathos 0.24.1rc1 (commit abc1234, uncommitted changes)` | An editable or git install. The commit is bathos's own, not the code under test. |
 | `…; report built by bathos 0.24.1` | The report was built by another bathos than the one that graded. |
-| `graded by an unknown bathos version` | The file records no version. |
-| `run by parity-run 0.1.0` | A second line in the report: the standalone runner that produced the evidence. It did not grade. |
+| `…; base chain-a-v1 graded by bathos 0.24.0` | A chained record: who graded the base result, where this store can read it. |
+| `graded by an unknown bathos version` | The result or report records no version. A record that was never graded has no line. |
+| `run by parity-run 0.1.0` | A second line in the report, `parity import`, history and the viz pages: the standalone runner that produced the evidence. It did not grade. |
 
-The result stores `grader_version`, plus `grader_build` for a build that is not a release. `--verify` keeps the stored build and computes none. An edit to it is refused once the result is registered; a result that is neither registered nor named by a report cannot be checked. A wheel or folder install that is not editable looks like a release and shows the version only. An imported record shows the exporter's grade version.
+The result stores `grader_version`, plus `grader_build` for a build that is not a release. `--verify` keeps the stored build and computes none. An edit to it is refused once the result is registered; a result that is neither registered nor named by a report cannot be checked. A wheel or folder install that is not editable looks like a release and shows the version only. An imported record shows the exporter's grade version. Its imported result is replayed, by `--verify`, `report verify` and `register` too, with the runs and project the exporter's bundle states, as `parity import` did.
 
 ## Reading the headline
 
