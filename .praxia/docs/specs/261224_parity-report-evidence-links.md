@@ -392,7 +392,8 @@ includes behavioural uses because today any changed value counts as caught, what
   result, and an "unnoticed" that rests on it, if all of this holds:
     - the same fault, scale and `planted_where`, and both sizes recorded again;
     - a new `control_id`, whose file names the old one in `corrects_control_id`;
-    - a written cause, and a recorded direct call of the port in which the old error changes nothing. If it does change the output
+    - a written cause, and a recorded direct call of the port in which the old error, planted at that same place, leaves the port's output
+      unchanged. If it does change the output
       there, the harness or the check is at fault, and the result stands.
 
   The old attempt stays listed. A row 2 result is never replaced this way.
@@ -540,8 +541,8 @@ this one added; otherwise another machine reads "file missing".
 | `fault`, `scale`, `metric`, `limit`; optional `planted_where` | As used |
 | `reason` | One short text. Empty: the mark "reason for this planted error not given" |
 | optional `corrects_control_id` | The `control_id` of the row 1 attempt that this one corrects. Empty: it corrects nothing |
-| optional `correction` | Required with `corrects_control_id`: `cause`, the bug in one sentence, and `port_call_run_id`, the recorded direct call of the port in which the old error changes nothing |
-| `full_output_changed` | `planned` only, measured on the original: whether any value of the original's full output changed on any input. Empty if not measured; the gap "no tested input can show this error" then does not apply |
+| optional `correction` | Required with `corrects_control_id`, as is `planted_where` in both files, with the same value: `cause`, the bug in one sentence, and `port_call_run_id`, the recorded direct call of the port in which the old error, planted at that place, leaves the output unchanged |
+| `full_output_changed` | `planned` only, measured on the original: whether any value of the original's full output changed on any tested input, not only in the cells of this file. `false` only if every tested input was measured and none changed. Empty if any was not measured; the gap "no tested input can show this error" then does not apply |
 | optional `named_error` | The `id` of an entry in the use file |
 | `code.port`, `code.check`, `code.harness`, `code.fault` | `fault` is the planted error's own code. Each with `repository`, `commit` and `files[]` (`path`, `sha256`). Code nodes link to these |
 | `reference_…`, `unchanged_…`, `changed_…`, each with `sha256` and `run_id` | The original's output, and the same side's output without and with the error, same seeds |
