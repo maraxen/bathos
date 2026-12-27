@@ -331,8 +331,11 @@ def test_verify_of_a_result_that_counted_the_mask_asks_for_a_regrade(
 def test_result_from_before_the_scope_lines_still_verifies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import bathos
     import bathos.parity.grader as grader
 
+    # Only grader 0.24.0 and earlier wrote such a result.
+    monkeypatch.setattr(bathos, "__version__", "0.24.0")
     build = grader._build_result_payload
 
     def before_the_rule(*args: Any, **kwargs: Any) -> dict[str, Any]:

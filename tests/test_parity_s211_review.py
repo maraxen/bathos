@@ -313,6 +313,17 @@ def test_older_badge_format_is_named_and_stays_unverified(tmp_path: Path) -> Non
     assert "older badge format" in _client(rec).get(f"/parity/records/{rec['record_id']}").text
 
 
+def test_older_badge_format_is_named_by_a_release_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bathos.parity.history as history_mod
+
+    rec = _make_graded_record(tmp_path, num_cells=1)
+    _as_older_bathos(rec)
+    monkeypatch.setattr(history_mod, "__version__", "0.24.1rc1")
+    assert _history_row(rec)["report_check"] == "OLDER BADGE FORMAT"
+
+
 def test_edited_old_badge_is_not_called_a_format_difference(tmp_path: Path) -> None:
     rec = _make_graded_record(tmp_path, num_cells=1)
     _as_older_bathos(rec, t0="PASSES 1/1 · T1 000000000000")
