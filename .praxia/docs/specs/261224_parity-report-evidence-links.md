@@ -463,7 +463,8 @@ shows each with its own outcome.
 **A planted error added after a miss does not lift "Not established".** The table is read twice: once with only the planted errors
 that were in the use file before the first miss was recorded, and once with all. The less favourable result counts. The order
 comes from the parity ledger: the entry of the use file that first lists the planted error, and the entry of the size file that
-shows the miss. The use changes only when the missed one is caught after a repair or in another check, or is corrected with
+shows the miss. If the order cannot be read, the planted error counts as added after the miss, and the page says so. The use
+changes only when the missed one is caught after a repair or in another check, or is corrected with
 proof.
 
 A failing or inconclusive cell still comes first (section 3). "Unnoticed" that rests on a port run stands until a later run of
