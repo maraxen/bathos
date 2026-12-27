@@ -434,7 +434,7 @@ first line that fits:
 | | When |
 |---|---|
 | Gap | Row 3 applies to a file of this attempt: missing or altered, no finished run, another limit or alpha than graded, planned sizes on both sides of 1, a behavioural use with stored arrays |
-| Gap | The error leaves the original's full output unchanged on every input: "no tested input can show this error". If the output changes and only the metric does not move, this line does not apply |
+| Gap | The error leaves the original's full output unchanged on every input: "no tested input can show this error". If the output changes and only the metric does not move, this line does not apply; nor does it if `full_output_changed` is empty or was measured for only some inputs |
 | Compared size not recorded | *Unnoticed* if in **every** cell the planned size is at 1 or below or empty, and no must-match value changed; so leaving out the port run does not help (owner, 26 December). Otherwise a gap |
 | Gap | No cell counts. A cell with `unchanged_verdict` `fail` does not count, here and below |
 | Caught | The verdict is `fail` in at least one cell |
@@ -629,8 +629,8 @@ page can read the pack later (7336).
    view is unchanged.
 7. With scripts off, every node is readable. With keyboard only, every step can be reached.
 8. Every worked case in section 9 has a fixture and gives the listed outcome. So do a use with one met check and one without,
-   and an older record before and after its planned size is recorded. A sound port without an
-   earlier miss never reads "Not established".
+   and an older record before and after its planned size is recorded. A sound port
+   reads "Not established" only if a check missed a named error, now or in an earlier run, and none has caught it.
 9. A feature without a linked, passed run never reads "Same result, new route".
 
 **Trial before release.** A fresh agent does a real port with the new messages and skills; we record what it
