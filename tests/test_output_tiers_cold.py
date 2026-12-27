@@ -743,6 +743,7 @@ def test_two_concurrent_writers_one_gets_lock_held_and_the_other_finishes(cw: Co
     """Writer A is parked inside its first upload (lock held); B must refuse. Without the lock B would race A."""
     cw.standard_run()
     cw.ingest()
+    # Long waits: a wall clock that steps by half a minute can expire a shorter one at once.
     parked, release = threading.Event(), threading.Event()
     first = threading.Event()
 
@@ -750,7 +751,7 @@ def test_two_concurrent_writers_one_gets_lock_held_and_the_other_finishes(cw: Co
         if not first.is_set():
             first.set()
             parked.set()
-            assert release.wait(30)
+            assert release.wait(120)
 
     cw.fake.before("put", park)
     out: dict = {}
@@ -763,7 +764,7 @@ def test_two_concurrent_writers_one_gets_lock_held_and_the_other_finishes(cw: Co
 
     t = threading.Thread(target=writer_a)
     t.start()
-    assert parked.wait(30)
+    assert parked.wait(120)
     try:
         with pytest.raises(OutputTierError) as e:
             cw.cold()

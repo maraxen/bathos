@@ -16,7 +16,10 @@ import numpy as np
 import tomlkit
 from cisternal_core.pack import UnitPackRefused, read_unit_member, verify_unit_pack
 
-from bathos.parity.evidence import write_cell_evidence
+from bathos.parity.evidence import (
+    load_cell_evidence_for_record,
+    write_cell_evidence,
+)
 from bathos.parity.grader_kinds import expected_output_digests
 from bathos.parity.judgement import (
     append_judgement,
@@ -38,8 +41,15 @@ from bathos.parity.npy_stdlib import (
     decode_npy,
     decode_npz,
 )
+from bathos.parity.receipts import (
+    RECEIPTS_DIR,
+    read_receipts,
+    receipt_run_ids,
+    receipts_by_run,
+)
 from bathos.parity.schema import (
     canonical_json,
+    compute_cell_id,
     validate_cell_evidence_schema_layer,
     validate_declaration_schema_layer,
 )
@@ -291,20 +301,86 @@ def _match_pre_anchored_entry(
     return False, None
 
 
-def standalone_runs_path(store: ParityStore, record_id: str) -> Path:
+def standalone_receipt_path(store: ParityStore, record_id: str, run_id: str) -> Path:
     safe_rid = validate_safe_store_segment(record_id, "record_id")
-    return store.root / "standalone_runs" / f"{safe_rid}.json"
+    safe_run = validate_safe_store_segment(run_id, "run_id")
+    return store.root / RECEIPTS_DIR / safe_rid / f"{safe_run}.json"
 
 
-def load_standalone_receipt(store: ParityStore, record_id: str) -> dict[str, Any] | None:
-    path = standalone_runs_path(store, record_id)
-    if not path.is_file():
+def _per_input_cell_ids(declaration: Mapping[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for cell in declaration.get("cell_plan", ()) or ():
+        if isinstance(cell, Mapping) and cell.get("pooling_rule") == "per_input":
+            out.add(
+                compute_cell_id(
+                    str(cell.get("component_id")),
+                    str(cell.get("use_id")),
+                    cell.get("knob_setting"),
+                    cell.get("axis_value"),
+                    str(cell.get("data_tier")),
+                    str(cell.get("pairing")),
+                )
+            )
+    return out
+
+
+def _array_digests(arrays: Any) -> dict[str, str]:
+    if not isinstance(arrays, Mapping):
+        return {}
+    return {str(k): str((v or {}).get("canonical_digest")) for k, v in arrays.items()}
+
+
+def _already_ingested(
+    store: ParityStore,
+    *,
+    record_id: str,
+    run_ids: list[str],
+    fingerprint: str,
+    anchor: Mapping[str, Any],
+    decl_canon_sha: str,
+    run_git_hashes: Mapping[str, str],
+    cell_payloads: Mapping[str, Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """The receipt of an identical earlier ingest, or ``None`` if these runs are new.
+
+    Raises :class:`ParityIngestError` when a run id is already held with other content. Nothing
+    has been written when this is called.
+    """
+    held = receipts_by_run(read_receipts(store.root, record_id))
+    known = [r for r in run_ids if r in held]
+    if not known:
         return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
+    receipt = held[known[0]]
+    refusal = ParityIngestError(
+        f"run {known[0]!r} of record {record_id!r} is already ingested with other content; "
+        "a run id names one run. Nothing was written."
+    )
+    if set(run_ids) != set(receipt_run_ids(receipt)):
+        raise refusal
+    if receipt.get("bundle_content_sha256"):
+        if receipt["bundle_content_sha256"] != fingerprint:
+            raise refusal
+        return receipt
+    # A receipt of an earlier version keeps no digest: compare what it and the evidence record.
+    if dict(receipt.get("bundle_anchor") or {}) != dict(anchor):
+        raise refusal
+    if receipt.get("canonical_declaration_sha256") != decl_canon_sha:
+        raise refusal
+    for row in receipt.get("runs") or ():
+        if str(row.get("git_hash") or "") != run_git_hashes.get(str(row.get("id")), ""):
+            raise refusal
+    stored = {
+        str(m.get("cell_id")): m
+        for m in load_cell_evidence_for_record(store, record_id)
+        if m.get("run_id") == run_ids[0]
+    }
+    if set(stored) != set(cell_payloads):
+        raise refusal
+    for cell_id, ev_obj in cell_payloads.items():
+        for key in ("ours_arrays", "reference_arrays"):
+            if _array_digests(stored[cell_id].get(key)) != _array_digests(ev_obj.get(key)):
+                raise refusal
+    return receipt
 
 
 def ingest_parity_bundle(
@@ -415,6 +491,21 @@ def ingest_parity_bundle(
             f"Missing or invalid adapter_manifest.json in {bundle_dir}: {exc}"
         ) from exc
 
+    # A per-input cell is graded from a table of per-input outcomes, which neither the runner nor
+    # this ingest carries. Stored as a pooled cell it would lose which inputs were refused.
+    per_input_ids = _per_input_cell_ids(decl_dict)
+    per_input_cells = sorted(
+        str(cid)
+        for cid, ev in cell_payloads.items()
+        if cid in per_input_ids or ev.get("per_input") is not None
+    )
+    if per_input_cells:
+        raise ParityIngestError(
+            f"cell(s) {per_input_cells} use pooling_rule='per_input', and a parity-run bundle "
+            "carries no per-input table. Write this evidence with write_cell_evidence "
+            "(per_input=...) instead. Nothing was written."
+        )
+
     # 2. Verify and decode all container arrays, recomputing canonical digests.
     decoded_cells: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
     for cell_id, unit_id in cells_map.items():
@@ -459,6 +550,56 @@ def ingest_parity_bundle(
         run_started_at=started_dt,
     )
     self_attested_ordering = not pre_anchored
+
+    ours_run_id = str(manifest["ours_run"]["run_id"])
+    ref_meta = manifest.get("ref_run")
+    ref_run_id = (
+        str(ref_meta["run_id"]) if isinstance(ref_meta, Mapping) and ref_meta.get("run_id") else None
+    )
+    fingerprint = _canonical_sha256(
+        {
+            "anchor": anchor,
+            "manifest": manifest,
+            "cells": cell_payloads,
+            "ours_env": hashlib.sha256(ours_env_bytes).hexdigest(),
+            "ref_env": hashlib.sha256(ref_env_bytes).hexdigest() if ref_env_bytes else None,
+        }
+    )
+    run_git_hashes = {ours_run_id: str(manifest["ours_run"].get("git_hash") or "")}
+    if ref_run_id:
+        run_git_hashes[ref_run_id] = str(ref_meta.get("git_hash") or "")
+    earlier = _already_ingested(
+        store,
+        record_id=record_id,
+        run_ids=list(run_git_hashes),
+        fingerprint=fingerprint,
+        anchor=anchor,
+        decl_canon_sha=decl_canon_sha,
+        run_git_hashes=run_git_hashes,
+        cell_payloads=cell_payloads,
+    )
+    if earlier is not None:
+        return {
+            "record_id": record_id,
+            "declaration_sha256": str(earlier.get("declaration_sha256") or ""),
+            "canonical_declaration_sha256": decl_canon_sha,
+            "declaration_path": str(
+                store.root / RECEIPTS_DIR / f"{record_id}.declaration.toml"
+            ),
+            "ours_run_id": ours_run_id,
+            "ref_run_id": ref_run_id,
+            "ingested_cells": sorted(str(c) for c in cells_map),
+            "not_exposed_cells": sorted(str(c) for c in earlier.get("not_exposed_cells") or ()),
+            "judgements_imported": 0,
+            "self_attested_ordering": bool(earlier.get("self_attested_ordering")),
+            "pre_anchored": bool(earlier.get("pre_anchored")),
+            "anchor": anchor,
+            "what_this_run_can_and_cannot_establish": dict(
+                earlier.get("what_this_run_can_and_cannot_establish") or {}
+            ),
+            "store_root": str(store.root),
+            "already_ingested": True,
+        }
 
     # 4. Import judgements.jsonl into WP14 judgement ledger (idempotent on exact match).
     existing_judgements = {r.id: r for r in read_judgements(store.root)}
@@ -711,8 +852,13 @@ def ingest_parity_bundle(
         "not_exposed_cells": not_exposed_list,
         "what_this_run_can_and_cannot_establish": establish,
         "runs": runs_records,
+        "ingested_cells": sorted(ingested_cells),
+        "bundle_content_sha256": fingerprint,
     }
-    atomic_write_json(standalone_runs_path(store, record_id), receipt)
+    # Written last: an ingest cut short leaves no receipt, and ingesting again completes it.
+    receipt_path = standalone_receipt_path(store, record_id, ours_run_id)
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(receipt_path, receipt)
 
     return {
         "record_id": record_id,

@@ -830,9 +830,9 @@ def test_run_end_event_has_legacy_keys_relpath_phase_and_expanded_roots(
     assert entries["outputs/data/a.bin"]["sha256"] == sha("AAA")
     assert entries["extra.txt"]["sha256"] == sha("EXTRA")
 
-    # run.finished follows the run-end event
+    # run.finished is stored first, so a kill while hashing loses only the hashes
     finished_ev = next(e for e in events if e["kind"] == "run.finished")
-    assert finished_ev["ts"] >= hashed["ts"]
+    assert finished_ev["ts"] <= hashed["ts"]
 
     # the event is a usable reference set as it stands
     ref = reference_hashes([e for e in events if e["entity"] == hashed["entity"]])

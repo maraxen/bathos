@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -202,8 +203,13 @@ def add_supersession_edge(
     catalog_dir: Path | str | None = None,
     workspace_root: Path | str | None = None,
     declared_by: str | None = None,
+    known_ids: Collection[str] = (),
 ) -> SupersessionEdge:
-    """Record a typed supersession edge with cycle check and target existence validation."""
+    """Record a typed supersession edge with cycle check and target existence validation.
+
+    *known_ids* are ids whose existence the caller established some other way (a run known only
+    from a parity receipt, or cited by stored evidence and no longer to be found).
+    """
     if entity_type not in VALID_ENTITY_TYPES:
         raise ValueError(
             f"Invalid entity_type {entity_type!r}; expected one of {sorted(VALID_ENTITY_TYPES)}"
@@ -240,7 +246,7 @@ def add_supersession_edge(
         superseded_by_id = _full_run_id(superseded_by_id, cd)
 
     # Target existence check
-    if not _entity_exists(entity_type, entity_id, cd, ws_root):
+    if entity_id not in known_ids and not _entity_exists(entity_type, entity_id, cd, ws_root):
         raise SupersededTargetNotFoundError(
             f"Target entity '{entity_id}' of type '{entity_type}' not found",
             entity_type=entity_type,
@@ -248,7 +254,9 @@ def add_supersession_edge(
         )
 
     # Successor existence check
-    if not _entity_exists(superseded_by_type, superseded_by_id, cd, ws_root):
+    if superseded_by_id not in known_ids and not _entity_exists(
+        superseded_by_type, superseded_by_id, cd, ws_root
+    ):
         raise SupersededTargetNotFoundError(
             f"Successor entity '{superseded_by_id}' of type '{superseded_by_type}' not found",
             entity_type=superseded_by_type,

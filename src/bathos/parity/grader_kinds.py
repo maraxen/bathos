@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -1034,6 +1035,40 @@ def validate_arrays_for_kind(
                         f"complex dtype {np_arr.dtype} for {key!r} is forbidden under {parity_kind!r} (no silent cast to real)",
                     )
                 )
+
+
+STORED_MASK_FLAG = "stored_mask_not_applied"
+# mask, masks, mask_1, x_mask, pad.mask; not masked_scores or mask_ratio.
+_MASK_NAME = re.compile(r"(^|[._-])masks?([._-]?\d+)?$", re.IGNORECASE)
+
+
+def stored_mask_keys(
+    parity_kind: str, use: Mapping[str, Any], array_maps: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """Mask arrays that a built-in distributional or association metric would count as data.
+
+    Looks at every map, so a mask on one side or in one run only is found too.
+    """
+    if parity_kind not in {"distributional", "association"} or _is_custom_metric_use(use):
+        return []
+    named = set(_mask_keys_from_use(use))
+    return sorted(
+        {
+            key
+            for amap in array_maps
+            for key in amap
+            if key in named or _MASK_NAME.search(key)
+        }
+    )
+
+
+def stored_mask_text(keys: Sequence[str]) -> str:
+    listed = ", ".join(f"`{k}`" for k in keys)
+    return (
+        f"stores a mask ({listed}). Built-in metrics do not apply masks and would count it as "
+        "data. Remove masked values before storing, or use a declared metric with `mask_key`. "
+        "If it is not a mask, rename the array."
+    )
 
 
 def check_nonfinite_arrays(
@@ -3816,6 +3851,17 @@ def evaluate_non_exact_kind(
         allow_complex=_is_custom_metric_use(use),
     )
     eff_alpha = float(alpha if alpha is not None else use.get("alpha", 0.05))
+    masks = stored_mask_keys(parity_kind, use, [ours_arrays, ref_arrays])
+    if masks:
+        return {
+            "verdict": "inconclusive",
+            "flags": [STORED_MASK_FLAG],
+            "metric_values": {
+                "alpha_adjusted": eff_alpha,
+                "reason": f"`{cell_id}` {stored_mask_text(masks)}",
+            },
+            "p_value": 1.0,
+        }
     metric_id, impl = _metric_id_and_impl(use)
     metric_tbl = use.get("metric") if isinstance(use.get("metric"), Mapping) else None
 
@@ -4138,7 +4184,10 @@ def apply_holm_multiplicity_to_cells(
     for cell in cells:
         verdict = str(cell.get("verdict", ""))
         flags = list(cell.get("flags") or [])
-        if any(f not in _HOLM_NON_BLOCKING_FLAGS for f in flags):
+        # A cell refused for a stored mask still counts in m: leaving it out would loosen the
+        # level for the other cells of the use.
+        masked = STORED_MASK_FLAG in flags
+        if not masked and any(f not in _HOLM_NON_BLOCKING_FLAGS for f in flags):
             continue
         if verdict not in {"pass", "inconclusive"} and not (
             verdict == "fail" and set(flags) <= {"kind_shortfall"}
@@ -4162,7 +4211,7 @@ def apply_holm_multiplicity_to_cells(
                 continue
             if int(counts.get("total", 0)) < 1:
                 continue
-        else:
+        elif not masked:
             raw_pair = raw_pairs_by_cell_id.get(cid)
             if not raw_pair or not raw_pair[0] or not raw_pair[1]:
                 continue
@@ -4178,6 +4227,8 @@ def apply_holm_multiplicity_to_cells(
             continue
 
         def _sort_key(c: dict[str, Any]) -> float:
+            if STORED_MASK_FLAG in (c.get("flags") or ()):
+                return math.inf  # last, and never recomputed
             if str(c.get("verdict", "")) == "fail":
                 return 1.0
             cid = str(c["cell_id"])
@@ -4202,6 +4253,8 @@ def apply_holm_multiplicity_to_cells(
         ordered = sorted(group, key=_sort_key)
         stop_idx = m
         for i, c in enumerate(ordered):
+            if STORED_MASK_FLAG in (c.get("flags") or ()):
+                break
             alpha_i = base_alpha / float(m - i)
             cid = str(c["cell_id"])
             upd = _recompute_cell_at_alpha(
@@ -4229,6 +4282,8 @@ def apply_holm_multiplicity_to_cells(
         if stop_idx < m:
             alpha_stop = base_alpha / float(m - stop_idx)
             for c in ordered[stop_idx:]:
+                if STORED_MASK_FLAG in (c.get("flags") or ()):
+                    continue
                 cid = str(c["cell_id"])
                 upd = _recompute_cell_at_alpha(
                     c,
@@ -5647,6 +5702,21 @@ def check_g23_use_discrimination(
                     if not one_ok:
                         ok = False
                         if problems_out is not None:
+                            if (
+                                why is None or why["reason"] == DID_NOT_FAIL
+                            ) and npz_p is not None:
+                                nc_masks = stored_mask_keys(
+                                    str(eff_use.get("parity_kind", "")),
+                                    eff_use,
+                                    [
+                                        {
+                                            k.split("__", 1)[-1]: v
+                                            for k, v in (_decode_nc_npz(npz_p) or {}).items()
+                                        }
+                                    ],
+                                )
+                                if nc_masks:
+                                    why = problem(DID_NOT_FAIL, f"it {stored_mask_text(nc_masks)}")
                             entry = {"use_id": uid, **(why or problem(DID_NOT_FAIL))}
                             if nc_id is not None:
                                 entry["nc_id"] = nc_id

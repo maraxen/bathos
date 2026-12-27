@@ -97,6 +97,10 @@ bth parity audit --parity-store <store_dir> --json
 
 `ingest` verifies the `cisternal-core` unit pack, `.npy`/`.npz` canonical array digests, two-validator schema agreement, and imports judgements and `cell_evidence.v1` into the store.
 
+- Ingest every run of a record, one bundle at a time: each keeps its own receipt under `<store>/standalone_runs/<record_id>/`. Ingesting a bundle again changes nothing; a run id that comes back with other content is refused.
+- `RUN NOT FOUND` (cell `inconclusive`): the store holds evidence of a run that has no readable receipt and is in no catalog. Ingest that run's bundle again, then regrade. A store ingested with 0.24.0 needs every bundle ingested again. Only if the bundle cannot be had again, run the cell again and supersede the lost run with that new run (an earlier one is refused; `bth parity supersede --record <id> --from-run <lost> --to-run <run> --reason <why>`); this is the user's decision, and the report says "run not found". The record then does not read `prospective` until a new record version.
+- `parity-run` cannot make evidence for a `pooling_rule = "per_input"` cell, and `ingest` refuses such a cell. Write it with `write_cell_evidence(per_input=...)`.
+
 **Negative control (`G23`):** Every `[[use]]` requires negative-control evidence from a planted defect executed by an actor distinct from the `choose_metric` actor (`n_crashed == 0`). Record it before grading with `bth parity nc record <record_id> --use-id <id> --run-id <catalog run> --actor '{"kind":"agent","name":"<name>","session_id":"<id>"}' --ours-npz <defective port's outputs> --reference-npz <reference outputs> --compared-calls <records.json>`. The actor is a JSON object (a person is `{"kind":"person","name":"<name>"}`); evidence is required, and corpus uses pass `--per-input` instead.
 
 A control counts only when all of these hold. The result lists each one that does not under `negative_control_problems`, with the reason.
@@ -175,11 +179,27 @@ bth parity audit result.parity.result.json \
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
   - Bundles from separately graded projects need one import store each, or one shared grading store.
   - A store that imported with bathos 0.24.0 is not repaired by importing again: import into a new store.
+  - Export carries the `parity-run` receipts (`portable_record.v1.1`; bathos 0.24.0 refuses such a bundle) and refuses when an evidence run is in neither the catalog nor a receipt. `bth parity sync` pulls the receipts too.
+  - Import never writes a catalog. To grade or `--verify` again on the importing machine, also move the catalog runs the record cites (such as negative-control runs) with `bth bundle export <run_id> --include-outputs` and `bth bundle import` (a log-mode catalog).
 - Check `bth parity stale <record_id> --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json` and `bth parity readiness <record_id> --bar preprint|submission --parity-store <store_dir> --catalog-dir <catalog_dir> --decl-path decl.parity.bth.toml --result-path result.parity.result.json --report-path report.parity.report.json` before citing a report.
 
 ### 8. Run an independent subagent review (before citing)
 
 After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
+
+## Who graded a record
+
+Grades from different bathos versions can differ, so read this line first. `bth parity grade`, the report (Markdown and HTML), `report show`, `parity history` (one line per report version when they differ), `parity import`, the viz pages and the badge (history JSON `badge.graded_by`, and hover text in the viz record list) say:
+
+| Line | Meaning |
+|------|---------|
+| `graded by bathos 0.24.1` | A release graded it. |
+| `graded by bathos 0.24.1rc1 (commit abc1234, uncommitted changes)` | An editable or git install. The commit is bathos's own, not the code under test. |
+| `…; report built by bathos 0.24.1` | The report was built by another bathos than the one that graded. |
+| `graded by an unknown bathos version` | The file records no version. |
+| `run by parity-run 0.1.0` | A second line in the report: the standalone runner that produced the evidence. It did not grade. |
+
+The result stores `grader_version`, plus `grader_build` for a build that is not a release. `--verify` keeps the stored build and computes none. An edit to it is refused once the result is registered; a result that is neither registered nor named by a report cannot be checked. A wheel or folder install that is not editable looks like a release and shows the version only. An imported record shows the exporter's grade version.
 
 ## Reading the headline
 

@@ -254,6 +254,7 @@ def _eval_g04(payload: Mapping[str, Any], disabled: bool) -> bool:
         runs_by_id=runs_by_id,
         validity_by_id=validity_by_id,
         expected_slug_norm=expected_slug,
+        evidence_stored_at={},
     )
 
     usable_count = 0

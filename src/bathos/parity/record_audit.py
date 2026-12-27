@@ -36,6 +36,7 @@ from bathos.git import capture_git_state
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.grader import (
+    _evidence_stored_at,
     _load_run_supersession_edges,
     _load_runs_by_id,
     _load_standalone_runs,
@@ -62,6 +63,7 @@ from bathos.parity.ledger import (
     read_entries,
     verify_chain,
 )
+from bathos.parity.receipts import receipts_by_run
 from bathos.parity.register import _find_parity_anchors
 from bathos.parity.report import ParityReportVerifyError, verify_report_tier_chain_in_memory
 from bathos.parity.run_order import (
@@ -763,6 +765,9 @@ def _check_runs_env_inputs_and_order(
             runs_by_id=all_runs_by_id,
             validity_by_id=validity_by_id,
             expected_slug_norm=slug_norm,
+            evidence_stored_at=_evidence_stored_at(
+                m for m in manifests if str(m.get("cell_id", "")) == cid
+            ),
         )
         cell_superseded_by_cell[cid] = qual_sup
         for old_id, new_id, reason in run_supersession_edges:
@@ -812,7 +817,7 @@ def _check_runs_env_inputs_and_order(
                     cited_run_ids.append(s)
 
     runs_by_id = {rid: all_runs_by_id[rid] for rid in cited_run_ids if rid in all_runs_by_id}
-    standalone_runs, standalone_receipt = _load_standalone_runs(store, record_id=record_id)
+    standalone_runs, standalone_receipts = _load_standalone_runs(store, record_id=record_id)
     standalone_run_ids = set(standalone_runs.keys())
     for rid in cited_run_ids:
         if rid not in runs_by_id and rid in standalone_runs:
@@ -827,17 +832,7 @@ def _check_runs_env_inputs_and_order(
 
     # Terminal status, ledger ordering, and declaration_blob_sha256 verification
     entry_dt = _parse_iso_utc(matched_entry.appended_at) if matched_entry is not None else None
-    standalone_anchor_dt: datetime | None = None
-    standalone_self_attested = False
-    standalone_canon_sha: str | None = None
-    if isinstance(standalone_receipt, Mapping):
-        standalone_self_attested = bool(standalone_receipt.get("self_attested_ordering", False))
-        raw_ba = standalone_receipt.get("bundle_anchor")
-        if isinstance(raw_ba, Mapping) and raw_ba.get("anchored_at"):
-            standalone_anchor_dt = _parse_iso_utc(str(raw_ba["anchored_at"]))
-        raw_cs = standalone_receipt.get("canonical_declaration_sha256")
-        if isinstance(raw_cs, str) and raw_cs.strip():
-            standalone_canon_sha = raw_cs.strip().lower()
+    standalone_by_run = receipts_by_run(standalone_receipts)
     decl_canon_sha = (
         hashlib.sha256(
             json.dumps(
@@ -868,6 +863,19 @@ def _check_runs_env_inputs_and_order(
             )
         run_dt = _parse_iso_utc(run.timestamp)
         is_standalone = rid in standalone_run_ids
+        # Each run answers to the receipt that brought it, never to another ingest's anchor.
+        receipt = standalone_by_run.get(rid, {})
+        standalone_self_attested = bool(receipt.get("self_attested_ordering", False))
+        raw_cs = receipt.get("canonical_declaration_sha256")
+        standalone_canon_sha = (
+            raw_cs.strip().lower() if isinstance(raw_cs, str) and raw_cs.strip() else None
+        )
+        raw_ba = receipt.get("bundle_anchor")
+        standalone_anchor_dt = (
+            _parse_iso_utc(str(raw_ba["anchored_at"]))
+            if isinstance(raw_ba, Mapping) and raw_ba.get("anchored_at")
+            else None
+        )
         if is_standalone:
             if standalone_anchor_dt is None:
                 _add_break(
