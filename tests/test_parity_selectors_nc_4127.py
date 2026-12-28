@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from bathos.catalog import init_catalog, write_run
+from bathos.errors import ParityVerifyError
 from bathos.observations import create_observation
 from bathos.parity.amend import amend_parity_record
 from bathos.parity.declare import declare_parity_record
@@ -948,6 +949,14 @@ def test_nc_tighten_amendment_dual_display_portable_and_audit(tmp_path: Path) ->
 
     # Corrupting pinned first_nc_run_ids_by_use snapshot triggers NC_EVIDENCE_UNVERIFIED break
     snap_v1 = store_dir / "negative_controls" / "rec-4127-am" / "u-bit.nc-v1.json"
+    original = snap_v1.read_bytes()
+    snap_v1.chmod(0o644)
+    snap_v1.write_bytes(original.replace(b'"actor"', b'"edited": 1, "actor"'))
+    assert snap_v1.read_bytes() != original
+    with pytest.raises(ParityVerifyError, match="u-bit.nc-v1.json is not the one"):
+        grade_parity_record(
+            decl_p, parity_store=store_dir, catalog_dir=cat_dir, output_path=res_p, verify=True
+        )
     snap_v1.unlink()
     audit_bad = audit_parity_record(
         "rec-4127-am",

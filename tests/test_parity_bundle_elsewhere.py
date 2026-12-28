@@ -299,6 +299,9 @@ def test_single_old_receipt_still_works_and_is_left_alone(
     legacy.write_text(json.dumps(old), encoding="utf-8")
     written.unlink()
 
+    # A grade pins its receipts, so the old store is graded with the receipt it holds.
+    code, out = _grade(capsys, env, store, env["cat"])
+    assert code == 0, out
     code, out = _grade(capsys, env, store, env["cat"], "--verify")
     assert code == 0, out
     before = _files(store)

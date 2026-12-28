@@ -5429,6 +5429,7 @@ def parity_export_cmd(
         except (OSError, ValueError):
             report_obj = None
         print(graded_line(report_obj))
+        _print_not_checked(info.get("not_checked", []))
 
 
 @parity_app.command(name="import")

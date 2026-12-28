@@ -12932,6 +12932,8 @@ def parity_audit_tool(
                 f"{res_prefix}OK: parity record {verdict['record_id']} clean "
                 f"(breaks=0{dg_note}{sup_note}, audit_sha256={str(verdict.get('audit_sha256', ''))[:12]})"
             )
+            for line in verdict.get("not_checked") or ():
+                verdict["message"] += f"\nunrepeatable: {line}"
         return verdict
 
     try:

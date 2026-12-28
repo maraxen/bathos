@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any
 
 import duckdb
 
-from bathos.errors import LaunderingTripwireError, ParityRunsMissingError
+from bathos.errors import (
+    LaunderingTripwireError,
+    ParityEvidenceChangedError,
+    ParityRunsMissingError,
+)
 from bathos.schema import lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
@@ -1108,8 +1112,11 @@ def _replay_refusal(
         return ""
     except Exception as exc:  # noqa: BLE001 - whatever stops the replay, nothing was shown
         why = str(exc) or type(exc).__name__
-        # The first two say themselves what to do; a grade over missing runs would do harm.
-        says_how = isinstance(exc, ParityRunsMissingError) or "`bth parity register" in why
+        # These say themselves what to do; a grade over missing or changed evidence would do harm.
+        says_how = (
+            isinstance(exc, (ParityRunsMissingError, ParityEvidenceChangedError))
+            or "`bth parity register" in why
+        )
         refused = not isinstance(exc, (OSError, duckdb.Error, ParityStoreUnavailableError))
     where = f"--parity-store {store.root}" + (f" --catalog-dir {catalog}" if catalog else "")
     elsewhere = other_store(bundle["result"], store.root)

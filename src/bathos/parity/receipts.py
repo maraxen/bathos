@@ -62,6 +62,19 @@ def receipts_by_run(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[
     return out
 
 
+def receipt_files_by_run(store_root: Path, record_id: str) -> dict[str, Path]:
+    """``run_id -> the file`` of the receipt :func:`receipts_by_run` gives for it."""
+    out: dict[str, Path] = {}
+    for path in receipt_paths(store_root, record_id):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for run_id in receipt_run_ids(data) if isinstance(data, dict) else ():
+            out.setdefault(run_id, path)
+    return out
+
+
 def establish_block(receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
     """The "can and cannot establish" block of the receipts behind a result: the union of their lines."""
     merged: dict[str, Any] = {}
