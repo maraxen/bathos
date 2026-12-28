@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A sound parity report no longer stops verifying after a later audit.** `report verify`, `export` and `import` replay a report with the audit it pins (`audit.audit_sha256`), not with the store's current one, so `parity regrade` in a store that already holds an audit gives a report that verifies. Reports built by 0.24.0 or 0.24.1rc1 verify again if the pinned audit is still in the store. A pinned audit that is missing or was edited is refused by name. `export` carries the pinned audit. `report verify` prints a `note:` (`audit_note` in `--json`) when the store's current audit is another one and is not ok; the check still passes.
+- **`report build` keeps result versions apart.** Without `--out`, `X.v2.parity.result.json` now gives `X.v2.parity.report.json`, not `X.parity.report.json`. A file that is the report of another result, another record, or no report at all is not overwritten. When a result was graded again in place, its report is still rebuilt, and a `note:` line says that the earlier one was replaced.
+- **A regrade refused for report changes no longer rewrites** `<store>/bundles/<record>.parity.bundle.json`.
+
 ## [0.24.1rc1] - 2026-12-27
 
 ### Upgrading from 0.24.0

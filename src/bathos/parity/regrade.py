@@ -30,8 +30,9 @@ from bathos.parity.record_config import (
     next_versioned_paths,
     resolve_record_options,
 )
-from bathos.parity.report import build_parity_report
+from bathos.parity.report import build_parity_report, build_t3_bundle_manifest
 from bathos.parity.report_diff import diff_parity_report_files
+from bathos.parity.store import atomic_write_bytes, require_parity_store, resolve_start_dir
 
 
 @dataclass(frozen=True)
@@ -292,6 +293,7 @@ def regrade_parity_record(
             mode_state_dir=mode_state_dir,
             output_path=staged_report_path,
             write=True,
+            write_bundle=False,
         )
 
         diff: dict[str, Any] | None = None
@@ -311,6 +313,28 @@ def regrade_parity_record(
                 f"and run audit (no new versioned artifacts were written)."
             )
 
+        # Accepted: only now does the store get the report's bundle manifest.
+        store, _ = require_parity_store(explicit=eff_store, start_dir=resolve_start_dir(dpath))
+        bundle_sha, _manifest = build_t3_bundle_manifest(
+            result=grade_res.result,
+            declaration=decl_data,
+            store=store,
+            store_meta=report["parity_store"],
+            write=False,
+        )
+        if bundle_sha != report["bundle_sha256"]:
+            raise ParityRegradeError(
+                f"Refusing regrade of {eff_record_id}: the store changed while it ran (bundle "
+                "manifest differs). Run it again."
+            )
+        bundle_index = store.root / "bundles" / f"{eff_record_id}.parity.bundle.json"
+        previous_index = bundle_index.read_bytes() if bundle_index.is_file() else None
+        build_t3_bundle_manifest(
+            result=grade_res.result,
+            declaration=decl_data,
+            store=store,
+            store_meta=report["parity_store"],
+        )
         os.replace(grade_res.result_path, new_result_path)
         os.replace(staged_built_path, new_report_path)
 
@@ -339,6 +363,11 @@ def regrade_parity_record(
     except Exception:
         new_result_path.unlink(missing_ok=True)
         new_report_path.unlink(missing_ok=True)
+        # The index must not name the discarded report's bundle. The failed audit stays.
+        if previous_index is None:
+            bundle_index.unlink(missing_ok=True)
+        else:
+            atomic_write_bytes(bundle_index, previous_index)
         raise
 
     stale_pooled = find_stale_declaration_pooled_runs(grade_res.result)
