@@ -215,6 +215,7 @@ def _without_pins(fx: dict[str, Any]) -> None:
 
 
 def test_a_result_without_pins_says_what_was_not_checked(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("bathos.__version__", "0.24.1rc1")
     fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
     _without_pins(fx)
     _build(fx)
