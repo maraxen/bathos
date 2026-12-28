@@ -93,7 +93,7 @@ A change to the declared paths after the seal needs a new segment, or a person's
 3. Every denial in `deny_log` is explained.
 4. Read `git log` for the declared paths from before the first open. The audit does not check code that was already there.
 5. A person reads the similarity flags. Copied code does not fail the audit.
-6. Keep the parity store, the repository, the spec, the policy and all transcripts. The exported bundle does not carry the clean-room evidence, and a bundle whose evidence came from `parity-run` and `bth parity ingest` currently fails `bth parity import`.
+6. Keep the parity store, the repository, the spec, the policy and all transcripts. The exported bundle does not carry the clean-room evidence, so keep these even after an export.
 
 Rerun `bth cleanroom audit` for any record audited with an older bathos. `bth parity audit` reads the stored audit and does not recompute it.
 

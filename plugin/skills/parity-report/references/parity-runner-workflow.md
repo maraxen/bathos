@@ -29,6 +29,9 @@ seed = "--seed"
 input_mode = "json_stdin"          # json_stdin | json_file
 output_format = "json"             # json | npy | npz | csv | tsv | regex
 
+[io.input_dims]                    # optional: the registry's name = "<input>.<axis>"
+items = "x.0"
+
 [env]
 version_cmd = ["python3", "--version"]
 ```
@@ -88,6 +91,8 @@ When `--inputs inputs.json` is passed to `parity-run run`, each `[[cell_plan]]` 
 3. `inputs_map[input_id]` where `input_id` is `cell.input_id`, `cell.input_slice`, or `cell.axis_value.input`.
 4. `inputs_map["default"]`, or finally the top-level `inputs_map` itself.
 
+- **Input shapes:** `bth parity ingest` measures them from the bundled inputs, for the bounds of a `production_shape` cell. `[io.input_dims]` in the port's adapter names the axes; without it they are matched by length when only one match is possible, and the result says so. Bundles of `parity-run` 0.1.0 work too; one that an older bathos ingested has no shapes and needs a new run.
+- **Which code ran:** `parity-run` starts the port as a separate program, so it records the file it started, if the adapter gives its path (not for `python -m`), and not what that file calls. The result says so under "cannot establish". If the file belongs to the reference, the cell fails with `own_path_not_shown`.
 - **Knob degradation:** Declared `[[cell_plan]]` knobs absent from `[knobs]` become `not_exposed` cells (`not_covered`, accepted by `G09`) rather than silently ignored.
 - **Stochastic restriction (`validate_stochastic_uses`):** Checks `[target]` / `[determinism]` `stochastic = true` in the adapter manifest; when `stochastic = true` and `seed_knob` is absent, non-distributional uses (`bitwise`, `numerical`, `structural`, `behavioral`, `semantic`) are refused before running (this check inspects adapter determinism fields, not `[rng].strategy`).
 
