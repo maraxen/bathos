@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bathos-parity-runner"
-version = "0.1.0"
+version = "0.1.1"
 description = "Standalone zero-numpy parity runner producing cisternal-core evidence bundles"
 requires-python = ">=3.13"
 license = { text = "Apache 2.0" }

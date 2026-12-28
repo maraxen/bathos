@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import tomllib
 import zipfile
 from collections.abc import Mapping
@@ -16,6 +17,7 @@ import numpy as np
 import tomlkit
 from cisternal_core.pack import UnitPackRefused, read_unit_member, verify_unit_pack
 
+from bathos.parity.code_origin import CODE_RUN_SCHEMA
 from bathos.parity.evidence import (
     load_cell_evidence_for_record,
     write_cell_evidence,
@@ -60,6 +62,8 @@ from bathos.parity.store import (
     require_parity_store,
     validate_safe_store_segment,
 )
+
+logger = logging.getLogger(__name__)
 
 FORBIDDEN_BUNDLE_RESULT_KEYS = frozenset(
     {
@@ -307,6 +311,86 @@ def standalone_receipt_path(store: ParityStore, record_id: str, run_id: str) -> 
     return store.root / RECEIPTS_DIR / safe_rid / f"{safe_run}.json"
 
 
+#: What parity-run can say of the code its programs ran.
+_CODE_RUN_NOT_MEASURED = {
+    "schema": CODE_RUN_SCHEMA,
+    "status": "not_measured",
+    "reason": "parity-run starts it as a separate program",
+}
+#: Members the runner adds to a cell's inputs; they are not input arrays.
+_INPUT_LABELS = frozenset({"cell_id", "axis_value", "input_id", "input_slice", "precision"})
+
+
+def _nested_shape(value: Any) -> tuple[int, ...] | None:
+    """The shape of a nested list, or None when it is ragged."""
+    if not isinstance(value, list):
+        return ()
+    inner = {_nested_shape(v) for v in value} or {()}
+    first = inner.pop()
+    return None if inner or first is None else (len(value), *first)
+
+
+def _runner_sha256(obj: Any) -> str:
+    """The digest parity-run gives a JSON value."""
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _inputs_match_digest(
+    inputs_obj: Mapping[str, Any], evidence: Mapping[str, Any], manifest: Mapping[str, Any]
+) -> bool:
+    """Whether the bundled inputs are the ones the evidence's ``input_sha256`` was made from."""
+    runner = manifest.get("runner") or {}
+    ref_sha = ""
+    if not runner.get("ref_adapter_manifest_sha256") and evidence.get("reference_arrays"):
+        ref_sha = _runner_sha256(
+            {k: v.get("canonical_digest") for k, v in evidence["reference_arrays"].items()}
+        )
+    digest = _runner_sha256(
+        {
+            "cell_id": inputs_obj.get("cell_id"),
+            "inputs": inputs_obj.get("inputs"),
+            "knobs": inputs_obj.get("knobs"),
+            "adapter_sha256": runner.get("adapter_manifest_sha256"),
+            "ref_adapter_sha256": runner.get("ref_adapter_manifest_sha256") or "",
+            "declaration_sha256": manifest.get("declaration_sha256"),
+            "ref_arrays_sha256": ref_sha,
+        }
+    )
+    return (evidence.get("input_sha256") or {}).get("ours") == [digest]
+
+
+def _measured_input_shapes(
+    inputs_obj: Any, adapter_manifest: Any, *, cell_id: str
+) -> dict[str, int] | None:
+    """Axis lengths of the bundled input arrays, as ``<input>.<axis>``.
+
+    ``[io.input_dims]`` of the adapter manifest gives an axis its registry name. It holds names only:
+    the length is always the measured one.
+    """
+    inputs = inputs_obj.get("inputs") if isinstance(inputs_obj, Mapping) else None
+    shapes: dict[str, int] = {}
+    for name, value in (inputs if isinstance(inputs, Mapping) else {}).items():
+        if name not in _INPUT_LABELS:
+            for axis, length in enumerate(_nested_shape(value) or ()):
+                shapes[f"{name}.{axis}"] = length
+    io_spec = adapter_manifest.get("io") if isinstance(adapter_manifest, Mapping) else None
+    dims = io_spec.get("input_dims") if isinstance(io_spec, Mapping) else None
+    for dim, axis in (dims if isinstance(dims, Mapping) else {}).items():
+        if axis in shapes:
+            shapes[str(dim)] = shapes[axis]
+        else:
+            logger.warning(
+                "cell %s: [io.input_dims] %s = %r is no measured input axis (%s)",
+                cell_id,
+                dim,
+                axis,
+                ", ".join(sorted(shapes)) or "none",
+            )
+    return shapes or None
+
+
 def _per_input_cell_ids(declaration: Mapping[str, Any]) -> set[str]:
     out: set[str] = set()
     for cell in declaration.get("cell_plan", ()) or ():
@@ -485,7 +569,7 @@ def ingest_parity_bundle(
     # Verify packed adapter manifest and per-unit inputs.json when present (§9.4).
     try:
         adapter_manifest_bytes = read_unit_member(bundle_dir, "adapter_manifest.json")
-        json.loads(adapter_manifest_bytes.decode("utf-8"))
+        adapter_manifest = json.loads(adapter_manifest_bytes.decode("utf-8"))
     except (KeyError, FileNotFoundError, UnicodeDecodeError, ValueError, UnitPackRefused) as exc:
         raise ParityIngestError(
             f"Missing or invalid adapter_manifest.json in {bundle_dir}: {exc}"
@@ -507,12 +591,13 @@ def ingest_parity_bundle(
         )
 
     # 2. Verify and decode all container arrays, recomputing canonical digests.
+    input_shapes_by_cell: dict[str, dict[str, int] | None] = {}
     decoded_cells: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
     for cell_id, unit_id in cells_map.items():
         ev_obj = cell_payloads[str(cell_id)]
         inputs_rel = f"cells/{unit_id}/inputs.json"
         try:
-            json.loads(read_unit_member(bundle_dir, inputs_rel).decode("utf-8"))
+            inputs_obj = json.loads(read_unit_member(bundle_dir, inputs_rel).decode("utf-8"))
         except (
             KeyError,
             FileNotFoundError,
@@ -536,6 +621,11 @@ def ingest_parity_bundle(
             expected_arrays_meta=ev_obj.get("reference_arrays"),
         )
         decoded_cells[str(cell_id)] = (ev_obj, ours_arrays, ref_arrays)
+        input_shapes_by_cell[str(cell_id)] = (
+            _measured_input_shapes(inputs_obj, adapter_manifest, cell_id=str(cell_id))
+            if _inputs_match_digest(inputs_obj, ev_obj, manifest)
+            else None
+        )
 
     # 3. Resolve store and determine ordering status BEFORE mutating the declaration ledger.
     start_path = Path(start_dir) if start_dir is not None else None
@@ -710,11 +800,6 @@ def ingest_parity_bundle(
     ours_env_sha = store.put_bytes(ours_env_bytes)
     ref_env_sha = store.put_bytes(ref_env_bytes) if ref_env_bytes is not None else None
 
-    refs = decl_dict.get("reference") or []
-    has_ref_impl = any(
-        isinstance(r, Mapping) and r.get("kind") == "reference_implementation" for r in refs
-    )
-
     ingested_cells: list[str] = []
     for cell_id, (ev_obj, ours_arrays, ref_arrays) in decoded_cells.items():
         ev_ours_arrays = {k: _decoded_to_evidence_value(v) for k, v in ours_arrays.items()}
@@ -749,14 +834,9 @@ def ingest_parity_bundle(
                         )
                     c["output_sha256"] = sorted(expected_ref)[0]
 
+        for c in calls:
+            c.setdefault("code_run", dict(_CODE_RUN_NOT_MEASURED))
         witnesses = dict(ev_obj.get("witnesses") or {})
-        if has_ref_impl and "g24_dispatch" not in witnesses:
-            witnesses["g24_dispatch"] = {
-                "dispatch_count": 1,
-                "delegated_to_reference": False,
-                "reference_calls_during_ours": 0,
-                "passed": True,
-            }
 
         adapter_map = {str(k): str(v) for k, v in (ev_obj.get("adapter") or {}).items()}
         write_cell_evidence(
@@ -772,6 +852,7 @@ def ingest_parity_bundle(
             witnesses=witnesses,
             ref_env_blob_sha256=ref_env_sha,
             evidence_level=str(ev_obj.get("evidence_level") or "self_reported"),
+            input_shapes=input_shapes_by_cell[cell_id],
         )
         ingested_cells.append(cell_id)
 

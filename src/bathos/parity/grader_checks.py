@@ -40,6 +40,15 @@ from bathos.parity.grader_core import GradeContext
 from bathos.parity.headline import headline_counts
 from bathos.parity.metric_ledger import lookup_g18_precedent_data
 from bathos.parity.npy_stdlib import StringArray
+from bathos.parity.own_path import (
+    CONTROL,
+    REFERENCE,
+    SHOWN,
+    OwnPath,
+    g24_witness,
+    judge_own_path,
+    not_shown_blocks,
+)
 from bathos.parity.rng import resolve_rng_for_use
 from bathos.parity.schema import compute_cell_id
 from bathos.parity.store import ParityStore
@@ -422,13 +431,23 @@ def evaluate_g24_witness(
     manifest: Mapping[str, Any],
     *,
     ref_kind: str,
+    own_path: OwnPath | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
-    """Evaluate G24 runtime path-taken witness (``witnesses['g24_dispatch']``)."""
-    witnesses = manifest.get("witnesses")
-    g24 = witnesses.get("g24_dispatch") if isinstance(witnesses, Mapping) else None
+    """Evaluate the G24 own-path evidence: the recorded calls and ``witnesses['g24_dispatch']``.
+
+    Recorded calls that name the reference fail whatever the witness says.
+    """
+    own = own_path or judge_own_path(manifest, declaration={}, reference={"kind": ref_kind})
+    g24 = g24_witness(manifest)
+    if own.status == REFERENCE:
+        return (
+            False,
+            ["own_path_not_shown"],
+            {"present": g24 is not None, "reason": "ours_is_reference"},
+        )
 
     if g24 is None:
-        if ref_kind == "reference_implementation":
+        if own.status not in (SHOWN, CONTROL) and not_shown_blocks(ref_kind, manifest):
             return (
                 False,
                 ["own_path_not_shown"],
@@ -491,6 +510,7 @@ def evaluate_manifest_checks(
     input_keys: Sequence[Any] | None = None,
     tol: Mapping[str, Any] | None = None,
     allow_all_nonfinite_matching_masks: bool = False,
+    own_path: OwnPath | None = None,
 ) -> dict[str, Any]:
     """Evaluate G13 (C-NP + nondegeneracy), G14 (RNG), and G24 (own code path) for a manifest."""
     has_tol = tol is not None or bool(plan_cell.get("tolerance_id"))
@@ -498,7 +518,7 @@ def evaluate_manifest_checks(
     rng_ok, rng_flags, rng_detail = evaluate_rng_witnesses(
         manifest, use_obj=use_obj, declaration=declaration
     )
-    g24_ok, g24_flags, g24_detail = evaluate_g24_witness(manifest, ref_kind=ref_kind)
+    g24_ok, g24_flags, g24_detail = evaluate_g24_witness(manifest, ref_kind=ref_kind, own_path=own_path)
 
     seam = find_component_seam(declaration, str(plan_cell.get("component_id", "")))
     if ours_batches and ref_batches:

@@ -455,6 +455,10 @@ def load_adapter_manifest(path: Path | str) -> ParsedAdapter:
     return parse_adapter_manifest(raw, manifest_sha256=manifest_sha)
 
 
+#: Written by the python_callable child: the file of the function it calls.
+ENTRY_FILE_NAME = ".parity_run_entry.json"
+
+
 def parse_adapter_manifest(
     raw: Mapping[str, Any],
     *,
@@ -521,6 +525,15 @@ def parse_adapter_manifest(
     io_spec["output_format"] = out_fmt
     if out_fmt == "regex" and not isinstance(io_spec.get("pattern"), str):
         raise AdapterManifestError("io.output_format='regex' requires io.pattern")
+    dims = io_spec.get("input_dims")
+    if dims is not None and not (
+        isinstance(dims, Mapping)
+        and all(isinstance(v, str) and re.fullmatch(r".+\.\d+", v) for v in dims.values())
+    ):
+        raise AdapterManifestError(
+            "io.input_dims names measured input axes, <registry dimension> = \"<input>.<axis>\", "
+            f"for example items = \"x.0\"; got {dims!r}"
+        )
 
     env_raw = raw.get("env")
     env_spec = dict(env_raw) if isinstance(env_raw, Mapping) else {}
@@ -912,12 +925,13 @@ def invoke_adapter(
                 "inputs": dict(inputs),
                 "knobs": dict(knobs),
                 "pythonpath": [str(base_dir)] if base_dir is not None else [],
+                "entry_file": str(workdir / ENTRY_FILE_NAME),
             }
         )
         # Execute in a fresh child Python process so timeouts/preemption/isolation are enforced
         # and numpy/torch loaded by the user callable never leak into parity-run's parent process.
         shim = (
-            "import importlib, json, sys\n"
+            "import importlib, inspect, json, sys\n"
             "req = json.loads(sys.stdin.read())\n"
             "for p in req.get('pythonpath', []):\n"
             "    if p not in sys.path:\n"
@@ -925,6 +939,12 @@ def invoke_adapter(
             "ep = req['entrypoint']\n"
             "mod_name, attr = ep.split(':', 1) if ':' in ep else ep.rsplit('.', 1)\n"
             "fn = getattr(importlib.import_module(mod_name), attr)\n"
+            "try:\n"
+            "    code = getattr(inspect.unwrap(fn), '__code__', None)\n"
+            "    with open(req['entry_file'], 'w', encoding='utf-8') as fh:\n"
+            "        json.dump(getattr(code, 'co_filename', None), fh)\n"
+            "except Exception:\n"
+            "    pass\n"
             "res = fn(inputs=req['inputs'], knobs=req['knobs'])\n"
             "sys.stdout.write(json.dumps(res))\n"
         )

@@ -206,6 +206,13 @@ from bathos.parity.npy_stdlib import (
     StringArray,
     normalize_dtype_str,
 )
+from bathos.parity.own_path import (
+    OWN_PATH_RULE,
+    OwnPath,
+    judge_own_path,
+    own_path_lines,
+    stored_cell_notes,
+)
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.raised_calls import (
@@ -1887,6 +1894,7 @@ def _evaluate_per_input_manifest(
     cell_earliest_ts: str | None = None,
     record_root: Path | None = None,
     prefer_cas_metrics: bool = False,
+    own_path: OwnPath | None = None,
 ) -> dict[str, Any]:
     use_id = str(plan_cell["use_id"])
     use_obj = effective_use or next(
@@ -2701,6 +2709,7 @@ def _evaluate_per_input_manifest(
         input_keys=input_keys_nd or None,
         tol=last_tol_nd,
         allow_all_nonfinite_matching_masks=bug_compatible,
+        own_path=own_path,
     )
     apply_manifest_checks_to_eval(out_eval, checks_pi)
     return out_eval
@@ -2729,6 +2738,7 @@ def _evaluate_single_manifest(
     loaded_files_cache: dict[str, Mapping[str, Any] | None] | None = None,
     record_root: Path | None = None,
     prefer_cas_metrics: bool = False,
+    own_path: OwnPath | None = None,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -2825,6 +2835,7 @@ def _evaluate_single_manifest(
             cell_earliest_ts=cell_earliest_ts,
             record_root=record_root,
             prefer_cas_metrics=prefer_cas_metrics,
+            own_path=own_path,
         )
 
     ours_arrays: dict[str, np.ndarray | StringArray] = {}
@@ -3239,6 +3250,7 @@ def _evaluate_single_manifest(
             ref_batches=[ref_arrays],
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
+            own_path=own_path,
         )
         return apply_manifest_checks_to_eval(out_non_exact, checks_ne)
 
@@ -3363,6 +3375,7 @@ def _evaluate_single_manifest(
             ref_batches=[ref_arrays],
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
+            own_path=own_path,
         )
         return apply_manifest_checks_to_eval(out_beh, checks_beh)
 
@@ -3644,6 +3657,7 @@ def _evaluate_single_manifest(
         ref_batches=[ref_arrays],
         tol=tol_for_cell,
         allow_all_nonfinite_matching_masks=bug_compatible,
+        own_path=own_path,
     )
     return apply_manifest_checks_to_eval(out_exact, checks_ex)
 
@@ -3762,6 +3776,15 @@ def _named_differences(
     return named
 
 
+def _dump_upstream_repo(store: ParityStore, ref_entry: Mapping[str, Any]) -> str:
+    """The repository a sealed dump was made from, or "" when the dump cannot be read here."""
+    try:
+        dump = load_sealed_dump_manifest(store, str(ref_entry["identity"]["dump_sha256"]))
+        return str(dump["producer"]["upstream_repo"] or "")
+    except (SealedDumpError, KeyError, TypeError):
+        return ""
+
+
 def _evaluate_cell(
     *,
     declaration: Mapping[str, Any],
@@ -3803,6 +3826,8 @@ def _evaluate_cell(
     reference_repo_roots: Sequence[str | Path] = (),
     parity_mode: str = "confirmatory",
     raised_calls_out: list[dict[str, str]] | None = None,
+    own_paths_out: list[tuple[str, OwnPath]] | None = None,
+    tier_notes_out: list[str] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -4105,6 +4130,17 @@ def _evaluate_cell(
             and declaration.get("parity", {}).get("mode") == "confirmatory"
         )
         g11_lookup_runs = all_runs_by_id if all_runs_by_id is not None else runs_by_id
+        dump_repo = _dump_upstream_repo(store, ref_entry) if ref_kind == "sealed_dump" else ""
+        own_paths = [
+            judge_own_path(
+                m,
+                declaration=declaration,
+                reference=ref_entry,
+                ref_repo=dump_repo,
+                run_commit=str(getattr(runs_by_id[str(m["run_id"])], "git_hash", "") or ""),
+            )
+            for m in usable_manifests
+        ]
         per_run_evals = [
             _evaluate_single_manifest(
                 manifest=m,
@@ -4128,9 +4164,12 @@ def _evaluate_cell(
                 loaded_files_cache=loaded_files_cache,
                 record_root=(decl_path.parent if decl_path is not None else None),
                 prefer_cas_metrics=prefer_cas_metrics,
+                own_path=own,
             )
-            for m in usable_manifests
+            for m, own in zip(usable_manifests, own_paths, strict=True)
         ]
+        if own_paths_out is not None:
+            own_paths_out.extend((cell_id, own) for own in own_paths)
         latest_manifest = usable_manifests[-1]
         latest_eval = per_run_evals[-1]
 
@@ -4695,6 +4734,8 @@ def _evaluate_cell(
             plan_cell,
             usable_manifests,
             registry_check.snapshot if registry_check is not None else None,
+            notes_out=tier_notes_out,
+            cell_id=cell_id,
         )
         if tier_verdict is not None:
             if base_row["verdict"] in ("pass", "inconclusive"):
@@ -5340,6 +5381,7 @@ def _build_result_payload(
     recorded_first_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     reexec_meta_out: dict[str, Any] | None = None,
     scope_notes: bool = True,
+    own_path_notes: bool = True,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     disc_sha: str | None = None
@@ -5858,6 +5900,8 @@ def _build_result_payload(
     cell_ev_levels: dict[str, tuple[str, ...]] = {}
     skipped_cids_local: set[str] = set()
     raised_calls: list[dict[str, str]] = []
+    own_paths: list[tuple[str, OwnPath]] = []
+    tier_notes: list[str] = []
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
@@ -5886,6 +5930,9 @@ def _build_result_payload(
                 if skipped_cells_out is not None and cid not in skipped_cells_out:
                     skipped_cells_out.append(cid)
                 evaluated_cells.append(stored_c)
+                kept_own, kept_tier = stored_cell_notes(stored_result or {}, cid)
+                own_paths.extend(kept_own)
+                tier_notes.extend(kept_tier)
                 continue
         eff_plan_cell = (
             {**plan_cell, "not_exposed": True}
@@ -5933,6 +5980,8 @@ def _build_result_payload(
                 reference_repo_roots=reference_repo_roots,
                 parity_mode=parity_mode_str,
                 raised_calls_out=raised_calls,
+                own_paths_out=own_paths,
+                tier_notes_out=tier_notes,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
@@ -6982,6 +7031,8 @@ def _build_result_payload(
         ),
         "overlay_hooks": [_hook_identity(h) for h in [*all_hooks, *all_context_hooks]],
     }
+    if own_path_notes:
+        grade_inputs["own_path_rule"] = OWN_PATH_RULE
     if ledger_mark is not None:
         # Written only when the ledger had entries, so a record with none keeps its bytes.
         grade_inputs["ledger_high_water_hash"] = ledger_mark_hash
@@ -7156,6 +7207,8 @@ def _build_result_payload(
         if scope_notes
         else []
     )
+    if own_path_notes:
+        scope_lines = [*own_path_lines(own_paths), *dict.fromkeys(tier_notes), *scope_lines]
     if scope_lines:
         block = dict(payload.get("what_this_run_can_and_cannot_establish") or {})
         block["cannot_establish"] = [*(block.get("cannot_establish") or ()), *scope_lines]
@@ -7810,6 +7863,17 @@ def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) 
     return "; ".join(reasons)
 
 
+def _newly_not_own_path(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> list[str]:
+    """Cells that fail G24 now and did not when *stored* was graded."""
+    flag = "own_path_not_shown"
+    old = {c.get("cell_id"): c.get("flags") or () for c in stored.get("cells") or ()}
+    return [
+        str(cell["cell_id"])[:12]
+        for cell in replayed.get("cells") or ()
+        if flag in (cell.get("flags") or ()) and flag not in old.get(cell.get("cell_id"), (flag,))
+    ]
+
+
 def _newly_masked_cells(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
     """Name the cells that counted a stored mask as data when *stored* was graded."""
     old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
@@ -8103,6 +8167,7 @@ def grade_parity_record(
         # A result with no recorded rule predates it, and was graded with what is now dispatch_only.
         # Only grader 0.24.0 and earlier wrote such results; on a later one the key was removed.
         predates_rule = "same_agent_rule" not in recorded_inputs
+        predates_own_path = "own_path_rule" not in recorded_inputs
         from packaging.version import Version
 
         if predates_rule and Version(str(existing_obj.get("grader_version"))) > Version("0.24.0"):
@@ -8182,6 +8247,7 @@ def grade_parity_record(
                 reexec_meta_out=reexec_meta if reexecute else None,
                 # A result from before the rule field also predates these lines.
                 scope_notes=not predates_rule,
+                own_path_notes=not predates_own_path,
             )
         masked = _newly_masked_cells(existing_obj, replayed)
         if masked:
@@ -8219,6 +8285,14 @@ def grade_parity_record(
             if why:
                 raise ParityVerifyError(
                     f"result at {out_p} was graded under an older rule: {why}. Regrade the record"
+                )
+        if predates_own_path and replayed_bytes != existing_bytes:
+            own_cells = _newly_not_own_path(existing_obj, replayed)
+            if own_cells:
+                raise ParityVerifyError(
+                    f"result at {out_p} was graded under an older rule: today's check that the "
+                    f"port ran its own code (G24) fails cell(s) {', '.join(own_cells)}. Regrade "
+                    "the record; the new result gives the reason"
                 )
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []

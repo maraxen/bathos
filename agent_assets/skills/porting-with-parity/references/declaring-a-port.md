@@ -33,6 +33,44 @@ Declaring checks the form of ids and hashes, not whether they are real. **Never 
 - Use the registry's own knob names (a `ref`, or a target it is mapped to; see `bth registry show`) as the keys of `knob_setting`. A shorter name does not count as covered.
 - Exceptions such as "pairs within rounding of the cutoff may differ" are part of the criteria. Write the exact rule before the port exists, make sure some inputs fall inside it, and count how many do.
 
+## Showing that the port ran its own code
+
+A comparison is worth nothing if the "port" side runs the reference. Record every call in the script that `bth run` starts:
+
+```python
+from bathos.parity.compared_call import compared_call
+
+with compared_call(side="ours") as cc:
+    ours = cc.call(port_fn, x)
+with compared_call(side="reference") as cr:   # not for a sealed dump
+    ref = cr.call(reference_fn, x)
+write_cell_evidence(..., compared_calls=[*cc.records, *cr.records])
+```
+
+`cc.call` notes which functions ran and which repository commit or installed package each came from. Grading compares that with the declared reference. No witness is needed.
+
+- **The port's call ran the reference's own code:** the cell fails with `own_path_not_shown`, for every kind of reference, and the result names the function and file. Call the port's own function, and import the reference at the top of the script, not inside the port.
+- **It could not be told:** the result, report and history say `That the port ran its own code in cell ...` under "cannot establish", with the reason. A live `reference_implementation` fails here; the other kinds and `parity-run` pass with the line. Common reasons are work in another thread or process, a function that is in no commit, and a reference that is in no commit.
+- **Commit both sides.** Code is recognised by its commit, or by package name and version. If the port shares a repository with the reference, list the port's files in `[implementation].paths`.
+- A `g24_dispatch` witness that you write yourself counts as your statement, and the result says so. It never outweighs what was measured.
+- `[parity] control = true` marks a record that compares the reference with itself on purpose.
+
+## A live reference
+
+Besides its `identity` (`commit`, `repo`; also `entrypoint` and `executable_sha256` for `reference_implementation`), the evidence needs two things or the cell stays inconclusive:
+
+1. **The reference's environment:** `bth parity capture-ref-env --python <its python> --cwd <its checkout> --record <record> --json` prints `ref_env_blob_sha256`. Pass it as `write_cell_evidence(ref_env_blob_sha256=...)`.
+2. **The reference's checkout:** pass `witnesses={"reference_checkout": {"commit": "<git rev-parse HEAD there>", "dirty": <true if git status shows changes>}}`. Read both values at run time.
+
+`parity-run` needs neither step from you.
+
+## Input shapes
+
+A `production_shape` cell passes only when its input sizes lie inside the bounds of the registry's axes. Without them it fails with `tier_shortfall`, and the result says what is missing.
+
+- **In a script:** `write_cell_evidence(input_shapes={"items": x.shape[0], "classes": x.shape[1]})`, with the registry's own names, taken from the arrays the call really got.
+- **With `parity-run`:** `bth parity ingest` measures the shapes from the inputs in the bundle. Name the axes in the port's adapter: `[io.input_dims]` with `items = "x.0"` (axis 0 of input `x`). Without names, axes are matched by length when only one match is possible, and the result says so.
+
 ## Negative controls
 
 Each use names a defect that must make **that** use fail. A defect that changes only one output cannot control a use on another, and `validate` does not notice. The defect must be in the code path the port really runs, and the person or agent who runs it must not be the one who chose the metric.
