@@ -4098,8 +4098,6 @@ def _with_headline(result: dict | None) -> dict | None:
     return {**result, "headline": record_headline(view)}
 
 
-
-
 def _cells_not_passed_lines(result: dict) -> list[str]:
     """One line for each cell that did not pass and has no line of its own (RUN NOT FOUND)."""
     from bathos.parity.headline import cell_problem_text

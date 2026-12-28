@@ -1,8 +1,8 @@
-"""Whether the call recorded as the port's ran the port's own code (G24).
+"""Whether the call recorded as the port's ran the port's own code (G24), with the declared weights.
 
-Judged only from stored evidence: the origin of the recorded function and the code that ran inside
-the call, both measured by ``compared_call`` (:mod:`bathos.parity.code_origin`), and the
-``g24_dispatch`` witness. Code counts as the reference's by commit, repository or installed package,
+Judged only from stored evidence: the origin of the recorded function, the code that ran inside the
+call and the files it read, all measured by ``compared_call`` (:mod:`bathos.parity.code_origin`), and
+the ``g24_dispatch`` witness. Code counts as the reference's by commit, repository or installed package,
 never by a similar name. What cannot be told is "not shown", which is disclosed and not a failure
 except where :func:`not_shown_blocks` says so.
 """
@@ -25,6 +25,12 @@ REFERENCE = "reference"
 #: The reference compared with itself on purpose, ``[parity] control = true``.
 CONTROL = "control"
 NOT_APPLICABLE = "not_applicable"
+#: The port ran with other weights than ``[implementation.weights]`` declares.
+OTHER_WEIGHTS = "other_weights"
+OTHER_WEIGHTS_FLAG = "declared_weights_not_used"
+#: The port read a file of the sealed dump that holds reference values and other arrays too.
+MIXED_READ = "mixed_read"
+MIXED_READ_FLAG = "dump_read_unclear"
 
 #: Kinds whose reference is code that the port could have called.
 _CODE_KINDS = frozenset(
@@ -62,10 +68,15 @@ def not_shown_blocks(ref_kind: str, manifest: Mapping[str, Any]) -> bool:
     return ref_kind == "reference_implementation" and not _from_parity_run(manifest)
 
 
+_LINE_START = "That the port ran its own code in "
+_WEIGHTS_LINE_START = "That the port ran with the declared weights in "
+
+
 @dataclass(frozen=True)
 class OwnPath:
     status: str
     detail: str = ""
+    line_start: str = _LINE_START
 
 
 def _from_parity_run(manifest: Mapping[str, Any]) -> bool:
@@ -182,21 +193,133 @@ def _named(items: Iterable[str]) -> str:
     return "; ".join(unique[:_MAX_NAMED]) + more
 
 
+def _files_read(calls: Iterable[Mapping[str, Any]]) -> Iterator[tuple[Mapping[str, Any], str, str]]:
+    """``(call, sha256, path)`` of the data files that the port's *calls* are recorded to have read."""
+    for call in calls:
+        read = call.get("files_read")
+        for item in (read.get("files") if isinstance(read, Mapping) else None) or ():
+            if isinstance(item, Mapping):
+                yield call, str(item.get("sha256") or ""), str(item.get("path") or "")
+
+
+def _ours(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    calls = manifest.get("compared_calls") or ()
+    return [c for c in calls if isinstance(c, Mapping) and c.get("side") == "ours"]
+
+
+def _dump_reads(
+    manifest: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    dump: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    """What the port's calls read of the sealed dump: ``(only reference values, mixed files)``.
+
+    A dump file may hold inputs beside the reference's outputs. What a port took from such a file
+    cannot be told, not even when it returned a reference value: a correct bitwise port does too.
+    """
+    members: dict[str, set[str]] = {}
+    for key, meta in (dump.get("members") or {}).items():
+        file = str(meta.get("bundle_sha256") or dump.get("dump_sha256"))
+        members.setdefault(file, set()).add(str(key))
+    declared = {
+        str(key)
+        for cell in declaration.get("cell_plan") or ()
+        for key in (cell.get("reference_members") or {}).values()
+    } | {str(key) for key in (manifest.get("reference_dump_keys") or {}).values()}
+    taken: list[str] = []
+    mixed: list[str] = []
+    for call, sha, path in _files_read(_ours(manifest)):
+        held = members.get(sha)
+        if not held:
+            continue
+        name = str((call.get("entry") or {}).get("qualname") or "")
+        read = f"the port's call {name} read {path}, the file {sha[:12]} of the declared sealed dump"
+        if held <= declared:
+            taken.append(f"{read}, which holds only the reference's values")
+        else:
+            mixed.append(
+                f"{read}, which holds both the reference's values and other arrays, such as inputs"
+            )
+    return taken, mixed
+
+
+def _same_file(shown: str, declared: str) -> bool:
+    """Whether the stored path *shown* is the declared artifact path, on whichever machine."""
+    declared = declared.replace("\\", "/").removeprefix("./")
+    if declared.startswith("/"):
+        return shown == declared or (shown.startswith("~/") and declared.endswith(shown[1:]))
+    return "/" in declared and shown.endswith("/" + declared)
+
+
+def judge_weights(manifest: Mapping[str, Any], declaration: Mapping[str, Any]) -> OwnPath | None:
+    """Whether the port ran with the declared weights. None when it did or none are declared."""
+    impl = declaration.get("implementation")
+    weights = impl.get("weights") if isinstance(impl, Mapping) else None
+    if not isinstance(weights, Mapping) or not weights.get("artifact_sha256"):
+        return None
+    want = str(weights["artifact_sha256"]).strip().lower()
+    read = [(sha, path) for _call, sha, path in _files_read(_ours(manifest))]
+    others = [
+        f"the port's call read {path} with sha256 {sha[:12]}"
+        for sha, path in read
+        if sha != want and _same_file(path, str(weights.get("artifact_path") or ""))
+    ]
+    reported = str(manifest.get("weights_sha256") or "").strip().lower()
+    if reported and reported != want:
+        others.append(f"the evidence reports weights with sha256 {reported[:12]}")
+    if others:
+        return OwnPath(
+            OTHER_WEIGHTS,
+            f"{_named(others)}, and [implementation.weights] declares {want[:12]}. Run the cell "
+            "again with the declared weights, or declare the weights that the port uses.",
+            _WEIGHTS_LINE_START,
+        )
+    if reported or any(sha == want for sha, _path in read):
+        return None
+    way_out = (
+        "parity-run does not see which files the port reads."
+        if _from_parity_run(manifest)
+        else "Pass weights_path=<the file the port loaded> to write_cell_evidence, or load the "
+        "weights inside the recorded call, and run the cell again."
+    )
+    return OwnPath(
+        NOT_SHOWN,
+        f"the evidence does not say which weights the port loaded (declared: {want[:12]}). {way_out}",
+        _WEIGHTS_LINE_START,
+    )
+
+
 def judge_own_path(
     manifest: Mapping[str, Any],
     *,
     declaration: Mapping[str, Any],
     reference: Mapping[str, Any],
-    ref_repo: str = "",
+    dump: Mapping[str, Any] | None = None,
     run_commit: str = "",
 ) -> OwnPath:
-    """Judge one evidence manifest. *ref_repo* is the repository a sealed dump names."""
+    """Judge one evidence manifest. *dump* is the manifest of the declared sealed dump."""
+    own = _judge_code(manifest, declaration, reference, dump or {}, run_commit)
+    weights = judge_weights(manifest, declaration)
+    if own.status != REFERENCE and weights is not None and weights.status == OTHER_WEIGHTS:
+        return weights
+    return own
+
+
+def _judge_code(
+    manifest: Mapping[str, Any],
+    declaration: Mapping[str, Any],
+    reference: Mapping[str, Any],
+    dump: Mapping[str, Any],
+    run_commit: str,
+) -> OwnPath:
     ref_kind = str(reference.get("kind") or "")
     if ref_kind not in _CODE_KINDS:
         return OwnPath(NOT_APPLICABLE)
+    producer = dump.get("producer")
+    ref_repo = str(producer.get("upstream_repo") or "") if isinstance(producer, Mapping) else ""
     sides = _Sides(declaration, reference, ref_repo, run_commit)
     calls = [c for c in manifest.get("compared_calls") or () if isinstance(c, Mapping)]
-    ours = [c for c in calls if c.get("side") == "ours"]
+    ours = _ours(manifest)
 
     taken: list[str] = []
     unclear: list[str] = []
@@ -229,17 +352,32 @@ def judge_own_path(
                 unclear.append(f"it ran {fn}{where} ({what})")
             elif source.get("truncated") and source.get("commit") in sides.commits:
                 unclear.append(f"it ran more functions of {what} than were listed")
-    if taken and (declaration.get("parity") or {}).get("control") is True:
+    values, mixed = _dump_reads(manifest, declaration, dump)
+    if (taken or values or mixed) and (declaration.get("parity") or {}).get("control") is True:
         return OwnPath(
             CONTROL,
-            f"{_named(taken)}: that is the reference's own code. The record is declared a control, "
-            "so this does not fail it.",
+            f"{_named(taken + values + mixed)}. The record is declared a control, so this does not fail it.",
+        )
+    if values and not taken:
+        return OwnPath(
+            REFERENCE,
+            f"{_named(values)}. Record a call that computes the values in the port and opens no file "
+            "of the dump: load every input before the call, pass it as an argument, and run the cell "
+            "again.",
         )
     if taken:
         return OwnPath(
             REFERENCE,
             f"{_named(taken)}: that is the reference's own code. Record a call of the port's own "
             "function with nothing of the reference inside it, and run the cell again.",
+        )
+
+    if mixed:
+        return OwnPath(
+            MIXED_READ,
+            f"{_named(mixed)}: whether it took its inputs or the reference's values from there cannot "
+            "be told. Pass the inputs to the port as arguments, or store them in a file of their "
+            "own, and run the cell again.",
         )
 
     reasons = _why_not_shown(sides, ref_kind, calls, ours) + unclear
@@ -279,6 +417,15 @@ def _why_not_shown(
             reasons.append(f"which code ran could not be measured ({run.get('reason')})")
         elif not run.get("sources"):
             reasons.append("no function of a repository or package was seen to run")
+        read = call.get("files_read")
+        if ref_kind == "sealed_dump" and isinstance(read, Mapping):
+            if read.get("status") == "partial":
+                reasons.append(
+                    f"it read {read.get('not_hashed')} file(s) that could not be hashed or were "
+                    "over the size limit, so whether one is the sealed dump is not known"
+                )
+            elif read.get("status") != "measured":
+                reasons.append(f"which files it read could not be measured ({read.get('reason')})")
     if ref_kind != "sealed_dump" and not reasons:
         # The reference must be recognised where it does run, or its absence would mean nothing.
         reference = [c for c in calls if c.get("side") == "reference"]
@@ -296,19 +443,15 @@ def _why_not_shown(
     return reasons
 
 
-_LINE_START = "That the port ran its own code in "
-
-
 def own_path_lines(items: Sequence[tuple[str, OwnPath]]) -> list[str]:
     """One "cannot establish" line per distinct finding, naming its cells."""
-    cells: dict[str, dict[str, None]] = {}
+    cells: dict[tuple[str, str], dict[str, None]] = {}
     for cell_id, own in items:
         if own.detail:
-            cells.setdefault(own.detail, {})[cell_id[:12]] = None
+            cells.setdefault((own.line_start, own.detail), {})[cell_id[:12]] = None
     return [
-        f"{_LINE_START}{'cell' if len(ids) == 1 else 'cells'} "
-        f"{', '.join(sorted(ids))}: {detail}"
-        for detail, ids in sorted(cells.items())
+        f"{start}{'cell' if len(ids) == 1 else 'cells'} {', '.join(sorted(ids))}: {detail}"
+        for (start, detail), ids in sorted(cells.items())
     ]
 
 
@@ -322,9 +465,10 @@ def stored_cell_notes(
     """
     own: list[tuple[str, OwnPath]] = []
     for line in stored_own_path_lines(result):
-        cells, _, detail = line.removeprefix(_LINE_START).partition(": ")
+        start = next(s for s in (_LINE_START, _WEIGHTS_LINE_START) if line.startswith(s))
+        cells, _, detail = line.removeprefix(start).partition(": ")
         if cell_id[:12] in cells.split(" ", 1)[-1].split(", "):
-            own.append((cell_id, OwnPath(NOT_SHOWN, detail)))
+            own.append((cell_id, OwnPath(NOT_SHOWN, detail, start)))
     short = cell_id[:12]
     tier = (f"That cell {short} ran at ", f"That the input axes of cell {short} are ")
     return own, [line for line in _stored_lines(result) if line.startswith(tier)]
@@ -338,4 +482,5 @@ def _stored_lines(result: Mapping[str, Any]) -> list[str]:
 
 def stored_own_path_lines(result: Mapping[str, Any]) -> list[str]:
     """The lines of :func:`own_path_lines` that a stored result or report holds."""
-    return [line for line in _stored_lines(result) if line.startswith(_LINE_START)]
+    starts = (_LINE_START, _WEIGHTS_LINE_START)
+    return [line for line in _stored_lines(result) if line.startswith(starts)]

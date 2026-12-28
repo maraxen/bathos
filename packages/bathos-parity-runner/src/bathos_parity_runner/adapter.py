@@ -17,7 +17,7 @@ import sys
 import tomllib
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -457,6 +457,24 @@ def load_adapter_manifest(path: Path | str) -> ParsedAdapter:
 
 #: Written by the python_callable child: the file of the function it calls.
 ENTRY_FILE_NAME = ".parity_run_entry.json"
+#: Written by the same child after the call: the state of the declared frameworks.
+RUNTIME_FILE_NAME = ".parity_run_runtime.json"
+
+
+def target_in_folder(adapter: ParsedAdapter, folder: Path) -> bool:
+    """Whether the relative program, module or file that *adapter* names is in *folder*."""
+    if adapter.kind == "python_callable":
+        ep = str(adapter.target.get("callable") or adapter.target.get("entrypoint") or "")
+        top = re.split(r"[.:]", ep, maxsplit=1)[0]
+        return (folder / f"{top}.py").is_file() or (folder / top).is_dir()
+    if adapter.kind == "cli":
+        named = _cli_base_argv(adapter.target)[:2]
+        files = [t for t in named if not os.path.isabs(t) and ("/" in t or t.endswith(".py"))]
+        return any((folder / t).exists() for t in files)
+    if adapter.kind == "wasm":
+        file = _resolve_wasm_module_path(adapter.target, _wasm_section(adapter), base_dir=folder)
+        return file is not None and file.is_file()
+    return False
 
 
 def parse_adapter_manifest(
@@ -858,8 +876,12 @@ def invoke_adapter(
     workdir: Path,
     base_dir: Path | None = None,
     timeout_s: float | None = None,
+    frameworks: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Invoke *adapter* in *workdir* under *timeout_s* and return parsed output arrays."""
+    """Invoke *adapter* in *workdir* under *timeout_s* and return parsed output arrays.
+
+    A ``python_callable`` child also writes the state of the declared *frameworks* to *workdir*.
+    """
     eff_timeout = float(timeout_s if timeout_s is not None else adapter.timeout_s)
     io_spec = adapter.io_spec
     input_mode = str(io_spec.get("input_mode") or "json_stdin").lower()
@@ -926,6 +948,8 @@ def invoke_adapter(
                 "knobs": dict(knobs),
                 "pythonpath": [str(base_dir)] if base_dir is not None else [],
                 "entry_file": str(workdir / ENTRY_FILE_NAME),
+                "runtime_file": str(workdir / RUNTIME_FILE_NAME),
+                "frameworks": list(frameworks),
             }
         )
         # Execute in a fresh child Python process so timeouts/preemption/isolation are enforced
@@ -946,6 +970,13 @@ def invoke_adapter(
             "except Exception:\n"
             "    pass\n"
             "res = fn(inputs=req['inputs'], knobs=req['knobs'])\n"
+            "try:\n"
+            "    from bathos_parity_runner.runtime_state import snapshot\n"
+            "    state = json.dumps(snapshot(req['frameworks']))\n"
+            "    with open(req['runtime_file'], 'w', encoding='utf-8') as fh:\n"
+            "        fh.write(state)\n"
+            "except Exception:\n"
+            "    pass\n"
             "sys.stdout.write(json.dumps(res))\n"
         )
         try:
@@ -964,8 +995,10 @@ def invoke_adapter(
                 f"python_callable {ep!r} timed out after {eff_timeout}s"
             ) from exc
         if proc.returncode != 0:
+            looked = f" (modules are looked for in {base_dir})" if base_dir is not None else ""
             raise AdapterExecutionError(
-                f"python_callable {ep!r} failed (rc={proc.returncode}): {proc.stderr.strip()}"
+                f"python_callable {ep!r} failed (rc={proc.returncode}){looked}: "
+                f"{proc.stderr.strip()}"
             )
         py_io = {k: v for k, v in io_spec.items() if k != "output_format"}
         return parse_adapter_output(proc.stdout.encode("utf-8"), {"output_format": "json", **py_io})

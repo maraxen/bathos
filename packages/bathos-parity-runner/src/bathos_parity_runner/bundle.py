@@ -25,6 +25,7 @@ from bathos_parity_runner.adapter import (
     load_adapter_manifest,
     parse_adapter_manifest,
     resolve_target_executable_sha256,
+    target_in_folder,
 )
 from bathos_parity_runner.degradation import (
     RunnerPolicyError,
@@ -40,6 +41,13 @@ from bathos_parity_runner.npy_writer import (
     to_payload,
 )
 from bathos_parity_runner.preview import compute_local_preview
+from bathos_parity_runner.runtime_state import (
+    FRAMEWORKS,
+    OLDER_UNIT,
+    is_complete,
+    not_recorded,
+    problems,
+)
 from bathos_parity_runner.schema_validator import (
     SchemaValidationResult,
     validate_cell_evidence_schema,
@@ -200,6 +208,16 @@ def _resolve_cell_knobs(cell: Mapping[str, Any]) -> dict[str, Any]:
     return knobs
 
 
+def _declared_frameworks(declaration: Mapping[str, Any]) -> dict[str, list[str]]:
+    env = declaration.get("environment")
+    named = env.get("frameworks") if isinstance(env, Mapping) else None
+    named = named if isinstance(named, Mapping) else {}
+    return {
+        side: [str(fw) for fw in named.get(side) or () if fw in FRAMEWORKS]
+        for side in ("ours", "reference")
+    }
+
+
 def _shape_dtype_from_npy_file(path: Path) -> tuple[list[int], str]:
     from cisternal_core.compare.protocol import decode_npy_raw
 
@@ -315,6 +333,16 @@ def run_standalone_bundle(
         }
         ref_adapter = parse_adapter_manifest(ref_raw)
 
+    ref_base_dir = resolved_base_dir
+    if base_dir is None and isinstance(reference_adapter, (str, Path)) and ref_adapter is not None:
+        ref_base_dir = Path(reference_adapter).resolve().parent
+        if (
+            resolved_base_dir is not None
+            and not target_in_folder(ref_adapter, ref_base_dir)
+            and target_in_folder(ref_adapter, resolved_base_dir)
+        ):
+            ref_base_dir = resolved_base_dir  # where parity-run 0.1.0 always looked
+
     decl_sha = canonical_declaration_sha256(decl_dict)
     decl_validation: SchemaValidationResult = validate_declaration_schema(decl_dict)
     if not decl_validation.valid:
@@ -368,7 +396,7 @@ def run_standalone_bundle(
     ref_env_bytes: bytes | None = None
     ref_env_sha: str | None = None
     if ref_adapter is not None:
-        captured_ref_env = capture_foreign_env(ref_adapter, base_dir=resolved_base_dir)
+        captured_ref_env = capture_foreign_env(ref_adapter, base_dir=ref_base_dir)
         ref_env = {
             **captured_ref_env,
             "side": "reference",
@@ -379,6 +407,26 @@ def run_standalone_bundle(
         }
         ref_env_bytes = _canonical_json_bytes(ref_env)
         ref_env_sha = hashlib.sha256(ref_env_bytes).hexdigest()
+
+    frameworks = _declared_frameworks(decl_dict)
+    for side_label, side_adapter in (("ours", ours_adapter), ("reference", ref_adapter)):
+        names = frameworks[side_label]
+        if side_adapter is None:
+            continue
+        unread = [fw for fw in names if fw != "numpy"]
+        if unread:
+            why = f"parity-run does not read the state of {' or '.join(unread)}"
+            way_out = "Record the cells in a script with bathos's compared_call"
+        elif names and side_adapter.kind != "python_callable":
+            why = f"parity-run cannot look inside a {side_adapter.kind} program"
+            way_out = "Use a python_callable adapter"
+        else:
+            continue
+        sys.stderr.write(
+            f"warning: [environment] frameworks declares {', '.join(names)} for {side_label}. {why}, "
+            f"so the cells will grade as inconclusive. {way_out}, or declare no framework for that "
+            "side.\n"
+        )
 
     decl_mode = str(parity_sec.get("mode") or "confirmatory").strip().lower()
     if decl_mode == "confirmatory":
@@ -443,7 +491,7 @@ def run_standalone_bundle(
 
     ours_exe_sha = resolve_target_executable_sha256(ours_adapter, base_dir=resolved_base_dir)
     ref_exe_sha = (
-        resolve_target_executable_sha256(ref_adapter, base_dir=resolved_base_dir)
+        resolve_target_executable_sha256(ref_adapter, base_dir=ref_base_dir)
         if ref_adapter is not None
         else ""
     )
@@ -491,6 +539,7 @@ def run_standalone_bundle(
     cell_evidences: dict[str, dict[str, Any]] = {}
     cell_ev_validations: dict[str, dict[str, Any]] = {}
     unit_facts: list[dict[str, Any]] = []
+    framework_gaps: dict[str, None] = {}
 
     for idx, cell in enumerate(plan):
         if not isinstance(cell, Mapping):
@@ -532,6 +581,8 @@ def run_standalone_bundle(
             ref_adapter=ref_adapter,
             ref_arrays=cell_ref_arrays,
             base_dir=resolved_base_dir,
+            ref_base_dir=ref_base_dir,
+            frameworks=frameworks,
             determinism_k=k_reruns,
             resume=resume,
         )
@@ -586,12 +637,6 @@ def run_standalone_bundle(
                     "scope": "executable",
                     "code_digest": ours_exe_sha,
                 },
-                "runtime": {
-                    "jax": {"status": "not_applicable"},
-                    "torch": {"status": "not_applicable"},
-                    "numpy": {"status": "not_applicable"},
-                },
-                "runtime_complete": True,
             }
         ]
         if ref_adapter is not None and out_digests.get("reference_side"):
@@ -621,12 +666,6 @@ def run_standalone_bundle(
                         "scope": "executable",
                         "code_digest": ref_exe_sha,
                     },
-                    "runtime": {
-                        "jax": {"status": "not_applicable"},
-                        "torch": {"status": "not_applicable"},
-                        "numpy": {"status": "not_applicable"},
-                    },
-                    "runtime_complete": True,
                 }
             )
 
@@ -635,6 +674,13 @@ def run_standalone_bundle(
             origin = (outcome.stamp.get("entry_origin") or {}).get(call["side"])
             if origin:
                 call["entry"]["origin"] = origin
+            runtime = (outcome.stamp.get("runtime") or {}).get(call["side"])
+            if runtime is None:
+                runtime = not_recorded(frameworks[call["side"]], OLDER_UNIT)
+            call["runtime"] = runtime
+            call["runtime_complete"] = is_complete(runtime)
+            for why in problems(runtime):
+                framework_gaps[f"{call['side']}, {why}"] = None
 
         ev_payload: dict[str, Any] = {
             "schema_version": "cell_evidence.v1",
@@ -697,6 +743,12 @@ def run_standalone_bundle(
         self_attested_ordering=True,
         determinism_k=k_reruns,
     )
+
+    if framework_gaps:
+        establish["cannot_establish"].append(
+            "The state of every declared framework, so the cells grade as inconclusive "
+            f"({'; '.join(framework_gaps)})."
+        )
 
     # Stage an immutable cisternal-core packed bundle directory.
     bundle_dir = work_dir / "bundle"

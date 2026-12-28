@@ -16,6 +16,7 @@ from bathos.parity.grader_kinds import DecisionFunctionResolutionError, _arrays_
 from bathos.parity.npy_stdlib import RawArray, decode_npz
 from bathos.parity.own_path import judge_own_path
 from bathos.parity.schema import compute_cell_id, is_sha256_hex, resolve_authoritative_reference
+from bathos.parity.sealed_dump import declared_dump
 from bathos.parity.selectors import (
     SelectorEmptyMatchError,
     SelectorSchemaError,
@@ -243,6 +244,7 @@ def _verify_arm_manifest_anti_cheat(
         manifest,
         declaration=declaration,
         reference=reference,
+        dump=declared_dump(store, reference),
         run_commit=str(getattr(run_obj, "git_hash", None) or ""),
     )
     g24_ok, g24_flags, _ = evaluate_g24_witness(manifest, ref_kind=ref_kind, own_path=own_path)

@@ -32,7 +32,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from bathos.parity.code_origin import CodeWatch, source_origin
+from bathos.parity.code_origin import CodeWatch, FileWatch, source_origin
 from bathos.parity.npy_stdlib import (
     RawArray,
     StringArray,
@@ -1047,11 +1047,14 @@ class CompareCallSession:
             rng_cm = nullcontext(None)
 
         watch = CodeWatch()
+        files = FileWatch() if self.side == "ours" else None
         try:
-            with rng_cm as rng_session, watch:
+            with rng_cm as rng_session, files or nullcontext(), watch:
                 result = entry(*args, **kwargs)
         except BaseException as exc:
             base["code_run"] = watch.result()
+            if files is not None:
+                base["files_read"] = files.result()
             rng_payload = (
                 rng_session.result.to_dict()
                 if rng_session is not None and getattr(rng_session, "result", None) is not None
@@ -1065,6 +1068,8 @@ class CompareCallSession:
             else None
         )
         base["code_run"] = watch.result(deferred=_is_deferred(result))
+        if files is not None:
+            base["files_read"] = files.result()
         if _is_deferred(result):
             # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
             self._append(base, outcome="deferred", output_sha256=None, rng_check=rng_payload)

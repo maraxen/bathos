@@ -1,8 +1,9 @@
-"""Where code comes from, and which code ran during a counted call.
+"""Where code comes from, and which code ran and which files were read during a counted call.
 
 ``source_origin`` says which repository commit or installed package a source file belongs to.
-``CodeWatch`` lists the origins of the Python functions that ran inside a call. Both are measured
-when the call is made and stored with it, so a grade never looks at the recorded paths again.
+``CodeWatch`` lists the origins of the Python functions that ran inside a call, ``FileWatch`` the
+data files it read. All are measured when the call is made and stored with it, so a grade never
+looks at the recorded paths again.
 
 Standard library only. Nothing here raises into the caller: what cannot be told is recorded as such.
 """
@@ -15,6 +16,7 @@ import importlib.metadata
 import inspect
 import os
 import re
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -371,6 +373,124 @@ class CodeWatch:
             **({"limits": [_shown(line) for line in listed[:5]]} if listed else {}),
             "sources": list(sources.values()),
         }
+
+
+FILES_READ_SCHEMA = "bathos.files_read/1"
+#: Data files hashed per call. What goes over either bound is counted and makes the list partial.
+MAX_FILES_READ = 64
+MAX_BYTES_READ = 1 << 30
+_CODE_SUFFIXES = (".py", ".pyc", ".pyi", ".so", ".pyd", ".pth")
+_NOT_DATA = ("/proc/", "/sys/", "/dev/")
+#: The open ``FileWatch`` blocks. Empty nearly always, and then the audit hook does nothing.
+_file_watches: list[FileWatch] = []
+_hook_installed = False
+
+
+def _on_audit(event: str, args: tuple[Any, ...]) -> None:
+    if event != "open" or not _file_watches:
+        return
+    try:
+        path, _mode, flags = args
+        if isinstance(path, (str, bytes, os.PathLike)):
+            real = os.path.abspath(os.fsdecode(path))
+            thread = threading.get_ident()
+            for watch in _file_watches:
+                if watch.thread == thread:
+                    watch.opened(real, flags if isinstance(flags, int) else 0)
+    except Exception:  # noqa: BLE001 - an exception here would stop the caller's open()
+        return
+
+
+def note_blob_read(sha256: str) -> None:
+    """Tell the open watches that a store blob was read, loose or out of a pack file."""
+    thread = threading.get_ident()
+    for watch in _file_watches:
+        if watch.thread == thread:
+            watch.blobs[sha256] = None
+
+
+class FileWatch:
+    """Record which data files this thread reads while the ``with`` block is open, by sha256.
+
+    Uses a ``sys.addaudithook`` hook, which cannot be removed: it is installed at the first use and
+    does nothing outside a block. Files opened by compiled code itself, by other threads or processes,
+    or before the block are not seen.
+    """
+
+    def __init__(self) -> None:
+        self.thread = 0
+        self.blobs: dict[str, None] = {}
+        self._read: dict[str, None] = {}
+        self._written: set[str] = set()
+        self._problem: str | None = None
+
+    def opened(self, path: str, flags: int) -> None:
+        if flags & os.O_ACCMODE == os.O_WRONLY or flags & (os.O_TRUNC | os.O_CREAT):
+            self._written.add(path)
+        elif not path.endswith(_CODE_SUFFIXES) and not path.startswith(_NOT_DATA):
+            self._read[path] = None
+
+    def __enter__(self) -> FileWatch:
+        global _hook_installed
+        self.thread = threading.get_ident()
+        try:
+            if not _hook_installed:
+                sys.addaudithook(_on_audit)
+                _hook_installed = True
+            _file_watches.append(self)
+        except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
+            self._problem = type(exc).__name__
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        if self in _file_watches:
+            _file_watches.remove(self)
+
+    def result(self) -> dict[str, Any]:
+        """The files read, each ``{"sha256", "path"}``. ``partial`` when some could not be hashed."""
+        if self._problem is not None:
+            return {
+                "schema": FILES_READ_SCHEMA,
+                "status": "not_measured",
+                "reason": self._problem,
+            }
+        found: dict[str, str] = {}
+        left, not_hashed = MAX_BYTES_READ, 0
+        for path in self._read:
+            if path in self._written or any(path.startswith(d + os.sep) for d in _stdlib_dirs()):
+                continue
+            try:
+                info = os.stat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if len(found) >= MAX_FILES_READ or info.st_size > left:
+                    not_hashed += 1
+                    continue
+                digest = _hashed(path, info.st_ino, info.st_size, info.st_mtime_ns)
+            except OSError:
+                not_hashed += 1
+                continue
+            left -= info.st_size
+            found.setdefault(digest, path_for_record(path))
+        for digest in self.blobs:
+            found.setdefault(digest, "a parity store")
+        return {
+            "schema": FILES_READ_SCHEMA,
+            "status": "partial" if not_hashed else "measured",
+            **({"not_hashed": not_hashed} if not_hashed else {}),
+            "files": [{"sha256": digest, "path": path} for digest, path in found.items()],
+        }
+
+
+@functools.lru_cache(maxsize=4096)
+def _hashed(path: str, _inode: int, _size: int, _mtime_ns: int) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 _COMPARED_CALL_FILE = str(Path(__file__).with_name("compared_call.py"))

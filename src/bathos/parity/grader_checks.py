@@ -42,6 +42,10 @@ from bathos.parity.metric_ledger import lookup_g18_precedent_data
 from bathos.parity.npy_stdlib import StringArray
 from bathos.parity.own_path import (
     CONTROL,
+    MIXED_READ,
+    MIXED_READ_FLAG,
+    OTHER_WEIGHTS,
+    OTHER_WEIGHTS_FLAG,
     REFERENCE,
     SHOWN,
     OwnPath,
@@ -445,6 +449,14 @@ def evaluate_g24_witness(
             ["own_path_not_shown"],
             {"present": g24 is not None, "reason": "ours_is_reference"},
         )
+    if own.status == MIXED_READ:
+        return False, [MIXED_READ_FLAG], {"present": g24 is not None, "reason": "mixed_dump_file_read"}
+    if own.status == OTHER_WEIGHTS:
+        return (
+            False,
+            [OTHER_WEIGHTS_FLAG],
+            {"present": g24 is not None, "reason": "other_weights"},
+        )
 
     if g24 is None:
         if own.status not in (SHOWN, CONTROL) and not_shown_blocks(ref_kind, manifest):
@@ -610,11 +622,16 @@ def apply_manifest_checks_to_eval(
         achieved = []
 
     if not checks_res.get("g24_ok", True):
-        for fl in checks_res.get("g24_flags") or ("own_path_not_shown",):
+        g24_flags = checks_res.get("g24_flags") or ("own_path_not_shown",)
+        for fl in g24_flags:
             if fl not in flags:
                 flags.append(fl)
-        verdict = "fail"
-        achieved = []
+        if list(g24_flags) != [MIXED_READ_FLAG]:
+            verdict = "fail"
+            achieved = []
+        elif verdict == "pass":  # what differs from the reference still fails
+            verdict = "inconclusive"
+            achieved = []
 
     eval_out["verdict"] = verdict
     eval_out["flags"] = flags
