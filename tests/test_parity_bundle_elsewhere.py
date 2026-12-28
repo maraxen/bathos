@@ -496,12 +496,13 @@ def _lost_and_rerun(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[di
     env = _make(tmp_path, monkeypatch)
     store = env["store"].root
     ingest_parity_bundle(_parity_run(env, "precision", "out_a"), parity_store=store)
+    # Chosen by ingest order: the clock can step back between two runs.
+    (first_receipt,) = (store / "standalone_runs" / REC).glob("*.json")
+    first = json.loads(first_receipt.read_text())["runs"][0]["id"]
     ingest_parity_bundle(_parity_run(env, "seed", "out_b"), parity_store=store)
-    receipts = sorted((store / "standalone_runs" / REC).glob("*.json"))
-    by_time = {json.loads(p.read_text())["runs"][0]["id"]: p for p in receipts}
-    first = min(by_time, key=lambda r: json.loads(by_time[r].read_text())["runs"][0]["timestamp"])
-    by_time[first].unlink()
-    before = set(by_time)
+    receipts = (store / "standalone_runs" / REC).glob("*.json")
+    before = {json.loads(p.read_text())["runs"][0]["id"] for p in receipts}
+    first_receipt.unlink()
     ingest_parity_bundle(_parity_run(env, "precision", "out_c"), parity_store=store)
     (again,) = {
         json.loads(p.read_text())["runs"][0]["id"]
@@ -590,12 +591,13 @@ def test_superseding_a_run_of_an_earlier_declaration_never_reads_prospective(
     env = _make(tmp_path, monkeypatch)
     store = env["store"].root
     ingest_parity_bundle(_parity_run(env, "precision", "out_a"), parity_store=store)
+    (first_receipt,) = (store / "standalone_runs" / REC).glob("*.json")
+    first = json.loads(first_receipt.read_text())["runs"][0]["id"]
     ingest_parity_bundle(_parity_run(env, "seed", "out_b"), parity_store=store)
     receipts = {
         json.loads(p.read_text())["runs"][0]["id"]: p
         for p in (store / "standalone_runs" / REC).glob("*.json")
     }
-    first = min(receipts, key=lambda r: json.loads(receipts[r].read_text())["runs"][0]["timestamp"])
 
     # The declaration changes after a result exists, and the cell is measured again.
     text = env["decl"].read_text()

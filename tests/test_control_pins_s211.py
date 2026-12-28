@@ -178,7 +178,7 @@ def test_a_control_recorded_again_without_arrays(tmp_path, monkeypatch) -> None:
         per_input={"in-1": {"agreed": False}},
     )  # fmt: skip
     assert json.loads(active.read_text(encoding="utf-8"))["has_npz"] is False
-    assert active.with_suffix(".arrays.npz").is_file(), "the arrays of the first control stay"
+    assert not active.with_suffix(".arrays.npz").exists(), "only the snapshot keeps the arrays"
     code, out = claims._verify(fx)
     assert code == 0, out
     assert _nc_breaks(fx) == []
