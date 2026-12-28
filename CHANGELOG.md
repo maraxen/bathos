@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1rc2] - 2026-12-28
+
+### Upgrading from 0.24.1rc1 or 0.24.0
+- **Grade every parity record again**, then build its report and register it.
+- **Run the counted cells again.** Evidence recorded before this version does not hold which code ran, so a result can only say that this is not shown.
+- **Declare refusals in `rejects_with`.** A refusal that no list names now counts as a crash.
+- **Claims need the cited runs.** `campaign attest-parity`, `claim validate` and `campaign conclude` replay the result, so give them the catalog that holds its runs (`--catalog-dir`, or `catalog_dir` in `.bth.toml`).
+- For `parity-run`, install the runner from this version's tag (0.1.1).
+
 ### Changed
 - **Results say when it is not shown that the port ran its own code.** The result, report and `parity history` list it under "cannot establish", with the cells and the reason. This is always so for `parity-run`, which starts the port as a separate program. It does not change the verdict, except for a live `reference_implementation` recorded in a script, which fails as before.
 - Results graded by 0.24.1rc1 must be graded again: `--verify` and claims accept only results of the running version. Evidence recorded before this version does not hold where its code came from, so a regrade can only list it under "cannot establish", also when the call did run the reference: run the cell again to have it checked. The exception is a recorded call of exactly the declared `entrypoint` with the declared `executable_sha256`: it fails now, and an older result is refused with the advice to regrade.
