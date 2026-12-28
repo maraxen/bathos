@@ -11,6 +11,8 @@ A result stores what this needs (``headline_counts``, for itself and for its dua
 result of 0.24.0 or earlier is inferred from its cells, and one that can be read two ways says
 ``coverage unknown: regrade``.
 
+An input both sides refused, as declared, is counted too: nothing was compared on it.
+
 Waived and not-covered cells are declared gaps. They stay on the coverage axis and are not counted
 here.
 """
@@ -24,7 +26,14 @@ from bathos.parity.schema import DATA_TIER_RANK
 
 PASS_WORDS = ("PASSES", "VALID")
 # The keys a headline reads that a result of an older version does not hold.
-BASE_HEADLINE_KEYS = ("not_run", "gaps", "port_refusals", "one_side_refusals")
+BASE_HEADLINE_KEYS = (
+    "not_run",
+    "gaps",
+    "port_refusals",
+    "one_side_refusals",
+    "both_refusals",
+    "relaxed_gates",
+)
 
 
 def is_pass_value(value: str) -> bool:
@@ -63,6 +72,7 @@ def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     missing: set[str] = set()
     by_port: set[str] = set()
     by_one_side: set[str] = set()
+    by_both: set[str] = set()
     for cell in counted:
         if cell.get("verdict") in ("waived", "not_covered"):
             continue
@@ -75,6 +85,11 @@ def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         )
         if cell.get("verdict") not in ("pass", "declared_deviation"):
             continue
+        by_both.update(
+            str(sha)
+            for sha, row in rows.items()
+            if isinstance(row, Mapping) and row.get("status") == "both_rejected"
+        )
         named = cell.get("port_refused_inputs")
         if named is not None:
             by_port.update(str(s) for s in named)
@@ -90,6 +105,8 @@ def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "inputs_not_run": len(missing),
         "port_refusals": len(by_port),
         "one_side_refusals": len(by_one_side - by_port),
+        # Written only when there is one, so other results keep their bytes.
+        **({"both_refusals": len(by_both)} if by_both else {}),
     }
 
 
@@ -117,7 +134,18 @@ def own_counts(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """
     stored = record.get("headline_counts")
     if isinstance(stored, Mapping):
-        return stored
+        if "both_refusals" in stored:
+            return stored
+        # Stored before these were counted: its own cells still say which inputs.
+        chosen = {str(i) for i in stored.get("counted_cells") or ()}
+        both = headline_counts(
+            [
+                c
+                for c in record.get("cells") or ()
+                if isinstance(c, Mapping) and str(c.get("cell_id")) in chosen
+            ]
+        ).get("both_refusals")
+        return {**stored, "both_refusals": both} if both else stored
     cells = [c for c in record.get("cells") or () if isinstance(c, Mapping)]
     clauses = _clauses(record)
     total = sum(
@@ -199,20 +227,29 @@ def partial_reason(record: Mapping[str, Any]) -> str:
     return "has unknown coverage" if coverage_unknown(record) else "has unknown base coverage"
 
 
-def port_refusals(record: Mapping[str, Any]) -> tuple[int, int]:
-    """``(refused by the port, refused by one side)``: distinct inputs tolerated by passing cells."""
+def port_refusals(record: Mapping[str, Any]) -> tuple[int, int, int]:
+    """``(by the port, by one side, by both)``: distinct refused inputs of passing cells."""
     return _with_base_refusals(own_counts(record), record)
 
 
 def _with_base_refusals(
     own: Mapping[str, Any] | None, record: Mapping[str, Any]
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     own = own or {}
     base = _chained_base(record)
     return (
         int(own.get("port_refusals") or 0) + int(base.get("port_refusals") or 0),
         int(own.get("one_side_refusals") or 0) + int(base.get("one_side_refusals") or 0),
+        int(own.get("both_refusals") or 0) + int(base.get("both_refusals") or 0),
     )
+
+
+def relaxed_gates(counts: Mapping[str, Any] | None, record: Mapping[str, Any]) -> list[str]:
+    """Gates graded weaker than bathos ships them, here or in a chained base."""
+    found: set[str] = set()
+    for source in (counts or {}, _chained_base(record)):
+        found.update(str(g) for g in source.get("relaxed_gates") or ())
+    return sorted(found)
 
 
 def _counted_noun(count: int, unit: str) -> str:
@@ -249,11 +286,14 @@ def headline_qualifier(record: Mapping[str, Any], *, dual: Mapping[str, Any] | N
     parts: list[str] = [f"PARTIAL: {', '.join(own)}"] if own else []
     parts += unknown
     for count, who in zip(
-        _with_base_refusals(counts, record), ("the port", "one side"), strict=True
+        _with_base_refusals(counts, record), ("the port", "one side", "both"), strict=True
     ):
         if count:
             noun = "input" if count == 1 else "inputs"
             parts.append(f"{count} {noun} refused by {who}")
+    if weak := relaxed_gates(counts, record):
+        named = ", ".join(weak) if len(weak) <= 3 else f"{len(weak)} gates"
+        parts.append(f"weaker gate stages than shipped: {named}")
     return f" ({', '.join(parts)})" if parts else ""
 
 

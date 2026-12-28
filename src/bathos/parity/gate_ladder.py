@@ -462,6 +462,33 @@ def mode_state_source(
     return str(mdir) if mdir else "no mode-state directory, so every gate is shadow"
 
 
+def shipped_mode_state_dir() -> Path | None:
+    """The gate stages bathos ships: the wheel's copy, or the source checkout's."""
+    return _default_repo_mode_state_dir(None)
+
+
+def local_mode_state_dir(
+    mode_state_dir: Path | str | None = None, *, start_dir: Path | None = None
+) -> Path | None:
+    """The folder the stages come from when it is not the shipped one, else ``None``."""
+    mdir = _resolve_mdir(mode_state_dir, start_dir=start_dir)
+    shipped = shipped_mode_state_dir()
+    if mdir is None or (shipped is not None and mdir.resolve() == shipped.resolve()):
+        return None
+    return mdir
+
+
+def weaker_than_shipped(stages: Mapping[str, str]) -> list[str]:
+    """The gates of *stages* at a lower stage than shipped. A result stores ``off`` as
+    ``shadow``, so the two rank the same: a grade and its replay then agree."""
+    shipped = load_parity_gate_stages(shipped_mode_state_dir())
+    return sorted(
+        code
+        for code, stage in stages.items()
+        if STAGE_RANK.get(stage, 0) < STAGE_RANK.get(shipped.get(code, "shadow"), 0)
+    )
+
+
 def load_parity_gate_stages(
     mode_state_dir: Path | str | None = None,
     *,

@@ -52,6 +52,8 @@ class RegradeResult:
     accept_reason: str | None
     audit: dict[str, Any]
     stale_declaration_pooled_runs: list[dict[str, Any]]
+    #: What the person regrading is told beside the summary: gate folder and missing inputs.
+    notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         diff_summary = self.diff.get("summary") if isinstance(self.diff, dict) else None
@@ -77,6 +79,7 @@ class RegradeResult:
             "changes_accepted": self.changes_accepted,
             "accept_reason": self.accept_reason,
             "stale_declaration_pooled_runs": self.stale_declaration_pooled_runs,
+            **({"notes": list(self.notes)} if self.notes else {}),
             "audit": {
                 "ok": bool(self.audit.get("ok")),
                 "audit_sha256": self.audit.get("audit_sha256"),
@@ -357,4 +360,12 @@ def regrade_parity_record(
         accept_reason=clean_reason if (accept_changes and clean_reason) else None,
         audit=audit_res,
         stale_declaration_pooled_runs=stale_pooled,
+        notes=(
+            *(
+                [f"GATE STAGES: read from {grade_res.gate_stage_folder}, not the shipped defaults"]
+                if grade_res.gate_stage_folder
+                else []
+            ),
+            *(f"INPUTS: {n}" for n in grade_res.input_notes),
+        ),
     )

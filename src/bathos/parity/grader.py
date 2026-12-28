@@ -92,7 +92,12 @@ from bathos.parity.g21 import (
     evaluate_g21_record,
     is_bug_compatible_cell,
 )
-from bathos.parity.gate_ladder import load_parity_gate_stages, mode_state_source
+from bathos.parity.gate_ladder import (
+    load_parity_gate_stages,
+    local_mode_state_dir,
+    mode_state_source,
+    weaker_than_shipped,
+)
 from bathos.parity.graded_by import BUILD_KEY, current_build
 from bathos.parity.grader_checks import (
     apply_default_supplementary_checks,
@@ -169,6 +174,13 @@ from bathos.parity.grader_registry import (
     waiver_matches_cell,
 )
 from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_counts
+from bathos.parity.input_store import (
+    held_in,
+    input_record,
+    lost_inputs,
+    named_inputs,
+    not_held_note,
+)
 from bathos.parity.judgement import (
     SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
@@ -217,10 +229,12 @@ from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.raised_calls import (
     agreed_only_details,
+    listed_rejections,
     port_refused_inputs,
     raise_details,
     refusal_details,
     unagreed_raises,
+    unlisted_status_details,
 )
 from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
 from bathos.parity.record_config import load_same_agent_rule
@@ -468,6 +482,10 @@ class GradeResult:
     stored_result: dict[str, Any] | None = None
     #: Cells whose array replay was skipped because a referenced member was marked ``withheld``.
     skipped_cells: tuple[str, ...] = ()
+    # A fresh grade whose gate stages came from a folder other than the shipped one.
+    gate_stage_folder: str | None = None
+    #: Lines about inputs the store does not hold, for the person who ran the grade or verify.
+    input_notes: tuple[str, ...] = ()
 
 
 def _withheld_note(result_path: Path, store_root: Path) -> str:
@@ -2205,6 +2223,15 @@ def _evaluate_per_input_manifest(
                 all_within_tol = False
                 per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
                 continue
+        # Without a `rejects_with` list nothing is a declared refusal: a stored "rejected" is a
+        # crash, whoever wrote it.
+        if "rejected" in (ours_st, ref_st) and not listed_rejections(use_obj):
+            n_crashed += 1
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "crashed"}
+            continue
         status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
         if ours_st == "rejected" or ref_st == "rejected":
             rej_sides = {
@@ -3725,6 +3752,114 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+NOTHING_COMPARED = (
+    "every input this cell counted was refused by both sides, and no counted cell of its use "
+    "compared an output, so it cannot pass; add an input both sides accept, or waive the cell"
+)
+
+
+def _refusals_only(row: Mapping[str, Any]) -> bool:
+    """Whether a passing cell's inputs were all refused (or missing, or tolerated refusals)."""
+    results = row.get("per_input_results")
+    if row.get("verdict") != "pass" or not isinstance(results, Mapping):
+        return False
+    statuses = {r.get("status") for r in results.values()}
+    return "both_rejected" in statuses and statuses <= {
+        "both_rejected",
+        "missing",
+        "in_scope_refused",
+    }
+
+
+def _compared_outputs(row: Mapping[str, Any]) -> bool:
+    """Whether the cell set two outputs against each other, whatever it then concluded."""
+    if row.get("verdict") in ("waived", "not_covered", "not_run"):
+        return False
+    results = row.get("per_input_results")
+    if results:
+        return any(r.get("status") in ("agree", "disagree") for r in results.values())
+    values = row.get("metric_values") or {}
+    return row.get("verdict") == "pass" or any(
+        values.get(key) is not None for key in ("value", "rate", "max_abs_diff")
+    )
+
+
+def _uses_that_compared(
+    rows: Sequence[Mapping[str, Any]], declaration: Mapping[str, Any]
+) -> set[str]:
+    """The uses with a counted cell that compared outputs."""
+    tier = str(declaration.get("parity", {}).get("badge_min_tier", "production_shape"))
+    return {
+        str(row.get("use_id"))
+        for row in rows
+        if _compared_outputs(row)
+        and cell_is_counted(
+            row, badge_min_tier=tier, registered_exploratory=None, has_registered_declaration=False
+        )
+    }
+
+
+def _apply_nothing_compared(
+    rows: Sequence[dict[str, Any]],
+    declaration: Mapping[str, Any],
+    raised_calls_out: list[dict[str, str]] | None = None,
+    *,
+    skipped: Collection[str] = (),
+) -> None:
+    """Refusals that agree are not outputs that agree.
+
+    A cell of refusals alone keeps its pass beside a cell of the same use that compared outputs
+    (a cell of malformed inputs is an ordinary thing to plan). A use that compared none cannot pass.
+    """
+    compared = _uses_that_compared(rows, declaration)
+    for row in rows:
+        if str(row.get("cell_id")) in skipped or not _refusals_only(row):
+            continue
+        if str(row.get("use_id")) in compared:
+            continue
+        row["verdict"] = "inconclusive"
+        row["achieved_kinds"] = []
+        row["flags"] = [*row["flags"], "statistic_undefined"]
+        for run_verdict in row["run_verdicts"]:
+            if run_verdict["verdict"] == "pass":
+                run_verdict["verdict"] = "inconclusive"
+                run_verdict["flags"] = [*run_verdict["flags"], "statistic_undefined"]
+        if raised_calls_out is not None:
+            raised_calls_out.append({"cell_id": str(row["cell_id"]), "detail": NOTHING_COMPARED})
+
+
+def _new_refusal_rules(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> list[str]:
+    """Name the refusal rules of 0.24.1 that changed an old result's cells."""
+    old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
+    reasons: dict[str, None] = {}
+    for cell in replayed.get("cells") or ():
+        before = old.get(cell.get("cell_id"))
+        if before is None:
+            continue
+        rows = before.get("per_input_results") or {}
+        for sha, row in (cell.get("per_input_results") or {}).items():
+            was = (rows.get(sha) or {}).get("status")
+            if row.get("status") == "crashed" and was in (
+                "both_rejected",
+                "rejection_mismatch",
+                "in_scope_refused",
+            ):
+                reasons["a rejection with no `rejects_with` list now counts as a crash"] = None
+        if (
+            before.get("verdict") == "pass"
+            and cell.get("verdict") == "inconclusive"
+            and _refusals_only(before)
+        ):
+            reasons["a use whose inputs were all refused by both sides can no longer pass"] = None
+    return list(reasons)
+
+
+def _with_weak_gates(counts: dict[str, Any], stages: Mapping[str, str]) -> dict[str, Any]:
+    """*counts* naming the gates graded weaker than shipped, so no headline reads bare."""
+    weak = weaker_than_shipped(stages)
+    return {**counts, "relaxed_gates": weak} if weak else counts
+
+
 def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
     """Drop from *replayed* what a headline reads and a result of an older version does not hold."""
     held = {str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c}
@@ -3752,6 +3887,20 @@ def _drop_headline_counts(replayed: dict[str, Any], stored: Mapping[str, Any]) -
         stored.get("dual_display_result") or {}
     ):
         replayed["dual_display_result"] = {k: v for k, v in dual.items() if k != "headline_counts"}
+    # A result stored before refusals by both sides were counted keeps its bytes; the headline
+    # reads them from its cells.
+    old_dual = stored.get("dual_display_result") or {}
+    old_base = (stored.get("grade_inputs") or {}).get("chained_base") or {}
+    for new, old in (
+        (replayed.get("headline_counts"), stored.get("headline_counts") or {}),
+        (
+            (replayed.get("dual_display_result") or {}).get("headline_counts"),
+            old_dual.get("headline_counts") or {},
+        ),
+        (replayed.get("grade_inputs", {}).get("chained_base"), old_base),
+    ):
+        if isinstance(new, dict) and "both_refusals" not in old:
+            new.pop("both_refusals", None)
 
 
 def _named_differences(
@@ -3767,6 +3916,13 @@ def _named_differences(
     ]
     if changed:
         named.append(f"gate stages differ ({'; '.join(changed)}), read from {stage_source()}")
+    named.extend(_new_refusal_rules(stored, replayed))
+    weak = (replayed.get("headline_counts") or {}).get("relaxed_gates")
+    if weak != (stored.get("headline_counts") or {}).get("relaxed_gates"):
+        named.append(
+            f"the gates graded weaker than shipped ({', '.join(weak or []) or 'none'}) are not the "
+            "ones the result names; regrade the record"
+        )
     base_now = (replayed.get("grade_inputs") or {}).get("chained_base")
     if base_now != (stored.get("grade_inputs") or {}).get("chained_base"):
         named.append(
@@ -4669,6 +4825,7 @@ def _evaluate_cell(
                 details += refusal_details(
                     usable_manifests, base_row.get("per_input_results") or {}
                 )
+            details += unlisted_status_details(usable_manifests, effective_use)
             raised_calls_out.extend({"cell_id": cell_id, "detail": d} for d in details)
 
     # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
@@ -5365,6 +5522,7 @@ def _build_result_payload(
     portable_context: PortableReplayContext | None = None,
     withheld_shas: frozenset[str] = frozenset(),
     stored_result: Mapping[str, Any] | None = None,
+    named_inputs_out: set[str] | None = None,
     skipped_cells_out: list[str] | None = None,
     recorded_drift_run_id: str | None = None,
     recorded_drift_sha256: str | None = None,
@@ -5985,6 +6143,16 @@ def _build_result_payload(
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
+    if named_inputs_out is not None:
+        graded_shas = {s for c in evaluated_cells for s in c.get("cell_evidence_sha256s") or ()}
+        named_inputs_out.update(
+            named_inputs(
+                m
+                for found in manifests_by_cell.values()
+                for m in found
+                if m.get("manifest_sha256") in graded_shas
+            )
+        )
 
     # WP59 (§3.4): re-check pairwise disjointness across corpus cells of each use;
     # overlapping non-failing/non-contested cells become inconclusive ('input_mismatch').
@@ -6429,6 +6597,7 @@ def _build_result_payload(
 
     effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
     effective_baseline_decl = registered_decl if registered_sha is not None else first_decl
+    _apply_nothing_compared(evaluated_cells, declaration, raised_calls, skipped=skipped_cids_local)
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
@@ -6904,6 +7073,7 @@ def _build_result_payload(
                     has_registered_declaration=(dual_basis == "registered"),
                 ):
                     c["counted"] = False
+            _apply_nothing_compared(first_cells, dual_decl)
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6982,7 +7152,7 @@ def _build_result_payload(
                 "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
-                "headline_counts": headline_counts(first_cells),
+                "headline_counts": _with_weak_gates(headline_counts(first_cells), gate_stages),
             }
             if baseline_sup:
                 dual_display_result["runs_superseded"] = True
@@ -7150,7 +7320,7 @@ def _build_result_payload(
         "dirty_evidence_run_ids": dirty_evidence_run_ids,
         **({"implementation_weights": verified_weights} if verified_weights is not None else {}),
         "cells": evaluated_cells,
-        "headline_counts": headline_counts(evaluated_cells),
+        "headline_counts": _with_weak_gates(headline_counts(evaluated_cells), gate_stages),
         "components": components_list,
         "consistency_flags": consistency_flags,
         "first_divergence": first_divergence,
@@ -7820,6 +7990,21 @@ def _default_result_path(decl_path: Path) -> Path:
     return decl_path.parent / f"{stem}.parity.result.json"
 
 
+def _stored_gate_stages(
+    recorded_inputs: Mapping[str, Any], out_p: Path, regrade_how: Callable[[], str]
+) -> dict[str, str]:
+    stored = recorded_inputs.get("gate_stages")
+    valid = ("off", "shadow", "advisory", "enforce")
+    if not isinstance(stored, Mapping) or any(
+        stored.get(code) not in valid for code in ACTIVE_G_CODES
+    ):
+        raise ParityVerifyError(
+            f"Result JSON at {out_p} does not record a valid stage for every gate in "
+            "grade_inputs.gate_stages. " + regrade_how()
+        )
+    return {code: str(stored[code]) for code in ACTIVE_G_CODES}
+
+
 def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) -> str | None:
     """A ledger high-water mark from a stored result. ``None`` means the ledger was empty at grade time.
 
@@ -7860,6 +8045,7 @@ def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) 
             ] = None
     if stored.get("dual_display_result") != replayed.get("dual_display_result"):
         reasons["a newer rule changed the result under the first declaration"] = None
+    reasons.update(dict.fromkeys(_new_refusal_rules(stored, replayed)))
     return "; ".join(reasons)
 
 
@@ -7928,6 +8114,8 @@ def grade_parity_record(
     With ``verify``, a claim passes the exact result and declaration it rests on as
     *stored_bytes* and *declaration_bytes*; the two paths then only say where they belong.
     """
+    from bathos.parity.portable import imported_withheld_reasons
+
     if reexecute and not verify:
         raise ParityReexecuteError("--reexecute requires --verify")
     if not verify and (stored_bytes is not None or declaration_bytes is not None):
@@ -7999,11 +8187,9 @@ def grade_parity_record(
         parity_store=store,
         record_id=record_id,
     )
-    discovered_stages = load_parity_gate_stages(
-        mode_state_dir=mode_state_dir,
-        start_dir=dpath.parent,
-    )
-    effective_gate_stages = {code: discovered_stages.get(code, "shadow") for code in ACTIVE_G_CODES}
+    def current_stages() -> dict[str, str]:
+        found = load_parity_gate_stages(mode_state_dir=mode_state_dir, start_dir=dpath.parent)
+        return {code: found.get(code, "shadow") for code in ACTIVE_G_CODES}
 
     if verify:
         if stored_bytes is None and not out_p.is_file():
@@ -8081,8 +8267,13 @@ def grade_parity_record(
                 f"Result JSON at {out_p} records two different parity stores "
                 "(grade_inputs.parity_store and top-level parity_store disagree); refusing to verify"
             )
-        # Always recompute gate_stages and comparison_backend; never trust recorded values on verify.
-        replay_gate_stages = effective_gate_stages
+        # The stages are part of what was graded: a verify uses the stored ones, never a folder
+        # found near this machine's declaration. Weak ones are computed again below and named in
+        # the result. An explicit --mode-state-dir still overrides. The backend is recomputed.
+        if mode_state_dir is not None:
+            replay_gate_stages = current_stages()
+        else:
+            replay_gate_stages = _stored_gate_stages(recorded_inputs, out_p, regrade_how)
         replay_backend = dict(get_backend_identity())
         decl_metrics_for_backend = extract_declared_metrics(declaration)
         if any(bool(m.get("requires_scipy")) for m in decl_metrics_for_backend.values()):
@@ -8203,6 +8394,7 @@ def grade_parity_record(
                 if isinstance(s, str) and s.strip()
             )
         reexec_meta: dict[str, Any] = {}
+        named_now: set[str] = set()
         with same_agent_rule_scope(recorded_rule):
             replayed = _build_result_payload(
                 declaration=declaration,
@@ -8230,6 +8422,7 @@ def grade_parity_record(
                 portable_context=portable_context,
                 withheld_shas=eff_withheld_shas,
                 stored_result=existing_obj,
+                named_inputs_out=named_now,
                 skipped_cells_out=skipped_cells_list,
                 recorded_drift_run_id=replay_drift_run_id,
                 recorded_drift_sha256=replay_drift_sha256,
@@ -8254,6 +8447,25 @@ def grade_parity_record(
             raise ParityVerifyError(
                 f"result at {out_p} was graded under an older rule: {masked} Regrade the record"
             )
+        # What the store held is a fact of the grading time: carried over, then checked.
+        recorded_presence = {
+            key: recorded_inputs[key]
+            for key in ("inputs_held", "inputs_not_held")
+            if key in recorded_inputs
+        }
+        if recorded_presence:
+            if not all(isinstance(v, list) for v in recorded_presence.values()) or {
+                str(s) for v in recorded_presence.values() for s in v
+            } != named_now:
+                raise ParityVerifyError(
+                    f"Result JSON at {out_p} does not list the inputs its evidence names in "
+                    "grade_inputs.inputs_held and inputs_not_held. " + regrade_how()
+                )
+            replayed["grade_inputs"].update(recorded_presence)
+        excused = eff_withheld_shas | set(imported_withheld_reasons(out_p, store.root))
+        if lost := lost_inputs(store, named_now, held_in(existing_obj), excused):
+            raise ParityVerifyError(f"Result verification failed for {out_p}: " + "\n".join(lost))
+        notes = tuple(n for n in (not_held_note(replayed),) if n)
         # A result stored without the headline's counts is not rewritten to hold them.
         _drop_headline_counts(replayed, existing_obj)
         added_problems: list[dict[str, str]] = []
@@ -8352,6 +8564,7 @@ def grade_parity_record(
                         environment_note=env_only_note,
                         environment_differs=env_only_diffs,
                         stored_result=existing_obj,
+                        input_notes=notes,
                         skipped_cells=tuple(sorted(skipped_cells_list)),
                     )
             else:
@@ -8402,6 +8615,7 @@ def grade_parity_record(
                 environment_note=env_only_note,
                 environment_differs=env_only_diffs,
                 stored_result=existing_obj,
+                input_notes=notes,
                 skipped_cells=tuple(sorted(skipped_cells_list)),
             )
         return GradeResult(
@@ -8411,6 +8625,7 @@ def grade_parity_record(
             grade_run_id=None,
             verified=True,
             stored_result=existing_obj,
+            input_notes=notes,
             skipped_cells=tuple(sorted(skipped_cells_list)),
         )
 
@@ -8433,6 +8648,9 @@ def grade_parity_record(
         baseline_stored_result = None
 
     effective_as_of = as_of or datetime.now(UTC).isoformat()
+    fresh_stages = current_stages()
+    stage_folder = local_mode_state_dir(mode_state_dir, start_dir=dpath.parent)
+    named_now = set()
     payload = _build_result_payload(
         declaration=declaration,
         decl_path=dpath,
@@ -8447,7 +8665,7 @@ def grade_parity_record(
         declared_cell_runs=cell_runs or {},
         expected_project_slug=expected_project_slug,
         as_of=effective_as_of,
-        gate_stages=effective_gate_stages,
+        gate_stages=fresh_stages,
         comparison_backend=fresh_backend,
         overlay_hooks=overlay_hooks,
         context_hooks=context_hooks,
@@ -8455,6 +8673,24 @@ def grade_parity_record(
         judgement_mark=judgement_mark,
         portable_context=portable_context,
         stored_result=baseline_stored_result,
+        named_inputs_out=named_now,
+    )
+    from bathos.parity.record_config import discover_record_results
+
+    # The file being replaced and every result of this record beside the declaration: a regrade
+    # writes a new version, and what an earlier one held stays held.
+    earlier = held_in(baseline_stored_result)
+    for path in {out_p, *(p for _, p in discover_record_results(dpath, record_id))}:
+        try:
+            earlier |= held_in(json.loads(path.read_text(encoding="utf-8")))
+        except (ValueError, OSError):
+            continue
+    payload["grade_inputs"].update(input_record(store, named_now, earlier))
+    # A grade does not need an input's bytes for its numbers: it says so and does not fail.
+    excused = set(imported_withheld_reasons(out_p, store.root))
+    notes = tuple(n for n in (not_held_note(payload),) if n) + tuple(
+        f"{line} (--verify and register refuse this result until then)"
+        for line in lost_inputs(store, named_now, held_in(payload), excused)
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)
@@ -8518,6 +8754,8 @@ def grade_parity_record(
         result=payload,
         grade_run_id=grade_run_id,
         verified=False,
+        gate_stage_folder=str(stage_folder) if stage_folder else None,
+        input_notes=notes,
     )
 
 

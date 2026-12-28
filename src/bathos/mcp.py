@@ -12141,6 +12141,7 @@ def parity_register_tool(
             "`bth parity grade --verify` replay invariants; query via `parity_where_registered`."
         ),
         "environment_differences": list(res.environment_differences),
+        **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
         **(
             {"not_checked": unchecked}
             if (

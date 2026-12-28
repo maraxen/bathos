@@ -58,6 +58,7 @@ from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.grader_kinds import STORED_MASK_FLAG
 from bathos.parity.grader_registry import waiver_matches_cell
 from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_qualifier, record_headline
+from bathos.parity.input_store import not_held_note
 from bathos.parity.judgement import (
     LOOSER_SAME_AGENT_RULES,
     SAME_AGENT_RULE_SESSION,
@@ -2711,6 +2712,8 @@ def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
         out["negative_controls_untied"] = [dict(p) for p in result["negative_controls_untied"]]
     if result.get("raised_calls"):
         out["raised_calls"] = [dict(p) for p in result["raised_calls"]]
+    if note := not_held_note(result):
+        out["inputs_not_held"] = note
     return out
 
 
@@ -3186,6 +3189,9 @@ def render_report_markdown(
     if report.get("negative_control_problems"):
         l1_lines.extend(["", "## Negative controls that did not count", ""])
         l1_lines.extend(f"- {ln}" for ln in _control_lines(report))
+
+    if report.get("inputs_not_held"):
+        l1_lines.extend(["", "## Inputs not held", "", str(report["inputs_not_held"])])
 
     if report.get("raised_calls"):
         l1_lines.extend(["", "## Calls that raised", ""])

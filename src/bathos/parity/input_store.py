@@ -1,12 +1,18 @@
-"""Input-store read and verification API (WP49b)."""
+"""Input-store read and verification API (WP49b).
+
+A result records which of the inputs its evidence names the store held when it was graded
+(``grade_inputs.inputs_held`` and ``inputs_not_held``). An input can be named by digest only, so
+only one that was held can be called lost.
+"""
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from bathos.parity.schema import is_sha256_hex
 from bathos.parity.store import ParityStore
 
 
@@ -65,3 +71,81 @@ def read_and_verify_input(store: ParityStore, expected_sha256: str) -> bytes:
             f"Input digest mismatch for {expected_sha256}: got {actual}"
         )
     return data
+
+
+def named_inputs(manifests: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The input digests that *manifests* name."""
+    found: set[str] = set()
+    for manifest in manifests:
+        sides = manifest.get("input_sha256")
+        for side in sides.values() if isinstance(sides, Mapping) else ():
+            found.update(str(s).strip().lower() for s in side or ())
+        per_input = manifest.get("per_input")
+        if isinstance(per_input, Mapping):
+            found.update(str(s).strip().lower() for s in per_input)
+    return {s for s in found if is_sha256_hex(s)}
+
+
+def input_state(store: ParityStore, sha256: str) -> str:
+    """``"held"``, ``"missing"`` or ``"altered"``."""
+    try:
+        store.get_bytes(sha256)
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, RuntimeError, ValueError):
+        return "altered"
+    return "held"
+
+
+def held_in(result: Any) -> set[str]:
+    """The inputs *result* says the store held."""
+    inputs = result.get("grade_inputs") if isinstance(result, Mapping) else None
+    held = inputs.get("inputs_held") if isinstance(inputs, Mapping) else None
+    return {str(s) for s in held} if isinstance(held, list) else set()
+
+
+def input_record(store: ParityStore, named: set[str], earlier: set[str]) -> dict[str, list[str]]:
+    """The keys a fresh grade records. One an *earlier* result held stays held when it is gone."""
+    held = {s for s in named if s in earlier or input_state(store, s) == "held"}
+    out = {"inputs_held": sorted(held), "inputs_not_held": sorted(named - held)}
+    return {key: value for key, value in out.items() if value}
+
+
+def lost_inputs(
+    store: ParityStore, named: set[str], held: set[str], withheld: Collection[str]
+) -> list[str]:
+    """One sentence per input that was held and is gone, or is stored with other bytes.
+
+    A *withheld* input may be missing; no input may be altered.
+    """
+    out = []
+    for sha in sorted(named):
+        state = input_state(store, sha)
+        path = store.blob_path(sha)
+        if state == "altered":
+            out.append(
+                f"input {sha} is altered in the parity store: the bytes at {path} do not have this "
+                f"sha256. Restore it: remove that file, then copy the original input file to {path}"
+            )
+        elif state == "missing" and sha in held and sha not in withheld:
+            out.append(
+                f"input {sha} was in the parity store when this record was graded and is missing. "
+                f"Restore it: copy the original input file (same bytes) to {path}"
+            )
+    if out:
+        out[-1] += "; or import the record's bundle into a fresh parity store."
+    return out
+
+
+def not_held_note(result: Mapping[str, Any]) -> str | None:
+    """A neutral line for a result whose evidence names inputs the store did not hold."""
+    inputs = result.get("grade_inputs")
+    absent = inputs.get("inputs_not_held") if isinstance(inputs, Mapping) else None
+    if not absent:
+        return None
+    total = len(absent) + len(held_in(result))
+    named = ", ".join(str(s)[:12] for s in absent[:3]) + (", ..." if len(absent) > 3 else "")
+    return (
+        f"{len(absent)} of {total} inputs are named by digest only: the store did not hold "
+        f"their bytes when this result was graded, so they cannot be checked ({named})"
+    )

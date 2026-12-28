@@ -1351,10 +1351,12 @@ class TestMinimalGraderAndNCs:
         assert graded.grade_run_id is not None
         assert any(r.id == graded.grade_run_id for r in read_runs(cat))
 
-        # Tampering gate_stages or comparison_backend fails --verify
+        # Weakening a stored gate stage fails --verify. Replay reads the stored stages, so that a
+        # result verifies on a machine without the folder it was graded beside; what a weakened
+        # stage changes is that the headline must name it.
         obj = json.loads(graded.result_path.read_text(encoding="utf-8"))
-        obj["grade_inputs"]["gate_stages"]["G01"] = "enforce"
-        obj["gates"][0]["stage"] = "enforce"
+        obj["grade_inputs"]["gate_stages"]["G01"] = "shadow"
+        obj["gates"][0]["stage"] = "shadow"
         graded.result_path.write_text(
             json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
