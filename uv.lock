@@ -99,7 +99,7 @@ wheels = [
 
 [[package]]
 name = "bathos"
-version = "0.24.0"
+version = "0.24.1rc1"
 source = { editable = "." }
 dependencies = [
     { name = "cisternal" },
@@ -108,6 +108,7 @@ dependencies = [
     { name = "duckdb" },
     { name = "fastmcp" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "pytz" },
@@ -167,6 +168,7 @@ requires-dist = [
     { name = "import-linter", marker = "extra == 'dev'", specifier = ">=2.1" },
     { name = "jinja2", marker = "extra == 'viz'", specifier = ">=3.1" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "packaging", specifier = ">=23" },
     { name = "pyarrow", specifier = ">=16" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },

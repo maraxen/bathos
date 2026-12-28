@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1rc1] - 2026-12-27
+
+### Upgrading from 0.24.0
+- **Grade every parity record again.** `--verify`, `report verify` and `report build` refuse results graded by 0.24.0, because 0.24.1 counts and records more. Use `bth parity regrade`; the old grade stays in the history, and each one names the bathos that made it.
+- **Some passes will change, on purpose.** A recorded call that raised fails its cell. A control must cite a finished run. A stored mask makes its cell inconclusive. A cell that cites a run which cannot be found is inconclusive.
+- **Ingest standalone-runner bundles again.** In 0.24.0 a second ingest for the same record replaced the first, so a result could read `PASSES 1/1` where the truth was `FAILS 1/2`.
+- **Register each result as soon as it is graded.** A failing result that was never registered and is then overwritten leaves no trace.
+- **Several records from one machine:** import them all first and then register them. After a parity import, grading or verifying a local copy also needs the cited runs (`bth bundle`).
+- **Upgrade every machine that shares a store or a run log.** Older versions cannot read the new bundles. Do not run `bth sync --machine` on a `~/.bth` that an older bathos still reads.
+
 ### Added
 - **Every parity record says which bathos graded it (debt 4362):** `parity grade`, reports, `report show`, `parity history`, `parity import` and the viz pages show `graded by bathos X`, with the commit and uncommitted changes for an editable or git install. Where a report was built by another version than the grade, both are named. Results of 0.24.0 and earlier show their recorded grader version. Reports from a standalone runner also show `run by parity-run X`. New optional fields: `grader_build` in results and reports, `report_built_by` and `run_by` in reports, the grader version in registration ledger entries, and `graded_by_bathos` and `exported_by_bathos` in export manifests. A chained record's report also names who graded its base, and `regrade --json` has `graded_by`. Nothing stored is rewritten. `--verify` refuses a registered result whose grader fields were edited.
 - **Per-machine log sync:** `bth sync --machine <name>` pulls every project's run log from one machine, with no project or remote set up (the run log must be on: `bth migrate --to-log`), and indexes it. A receipt records each log file received, so `bth sync --status` can report files that are missing, cut short, rewritten or have events missing inside them, and a sync that did not finish, without the network. Both then exit 1, also when files are received but not indexed yet. An event lost at the very end of a file is not detected yet. After the first machine sync, `bth verify` from an older version on the same catalog reports the new log files as `log_watermark_shrunk` and it refuses to rebuild the index: upgrade it; nothing is lost.

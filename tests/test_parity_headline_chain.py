@@ -69,6 +69,14 @@ from tests._parity_judgements import install_declare_seed
 from tests.test_parity_headline import _two_cell_record
 
 
+@pytest.fixture
+def bathos_0240(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Grade as 0.24.0: from 0.24.1 on, a result without its newer keys counts as edited."""
+    import bathos
+
+    monkeypatch.setattr(bathos, "__version__", "0.24.0")
+
+
 @pytest.fixture(autouse=True)
 def _seeds(monkeypatch: pytest.MonkeyPatch) -> None:
     install_declare_seed(monkeypatch, sys.modules[__name__])
@@ -209,6 +217,7 @@ def test_an_old_link_over_a_missing_base_stays_unknown(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("complete", [True, False], ids=["not-covered-only", "never-ran"])
+@pytest.mark.usefixtures("bathos_0240")
 def test_an_old_chained_record_is_read_against_its_stored_base(
     tmp_path: Path, complete: bool
 ) -> None:
@@ -477,6 +486,7 @@ def test_an_exported_chain_verifies_in_another_store(tmp_path: Path, old_middle:
     assert report["headline"] == "PASSES (PARTIAL: 1 not run in base headline-v1)"
 
 
+@pytest.mark.usefixtures("bathos_0240")
 def test_no_surface_calls_a_complete_old_chain_unknown(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -630,6 +640,7 @@ def test_each_side_of_a_dual_display_counts_its_own_gaps(
 
 
 @pytest.mark.parametrize("shape", ["0.24.0", "without-counts"])
+@pytest.mark.usefixtures("bathos_0240")
 def test_an_old_dual_display_says_its_coverage_is_unknown(tmp_path: Path, shape: str) -> None:
     graded, store, cat = _amended_corpus(tmp_path, first_omit=2)
     if shape == "0.24.0":
@@ -675,6 +686,7 @@ def test_a_base_that_reads_two_ways_is_unknown_not_guessed() -> None:
     assert partial_reason(mixed) == "is partial"
 
 
+@pytest.mark.usefixtures("bathos_0240")
 def test_an_old_complete_record_with_a_bigger_exploratory_cell_reads_complete(
     tmp_path: Path,
 ) -> None:

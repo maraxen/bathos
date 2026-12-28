@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bathos"
-version = "0.24.0"
+version = "0.24.1rc1"
 description = "Local-first, zero-server experiment tracking for researchers"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -65,6 +65,8 @@ dependencies = [
     "pydantic>=2.7",
     "zstandard>=0.25.0",
     "numpy>=1.26",
+    # Imported directly to compare version numbers; it was only present through fastmcp.
+    "packaging>=23",
 ]
 
 [project.optional-dependencies]

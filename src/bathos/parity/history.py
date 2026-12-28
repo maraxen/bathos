@@ -23,6 +23,8 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from packaging.version import Version
+
 from bathos import __version__
 from bathos.errors import ParityRecordConfigError
 from bathos.parity.badge import (
@@ -547,7 +549,7 @@ def _older_badge_version(raw: Mapping[str, Any]) -> str:
         if render_t1(body, h2) == t1:
             return ""
         version = str(body["generator"]["version"])
-        if parse_semver(version) >= parse_semver(__version__):
+        if Version(version) >= Version(__version__):
             return ""
         same = str(badge["t0"]) == render_t0(body, h1)
     except (KeyError, TypeError, ValueError, AttributeError, SchemaVersionError, RecursionError):
