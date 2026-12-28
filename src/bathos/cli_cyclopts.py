@@ -4098,6 +4098,37 @@ def _with_headline(result: dict | None) -> dict | None:
     return {**result, "headline": record_headline(view)}
 
 
+_CELL_FLAG_TEXT = {
+    "tier_shortfall": (
+        "the evidence does not record input_shapes within the registry's bounds for this "
+        "data_tier, or the registry has no bounded axis for it; record shapes within the bounds "
+        "and run the cell again"
+    ),
+    "own_path_not_shown": (
+        "the evidence does not show that the port's own code ran (witnesses['g24_dispatch'] is "
+        "missing or did not pass); record it with the cell evidence and run the cell again"
+    ),
+}
+
+
+def _cells_not_passed_lines(result: dict) -> list[str]:
+    """One line for each cell that did not pass and has no line of its own (RUN NOT FOUND)."""
+    lines: list[str] = []
+    for cell in result.get("cells") or ():
+        verdict = str(cell.get("verdict") or "")
+        if verdict == "pass" or cell.get("reason"):
+            continue
+        why = [
+            f"{flag}: {_CELL_FLAG_TEXT[flag]}" if flag in _CELL_FLAG_TEXT else str(flag)
+            for flag in cell.get("flags") or ()
+        ]
+        if detail := (cell.get("metric_values") or {}).get("reason"):
+            why.append(str(detail))
+        tail = f" — {'; '.join(why)}" if why else ""
+        lines.append(f"NOT PASSED [{str(cell.get('cell_id'))[:12]}]: {verdict}{tail}")
+    return lines
+
+
 @parity_app.command(name="grade")
 def parity_grade_cmd(
     declaration_path: str = "",
@@ -4140,6 +4171,7 @@ def parity_grade_cmd(
         ParityStoreUnavailableError,
         allow_in_repo_parity_store,
     )
+    from bathos.parity.supersede import uncounted_supersessions
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -4277,6 +4309,10 @@ def parity_grade_cmd(
                     "Nobody can show when it took place, so this record does not read "
                     "prospective; a new record version (new record_id) clears it."
                 )
+        for line in _cells_not_passed_lines(res.result):
+            print(line)
+        for line in uncounted_supersessions(res.result, resolved.catalog or None):
+            print(line)
         establish = res.result.get("what_this_run_can_and_cannot_establish") or {}
         for line in establish.get("cannot_establish") or ():
             print(f"Cannot establish: {line}")
@@ -4492,6 +4528,8 @@ def parity_supersede_cmd(
                 f"  - {re_edge['entity_id']} -> {re_edge['superseded_by_id']} "
                 f"(id={re_edge['id']}, reason={re_edge['reason']!r})"
             )
+    for note in rep.warnings:
+        print(f"WARNING: {note}")
 
 
 def _print_not_checked(lines: list[str]) -> None:
@@ -4597,6 +4635,8 @@ def parity_register_cmd(
             "`bth parity grade --verify` replay invariants; query via `bth parity where-registered`."
         ),
         "environment_differences": list(res.environment_differences),
+        "headline": res.headline,
+        "claim_note": res.claim_note,
         **({"not_checked": unchecked} if unchecked else {}),
     }
     if json_out:
@@ -4613,6 +4653,9 @@ def parity_register_cmd(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
+        print(f"headline: {res.headline}")
+        if res.claim_note:
+            print(res.claim_note)
         _print_not_checked(unchecked)
         print(
             "note: result JSON keeps ledger_entry_id=null to preserve result_sha256 / --verify; "

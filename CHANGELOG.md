@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `bth parity audit` no longer asks a `--per-input` negative control for arrays that it does not write. The audit now compares each control's file with its recorded snapshot by sha256, so an edited, missing or empty control is reported for both kinds.
+- `bth campaign`, `bth claim` and their MCP tools no longer fail with "Table with name campaigns does not exist" on a `bathos.db` that only parity had written; the database is compacted first.
+- `bth parity register` prints the headline of what it registered (also in `--json` and the MCP tool), and says when a result gives no claim support. It still exits 0.
+- `bth parity grade` prints one `NOT PASSED` line, with the flags, for each cell that did not pass, and says when a supersession edge does not count and why. `bth parity supersede` warns when it records such an edge and no longer lists the run as superseded.
+- `bth parity grade --verify` names the run whose evidence was added after the result was graded.
+- `parity-run` prints its hash of the parsed declaration as `canonical_declaration_sha256`, so that it is not compared with the file hash of `bth parity declare`.
+- An invalid `output_type` error lists the valid values.
+
 ## [0.24.1rc1] - 2026-12-27
 
 ### Upgrading from 0.24.0

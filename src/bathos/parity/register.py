@@ -40,6 +40,7 @@ from bathos.errors import (
     ParityRegisterError,
 )
 from bathos.index import connect_read
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
 from bathos.parity.grader import (
     CellOverlayHook,
@@ -48,6 +49,7 @@ from bathos.parity.grader import (
     grade_parity_record,
     serialize_result,
 )
+from bathos.parity.headline import is_partial, record_headline
 from bathos.parity.ledger import (
     KIND_REGISTRATION,
     ParityLedgerEntry,
@@ -87,6 +89,8 @@ class RegisterResult:
     ledger_entry: ParityLedgerEntry | None
     environment_differences: tuple[str, ...] = ()
     registered_ledger_entry_id: str | None = None
+    headline: str = ""
+    claim_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -212,6 +216,30 @@ def _registration_meta_path(store: ParityStore, record_id: str) -> Path:
     if reg_root not in target.parents:
         raise ParityRegisterError(f"record_id escapes registrations directory: {record_id!r}")
     return target
+
+
+def registration_summary(
+    result: Mapping[str, Any], declaration: Mapping[str, Any], parity_store: Path
+) -> tuple[str, str]:
+    """``(headline, note)`` of what was registered; the note is empty for a full pass.
+
+    A failure is registered so that it stays on record, so the command says what it is.
+    """
+    from bathos.claim import _clause_is_passing
+
+    view = shown_with_base_gaps(result, parity_store)
+    values = [
+        str(((c.get("axes") or {}).get("result") or {}).get("value") or "")
+        for c in result.get("clauses") or ()
+        if isinstance(c, Mapping)
+    ]
+    why = ""
+    if not values or not all(map(_clause_is_passing, values)) or is_partial(view):
+        why = "This result is not a full pass"
+    elif str((declaration.get("parity") or {}).get("mode") or "").strip() == "exploratory":
+        why = "This record has mode='exploratory'"
+    note = f"{why}: it gives no claim support. It is registered so that it is on record." if why else ""
+    return record_headline(view), note
 
 
 def register_parity_record(
@@ -352,6 +380,7 @@ def register_parity_record(
         decl_path=dpath,
     )
 
+    headline, claim_note = registration_summary(verified_result, declaration, store.root)
     return RegisterResult(
         record_id=record_id,
         declaration_sha256=decl_sha,
@@ -363,6 +392,8 @@ def register_parity_record(
         ledger_entry=ledger_entry,
         environment_differences=env_diffs,
         registered_ledger_entry_id=eff_entry_id,
+        headline=headline,
+        claim_note=claim_note,
     )
 
 
