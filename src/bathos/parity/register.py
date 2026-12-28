@@ -49,8 +49,8 @@ from bathos.parity.grader import (
     grade_parity_record,
     serialize_result,
 )
-from bathos.parity.input_store import not_held_note
 from bathos.parity.headline import is_partial, record_headline
+from bathos.parity.input_store import not_held_note
 from bathos.parity.ledger import (
     KIND_REGISTRATION,
     ParityLedgerEntry,
