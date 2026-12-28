@@ -278,6 +278,10 @@ NOT_STORED_TEXT = (
 )
 
 
+#: Starts the note on a result that a later version and a later grading time both show is newer.
+NEWER_RESULT = "OUT OF DATE: this store has a newer result"
+
+
 def only_not_stored(paths: Sequence[tuple[int, Path]], cache: Mapping[Path, Any]) -> bool:
     """True when every entry of *paths* is a registered result the store never kept."""
     return bool(paths) and all(cache.get(path) == NOT_STORED for _v, path in paths)
@@ -511,6 +515,7 @@ def stale_result_note(
     *results* are this store's own result files as ``(version, path)``; the rule is
     :func:`unordered_results`. A report whose graded result is not among them is out of date.
     """
+    results = list(results)
     unreadable, rivals, untimed = unordered_results(
         report_sha, results, record_id, declaration_sha, cache
     )
@@ -526,6 +531,30 @@ def stale_result_note(
         )
     if not rivals:
         return ""
+    graded = [
+        (version, summary[4])
+        for version, path in results
+        if (summary := cache.get(path)) is not None and summary[2] == report_sha.lower()
+    ]
+    top, when = max(graded, key=lambda g: g[0], default=(0, None))
+    version, path, counts, latest = max(rivals, key=lambda r: r[:2])
+    # The highest version must also be clearly the last one graded, ahead of this report's and of
+    # every other rival: registering it then clears the note.
+    if (
+        when
+        and latest
+        and not unreadable
+        and version > top
+        and latest - when > CLOCK_MARGIN
+        and all(v > top and t and (v == version or latest - t > CLOCK_MARGIN) for v, *_, t in rivals)
+    ):
+        newest = display_path(str(path))
+        return (
+            f"{NEWER_RESULT} (version {version}: "
+            f"{counts or 'no cells'}) than the one this report grades. Build its report with "
+            f"`bth parity report build {newest} --decl-path <declaration>` and register it with "
+            f"`bth parity register <declaration> --result-path {newest}`"
+        )
     listed = "; ".join(sorted({f"version {v}: {counts or 'no cells'}" for v, _p, counts, _w in rivals}))
     return (
         f"OUT OF DATE or unclear: this store has a local result ({listed}) that "
@@ -1464,7 +1493,7 @@ def _collect_versions(
                     graded = str(rep_obj.get("result_sha256") or "")
                     registered = slot["registered"] and graded == slot["result_sha256"]
                     # Registering clears a note about rival results, not one about unreadable ones.
-                    if registered and stale.startswith("OUT OF DATE or unclear"):
+                    if registered and stale.startswith(("OUT OF DATE or unclear", NEWER_RESULT)):
                         stale += (
                             ". This row shows the registered report: register the newest "
                             "result with `bth parity register` to clear this"

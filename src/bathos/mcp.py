@@ -12150,6 +12150,7 @@ def parity_register_tool(
             "`bth parity grade --verify` replay invariants; query via `parity_where_registered`."
         ),
         "headline": res.headline,
+        "graded_by": res.graded_by,
         "claim_note": res.claim_note,
         "environment_differences": list(res.environment_differences),
         **({"inputs_note": res.inputs_note} if res.inputs_note else {}),

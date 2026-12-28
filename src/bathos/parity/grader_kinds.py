@@ -4490,7 +4490,22 @@ def write_negative_control_evidence(
         )
     atomic_write_bytes(snap_json_p, json_bytes)
     atomic_write_bytes(json_p, json_bytes)
+    if npz_bytes is None:
+        _drop_replaced_nc_arrays(npz_p)
     return json_p
+
+
+def _drop_replaced_nc_arrays(npz_p: Path) -> None:
+    """Remove the active arrays of a control that one without arrays has replaced.
+
+    Only when a snapshot keeps the same bytes: a store from before snapshots has no other copy.
+    """
+    if not npz_p.is_file():
+        return
+    data = npz_p.read_bytes()
+    stem = npz_p.name.removesuffix(".arrays.npz")
+    if any(p.read_bytes() == data for p in npz_p.parent.glob(f"{stem}.*.arrays.npz")):
+        npz_p.unlink()
 
 
 def _choose_metric_actor_for_use(

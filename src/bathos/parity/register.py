@@ -42,6 +42,7 @@ from bathos.errors import (
 from bathos.index import connect_read
 from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
+from bathos.parity.graded_by import graded_line
 from bathos.parity.grader import (
     CellOverlayHook,
     ContextCellHook,
@@ -94,6 +95,7 @@ class RegisterResult:
     inputs_note: str | None = None
     headline: str = ""
     claim_note: str = ""
+    graded_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -398,6 +400,7 @@ def register_parity_record(
         inputs_note=not_held_note(verified_result),
         headline=headline,
         claim_note=claim_note,
+        graded_by=graded_line(verified_result),
     )
 
 
@@ -650,6 +653,33 @@ def read_registered_parity_record(
     )
 
 
+def _graded_by(
+    store: ParityStore | None, result_sha: str | None, *paths: Path | str | None
+) -> str:
+    """Who graded the result with *result_sha*, from a file or the store; ``""`` without one."""
+    if not result_sha:
+        return ""
+    raw: bytes | None = None
+    for path in paths:
+        if path and Path(path).is_file():
+            data = Path(path).read_bytes()
+            if hashlib.sha256(data).hexdigest() == result_sha:
+                raw = data
+                break
+    if raw is None and store is not None:
+        try:
+            raw = store.get_bytes(result_sha)
+        except Exception:  # the store does not hold it: the line then says it is unknown
+            raw = None
+    if raw is None:
+        return "graded by: not known, this store does not hold the result"
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    return graded_line(obj)
+
+
 def where_registered(
     target: Path | str | None = None,
     *,
@@ -832,5 +862,11 @@ def where_registered(
             else None
         ),
         "result_file_ledger_entry_id": result_file_ledger_entry_id,
+        "graded_by": _graded_by(
+            store_obj,
+            resolved_res_sha,
+            tpath if target_kind == "result" else None,
+            ledger_info.get("result_path") if ledger_info else None,
+        ),
         "note": note,
     }

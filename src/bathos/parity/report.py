@@ -58,7 +58,13 @@ from bathos.parity.grader import (
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.grader_kinds import STORED_MASK_FLAG
 from bathos.parity.grader_registry import waiver_matches_cell
-from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_qualifier, record_headline
+from bathos.parity.headline import (
+    BASE_HEADLINE_KEYS,
+    cell_problem_text,
+    headline_qualifier,
+    record_headline,
+    undetermined_commit_note,
+)
 from bathos.parity.input_store import not_held_note
 from bathos.parity.judgement import (
     LOOSER_SAME_AGENT_RULES,
@@ -69,6 +75,7 @@ from bathos.parity.judgement import (
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
+from bathos.parity.raised_calls import shown_detail
 from bathos.parity.record_config import declaration_stem
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
@@ -2917,7 +2924,7 @@ def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
 def _raised_lines(report: Mapping[str, Any]) -> list[str]:
     """One line per cell and kind of call that raised or was refused."""
     return [
-        f"`{str(item.get('cell_id'))[:12]}`: {item.get('detail')}"
+        f"`{str(item.get('cell_id'))[:12]}`: {shown_detail(item.get('detail'))}"
         for item in report.get("raised_calls") or ()
     ]
 
@@ -3115,7 +3122,7 @@ def _render_t2_traceability_markdown(
     if isinstance(stale, Mapping):
         lines.append(f"- **Freshness:** {_format_staleness_summary(stale)}")
         reasons = [str(r) for r in (stale.get("reasons") or ()) if str(r).strip()]
-        lines.append(f"- **Reasons:** {', '.join(reasons) if reasons else 'none'}")
+        lines.append(f"- **Staleness reasons:** {', '.join(reasons) if reasons else 'none'}")
         for sc in stale.get("stale_cells") or ():
             if isinstance(sc, Mapping):
                 lines.append(
@@ -3263,6 +3270,20 @@ def _not_found_notes(report: Mapping[str, Any]) -> list[tuple[str, str]]:
     return notes
 
 
+def _spotlight_md(cell: Mapping[str, Any]) -> str:
+    """One cell of the spotlight: its verdict and why it did not pass."""
+    why = cell_problem_text(cell)
+    tail = f" — {why}" if why else ""
+    return f"`{cell.get('cell_id')}` verdict={cell.get('verdict')}{tail}"
+
+
+def _undetermined_notes(report: Mapping[str, Any]) -> list[str]:
+    """Why the report names no implementation commit, when it names none."""
+    if str(report["tool"]["revision"]) != "undetermined":
+        return []
+    return [undetermined_commit_note(_report_instrumentation(report))]
+
+
 def _retrospective_after_retiring_note(report: Mapping[str, Any]) -> str:
     """One sentence for a `retrospective` record that had a run superseded, else ""."""
     retired = any(c.get("superseded_run_ids") for c in report.get("cells") or ())
@@ -3355,6 +3376,7 @@ def render_report_markdown(
         f"- **Versions:** standard `{report.get('standard_version', '1.0.0')}`, probe contract `{report.get('probe_contract_version', get_probe_contract_version())}`",
         f"- **Evidence level:** {report.get('evidence_level', 'self_reported')}",
         f"- **Implementation:** `{tool['name']}@{impl_rev_disp}` ({tool['licence']})",
+        *(f"- {note}" for note in _undetermined_notes(report)),
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
         f"- **Input classes ({ic_var_label}):** {ic_line}",
@@ -3406,11 +3428,11 @@ def render_report_markdown(
         if blocking:
             l1_lines.append("- **Blocking problems:**")
             for cell in blocking:
-                l1_lines.append(f"  - `{cell.get('cell_id')}` verdict={cell.get('verdict')}")
+                l1_lines.append(f"  - {_spotlight_md(cell)}")
         if exceptions:
             l1_lines.append("- **Non-passing exceptions:**")
             for cell in exceptions:
-                l1_lines.append(f"  - `{cell.get('cell_id')}` verdict={cell.get('verdict')}")
+                l1_lines.append(f"  - {_spotlight_md(cell)}")
 
     l2_lines: list[str] = []
     if ic_rep_cells:
@@ -3885,6 +3907,8 @@ def render_report_html(
                 if wid not in ("", "—"):
                     extras.append(_link("waiver", wid))
                 extra_s = (" · " + " · ".join(extras)) if extras else ""
+                if why := cell_problem_text(cell):
+                    extra_s = f" — {_e(why)}{extra_s}"
                 spot_items.append(
                     f'<li id="{_e(spot_id)}" data-bth-entity="cell" data-bth-id="{_e(cid)}" '
                     f'data-bth-verdict="{_e(cell.get("verdict"))}">'
@@ -4237,6 +4261,7 @@ details {{ margin: 0.75rem 0; }}
   <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
   {_control_html(report, _e)}
   <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code> repo {tool_repo_html}</li>
+  {"".join(f"<li>{_e(note)}</li>" for note in _undetermined_notes(report))}
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
   <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
   <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>

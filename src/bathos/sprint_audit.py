@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from bathos.campaigns import ensure_base_tables
 from bathos.index import catalog_readable, connect_read
 from bathos.runlog.mode import is_log_mode
 from bathos.schema import CURRENT_SCHEMA_VERSION
@@ -946,6 +948,8 @@ def sprint_audit(hours: int = 24) -> dict:
         # being read, not a per-project drift risk this check exists for.
         if not is_log_mode(catalog_dir):
             try:
+                with contextlib.suppress(Exception):  # the read below reports what is wrong
+                    ensure_base_tables(catalog_dir)  # parity alone may have created bathos.db
                 db_check = connect_read(catalog_dir, read_only=True)
                 version_rows = db_check.execute(
                     "SELECT value FROM _schema_meta WHERE key = 'warm_version'"

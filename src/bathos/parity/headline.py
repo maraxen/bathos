@@ -329,3 +329,41 @@ def record_headline(record: Mapping[str, Any]) -> str:
         return "NO RESULT"
     value = str(((clauses[0].get("axes") or {}).get("result") or {}).get("value") or "NO RESULT")
     return qualify(value, headline_qualifier(record))
+
+
+_CELL_FLAG_TEXT = {
+    "tier_shortfall": (
+        "the evidence does not record input_shapes within the registry's bounds for this "
+        "data_tier, or the registry has no bounded axis for it; record shapes within the bounds "
+        "and run the cell again"
+    ),
+    "own_path_not_shown": (
+        "the evidence does not show that the port's own code ran (witnesses['g24_dispatch'] is "
+        "missing or did not pass); record it with the cell evidence and run the cell again"
+    ),
+}
+
+
+def cell_problem_text(cell: Mapping[str, Any]) -> str:
+    """The flags of a cell, with what they mean, and its metric's reason; ``""`` if neither."""
+    why = [
+        f"{flag}: {_CELL_FLAG_TEXT[flag]}" if flag in _CELL_FLAG_TEXT else str(flag)
+        for flag in cell.get("flags") or ()
+    ]
+    if detail := (cell.get("metric_values") or {}).get("reason"):
+        why.append(str(detail))
+    return "; ".join(why)
+
+
+def undetermined_commit_note(instrumentation: str) -> str:
+    """Why a result names no implementation commit although its declaration names one."""
+    if instrumentation == "black_box":
+        return (
+            "The implementation commit is undetermined because the record is black_box: the "
+            "commit of the run script's checkout need not be the code behind the box. Only a "
+            "commit that a parity-run bundle states is used."
+        )
+    return (
+        "The implementation commit is undetermined because a counted run has no usable git "
+        "state, or no run is counted."
+    )

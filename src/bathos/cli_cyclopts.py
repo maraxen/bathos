@@ -4098,33 +4098,19 @@ def _with_headline(result: dict | None) -> dict | None:
     return {**result, "headline": record_headline(view)}
 
 
-_CELL_FLAG_TEXT = {
-    "tier_shortfall": (
-        "the evidence does not record input_shapes within the registry's bounds for this "
-        "data_tier, or the registry has no bounded axis for it; record shapes within the bounds "
-        "and run the cell again"
-    ),
-    "own_path_not_shown": (
-        "the evidence does not show that the port's own code ran (witnesses['g24_dispatch'] is "
-        "missing or did not pass); record it with the cell evidence and run the cell again"
-    ),
-}
 
 
 def _cells_not_passed_lines(result: dict) -> list[str]:
     """One line for each cell that did not pass and has no line of its own (RUN NOT FOUND)."""
+    from bathos.parity.headline import cell_problem_text
+
     lines: list[str] = []
     for cell in result.get("cells") or ():
         verdict = str(cell.get("verdict") or "")
         if verdict == "pass" or cell.get("reason"):
             continue
-        why = [
-            f"{flag}: {_CELL_FLAG_TEXT[flag]}" if flag in _CELL_FLAG_TEXT else str(flag)
-            for flag in cell.get("flags") or ()
-        ]
-        if detail := (cell.get("metric_values") or {}).get("reason"):
-            why.append(str(detail))
-        tail = f" — {'; '.join(why)}" if why else ""
+        why = cell_problem_text(cell)
+        tail = f" — {why}" if why else ""
         lines.append(f"NOT PASSED [{str(cell.get('cell_id'))[:12]}]: {verdict}{tail}")
     return lines
 
@@ -4304,8 +4290,10 @@ def parity_grade_cmd(
         for p in res.result.get("negative_control_problems") or ():
             label = f"{p['use_id']} / {p['nc_id']}" if p.get("nc_id") else p["use_id"]
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
+        from bathos.parity.raised_calls import shown_detail
+
         for p in res.result.get("raised_calls") or ():
-            print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
+            print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {shown_detail(p['detail'])}")
         for cell in res.result.get("cells") or ():
             if cell.get("reason"):
                 print(f"RUN NOT FOUND [{cell['cell_id'][:12]}]: {cell['reason']}")
@@ -4315,6 +4303,19 @@ def parity_grade_cmd(
                     "Nobody can show when it took place, so this record does not read "
                     "prospective; a new record version (new record_id) clears it."
                 )
+        import tomllib
+
+        from bathos.parity.headline import undetermined_commit_note
+
+        revision = (res.result.get("grade_inputs") or {}).get("implementation_revision") or {}
+        if revision.get("status") == "undetermined":
+            try:
+                parity_sec = tomllib.loads(Path(resolved.declaration).read_text("utf-8"))["parity"]
+                declared = str(parity_sec.get("instrumentation") or "instrumented")
+            except (OSError, ValueError, KeyError, AttributeError):
+                declared = ""
+            if declared:
+                print(undetermined_commit_note(declared))
         for line in _cells_not_passed_lines(res.result):
             print(line)
         for line in uncounted_supersessions(res.result, resolved.catalog or None):
@@ -4645,6 +4646,7 @@ def parity_register_cmd(
         "environment_differences": list(res.environment_differences),
         **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
         "headline": res.headline,
+        "graded_by": res.graded_by,
         "claim_note": res.claim_note,
         **({"not_checked": unchecked} if unchecked else {}),
     }
@@ -4663,6 +4665,7 @@ def parity_register_cmd(
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
         print(f"headline: {res.headline}")
+        print(res.graded_by)
         if res.claim_note:
             print(res.claim_note)
         _print_not_checked(unchecked)
@@ -4739,6 +4742,8 @@ def parity_where_registered_cmd(
         f"{status} {info['record_id']}: decl={decl_sha} result={res_sha} "
         f"ledger={ledger} anchor={info['anchor_registered']}"
     )
+    if info["graded_by"]:
+        print(info["graded_by"])
     print(f"note: {info['note']}")
 
 
@@ -5417,6 +5422,13 @@ def parity_export_cmd(
             f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
             f"weights_included={info['weights_included']})"
         )
+        from bathos.parity.graded_by import graded_line
+
+        try:
+            report_obj = json.loads(Path(eff_report).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report_obj = None
+        print(graded_line(report_obj))
 
 
 @parity_app.command(name="import")

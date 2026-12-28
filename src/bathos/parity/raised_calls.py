@@ -173,6 +173,13 @@ def agreed_only_details(manifest: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def shown_detail(detail: object) -> str:
+    """A stored detail as it is printed. The stored text is compared on verify and stays."""
+    return str(detail).replace(
+        "on input an unrecorded input", "on an input that was not recorded"
+    )
+
+
 def raise_details(items: Sequence[Mapping[str, str]]) -> list[str]:
     """One sentence per side, exception and answer, naming the first input."""
     groups: dict[tuple[str, str, str], list[str]] = {}
