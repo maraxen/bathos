@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,8 @@ def run_cell_unit(
     ref_adapter: ParsedAdapter | None = None,
     ref_arrays: dict[str, Any] | None = None,
     base_dir: Path | None = None,
+    ref_base_dir: Path | None = None,
+    frameworks: Mapping[str, Sequence[str]] | None = None,
     determinism_k: int = 2,
     timeout_s: float | None = None,
     resume: bool = False,
@@ -184,6 +187,8 @@ def run_cell_unit(
         "unit_dir": str(unit_dir),
         "tmp_dir": str(tmp_dir),
         "base_dir": str(base_dir) if base_dir is not None else None,
+        "ref_base_dir": str(ref_base_dir) if ref_base_dir is not None else None,
+        "frameworks": {side: list(names) for side, names in (frameworks or {}).items()},
         "inputs": inputs,
         "knobs": knobs,
         "ours_adapter": ours_adapter.raw,

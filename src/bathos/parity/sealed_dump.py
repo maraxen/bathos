@@ -708,6 +708,16 @@ def load_sealed_dump_manifest(store: ParityStore, dump_sha256: str) -> dict[str,
     raise SealedDumpError(f"Unrecognized sealed dump format for {norm_sha}")
 
 
+def declared_dump(store: ParityStore, reference: Mapping[str, Any]) -> dict[str, Any]:
+    """The manifest of the sealed dump that *reference* declares, or {} when there is none here."""
+    if reference.get("kind") != "sealed_dump":
+        return {}
+    try:
+        return load_sealed_dump_manifest(store, str(reference["identity"]["dump_sha256"]))
+    except (SealedDumpError, KeyError, TypeError):
+        return {}
+
+
 def load_sealed_dump_arrays(
     store: ParityStore, dump_sha256: str
 ) -> dict[str, np.ndarray | StringArray]:

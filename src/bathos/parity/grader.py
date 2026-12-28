@@ -219,9 +219,12 @@ from bathos.parity.npy_stdlib import (
     normalize_dtype_str,
 )
 from bathos.parity.own_path import (
+    MIXED_READ_FLAG,
+    OTHER_WEIGHTS_FLAG,
     OWN_PATH_RULE,
     OwnPath,
     judge_own_path,
+    judge_weights,
     own_path_lines,
     stored_cell_notes,
 )
@@ -289,6 +292,7 @@ from bathos.parity.schema import (
 from bathos.parity.sealed_dump import (
     SealedDumpError,
     compute_sealed_dump_floor,
+    declared_dump,
     load_sealed_dump_arrays,
     load_sealed_dump_manifest,
 )
@@ -3932,15 +3936,6 @@ def _named_differences(
     return named
 
 
-def _dump_upstream_repo(store: ParityStore, ref_entry: Mapping[str, Any]) -> str:
-    """The repository a sealed dump was made from, or "" when the dump cannot be read here."""
-    try:
-        dump = load_sealed_dump_manifest(store, str(ref_entry["identity"]["dump_sha256"]))
-        return str(dump["producer"]["upstream_repo"] or "")
-    except (SealedDumpError, KeyError, TypeError):
-        return ""
-
-
 def _evaluate_cell(
     *,
     declaration: Mapping[str, Any],
@@ -4286,13 +4281,13 @@ def _evaluate_cell(
             and declaration.get("parity", {}).get("mode") == "confirmatory"
         )
         g11_lookup_runs = all_runs_by_id if all_runs_by_id is not None else runs_by_id
-        dump_repo = _dump_upstream_repo(store, ref_entry) if ref_kind == "sealed_dump" else ""
+        dump = declared_dump(store, ref_entry)
         own_paths = [
             judge_own_path(
                 m,
                 declaration=declaration,
                 reference=ref_entry,
-                ref_repo=dump_repo,
+                dump=dump,
                 run_commit=str(getattr(runs_by_id[str(m["run_id"])], "git_hash", "") or ""),
             )
             for m in usable_manifests
@@ -4326,6 +4321,11 @@ def _evaluate_cell(
         ]
         if own_paths_out is not None:
             own_paths_out.extend((cell_id, own) for own in own_paths)
+            own_paths_out.extend(
+                (cell_id, weights)
+                for m in usable_manifests
+                if (weights := judge_weights(m, declaration)) is not None
+            )
         latest_manifest = usable_manifests[-1]
         latest_eval = per_run_evals[-1]
 
@@ -4433,6 +4433,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
             metric_tbl = effective_use.get("metric")
@@ -4553,6 +4554,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
             if (
@@ -4676,6 +4678,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
             if declared_kind == "behavioural" and not any(f in blocking_pi for f in flags):
@@ -4761,6 +4764,9 @@ def _evaluate_cell(
 
         if (saw_unknown_run or saw_wrong_project) and verdict == "pass":
             verdict = "inconclusive"
+        if MIXED_READ_FLAG in flags and verdict == "pass":  # pooled anew above
+            verdict = "inconclusive"
+            achieved_kinds = []
 
         masks = stored_mask_keys(
             declared_kind,
@@ -8065,15 +8071,23 @@ def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) 
     return "; ".join(reasons)
 
 
-def _newly_not_own_path(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> list[str]:
-    """Cells that fail G24 now and did not when *stored* was graded."""
-    flag = "own_path_not_shown"
+def _newly_not_own_path(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
+    """The checks, with their cells, that fail now and did not when *stored* was graded."""
     old = {c.get("cell_id"): c.get("flags") or () for c in stored.get("cells") or ()}
-    return [
-        str(cell["cell_id"])[:12]
-        for cell in replayed.get("cells") or ()
-        if flag in (cell.get("flags") or ()) and flag not in old.get(cell.get("cell_id"), (flag,))
-    ]
+    failing: list[str] = []
+    for flag, check in (
+        ("own_path_not_shown", "port ran its own code (G24)"),
+        (OTHER_WEIGHTS_FLAG, "port ran with the declared weights"),
+        (MIXED_READ_FLAG, "port read no dump file that holds inputs and reference values"),
+    ):
+        cells = [
+            str(cell["cell_id"])[:12]
+            for cell in replayed.get("cells") or ()
+            if flag in (cell.get("flags") or ()) and flag not in old.get(cell.get("cell_id"), (flag,))
+        ]
+        if cells:
+            failing.append(f"today's check that the {check} does not pass for cell(s) {', '.join(cells)}")
+    return ", and ".join(failing)
 
 
 def _newly_masked_cells(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
@@ -8515,12 +8529,11 @@ def grade_parity_record(
                     f"result at {out_p} was graded under an older rule: {why}. Regrade the record"
                 )
         if predates_own_path and replayed_bytes != existing_bytes:
-            own_cells = _newly_not_own_path(existing_obj, replayed)
-            if own_cells:
+            failing = _newly_not_own_path(existing_obj, replayed)
+            if failing:
                 raise ParityVerifyError(
-                    f"result at {out_p} was graded under an older rule: today's check that the "
-                    f"port ran its own code (G24) fails cell(s) {', '.join(own_cells)}. Regrade "
-                    "the record; the new result gives the reason"
+                    f"result at {out_p} was graded under an older rule: {failing}. Regrade the "
+                    "record; the new result gives the reason"
                 )
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []

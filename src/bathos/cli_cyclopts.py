@@ -4104,9 +4104,24 @@ _CELL_FLAG_TEXT = {
         "data_tier, or the registry has no bounded axis for it; record shapes within the bounds "
         "and run the cell again"
     ),
+    "declared_weights_not_used": (
+        "the evidence names weights other than [implementation.weights] declares; the "
+        "'cannot establish' lines name both"
+    ),
+    "dump_read_unclear": (
+        "the port's call read a file of the sealed dump that holds both the reference's values and "
+        "other arrays, such as inputs; the 'cannot establish' line for the cell names the file; "
+        "pass the inputs to the port, or store them in a file of their own, and run the cell again"
+    ),
+    "runtime_partial": (
+        "the evidence does not record the state of a framework that [environment] frameworks "
+        "declares for that side; pass it to compared_call(frameworks=[...]) in a script. "
+        "parity-run records it for numpy only, from 0.1.1 and with a python_callable adapter; "
+        "otherwise declare no framework for that side. Then run the cell again"
+    ),
     "own_path_not_shown": (
-        "the evidence does not show that the port's own code ran (witnesses['g24_dispatch'] is "
-        "missing or did not pass); record it with the cell evidence and run the cell again"
+        "the evidence does not show that the port ran its own code, or shows that it used the "
+        "reference's; the 'cannot establish' line for the cell gives the reason and what to do"
     ),
 }
 

@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import bathos.parity.grader as grader
 from bathos.cli_cyclopts import app
 from bathos.errors import ParityVerifyError
-from bathos.parity.evidence import load_cell_evidence_for_record
+from bathos.parity.compared_call import compared_call
+from bathos.parity.evidence import load_cell_evidence_for_record, write_cell_evidence
 from bathos.parity.grader import grade_parity_record
 from bathos.parity.grader_checks import evaluate_g24_witness
 from bathos.parity.grader_registry import check_cell_tier_bounds
@@ -22,15 +26,21 @@ from bathos.parity.ingest import ingest_parity_bundle
 from bathos.parity.own_path import (
     CONTROL,
     DECLARED,
+    MIXED_READ,
     NOT_APPLICABLE,
     NOT_SHOWN,
+    OTHER_WEIGHTS,
     REFERENCE,
     SHOWN,
     OwnPath,
     judge_own_path,
+    judge_weights,
     own_path_lines,
     stored_cell_notes,
 )
+from bathos.parity.sealed_dump import declared_dump, load_sealed_dump_arrays
+from bathos.parity.sealed_dump_writer import write_sealed_dump
+from bathos.parity.store import ParityStore
 from bathos.registry.models import AxisBounds, AxisEntry, ReferenceSurface, RegistrySnapshot
 from tests._cyclopts_runner import CyclopticRunner
 from tests.test_parity_wp32 import (
@@ -235,7 +245,7 @@ def _judge(
         manifest,
         declaration={"implementation": {"repo": PORT_URL}, "parity": parity or {}},
         reference=_reference(world, kind),
-        ref_repo=REF_URL,
+        dump={"producer": {"upstream_repo": REF_URL}},
         run_commit=world["port_commit"],
     )
     return own, evaluate_g24_witness(manifest, ref_kind=kind, own_path=own)[0]
@@ -399,6 +409,7 @@ def _graded(
     io_extra: str = "",
     command: list[str] | None = None,
     old_runner: bool = False,
+    declare: dict[str, dict[str, Any]] | None = None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> dict[str, Any]:
     from bathos_parity_runner import _unit_worker, bundle
@@ -423,6 +434,8 @@ def _graded(
         "repo": REF_URL,
         "entrypoint": "refpkg.core:entry",
     }
+    for name, extra in (declare or {}).items():
+        decl[name] |= extra
     real_build = RegistrySnapshot.build
     if bounds is not None:
         axis = AxisEntry(
@@ -597,7 +610,7 @@ def test_a_result_from_before_the_rule_verifies_or_is_refused_by_name(
     if not refused:
         _grade(made, made["out"], verify=True)
         return
-    with pytest.raises(ParityVerifyError, match="port ran its own code .G24. fails cell") as err:
+    with pytest.raises(ParityVerifyError, match="port ran its own code .G24. does not pass for cell") as err:
         _grade(made, made["out"], verify=True)
     assert "Regrade the record" in str(err.value)
 
@@ -614,7 +627,7 @@ def test_blocking_what_is_not_shown_is_one_edit(
         )
         made = _graded(tmp_path, world, monkeypatch=old)
     monkeypatch.setattr("bathos.parity.grader_checks.not_shown_blocks", lambda *_a: True)
-    with pytest.raises(ParityVerifyError, match="port ran its own code .G24. fails cell"):
+    with pytest.raises(ParityVerifyError, match="port ran its own code .G24. does not pass for cell"):
         _grade(made, made["out"], verify=True)
     [cell] = _grade(made, tmp_path / "new.json")["cells"]
     assert (cell["verdict"], cell["flags"]) == ("fail", ["own_path_not_shown"])
@@ -680,3 +693,381 @@ def test_a_replay_keeps_the_lines_of_a_cell_whose_evidence_was_withheld() -> Non
     assert own_path_lines([*own_a, *own_b]) == lines[:1]
     assert (tier_a, tier_b) == (lines[1:2], lines[2:3])
     assert stored_cell_notes(result, "c" * 64) == ([], [])
+
+
+# --- files that the port reads during its call --------------------------------------------------
+
+
+@pytest.fixture
+def sealed(tmp_path: Path) -> dict[str, Any]:
+    """A store with a sealed dump of two outputs beside their input, and that input on its own."""
+    store = ParityStore(tmp_path / "store")
+    script = tmp_path / "make.py"
+    script.write_text("# made up\n", encoding="utf-8")
+    x = np.array([0.25, 1.5, 3.0])
+    dump = write_sealed_dump(
+        store=store,
+        upstream_repo=REF_URL,
+        upstream_commit="3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f",
+        producer_script=script,
+        producer_run_id="run-made-up-1",
+        cases={"a": {"x": x, "y": x + 1.0}, "b": {"y": x + 2.0}},
+    )
+    np.save(tmp_path / "x.npy", x)
+    blob = store.put_bytes((tmp_path / "x.npy").read_bytes())
+    return {
+        "store": store,
+        "sha": dump.dump_sha256,
+        "files": {k: store.blob_path(v) for k, v in dump.case_bundle_sha256s.items()},
+        "x": x,
+        "input": store.blob_path(blob),
+        "top": tmp_path,
+    }
+
+
+def _sealed_call(sealed: dict[str, Any], fn: Any, *args: Any) -> OwnPath:
+    with compared_call(side="ours", frameworks=["numpy"]) as cc:
+        out = cc.call(fn, *args)
+    _, manifest = write_cell_evidence(
+        store=sealed["store"],
+        record_id="rec-x",
+        cell_id="c",
+        run_id="r",
+        ours_arrays={"y": out},
+        reference_dump_sha256=sealed["sha"],
+        reference_dump_keys={"y": "a/y"},
+        input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+        compared_calls=cc.records,
+    )
+    reference = {"kind": "sealed_dump", "identity": {"dump_sha256": sealed["sha"]}}
+    return judge_own_path(
+        manifest,
+        declaration={"cell_plan": [{"reference_members": {"y": k}} for k in ("a/y", "b/y")]},
+        reference=reference,
+        dump=declared_dump(sealed["store"], reference),
+    )
+
+
+@pytest.mark.parametrize("way", ["store", "packed", "file", "copy"])
+def test_a_port_that_reads_a_file_of_reference_values_only_fails(
+    sealed: dict[str, Any], way: str
+) -> None:
+    copy = shutil.copy(sealed["files"]["b"], sealed["top"] / "expected.npz")
+    if way == "packed":
+        sealed["store"].pack_cas_blobs()
+
+    def port(_x: Any) -> Any:
+        if way in ("store", "packed"):  # reads every file of the dump
+            return load_sealed_dump_arrays(sealed["store"], sealed["sha"])["b/y"]
+        with np.load(sealed["files"]["b"] if way == "file" else copy) as npz:
+            return npz["y"]
+
+    own = _sealed_call(sealed, port, sealed["x"])
+    assert own.status == REFERENCE and "holds only the reference's values" in own.detail
+    assert "load every input before the call, pass it as an argument" in own.detail
+    assert way != "copy" or "expected.npz" in own.detail
+
+
+@pytest.mark.parametrize("member", ["y", "x"])
+def test_what_a_port_took_from_a_file_that_also_holds_inputs_cannot_be_told(
+    sealed: dict[str, Any], member: str
+) -> None:
+    """Copying ``y`` and computing it from ``x`` give the same evidence."""
+
+    def port(one: Any) -> Any:
+        with np.load(sealed["files"]["a"]) as npz:
+            return npz["y"] if member == "y" else npz["x"] + one
+
+    own = _sealed_call(sealed, port, np.ones(3))
+    assert own.status == MIXED_READ
+    assert sealed["files"]["a"].name[:12] in own.detail
+    assert "holds both the reference's values and other arrays" in own.detail
+    assert "Pass the inputs to the port as arguments, or store them in a file of" in own.detail
+
+
+def test_a_port_may_read_an_input_that_is_stored_on_its_own(sealed: dict[str, Any]) -> None:
+    own = _sealed_call(sealed, lambda: np.load(sealed["input"]) + 1.0)
+    assert own.status == NOT_SHOWN and "sealed dump" not in own.detail
+
+
+@pytest.mark.parametrize(
+    ("extra", "shift", "verdict", "flag"),
+    [
+        (False, 0.0, "fail", "own_path_not_shown"),
+        (True, 0.0, "inconclusive", "dump_read_unclear"),
+        (True, 9.0, "fail", "dump_read_unclear"),  # what differs still fails
+    ],
+)
+def test_the_grade_of_a_port_that_reads_the_sealed_dump(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: bool,
+    shift: float,
+    verdict: str,
+    flag: str,
+) -> None:
+    from tests import test_parity_nc_controls as nc
+
+    out = np.array([100.0, 200.0], dtype=np.float32)
+    dump = {"out": out} | ({"inputs": np.array([5.0, 6.0], dtype=np.float32)} if extra else {})
+    both_sides, write = nc.matching_both_sides, nc.write_cell_evidence
+
+    def reads_the_dump(_ours: dict[str, Any]) -> list[dict[str, Any]]:
+        def port() -> Any:
+            with np.load(tmp_path / "dump.npz") as npz:
+                return npz["out"] + np.float32(shift)
+
+        with compared_call(side="ours", frameworks=["none"]) as cc:
+            cc.call(port)
+        return cc.records
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nc, "matching_both_sides", reads_the_dump)
+        patch.setattr(
+            nc,
+            "write_cell_evidence",
+            lambda **k: write(**{**k, "ours_arrays": {"scores": out + np.float32(shift)}}),
+        )
+        store, cat, decl, _cids = nc._sealed_record(tmp_path, dump, ["out"])
+    assert nc.matching_both_sides is both_sides
+    nc._write_control(store, out + 50.0, out)
+    result = nc._graded(store, cat, decl)
+    [cell] = result["cells"]
+    assert cell["verdict"] == verdict, cell["flags"]
+    assert flag in cell["flags"]
+    [line] = [x for x in _lines(result) if "ran its own code" in x]
+    assert "dump.npz" in line
+    grade_parity_record(decl, parity_store=store, catalog_dir=cat, verify=True, track_run=False)
+    shown = CyclopticRunner().invoke(
+        app,
+        ["parity", "grade", str(decl), "--parity-store", str(store), "--catalog-dir", str(cat)],
+    )
+    assert f"NOT PASSED [{cell['cell_id'][:12]}]: {verdict}" in shown.output
+
+
+def test_a_mixed_read_keeps_the_holm_family_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests import test_parity_stored_mask_4482 as masks
+
+    masks.freeze_ledger_clock(monkeypatch)
+    masks.install_declare_seed(monkeypatch, masks)
+    judge = grader.judge_own_path
+    monkeypatch.setattr(
+        grader,
+        "judge_own_path",
+        lambda m, **k: OwnPath(MIXED_READ, "x") if m["run_id"] == "run-second" else judge(m, **k),
+    )
+    cells = "".join(
+        '[[cell_plan]]\nuse_id = "u1"\ncomponent_id = "model"\n'
+        f'knob_setting = {{ case = "{case}" }}\naxis_value = "{case}"\n'
+        'data_tier = "toy"\npairing = "fixture"\npooling_rule = "all_runs"\n'
+        for case in ("a", "b")
+    )
+    same = ({"samples": masks._values()}, {"samples": masks._values()})
+    graded, *_ = masks._grade(tmp_path, [same], multiplicity="holm", cells=cells, second=same)
+    by_axis = {c["axis_value"]: c for c in graded.result["cells"]}
+    assert by_axis["b"]["verdict"] == "inconclusive", by_axis["b"]["flags"]
+    assert by_axis["a"]["verdict"] == "pass", by_axis["a"]["flags"]
+    assert "dump_read_unclear" in by_axis["b"]["flags"] and by_axis["b"]["achieved_kinds"] == []
+    assert by_axis["a"]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+
+
+def test_files_read_outside_the_call_or_by_the_reference_are_not_recorded(
+    sealed: dict[str, Any],
+) -> None:
+    def read(x: Any) -> Any:
+        return np.load(sealed["input"]) + x
+
+    with compared_call(side="reference", frameworks=["numpy"]) as cc:
+        cc.call(read, 1.0)
+    assert "files_read" not in cc.records[0]
+    with compared_call(side="ours", frameworks=["numpy"]) as cc:
+        np.load(sealed["input"])
+        cc.call(np.add, 1.0, 2.0)
+        with pytest.raises(FileNotFoundError):
+            cc.call(np.load, sealed["top"] / "missing.npy")
+        cc.call(read, 1.0)
+    first, missing, last = (r["files_read"] for r in cc.records)
+    assert (first["status"], first["files"]) == ("measured", [])
+    assert (missing["status"], missing["not_hashed"]) == ("partial", 1)
+    assert [f["sha256"] for f in last["files"]] == [sealed["input"].name]
+
+
+# --- weights ------------------------------------------------------------------------------------
+
+
+def test_weights_are_shown_not_shown_or_other_than_declared(sealed: dict[str, Any]) -> None:
+    file = sealed["top"] / "data/w.npy"
+    file.parent.mkdir()
+    np.save(file, np.array(1.7))
+    good = file.read_bytes()
+
+    def judge(**kw: Any) -> OwnPath | None:
+        with compared_call(side="ours", frameworks=["numpy"]) as cc:
+            out = cc.call(kw.pop("fn", lambda x: x * 1.7), sealed["x"])
+        with compared_call(side="reference", frameworks=["numpy"]) as cr:
+            ref = cr.call(np.multiply, sealed["x"], 1.7)
+        _, manifest = write_cell_evidence(
+            store=sealed["store"], record_id="rec-x", cell_id="c", run_id="r",
+            ours_arrays={"y": out}, reference_arrays={"y": ref},
+            input_sha256={"ours": ["a" * 64], "reference": ["a" * 64]},
+            compared_calls=[*cc.records, *cr.records], **kw,
+        )
+        weights = {"artifact_path": "data/w.npy", "artifact_sha256": hashlib.sha256(good).hexdigest()}
+        return judge_weights(manifest, {"implementation": {"weights": weights}})
+
+    def loads(x: Any) -> Any:
+        return x * np.load(file)
+
+    assert judge(fn=loads) is None
+    assert judge(weights_path=file) is None
+    silent = judge()
+    assert silent is not None and silent.status == NOT_SHOWN
+    assert "weights_path=" in silent.detail
+    np.save(file, np.array(1.7 + 1e-8))
+    for other in (judge(fn=loads), judge(weights_path=file)):
+        assert other is not None and other.status == OTHER_WEIGHTS
+        assert hashlib.sha256(good).hexdigest()[:12] in other.detail
+
+
+def _weights_declared(tmp_path: Path) -> tuple[str, dict[str, Any]]:
+    file = tmp_path / "w.bin"
+    file.write_bytes(b"made-up weights")
+    sha = hashlib.sha256(file.read_bytes()).hexdigest()
+    weights = {
+        "artifact_path": str(file),
+        "artifact_sha256": sha,
+        "source_checkpoint_status": "rederived",
+    }
+    return sha, {"implementation": {"loads_trained_parameters": True, "weights": weights}}
+
+
+def _report_other_weights(store: Any) -> None:
+    """Rewrite the stored evidence as a script that reported other weights would have written it."""
+    [index] = (store.root / "evidence" / "own-path").glob("*/*.json")
+    body = json.loads(index.read_text()) | {"weights_sha256": "e" * 64}
+    body.pop("manifest_sha256")
+    blob = json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n"
+    stored = store.put_bytes(blob.encode())
+    index.write_text(json.dumps({"manifest_sha256": stored, **body}), encoding="utf-8")
+
+
+def test_a_grade_discloses_unknown_weights_and_fails_other_weights(
+    tmp_path: Path, world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha, declare = _weights_declared(tmp_path)
+    made = _graded(tmp_path, world, declare=declare, monkeypatch=monkeypatch)
+    [cell] = made["result"]["cells"]
+    assert cell["verdict"] == "pass", cell["flags"]
+    [line] = [x for x in _lines(made["result"]) if "declared weights" in x]
+    assert "does not say which weights the port loaded" in line
+    _grade(made, made["out"], verify=True)
+    own, _ = stored_cell_notes(made["result"], cell["cell_id"])
+    assert line in own_path_lines(own)
+
+    _report_other_weights(made["store"])
+    result = _grade(made, tmp_path / "other.json")
+    [cell] = result["cells"]
+    assert (cell["verdict"], cell["flags"]) == ("fail", ["declared_weights_not_used"])
+    assert any("eeeeeeeeeeee" in x and sha[:12] in x for x in _lines(result))
+
+
+@pytest.mark.parametrize("other", [False, True])
+def test_an_older_result_with_declared_weights_verifies_or_is_refused_by_name(
+    tmp_path: Path, world: dict[str, Any], monkeypatch: pytest.MonkeyPatch, other: bool
+) -> None:
+    _sha, declare = _weights_declared(tmp_path)
+    build = grader._build_result_payload
+    with monkeypatch.context() as old:
+        old.setattr(grader, "judge_weights", lambda *_a, **_k: None)
+        old.setattr("bathos.parity.own_path.judge_weights", lambda *_a, **_k: None)
+        old.setattr(
+            grader, "_build_result_payload", lambda **k: build(**{**k, "own_path_notes": False})
+        )
+        made = _graded(tmp_path, world, declare=declare, monkeypatch=old)
+        if other:
+            _report_other_weights(made["store"])
+            made["result"] = _grade(made, made["out"])
+    assert made["result"]["cells"][0]["verdict"] == "pass"
+    assert not any("declared weights" in x for x in _lines(made["result"]))
+    if not other:
+        _grade(made, made["out"], verify=True)
+        return
+    with pytest.raises(ParityVerifyError, match="ran with the declared weights does not pass for cell") as err:
+        _grade(made, made["out"], verify=True)
+    assert "G24" not in str(err.value) and "Regrade the record" in str(err.value)
+
+
+# --- parity-run: frameworks, and the reference adapter's folder ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ours", "reference", "command", "verdict", "says"),
+    [
+        (["numpy"], [], False, "pass", ""),
+        ([], ["numpy"], False, "inconclusive", "reference, numpy: numpy was not loaded"),
+        (["numpy"], [], True, "inconclusive", "ours, numpy: not recorded"),
+        (["numpy", "torch"], [], False, "inconclusive", "ours, torch: not recorded, only bathos's"),
+    ],
+)
+def test_parity_run_records_the_declared_frameworks_it_can_see(
+    tmp_path: Path,
+    world: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    ours: list[str],
+    reference: list[str],
+    command: bool,
+    verdict: str,
+    says: str,
+) -> None:
+    script = str(world["top"] / "port/tools/run_port.py")
+    made = _graded(
+        tmp_path,
+        world,
+        command=[sys.executable, script] if command else None,
+        declare={"environment": {"frameworks": {"ours": ours, "reference": reference}}},
+        monkeypatch=monkeypatch,
+    )
+    [cell] = made["result"]["cells"]
+    assert cell["verdict"] == verdict, cell["flags"]
+    lines = [x for x in _lines(made["result"]) if x.startswith("The state of every declared")]
+    assert [says in x for x in lines] == ([True] if says else [])
+    err = capfd.readouterr().err
+    assert ("cannot look inside a cli program" in err) is command
+    assert ("does not read the state of torch" in err) is ("torch" in ours)
+
+
+@pytest.mark.parametrize("own_folder", [True, False])
+def test_the_reference_adapters_target_is_looked_for_beside_it(
+    tmp_path: Path, own_folder: bool
+) -> None:
+    from bathos_parity_runner.bundle import run_standalone_bundle
+
+    def side(name: str, module: str, factor: float) -> Path:
+        folder = tmp_path / name
+        folder.mkdir(exist_ok=True)
+        where = folder if own_folder else tmp_path / "ours"
+        (where / f"{module}.py").write_text(
+            f"def f(*, inputs, knobs):\n    return {{'y': [{factor} * v for v in inputs['vec']]}}\n",
+            encoding="utf-8",
+        )
+        path = folder / "adapter.toml"
+        path.write_text(
+            '[adapter]\nkind = "python_callable"\ninstrumentation = "black_box"\n'
+            f'[target]\ncallable = "{module}:f"\n[io]\noutput_format = "json"\n'
+            '[knobs]\nprecision = "--precision"\n',
+            encoding="utf-8",
+        )
+        return path
+
+    run = run_standalone_bundle(
+        declaration=_make_control_declaration(record_id="two-folders"),
+        adapter=side("ours", "target", 2.0),
+        reference_adapter=side("theirs", "target" if own_folder else "target_ref", 3.0),
+        out_dir=tmp_path / "out",
+        judgements_path=_write_judgements_jsonl(tmp_path / "j.jsonl", _default_judgements()),
+    )
+    [reference] = run.work_dir.glob("units/*/reference/y.npy")
+    assert np.load(reference).tolist() == [3.0, 6.0, 9.0]
