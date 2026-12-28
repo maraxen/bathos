@@ -630,6 +630,12 @@ def run_standalone_bundle(
                 }
             )
 
+        for call in compared_calls:
+            # Units finished by an older runner have no origin to state.
+            origin = (outcome.stamp.get("entry_origin") or {}).get(call["side"])
+            if origin:
+                call["entry"]["origin"] = origin
+
         ev_payload: dict[str, Any] = {
             "schema_version": "cell_evidence.v1",
             "record_id": record_id,

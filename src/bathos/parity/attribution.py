@@ -14,6 +14,7 @@ from bathos.parity.evidence import CellEvidenceError, validate_cell_evidence, wr
 from bathos.parity.grader_checks import evaluate_g17_components, evaluate_g24_witness
 from bathos.parity.grader_kinds import DecisionFunctionResolutionError, _arrays_fail_use_rule
 from bathos.parity.npy_stdlib import RawArray, decode_npz
+from bathos.parity.own_path import judge_own_path
 from bathos.parity.schema import compute_cell_id, is_sha256_hex, resolve_authoritative_reference
 from bathos.parity.selectors import (
     SelectorEmptyMatchError,
@@ -199,6 +200,8 @@ def _verify_arm_manifest_anti_cheat(
     store: ParityStore,
     expected_slug_norm: str,
     ref_kind: str,
+    declaration: Mapping[str, Any],
+    reference: Mapping[str, Any],
 ) -> list[str]:
     reasons: list[str] = []
     if run_obj is None:
@@ -236,7 +239,13 @@ def _verify_arm_manifest_anti_cheat(
         reasons.append(f"arm {arm_id!r} cell {cell_id!r} G25 failed: {'; '.join(ev_errors)}")
 
     # G24 own-path check (never delegate fix_all to reference!)
-    g24_ok, g24_flags, _ = evaluate_g24_witness(manifest, ref_kind=ref_kind)
+    own_path = judge_own_path(
+        manifest,
+        declaration=declaration,
+        reference=reference,
+        run_commit=str(getattr(run_obj, "git_hash", None) or ""),
+    )
+    g24_ok, g24_flags, _ = evaluate_g24_witness(manifest, ref_kind=ref_kind, own_path=own_path)
     if not g24_ok:
         reasons.append(f"arm {arm_id!r} cell {cell_id!r} G24 failed: {g24_flags}")
     ours_ck = _extract_compared_code_keys(manifest, "ours")
@@ -613,9 +622,10 @@ def evaluate_attribution_suites(
         plan_by_cid[cid] = pc
 
     try:
-        ref_kind = str(resolve_authoritative_reference(declaration).get("kind") or "")
+        reference = resolve_authoritative_reference(declaration)
     except Exception:
-        ref_kind = ""
+        reference = {}
+    ref_kind = str(reference.get("kind") or "")
 
     expected_slug_norm = expected_project_slug.strip().lower()
     ablation_manifests = load_ablation_evidence_for_record(store, record_id)
@@ -704,6 +714,8 @@ def evaluate_attribution_suites(
                     store=store,
                     expected_slug_norm=expected_slug_norm,
                     ref_kind=ref_kind,
+                    declaration=declaration,
+                    reference=reference,
                 )
                 suite_errors.extend(ac_errs)
                 if manifest is None or ac_errs:

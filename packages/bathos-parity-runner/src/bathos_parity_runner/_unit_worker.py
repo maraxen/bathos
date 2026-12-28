@@ -16,6 +16,7 @@ from bathos_parity_runner.adapter import (
     invoke_adapter,
     parse_adapter_manifest,
 )
+from bathos_parity_runner.entry_origin import entry_origin
 from bathos_parity_runner.npy_writer import (
     atomic_write_bytes,
     canonical_digest_for_value,
@@ -115,6 +116,7 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
         ours_arrays: dict[str, Any] = {}
         ours_per_name: dict[str, str] = {}
         ours_side_digest = ""
+        origins: dict[str, Any] = {}
         for run_idx in range(determinism_k):
             run_work = tmp_dir / f"work_ours_{run_idx}"
             run_work.mkdir(parents=True, exist_ok=True)
@@ -137,6 +139,7 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
                 ours_arrays = arrays
                 ours_per_name = per_name
                 ours_side_digest = run_digest
+                origins["ours"] = entry_origin(ours_adapter, workdir=run_work, base_dir=base_dir)
             shutil.rmtree(run_work, ignore_errors=True)
 
         _write_side_arrays(tmp_dir / "ours", ours_arrays)
@@ -154,6 +157,7 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
                 base_dir=base_dir,
                 timeout_s=unit_timeout,
             )
+            origins["reference"] = entry_origin(ref_adapter, workdir=ref_work, base_dir=base_dir)
             shutil.rmtree(ref_work, ignore_errors=True)
             ref_per_name, ref_side_digest = _write_side_arrays(tmp_dir / "reference", ref_out)
         elif ref_preloaded is not None:
@@ -164,6 +168,7 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
             "unit_id": str(spec["unit_id"]),
             "cell_id": cell_id,
             "input_digest": str(spec["input_digest"]),
+            "entry_origin": {side: found for side, found in origins.items() if found},
             "completed_at": datetime.now(UTC).isoformat(),
             "output_digests": {
                 "ours": ours_per_name,

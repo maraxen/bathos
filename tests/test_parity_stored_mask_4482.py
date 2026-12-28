@@ -350,7 +350,9 @@ def test_result_from_before_the_scope_lines_still_verifies(
     with monkeypatch.context() as old:
         old.setattr(grader, "_build_result_payload", before_the_rule)
         graded, decl_path, store, cat = _grade(tmp_path, [(values, values)])
-    assert "what_this_run_can_and_cannot_establish" not in graded.result
+    # Only the line on which code ran, which has its own switch, is left.
+    block = graded.result["what_this_run_can_and_cannot_establish"]
+    assert all("ran its own code" in line for line in block["cannot_establish"])
     assert "same_agent_rule" not in graded.result["grade_inputs"]
 
     verified = grade_parity_record(

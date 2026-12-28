@@ -45,6 +45,7 @@ from bathos.parity.ledger import (
     ParityLedgerError,
     read_entries,
 )
+from bathos.parity.own_path import stored_own_path_lines
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.record_config import (
     discover_record_reports,
@@ -1598,6 +1599,14 @@ def _collect_versions(
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
                     **({"not_checked": unchecked} if unchecked else {}),
+                    **(
+                        {"cannot_establish": own_path}
+                        if (
+                            own_path := stored_own_path_lines(rep_obj or {})
+                            or stored_own_path_lines(res_obj or {})
+                        )
+                        else {}
+                    ),
                     "report_source": report_source,
                     "report_note": "; ".join(notes),
                     "report_check": check,

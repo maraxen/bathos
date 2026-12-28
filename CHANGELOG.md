@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A recorded "port" call that ran the reference's own code no longer passes (G24).** `compared_call` now records which functions ran and which repository commit or installed package they came from. When the port's call ran code of the declared reference, directly or through a wrapper, partial or method, the cell fails with `own_path_not_shown` for every kind of reference, and the result names the function and file. Records with `[parity] control = true` compare the reference with itself on purpose and do not fail.
+- **An honest live `reference_implementation` record no longer needs a hand-written witness.** What `compared_call` measured is enough. A `g24_dispatch` witness that the user wrote still counts, but the result says that it was declared and not measured.
+- **`parity-run` records can pass at `production_shape`.** `bth parity ingest` measures `input_shapes` from the bundled inputs, also for bundles of `parity-run` 0.1.0. `[io.input_dims]` in the adapter manifest names the axes. Without it they are matched by length when only one match is possible, and the result says so. A `tier_shortfall` now comes with its reason and what to do.
+- **`parity ingest` no longer writes a witness that nobody measured.** Such witnesses in evidence ingested earlier are read as not measured.
+
+### Changed
+- **Results say when it is not shown that the port ran its own code.** The result, report and `parity history` list it under "cannot establish", with the cells and the reason. This is always so for `parity-run`, which starts the port as a separate program. It does not change the verdict, except for a live `reference_implementation` recorded in a script, which fails as before.
+- Results graded by 0.24.1rc1 still verify. Evidence recorded before this version does not hold where its code came from, so a regrade can only list it under "cannot establish", also when the call did run the reference: run the cell again to have it checked. The exception is a recorded call of exactly the declared `entrypoint` with the declared `executable_sha256`: it fails now, and an older result is refused with the advice to regrade.
+- `parity-run` 0.1.1 records the file and commit of the program it started.
+
 ## [0.24.1rc1] - 2026-12-27
 
 ### Upgrading from 0.24.0

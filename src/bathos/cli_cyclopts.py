@@ -6376,6 +6376,8 @@ def parity_history_cmd(
             print(f"    note: {_one_line(rec['report_note'])}")
         for line in rec.get("not_checked") or ():
             print(f"    unrepeatable: {line}")
+        for line in rec.get("cannot_establish") or ():
+            print(f"    cannot establish: {_one_line(line)}")
         for member in rec.get("withheld") or ():
             line = (
                 f"    withheld {member.get('section') or 'member'} "

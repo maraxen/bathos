@@ -32,6 +32,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.code_origin import CodeWatch, source_origin
 from bathos.parity.npy_stdlib import (
     RawArray,
     StringArray,
@@ -538,7 +539,12 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         if not source:
             return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
         path = path_for_record(str(source))
-        return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _file_sha256(Path(source)))}
+        return {
+            "qualname": name,
+            "file": path,
+            "file_sha256": _safe(lambda: _file_sha256(Path(source))),
+            "origin": source_origin(str(source)),
+        }
     except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
         return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
@@ -1040,10 +1046,12 @@ class CompareCallSession:
         else:
             rng_cm = nullcontext(None)
 
+        watch = CodeWatch()
         try:
-            with rng_cm as rng_session:
+            with rng_cm as rng_session, watch:
                 result = entry(*args, **kwargs)
         except BaseException as exc:
+            base["code_run"] = watch.result()
             rng_payload = (
                 rng_session.result.to_dict()
                 if rng_session is not None and getattr(rng_session, "result", None) is not None
@@ -1056,6 +1064,7 @@ class CompareCallSession:
             if rng_session is not None and getattr(rng_session, "result", None) is not None
             else None
         )
+        base["code_run"] = watch.result(deferred=_is_deferred(result))
         if _is_deferred(result):
             # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
             self._append(base, outcome="deferred", output_sha256=None, rng_check=rng_payload)
