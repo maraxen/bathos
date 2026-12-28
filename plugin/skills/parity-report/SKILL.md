@@ -178,6 +178,8 @@ bth parity audit result.parity.result.json \
 - Pass the **result JSON** (or `record_id`) as the positional target of `bth parity audit`, with `--report-path` for T0–T3 chain verification; passing a report file directly as target exits 2.
 - Use `bth parity export report.parity.report.json --out bundle.tar --result-path result.parity.result.json --decl-path decl.parity.bth.toml --parity-store <store_dir> --catalog-dir <catalog_dir>` and `bth parity import bundle.tar --parity-store <store_dir>` for portable cross-host verification (`WP58`).
   - Bundles from separately graded projects need one import store each, or one shared grading store.
+  - Import every record from one exporter store before registering any of them: a registration adds to this store's ledger, and a later bundle from that store is then refused. Import into a new store instead.
+  - On an imported record, `grade --verify`, `report verify`, `report build` and `register` print `unrepeatable:` lines (`not_checked` in `--json`) for what they could not check: weights left out of the bundle, and withheld members. A pass with such a line did not cover them; say so when you cite it. `parity history` and the viz record page show the same. `bth claim validate` and `claim attest-parity` do not.
   - A store that imported with bathos 0.24.0 is not repaired by importing again: import into a new store.
   - Export carries the `parity-run` receipts (`portable_record.v1.1`; bathos 0.24.0 refuses such a bundle) and refuses when an evidence run is in neither the catalog nor a receipt. `bth parity sync` pulls the receipts too.
   - Import never writes a catalog. To grade or `--verify` again on the importing machine, also move the catalog runs the record cites (such as negative-control runs) with `bth bundle export <run_id> --include-outputs` and `bth bundle import` (a log-mode catalog).
@@ -186,6 +188,21 @@ bth parity audit result.parity.result.json \
 ### 8. Run an independent subagent review (before citing)
 
 After `report.parity.report.json` exists, for confirmatory, pre-publication, claim-backing, amended, custom-metric, discrepancy, attribution-arm, or clean-room records, dispatch a fresh read-only subagent on the final commit SHA with ONLY primary artifacts (`decl.parity.bth.toml`, `result.parity.result.json`, `report.parity.report.json`, `bth parity audit` output, and source diffs) — withholding authoring chat history and advocacy prose. Require an explicit `VERDICT: CLEAR` or `VERDICT: BLOCKED` citing exact `file:line` / `cell_id` evidence, record judgement-step actor/dispatch metadata via `bth judgement add`, and preserve any dissenting findings rather than averaging them out. See [references/parity-cleanroom-and-ledger.md](references/parity-cleanroom-and-ledger.md#independent-subagent-review-protocol-4142).
+
+## Who graded a record
+
+Grades from different bathos versions can differ, so read this line first. `bth parity grade`, the report (Markdown and HTML), `report show`, `parity history` (one line per report version when they differ), `parity import`, the viz pages and the badge (history JSON `badge.graded_by`, and hover text in the viz record list) say:
+
+| Line | Meaning |
+|------|---------|
+| `graded by bathos 0.24.1` | A release graded it, or a build that looks like one: a local wheel or folder install without a commit. |
+| `graded by bathos 0.24.1rc1 (commit abc1234, uncommitted changes)` | An editable or git install. The commit is bathos's own, not the code under test. |
+| `…; report built by bathos 0.24.1` | The report was built by another bathos than the one that graded. |
+| `…; base chain-a-v1 graded by bathos 0.24.0` | A chained record: who graded the base result, where this store can read it. |
+| `graded by an unknown bathos version` | The result or report records no version. A record that was never graded has no line. |
+| `run by parity-run 0.1.0` | A second line in the report, `parity import`, history and the viz pages: the standalone runner that produced the evidence. It did not grade. |
+
+The result stores `grader_version`, plus `grader_build` for a build that is not a release. `--verify` keeps the stored build and computes none. An edit to it is refused once the result is registered; a result that is neither registered nor named by a report cannot be checked. A wheel or folder install that is not editable looks like a release and shows the version only. An imported record shows the exporter's grade version. Its imported result is replayed, by `--verify`, `report verify` and `register` too, with the runs and project the exporter's bundle states, as `parity import` did.
 
 ## Reading the headline
 

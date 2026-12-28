@@ -213,6 +213,9 @@ def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[
                         "verdicts": v["verdicts"],
                         "overall": v["overall"],
                         "file": v["file"],
+                        "graded_by": v["graded_by"],
+                        "run_by": v["run_by"],
+                        "not_checked": v["not_checked"],
                         "href": f"/parity/records/{qid}?"
                         + urlencode({"record_sha256": sha, "report_version": v["version"]}),
                     }

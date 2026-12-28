@@ -4121,6 +4121,7 @@ def parity_grade_cmd(
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.graded_by import graded_line
     from bathos.parity.grader import (
         ParityGradeError,
         ParityVerifyError,
@@ -4130,6 +4131,7 @@ def parity_grade_cmd(
     from bathos.parity.headline import headline_qualifier, qualify, record_headline
     from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.portable import not_checked_lines
     from bathos.parity.record_config import same_agent_rule_warnings
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
@@ -4162,6 +4164,13 @@ def parity_grade_cmd(
                 verify=verify,
                 reexecute=reexecute,
                 track_run=not no_track,
+            )
+            unchecked = (
+                not_checked_lines(
+                    res.result_path, parity_store=resolved.store, start_dir=resolved.declaration
+                )
+                if verify
+                else []
             )
     except (
         ParityRecordConfigError,
@@ -4204,6 +4213,8 @@ def parity_grade_cmd(
         }
         if reexecute:
             verify_payload["reexecuted"] = True
+        if unchecked:
+            verify_payload["not_checked"] = unchecked
         print(json.dumps(verify_payload, indent=2, sort_keys=True))
     elif json_out:
         print(json.dumps(_with_headline(res.result), indent=2, sort_keys=True))
@@ -4219,6 +4230,8 @@ def parity_grade_cmd(
         else:
             print(f"VERIFIED: {res.result_path}")
             print("result_verified: true")
+        print(graded_line(res.stored_result or res.result))
+        _print_not_checked(unchecked)
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -4244,6 +4257,7 @@ def parity_grade_cmd(
         if not_run_total > 0:
             summary += f" · partial ({not_run_total} not run)"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
+        print(graded_line(res.result))
         rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
         if rule in LOOSER_SAME_AGENT_RULES:
             print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
@@ -4480,6 +4494,12 @@ def parity_supersede_cmd(
             )
 
 
+def _print_not_checked(lines: list[str]) -> None:
+    """What an imported record left unchecked, worded and prefixed as ``parity import`` does."""
+    for line in lines:
+        print(f"unrepeatable: {line}")
+
+
 @parity_app.command(name="register")
 def parity_register_cmd(
     declaration_path: str = "",
@@ -4506,6 +4526,7 @@ def parity_register_cmd(
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.grader import ParityGradeError
     from bathos.parity.ledger import ParityLedgerError
+    from bathos.parity.portable import not_checked_lines
     from bathos.parity.register import register_parity_record
     from bathos.parity.schema import ParityValidationError
     from bathos.parity.sealed_dump import SealedDumpError
@@ -4535,6 +4556,9 @@ def parity_register_cmd(
                 catalog_dir=resolved.catalog,
                 campaign_id=campaign_id or None,
                 grade_run_id=grade_run_id or None,
+            )
+            unchecked = not_checked_lines(
+                res.result_path, parity_store=resolved.store, start_dir=res.decl_path
             )
     except (
         ParityRecordConfigError,
@@ -4573,6 +4597,7 @@ def parity_register_cmd(
             "`bth parity grade --verify` replay invariants; query via `bth parity where-registered`."
         ),
         "environment_differences": list(res.environment_differences),
+        **({"not_checked": unchecked} if unchecked else {}),
     }
     if json_out:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -4588,6 +4613,7 @@ def parity_register_cmd(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
+        _print_not_checked(unchecked)
         print(
             "note: result JSON keeps ledger_entry_id=null to preserve result_sha256 / --verify; "
             "run `bth parity where-registered <result>` to inspect registration.",
@@ -4840,6 +4866,7 @@ def parity_report_build_cmd(
     from bathos.parity.declare import ParityDeclareError
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
+    from bathos.parity.graded_by import graded_line, run_by_lines
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
     from bathos.parity.record_config import discover_record_results
     from bathos.parity.report import ParityReportVerifyError, build_parity_report
@@ -4853,6 +4880,8 @@ def parity_report_build_cmd(
     def _on_verified(note: str | None, _differs: object) -> None:
         if note:
             print(note, file=sys.stderr if json_out else sys.stdout)
+
+    from bathos.parity.portable import not_checked_lines
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -4881,6 +4910,9 @@ def parity_report_build_cmd(
                 output_path=out or None,
                 on_verified=_on_verified,
             )
+            unchecked = not_checked_lines(
+                eff_res_path, parity_store=resolved.store, start_dir=resolved.declaration
+            )
     except (
         ParityRecordConfigError,
         FileNotFoundError,
@@ -4905,11 +4937,16 @@ def parity_report_build_cmd(
         _emit_parity_cli_error(exc, json_out=json_out)
 
     if json_out:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        # Printed only; the report file holds the report alone.
+        shown = {**report, "not_checked": unchecked} if unchecked else report
+        print(json.dumps(shown, indent=2, sort_keys=True))
     else:
         for line in display_badge(report):
             print(line)
         print(f"report: {out_p}")
+        for line in (graded_line(report), *run_by_lines(report)):
+            print(line)
+        _print_not_checked(unchecked)
 
 
 @parity_report_app.command(name="verify")
@@ -4997,6 +5034,7 @@ def parity_report_verify_cmd(
             json_out=json_out,
         )
 
+    unchecked = info.get("not_checked", [])
     if json_out:
         print(json.dumps(info, indent=2, sort_keys=True))
     else:
@@ -5012,6 +5050,7 @@ def parity_report_verify_cmd(
         )
         if info.get("skipped_cells"):
             print(f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}")
+        _print_not_checked(unchecked)
 
 
 @parity_report_app.command(name="render")
@@ -5391,6 +5430,10 @@ def parity_import_cmd(
             print(info["environment_note"])
         print(info["t0"])
         print(info["t1"])
+        print(info["graded_by"])
+        for line in info.get("run_by", ()):
+            print(line)
+        print(info["exported_by"])
         print(info["replay_statement"])
         print(info["store_statement"])
         for chk in info.get("unrepeatable_checks", ()):
@@ -6321,8 +6364,18 @@ def parity_history_cmd(
             f"- {rec['revision']} (tool={rec['tool'] or 'unknown'}{ref_rel})"
             f"{label_suffix}{source}: {_one_line(badge_t0)}"
         )
+        if rec["graded_by"]:
+            print(f"    {rec['graded_by']}")
+        for line in rec["run_by"]:
+            print(f"    {line}")
+        versions = rec.get("report_versions") or []
+        if len({v["graded_by"] for v in versions} | {rec["graded_by"]}) > 1:
+            for v in versions:
+                print(f"    report version {v['report_version']}: {v['graded_by']}")
         if rec.get("report_note"):
             print(f"    note: {_one_line(rec['report_note'])}")
+        for line in rec.get("not_checked") or ():
+            print(f"    unrepeatable: {line}")
         for member in rec.get("withheld") or ():
             line = (
                 f"    withheld {member.get('section') or 'member'} "

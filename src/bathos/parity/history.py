@@ -33,6 +33,7 @@ from bathos.parity.badge import (
     render_t1,
 )
 from bathos.parity.base_gaps import shown_with_base_gaps
+from bathos.parity.graded_by import graded_line, run_by_lines
 from bathos.parity.headline import safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
@@ -736,13 +737,25 @@ def _matches_reference(references: Sequence[Mapping[str, Any]], target: str) -> 
     return False
 
 
+def _report_versions(
+    reports: Sequence[tuple[int, Path, dict[str, Any], dict[str, Any], bytes]],
+    results: Sequence[tuple[int, Path, dict[str, Any], dict[str, Any], bytes]],
+) -> list[dict[str, Any]]:
+    """Who graded each local report version (a result stands in where there is no report)."""
+    found: dict[int, str] = {}
+    for version, _p, obj, _m, _raw in [*results, *reports]:
+        found[version] = graded_line(obj)
+    return [{"report_version": v, "graded_by": found[v]} for v in sorted(found)]
+
+
 def _shown_badge(
-    report: Mapping[str, Any] | None, badge: Mapping[str, Any] | None
+    report: Mapping[str, Any] | None, badge: Mapping[str, Any] | None, graded_by: str
 ) -> dict[str, Any] | None:
     """*badge* with the T0 and T1 a person should read."""
     if badge is None:
         return None
     shown = dict(badge)
+    shown["graded_by"] = graded_by
     if report is not None and isinstance(report.get("badge"), Mapping):
         try:
             shown["t0"], shown["t1"] = display_badge(report)
@@ -1057,6 +1070,30 @@ def _imported_withheld(
     return [dict(w) for w in manifest.get("withheld") or () if isinstance(w, Mapping)]
 
 
+def _imported_weights_note(store: ParityStore, rec_id: str, decl_sha: str) -> list[str]:
+    """``parity import``'s weights line for an import that holds no weights to hash.
+
+    Withheld members are listed on their own, by :func:`_imported_withheld`.
+    """
+    from bathos.parity.portable import (
+        WEIGHTS_NOT_CHECKED,
+        PortableRecordError,
+        read_imported_manifest,
+        weights_not_checked,
+    )
+
+    if not rec_id or rec_id in (".", "..") or "/" in rec_id or "\\" in rec_id:
+        return []
+    rec_dir = store.root / IMPORTED_DIR / rec_id
+    try:
+        manifest = read_imported_manifest(rec_dir)
+    except (OSError, ValueError, PortableRecordError):
+        return []  # _imported_withheld already says the manifest cannot be read
+    if manifest is None or str(manifest.get("record_sha256") or "").lower() != decl_sha:
+        return []
+    return [WEIGHTS_NOT_CHECKED] if weights_not_checked(rec_dir, manifest) else []
+
+
 def _read_local(
     found: Sequence[tuple[int, Path]],
     *,
@@ -1122,6 +1159,7 @@ def _collect_versions(
                 "result_path": None,
                 "result_sha256": "",
                 "head_commit": "",
+                "stamp": {},
                 "registered": False,
                 "grade_run_id": None,
             }
@@ -1174,6 +1212,9 @@ def _collect_versions(
             slot["grade_run_id"] = str(payload["grade_run_id"])
         if le.kind == KIND_REGISTRATION:
             slot["registered"] = True
+            slot["stamp"] = {
+                k: payload[k] for k in ("grader_version", "grader_build") if payload.get(k)
+            }
 
     decl_root = store.root / "declarations"
     if decl_root.is_dir():
@@ -1488,6 +1529,15 @@ def _collect_versions(
                 # Preserve canonical badge hashes while exposing the upgrade label on the view
                 pass
 
+            # A synthesized report does not name its grader: its result does. With neither on
+            # disk, the registration still does.
+            stamped = res_obj if report_source == "local_result" else (rep_obj or res_obj)
+            stamped = stamped or slot["stamp"]
+            # Declared or amended and never graded: there is no grade to name.
+            graded = bool(rep_obj or res_obj or slot["registered"])
+            graded_by = graded_line(stamped) if graded else None
+            run_by = run_by_lines(rep_obj or {})
+
             # Withheld members describe the imported bundle, so show them only with its report.
             from_import = report_source == "imported" or (
                 imported_entry is not None and imported_entry[0] == rep_obj
@@ -1497,8 +1547,11 @@ def _collect_versions(
                     "two different reports claim the version shown; do not rely on this badge"
                 )
             withheld = _imported_withheld(store, rec_id, decl_sha, skips)
+            unchecked: list[str] = []
             if not from_import:
                 withheld = []
+            else:
+                unchecked = _imported_weights_note(store, rec_id, decl_sha)
             records.append(
                 {
                     "revision": f"{rec_id}@{decl_sha[:12]}" if decl_sha else rec_id,
@@ -1529,14 +1582,20 @@ def _collect_versions(
                     "upgraded": bool(eff_meta["upgraded"]),
                     "upgraded_from": eff_meta["upgraded_from"],
                     "badge": _shown_badge(
-                        shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj, badge_obj
+                        shown_with_base_gaps(rep_obj, store.root) if rep_obj else rep_obj,
+                        badge_obj,
+                        graded_by or "",
                     ),
+                    "graded_by": graded_by,
+                    "run_by": run_by,
+                    "report_versions": _report_versions(local_reports, local_results),
                     "headline": safe_record_headline(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
                     ),
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
+                    **({"not_checked": unchecked} if unchecked else {}),
                     "report_source": report_source,
                     "report_note": "; ".join(notes),
                     "report_check": check,

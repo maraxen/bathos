@@ -30,12 +30,13 @@ import functools
 import hashlib
 import os
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
 from bathos.errors import ParityStoreError
 from bathos.parity.base_gaps import shown_with_base_gaps
+from bathos.parity.graded_by import graded_line, run_by_lines
 from bathos.parity.headline import qualify, safe_qualifier
 from bathos.parity.history import (
     _parse_json_obj,
@@ -56,6 +57,7 @@ from bathos.parity.ledger import (
     latest_per_record,
     read_entries,
 )
+from bathos.parity.portable import not_checked_in_store
 from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
     REPORT_SCHEMA_VERSION,
@@ -127,6 +129,9 @@ class ParityRecordRow(TypedDict):
     overall: str  # the report's own result, e.g. "INCONCLUSIVE"
     stale: str  # why the report is not of the newest local result
     other_store: str  # the report records a different parity store
+    graded_by: str  # "graded by bathos X"; "" when no report was read
+    run_by: list[str]  # "run by parity-run X" for each standalone runner behind the report
+    not_checked: list[str]  # what an imported record left unchecked, as ``parity import`` words it
 
 
 class ParityRecordListing(TypedDict):
@@ -360,6 +365,8 @@ def _row(
     overall: str = "",
     stale: str = "",
     other_store: str = "",
+    graded_by: str = "",
+    run_by: Sequence[str] = (),
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -380,6 +387,9 @@ def _row(
         overall=overall,
         stale=stale,
         other_store=other_store,
+        graded_by=graded_by,
+        run_by=list(run_by),
+        not_checked=[],
     )
 
 
@@ -522,6 +532,8 @@ def _read_report(
         overall=_overall_text(view),
         verified=verified,
         verify_reason=verify_reason,
+        graded_by=graded_line(view),
+        run_by=run_by_lines(view),
     )
     return row, (rid, rsha)
 
@@ -755,6 +767,7 @@ def _build_index_uncached(
             continue
         row, key = _read_report(path, expected, version)
         row["source"] = "local" if key_str in local else "imported"
+        row["not_checked"] = not_checked_in_store(path, store.root)
         if key is None:
             rows.append(row)
             if key_str in local and row["record_id"]:

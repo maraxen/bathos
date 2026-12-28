@@ -299,6 +299,9 @@ def register_parity_record(
         "campaign_id": campaign_id or None,
         "registered_at": registered_at,
     }
+    for stamp_key in ("grader_version", "grader_build"):
+        if verified_result.get(stamp_key) is not None:
+            reg_payload[stamp_key] = verified_result[stamp_key]
     grade_inputs = verified_result.get("grade_inputs")
     if isinstance(grade_inputs, Mapping):
         for hw_key in (
@@ -433,6 +436,8 @@ def _lookup_registration_from_store(
             "grade_run_id": payload.get("grade_run_id"),
             "campaign_id": payload.get("campaign_id"),
             "registered_at": payload.get("registered_at") or entry.appended_at,
+            "grader_version": payload.get("grader_version"),
+            "grader_build": payload.get("grader_build"),
             "source": "ledger",
         }
         break
@@ -458,6 +463,8 @@ def _lookup_registration_from_store(
                 "grade_run_id": meta.get("grade_run_id"),
                 "campaign_id": meta.get("campaign_id"),
                 "registered_at": meta.get("registered_at"),
+                "grader_version": meta.get("grader_version"),
+                "grader_build": meta.get("grader_build"),
                 "source": "registrations_meta",
             }
 
