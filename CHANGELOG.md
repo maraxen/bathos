@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`bth verify` in log mode no longer fails for want of `bathos.db`.** The switch renames it to `bathos.db.frozen`, so the warm tier now says in one line that it does not apply, and passes. A `bathos.db` that is there is still checked. The empty-table warning no longer advises `bth compact` in log mode.
+- **`bth outputs summary` reads the log index** instead of answering "not yet compacted" with no rows in log mode.
+- **`bth ls --limit` could leave out newer runs.** `ls`, `find` and the other run listings are now newest first, by the instant and not the written text, with ties broken by run id. A campaign's approval packet no longer misses premises of runs older than the last 200.
+- **A machine-sync segment that was rewritten longer and then restored reads as received again** instead of "received only in part" for good. The receipt keeps the rejected size and time (`rejected_rewrite`). A receipt that 0.24.1rc1 already marked this way is not repaired.
+
 ## [0.24.1rc1] - 2026-12-27
 
 ### Upgrading from 0.24.0

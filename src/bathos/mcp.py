@@ -9680,8 +9680,9 @@ def outputs_summary_tool(
         else _get_catalog_dir(None, project_root=eff_root)
     )
 
-    db_path = cat / "bathos.db"
-    if not db_path.exists():
+    from bathos.index import catalog_readable
+
+    if not catalog_readable(cat):
         return {
             "rows": [],
             "since": since,
@@ -9714,7 +9715,9 @@ def outputs_summary_tool(
                 hours = num / 60
             else:
                 hours = num * 24
-            query += " AND timestamp > now() - interval '" + str(int(hours)) + " hour'"
+            # Text in the log index, a timestamp in the warm tier.
+            query += " AND TRY_CAST(timestamp AS TIMESTAMPTZ) > now() - interval '"
+            query += str(int(hours)) + " hour'"
 
     rows_data = con.execute(query, params).fetchall()
     con.close()

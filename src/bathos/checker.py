@@ -69,9 +69,9 @@ def check_runs(
         status_filter: Optional filter; return only results with this status
         project: Optional project_slug filter, passed through to list_runs().
         limit: Passed through to list_runs() (default 50, matching list_runs'
-            own default -- unchanged for existing callers). list_runs() has no
-            ORDER BY, so on a catalog with more than `limit` runs this silently
-            drops an arbitrary subset, not "the most recent". Callers that need
+            own default -- unchanged for existing callers). list_runs() is newest
+            first, so on a catalog with more than `limit` runs the older ones are
+            silently left out. Callers that need
             every run considered (e.g. bathos.blast_radius, where a dropped run
             is a false "not affected") must pass an explicit larger limit.
         runs: Optional preloaded run list, used instead of calling list_runs()
