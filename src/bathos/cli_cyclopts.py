@@ -4912,7 +4912,7 @@ def parity_report_build_cmd(
                 "result_path or --record <id> (with an existing result JSON) is required"
             )
         with allow_in_repo_parity_store(allow_in_repo_store):
-            out_p, report = build_parity_report(
+            built = build_parity_report(
                 eff_res_path,
                 decl_path=resolved.declaration,
                 parity_store=resolved.store,
@@ -4921,6 +4921,9 @@ def parity_report_build_cmd(
                 output_path=out or None,
                 on_verified=_on_verified,
             )
+            out_p, report = built
+            if built.replaced_note:
+                print(built.replaced_note, file=sys.stderr if json_out else sys.stdout)
             unchecked = not_checked_lines(
                 eff_res_path, parity_store=resolved.store, start_dir=resolved.declaration
             )
@@ -5059,6 +5062,8 @@ def parity_report_verify_cmd(
             f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
             f"absent={info['absent_members']}{withheld_part}, result_verified={info['result_verified']})"
         )
+        if info.get("audit_note"):
+            print(info["audit_note"])
         if info.get("skipped_cells"):
             print(f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}")
         _print_not_checked(unchecked)

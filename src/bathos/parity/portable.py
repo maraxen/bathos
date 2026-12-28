@@ -81,6 +81,7 @@ from bathos.parity.report import (
     ParityReportVerifyError,
     _discover_companion_decl_path,
     _discover_companion_result_path,
+    load_pinned_audit,
     verify_parity_report,
 )
 from bathos.parity.schema import canonical_json, is_sha256_hex, parse_base_record_ref
@@ -1467,6 +1468,17 @@ def export_portable_record(
             kind="cas_blob",
             store_rel_path=rel,
         )
+
+    # The audit the report pins: the importer replays the report with it, whatever it audits itself.
+    pinned_audit = report_obj.get("audit")
+    audit_sha = pinned_audit.get("audit_sha256") if isinstance(pinned_audit, Mapping) else None
+    if isinstance(audit_sha, str) and is_sha256_hex(audit_sha) and audit_sha not in cas_shas:
+        audit_bytes, audit_obj = load_pinned_audit(store, record_id, audit_sha)
+        if _sha256_bytes(audit_bytes) != audit_sha:  # read from audits/: rebuild the blob
+            body = {k: v for k, v in audit_obj.items() if k != "audit_sha256"}
+            audit_bytes = (canonical_json(body) + "\n").encode("utf-8")
+        rel = f"{audit_sha[:2]}/{audit_sha}"
+        _add_member(tar_path=f"store/{rel}", data=audit_bytes, kind="cas_blob", store_rel_path=rel)
 
     # Extra store files (index files, bounded ledger/judgement parquets)
     for rel in sorted(extra_store_files):
