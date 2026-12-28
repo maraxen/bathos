@@ -163,7 +163,7 @@ def verify_warm(catalog_dir: Path) -> VerifyResult:
     """Verify warm-tier DuckDB database.
 
     Checks:
-    - bathos.db exists
+    - bathos.db exists (in log mode a missing one is expected, so the tier does not apply)
     - duckdb.connect() succeeds without IOException (header check)
     - _schema_meta table is accessible (structural check)
     - If cool-tier fragments exist AND runs table is empty:
@@ -172,13 +172,27 @@ def verify_warm(catalog_dir: Path) -> VerifyResult:
         do NOT warn (empty runs table is normal for a new installation)
     """
     from bathos.compact import CorruptDatabaseError, _open_db
+    from bathos.runlog.mode import is_log_mode
 
     db_path = catalog_dir / "bathos.db"
     errors = []
     warnings = []
     stats = {"db_exists": db_path.exists()}
 
+    log_mode = is_log_mode(catalog_dir)
     if not db_path.exists():
+        if log_mode:
+            # The switch renames bathos.db to bathos.db.frozen.
+            return VerifyResult(
+                tier="warm",
+                ok=True,
+                errors=errors,
+                warnings=[
+                    "not applicable in log mode: bathos.db is no longer used; the run log and "
+                    "index.db replace it (checked by --tier runlog)"
+                ],
+                stats=stats,
+            )
         errors.append("bathos.db not found — run 'bth compact' first")
         logger.error("bathos.db not found")
         return VerifyResult(
@@ -242,7 +256,8 @@ def verify_warm(catalog_dir: Path) -> VerifyResult:
     cool_fragments = iter_run_fragments(runs_dir) if runs_dir.exists() else []
 
     if cool_fragments and stats.get("runs_count", 0) == 0:
-        warnings.append("Cool fragments exist but runs table is empty — run bth compact")
+        hint = "bathos.db is not read in log mode" if log_mode else "run bth compact"
+        warnings.append(f"Cool fragments exist but runs table is empty — {hint}")
         logger.warning("Cool fragments exist but runs table is empty")
 
     return VerifyResult(

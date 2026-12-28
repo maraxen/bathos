@@ -648,3 +648,41 @@ def test_an_unfinished_sync_does_not_say_all_received(
     with pytest.raises(MachineSyncError):
         sync_machine("box", catalog)
     assert "all received" not in machine_status(catalog)["message"]
+
+
+@pytest.mark.parametrize("with_receipt", [True, False], ids=["receipt", "no-receipt"])
+def test_an_undone_longer_rewrite_reads_as_received(
+    cluster: Path, catalog: Path, capsys: pytest.CaptureFixture[str], with_receipt: bool
+) -> None:
+    from bathos.cli_cyclopts import app
+
+    def command(*args: str) -> tuple[int, str]:
+        code = 0
+        try:
+            app(["sync", *args, "--catalog-dir", str(catalog)], exit_on_error=False)
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+        return code, capsys.readouterr().out
+
+    path = _write_run(cluster, PROJECT_A, "run-a")
+    name = f"{PROJECT_A}/{path.name}"
+    full = path.read_bytes()
+    longer = full.replace(b"completed", b"completeD") + b"x" * 500 + b"\n"
+    command("--machine", "box")
+    if not with_receipt:
+        (machine_root("box") / "receipt.json").unlink()
+    path.write_bytes(longer)
+    code, out = command("--machine", "box")
+    assert code == 1 and "changed on the machine" in out
+
+    path.write_bytes(full)
+    for args in (("--machine", "box"), ("--machine", "box"), ("--status",)):
+        code, out = command(*args)
+        assert code == 0 and "all received" in out, out
+
+    receipt = json.loads((machine_root("box") / "receipt.json").read_text(encoding="utf-8"))
+    assert receipt["segments"][name]["rejected_rewrite"]["remote_bytes"] == len(longer)
+
+    path.write_bytes(longer)
+    code, out = command("--machine", "box")
+    assert code == 1 and "changed on the machine" in out

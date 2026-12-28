@@ -267,8 +267,15 @@ def outcome_provenance(run: Run) -> dict[str, object]:
     }
 
 
+# Every listing is newest first, ties broken by run id, so a LIMIT keeps the newest runs.
+_WARM_NEWEST_FIRST = " ORDER BY timestamp DESC, id"
+# The log index holds `timestamp` as text with the writer's UTC offset: order by the instant.
+_INDEX_NEWEST_FIRST = " ORDER BY TRY_CAST(timestamp AS TIMESTAMPTZ) DESC NULLS LAST, id"
+
+
 def _index_query_runs(catalog_dir: Path, query: str, params: list) -> list[Run]:
     con = connect_read(catalog_dir)
+    con.execute("SET TimeZone='UTC'")  # text without an offset is UTC, not local time
     try:
         cur = con.execute(query, params)
         col_names = [d[0] for d in cur.description]
@@ -363,7 +370,7 @@ def _index_list_runs(
         params.append(status)
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
-    query += f" LIMIT {limit}"
+    query += f"{_INDEX_NEWEST_FIRST} LIMIT {limit}"
     return _index_query_runs(catalog_dir, query, params)
 
 
@@ -396,7 +403,7 @@ def _warm_list_runs(
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
 
-    query += f" LIMIT {limit}"
+    query += f"{_WARM_NEWEST_FIRST} LIMIT {limit}"
 
     cur = con.execute(query, params)
     rows = cur.fetchall()
@@ -887,6 +894,7 @@ def _index_find_runs(
         params.append(slurm_job_id)
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
+    query += _INDEX_NEWEST_FIRST
 
     runs = _index_query_runs(catalog_dir, query, params)
     if since:
@@ -931,6 +939,7 @@ def _warm_find_runs(
 
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
+    query += _WARM_NEWEST_FIRST
 
     cur = con.execute(query, params)
     rows = cur.fetchall()
