@@ -926,6 +926,7 @@ def sprint_audit(hours: int = 24) -> dict:
     from bathos.config import list_registered_projects
 
     projects = list_registered_projects()
+    parity_replays: dict[tuple[str, ...], str] = {}  # one replay per record in this audit
     audit_results: dict = {}
     warnings: list[str] = []
 
@@ -1265,7 +1266,13 @@ def sprint_audit(hours: int = 24) -> dict:
                     if not has_reference_parity:
                         continue
 
-                    parity_result = parity_confound_check(abs_claim_path, db, campaign_id=cid)
+                    parity_result = parity_confound_check(
+                        abs_claim_path,
+                        db,
+                        campaign_id=cid,
+                        catalog_dir=catalog_dir,
+                        replays=parity_replays,
+                    )
                     uncontrolled = [
                         c
                         for c in parity_result.get("confounds", [])
@@ -1279,6 +1286,8 @@ def sprint_audit(hours: int = 24) -> dict:
                             regime_detail = f" [regime scope-differs: {'; '.join(mismatches)}]"
                         elif mismatches:
                             regime_detail = f" [{'; '.join(mismatches)}]"
+                        elif confound.get("flag_reasons"):
+                            regime_detail = f" [{'; '.join(map(str, confound['flag_reasons']))}]"
                         anomalies.append(
                             f"Confirmation campaign '{cname}' ({cid[:8]}) has "
                             f"uncontrolled reference_parity confound "

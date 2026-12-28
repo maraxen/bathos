@@ -38,7 +38,12 @@ import numpy as np
 from bathos.archived_items import read_archived_item_fragments
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityVerifyError
+from bathos.errors import (
+    ParityRecordConfigError,
+    ParityReexecuteError,
+    ParityRunsMissingError,
+    ParityVerifyError,
+)
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
@@ -62,6 +67,7 @@ from bathos.parity.declare import (
     load_declaration_baseline,
     load_declaration_version_meta,
     load_parsed_declaration,
+    parse_declaration_bytes,
 )
 from bathos.parity.discrepancy import (
     collect_discrepancy_run_ids,
@@ -7708,6 +7714,53 @@ def _env_evidence_differences(
     return out
 
 
+def _runs_added_since(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) -> list[str]:
+    """Runs whose evidence the store holds now and that no cell of the stored result names."""
+    if (recorded.get("grade_inputs") or {}).get("evidence_run_ids_filter") is not None:
+        return []  # graded on chosen runs, so an unnamed run may be an older one
+
+    def named(result: Mapping[str, Any]) -> set[str]:
+        return {
+            str(rid)
+            for cell in result.get("cells") or ()
+            if isinstance(cell, Mapping)
+            for rid in cell.get("evidence_run_ids") or ()
+        }
+
+    return sorted(named(replayed) - named(recorded))
+
+
+def _came_from_an_import(path: Path, store: ParityStore) -> bool:
+    """Also for a file edited since ``parity import --out-dir``, whose marker no longer matches."""
+    from bathos.parity.history import IMPORT_MARKER_SUFFIX, is_imported_file
+
+    marker = path.with_name(path.name + IMPORT_MARKER_SUFFIX)
+    return marker.is_file() or is_imported_file(path, store.root / "imported")
+
+
+def _cited_runs_missing(
+    replayed: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+    catalog_dir: Path | None,
+    store: ParityStore,
+    record_id: str,
+    portable_context: PortableReplayContext | None,
+) -> list[str]:
+    """Runs the stored result was graded on that cannot be found here."""
+    cited = [
+        str(row["run_id"])
+        for row in recorded.get("evidence_runs") or ()
+        if isinstance(row, Mapping) and row.get("run_id") and row.get("status")
+    ]
+    problems = "negative_control_problems"
+    if replayed.get(problems) and replayed.get(problems) != recorded.get(problems):
+        by_use = (recorded.get("grade_inputs") or {}).get("nc_run_ids_by_use") or {}
+        cited += [str(rid) for rids in by_use.values() for rid in rids]
+    found = _load_runs_by_id(catalog_dir, cited, portable_context=portable_context)
+    receipts, _ = _load_standalone_runs(store, record_id=record_id)
+    return sorted(set(cited) - set(found) - set(receipts))
+
+
 def _default_result_path(decl_path: Path) -> Path:
     name = decl_path.name
     stem = name[: -len(".parity.bth.toml")] if name.endswith(".parity.bth.toml") else decl_path.stem
@@ -7803,12 +7856,24 @@ def grade_parity_record(
     context_hooks: Sequence[ContextCellHook] = (),
     portable_context: PortableReplayContext | None = None,
     withheld_shas: Collection[str] | None = None,
+    stored_bytes: bytes | None = None,
+    declaration_bytes: bytes | None = None,
 ) -> GradeResult:
-    """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
+    """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d).
+
+    With ``verify``, a claim passes the exact result and declaration it rests on as
+    *stored_bytes* and *declaration_bytes*; the two paths then only say where they belong.
+    """
     if reexecute and not verify:
         raise ParityReexecuteError("--reexecute requires --verify")
+    if not verify and (stored_bytes is not None or declaration_bytes is not None):
+        raise ValueError("stored_bytes and declaration_bytes require verify=True")
     dpath = Path(decl_path).resolve()
-    raw_bytes, declaration = load_parsed_declaration(dpath)
+    if declaration_bytes is None:
+        raw_bytes, declaration = load_parsed_declaration(dpath)
+    else:
+        raw_bytes = declaration_bytes
+        declaration = parse_declaration_bytes(raw_bytes, dpath)
     issues = validate_declaration(declaration)
     if issues:
         raise ParityValidationError(issues)
@@ -7877,9 +7942,9 @@ def grade_parity_record(
     effective_gate_stages = {code: discovered_stages.get(code, "shadow") for code in ACTIVE_G_CODES}
 
     if verify:
-        if not out_p.is_file():
+        if stored_bytes is None and not out_p.is_file():
             raise ParityVerifyError(f"Cannot verify: result file not found at {out_p}")
-        existing_bytes = out_p.read_bytes()
+        existing_bytes = out_p.read_bytes() if stored_bytes is None else stored_bytes
         try:
             existing_obj = json.loads(existing_bytes.decode("utf-8"))
         except Exception as exc:
@@ -8159,6 +8224,30 @@ def grade_parity_record(
         env_only_diffs: list[dict[str, Any]] = []
         if replayed_bytes != existing_bytes:
             # What decided G06/G07 is re-read from the store; name the run and field that changed.
+            added = _runs_added_since(replayed, existing_obj)
+            if added:
+                raise ParityVerifyError(
+                    f"Result verification failed: {out_p} was graded before run "
+                    f"{', '.join(added)} was added: grade again. {regrade_how()}"
+                )
+            # An import never brings the cited runs. If it needs them here, its files were edited.
+            missing = (
+                []
+                if _came_from_an_import(out_p, store)
+                else _cited_runs_missing(
+                    replayed, existing_obj, cat_dir, store, record_id, portable_context
+                )
+            )
+            if missing:
+                raise ParityRunsMissingError(
+                    f"Result verification failed: {out_p} cites run {', '.join(missing)}, which is "
+                    f"neither in the catalog used here ({cat_dir}) nor in a readable receipt. "
+                    "Do not grade again without it. Use the catalog that holds it (--catalog-dir, or "
+                    "catalog_dir in the project's .bth.toml), or bring it here with `bth bundle "
+                    "export` and `bth bundle import`; for a run from parity-run, ingest its bundle "
+                    "again (`bth parity ingest`). If it is lost, run the cell again, then grade and "
+                    "register the new result"
+                )
             changed = _env_evidence_differences(replayed, existing_obj)
             if changed:
                 raise ParityVerifyError(

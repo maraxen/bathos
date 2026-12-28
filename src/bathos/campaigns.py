@@ -2559,7 +2559,9 @@ def _conclude_campaign_impl(
         # Check for uncontrolled reference_parity confounds and downgrade if needed
         from bathos.claim import parity_confound_check
 
-        parity_result = parity_confound_check(abs_path, db, campaign_id=full_id)
+        parity_result = parity_confound_check(
+            abs_path, db, campaign_id=full_id, catalog_dir=catalog_dir
+        )
         parity_confounds = parity_result.get("confounds", [])
 
         for confound in parity_confounds:
@@ -2595,7 +2597,7 @@ def _conclude_campaign_impl(
                     elif regime_status and regime_status != "not_declared":
                         detail = f" (regime_status={regime_status})"
                     flag_reasons = confound.get("flag_reasons") or []
-                    if flag_reasons and not detail:
+                    if flag_reasons and regime_status != "scope-differs":
                         detail = f" ({'; '.join(str(r) for r in flag_reasons)})"
                     print(f"Parity confound check: '{confound['label']}' is uncontrolled{detail}")
                 print("Parity confound check: verdict downgraded to 'confounded'")

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A claim is supported only by a parity result that still verifies.** `campaign attest-parity`, `claim validate`, `campaign conclude`, `sprint-audit` and their MCP tools now replay the cited result as `bth parity grade --verify` does, each time they run. Before, they read the stored result only, so a claim stayed supported after the result file was edited from FAILS to PASSES, after a cited run was lost, after a manifest, the weights or stored arrays changed, or when newer evidence was not graded yet. A result that cannot be replayed on this machine (cited runs missing here, another bathos version, or graded in another store that cannot be replayed here) is no support either; the message says what to do. The replay needs the catalog with the cited runs: give `--catalog-dir`, or set it in the project's `.bth.toml`. Each record is replayed once per command, which adds a few seconds and reads the weights file again.
+- `bth parity grade --verify` says "graded before run X was added: grade again" when evidence was added after the grade. Before, it named an unrelated field (`code_keys`). When a run the result cites is not in the catalog used, it names the run and says how to reach it, not to grade again without it.
+- `campaign conclude` and `sprint-audit` print why a parity record does not support the claim.
+
 ## [0.24.1rc1] - 2026-12-27
 
 ### Upgrading from 0.24.0

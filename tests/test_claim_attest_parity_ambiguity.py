@@ -239,7 +239,7 @@ def test_refuses_single_empty_parity_record_when_other_confound_unbound(
     )
     monkeypatch.setattr(
         claim_mod,
-        "_evaluate_parity_record_for_claim",
+        "_parity_record_support",
         lambda *_a, **_kw: {"refusal_reasons": [], "flag_reasons": [], "passed": True},
     )
 

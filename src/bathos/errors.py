@@ -1451,6 +1451,10 @@ class ParityVerifyError(RuntimeError):
     """Raised when ``bth parity grade --verify`` sees byte divergence on replay."""
 
 
+class ParityRunsMissingError(ParityVerifyError):
+    """``--verify`` found no record of a run that the result cites."""
+
+
 class ParityBackendVersionMismatchError(ParityVerifyError):
     """Raised when ``--verify`` byte divergence coincides with a comparison_backend mismatch."""
 

@@ -147,6 +147,8 @@ bth parity register decl.parity.bth.toml \
 
 A graded result that says `partial (N not run)` has N required cells that never ran. Stored grades keep that verdict, but a claim or campaign will not accept such a record: `bth campaign attest-parity` refuses it, and `bth claim validate` and `bth campaign conclude` flag it (see **bathos-campaigns**). To clear it, run the missing cells, grade again, and register the new result. `bth parity grade` prints the same count on its `graded …` line.
 
+A claim also needs a result that still verifies: those three commands replay it as `grade --verify` does. After new evidence, a lost run or a bathos upgrade, grade again and register before you cite the record.
+
 ### 7. Build, verify, render, and audit the T0–T3 report
 
 ```bash
