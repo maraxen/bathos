@@ -1,17 +1,20 @@
 """One-command parity regrade workflow (`bth parity regrade`, #4120).
 
 Grades a parity record to a new versioned result path, builds a matching versioned report,
-runs ``report diff`` against the previous report (when one exists), stops/refuses on any
+compares it with the previous report, or with the registered result when that report is not
+the registered one's, stops/refuses on any
 verdict, flag, or kind change unless ``--accept-changes`` is passed with a non-empty
 reason, then runs ``audit_parity_record`` and returns a concise structured summary.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import tempfile
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +26,8 @@ from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.graded_by import graded_line
 from bathos.parity.grader import find_stale_declaration_pooled_runs, grade_parity_record
 from bathos.parity.headline import record_headline
+from bathos.parity.history import _synthesize_report_from_result, brought_by_import
+from bathos.parity.ledger import KIND_REGISTRATION, LEDGER_DIRNAME, read_entries
 from bathos.parity.record_audit import audit_parity_record
 from bathos.parity.record_config import (
     ResolvedRecordOptions,
@@ -31,8 +36,13 @@ from bathos.parity.record_config import (
     resolve_record_options,
 )
 from bathos.parity.report import build_parity_report, build_t3_bundle_manifest
-from bathos.parity.report_diff import diff_parity_report_files
-from bathos.parity.store import atomic_write_bytes, require_parity_store, resolve_start_dir
+from bathos.parity.report_diff import diff_parity_report_files, diff_parity_reports
+from bathos.parity.store import (
+    ParityStore,
+    atomic_write_bytes,
+    require_parity_store,
+    resolve_start_dir,
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,10 @@ class RegradeResult:
     stale_declaration_pooled_runs: list[dict[str, Any]]
     #: What the person regrading is told beside the summary: gate folder and missing inputs.
     notes: tuple[str, ...] = ()
+    #: The report file or registered result the new result was compared with; empty for none.
+    compared_with: str = ""
+    #: Why a registered result could not be compared with.
+    not_compared: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         diff_summary = self.diff.get("summary") if isinstance(self.diff, dict) else None
@@ -67,6 +81,8 @@ class RegradeResult:
             "previous_report_path": (
                 str(self.previous_report_path) if self.previous_report_path is not None else None
             ),
+            "compared_with": self.compared_with or None,
+            **({"not_compared": self.not_compared} if self.not_compared else {}),
             "resolved": self.resolved_options.to_dict(),
             "headline": record_headline(self.report),
             "graded_by": graded_line(self.report),
@@ -93,8 +109,10 @@ class RegradeResult:
     def format_summary(self) -> str:
         t0 = display_badge(self.report)[0]
         audit_sha = str(self.audit.get("audit_sha256") or "")[:12]
-        if self.previous_report_path is None:
-            diff_txt = "no previous report"
+        if self.not_compared:
+            diff_txt = f"not compared: {self.not_compared}"
+        elif not self.compared_with:
+            diff_txt = "no previous report or registered result"
         elif any(self.blocking_changes.values()):
             parts = [
                 f"{k}={len(v)}"
@@ -104,6 +122,8 @@ class RegradeResult:
             diff_txt = f"accepted ({', '.join(parts)}; reason={self.accept_reason!r})"
         else:
             diff_txt = "no blocking changes"
+        if self.compared_with:
+            diff_txt += f" against {self.compared_with}"
         return (
             f"regraded {self.record_id}: result={self.result_path}, report={self.report_path}, "
             f"diff={diff_txt}, audit=ok (sha256={audit_sha}) | {t0}"
@@ -124,6 +144,69 @@ _BLOCKING_CHANGE_KEYS: tuple[str, ...] = (
     "dual_display_changes",
     "gate_changes",
 )
+
+
+@dataclass(frozen=True)
+class RegisteredBaseline:
+    """The registered result of a record, as a report that can be compared."""
+
+    result_sha256: str
+    report: dict[str, Any]
+
+    @property
+    def label(self) -> str:
+        return f"the registered result (sha256 {self.result_sha256[:12]})"
+
+
+def registered_baseline(
+    store: ParityStore, record_id: str
+) -> tuple[RegisteredBaseline | None, str]:
+    """``(baseline, why there is none)`` from the store's newest own registration of *record_id*.
+
+    Under any declaration: an amendment does not undo what was registered before it. The reason
+    is empty when nothing was registered here.
+    """
+    brought = brought_by_import(store.root)
+    sha, decl_sha = "", ""
+    for entry in read_entries(store.root):
+        if (
+            entry.kind == KIND_REGISTRATION
+            and entry.record_id == record_id
+            and not brought(store.root / LEDGER_DIRNAME / f"entry_{entry.entry_id}.parquet")
+        ):
+            payload = json.loads(entry.payload)
+            sha, decl_sha = str(payload.get("result_sha256") or ""), entry.declaration_sha256
+    meta = store.root / "registrations" / f"{record_id}.json"
+    if not sha and meta.is_file() and not brought(meta):  # registered without a ledger entry
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            found = json.loads(meta.read_bytes())
+            sha = str(found.get("result_sha256") or "")
+            decl_sha = str(found.get("declaration_sha256") or "")
+    if not sha:
+        return None, ""
+    named = f"the registered result (sha256 {sha[:12]})"
+    try:
+        if not (store.has(sha) and store.has(decl_sha)):
+            return None, f"the parity store does not hold {named} or its declaration"
+        result = json.loads(store.get_bytes(sha))
+        report = _as_report(result, tomllib.loads(store.get_bytes(decl_sha).decode("utf-8")), sha)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return None, f"{named} cannot be read ({exc})"
+    return RegisteredBaseline(sha, report), ""
+
+
+def _reports(path: Path, result_sha256: str) -> bool:
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        return json.loads(path.read_bytes()).get("result_sha256") == result_sha256
+    return False
+
+
+def _as_report(
+    result: Mapping[str, Any], declaration: Mapping[str, Any], sha256: str
+) -> dict[str, Any]:
+    return _synthesize_report_from_result(
+        result_obj=result, declaration=declaration, result_sha256=sha256
+    )
 
 
 def _strip_badge_trailer(text: Any) -> str:
@@ -256,6 +339,8 @@ def regrade_parity_record(
         raise ParityRegradeError(f"Declaration {dpath} is missing [parity].record_id")
 
     prev_report_path: Path | None = None
+    baseline: RegisteredBaseline | None = None
+    not_compared = ""
     if previous_report is not None and str(previous_report).strip():
         prev_cand = Path(previous_report).expanduser().resolve()
         if not prev_cand.is_file():
@@ -265,6 +350,18 @@ def regrade_parity_record(
         prior_reports = discover_record_reports(dpath, eff_record_id)
         if prior_reports:
             prev_report_path = prior_reports[-1][1]
+        reg_store, _ = require_parity_store(
+            explicit=resolved.store, start_dir=resolve_start_dir(dpath)
+        )
+        baseline, not_compared = registered_baseline(reg_store, eff_record_id)
+        # A newer report that was never registered must not stand in for the registered result.
+        if baseline is not None:
+            if prev_report_path and _reports(prev_report_path, baseline.result_sha256):
+                baseline = None
+            else:
+                prev_report_path = None
+        elif not_compared:
+            prev_report_path = None
 
     new_result_path, new_report_path = next_versioned_paths(dpath, eff_record_id)
 
@@ -306,12 +403,22 @@ def regrade_parity_record(
             prev_loaded = json.loads(prev_report_path.read_text(encoding="utf-8"))
             if isinstance(prev_loaded, Mapping):
                 prev_report_obj = prev_loaded
-        blocking = _extract_blocking_changes(diff, prev_report=prev_report_obj, new_report=report)
+        elif baseline is not None:
+            # Both sides are built from their results, so only the results can differ.
+            prev_report_obj = baseline.report
+            new_as_report = _as_report(grade_res.result, decl_data, report["result_sha256"])
+            diff = diff_parity_reports(prev_report_obj, new_as_report)
+        blocking = _extract_blocking_changes(
+            diff,
+            prev_report=prev_report_obj,
+            new_report=report if baseline is None else new_as_report,
+        )
         has_blocking = any(blocking.values())
         if has_blocking and not accept_changes:
             detail = _format_change_details(blocking)
             raise ParityRegradeError(
-                f"Refusing regrade of {eff_record_id}: report diff against {prev_report_path} detected "
+                f"Refusing regrade of {eff_record_id}: the diff against "
+                f"{baseline.label if baseline else prev_report_path} detected "
                 f"changes ({detail}). Pass --accept-changes --reason '<why>' to accept "
                 f"and run audit (no new versioned artifacts were written)."
             )
@@ -380,6 +487,8 @@ def regrade_parity_record(
         result_path=new_result_path,
         report_path=new_report_path,
         previous_report_path=prev_report_path,
+        compared_with=baseline.label if baseline else str(prev_report_path or ""),
+        not_compared=not_compared,
         resolved_options=resolved,
         grade_result=grade_res.result,
         report=report,

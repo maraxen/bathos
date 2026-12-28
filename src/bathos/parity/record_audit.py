@@ -35,6 +35,15 @@ from bathos.errors import AuditUsageError, ParityVerifyError
 from bathos.git import capture_git_state
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
+from bathos.parity.evidence_pins import (
+    CONTROL_ADVICE,
+    PINS_KEY,
+    RECEIPT_ADVICE,
+    control_problems,
+    not_pinned_lines,
+    pins_problem,
+    receipt_problems,
+)
 from bathos.parity.grader import (
     _evidence_stored_at,
     _load_run_supersession_edges,
@@ -2387,6 +2396,10 @@ def _check_negative_controls(
                 if found_rid:
                     referenced_rids.add(found_rid)
 
+    if PINS_KEY in gi_map and pins_problem(gi_map[PINS_KEY]) is None:
+        for line in control_problems(store.root, record_id, gi_map):
+            _add_break(breaks, "NC_EVIDENCE_UNVERIFIED", f"{line}. {CONTROL_ADVICE}")
+
     if referenced_rids and cat_dir.is_dir():
         runs_map = _load_runs_by_id(cat_dir, sorted(referenced_rids))
         standalone_runs, _ = _load_standalone_runs(store, record_id=record_id)
@@ -2902,6 +2915,14 @@ def audit_parity_record(
         breaks=breaks,
     )
 
+    if PINS_KEY in inputs:
+        if bad_pins := pins_problem(inputs[PINS_KEY]):
+            _add_break(breaks, "NC_EVIDENCE_UNVERIFIED", f"{resolved_res_p}: {bad_pins}")
+        else:
+            for line in receipt_problems(store.root, record_id, inputs):
+                _add_break(breaks, "INPUT_SHA_MISMATCH", f"{line}. {RECEIPT_ADVICE}")
+    not_checked = not_pinned_lines(result_obj or {})
+
     disc_checked = _check_discrepancies_and_attributions(
         store=store,
         record_id=record_id,
@@ -2998,6 +3019,7 @@ def audit_parity_record(
         "superseded_runs": superseded_runs_info,
         "superseded_runs_count": len(superseded_runs_info),
         "absent_member_count": absent_count,
+        **({"not_checked": not_checked} if not_checked else {}),
         **({"cleanroom_links": cleanroom_links} if cleanroom_links is not None else {}),
         **(
             {

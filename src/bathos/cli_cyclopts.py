@@ -5417,6 +5417,7 @@ def parity_export_cmd(
             f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
             f"weights_included={info['weights_included']})"
         )
+        _print_not_checked(info.get("not_checked", []))
 
 
 @parity_app.command(name="import")
