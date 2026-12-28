@@ -1724,7 +1724,8 @@ def _validate_use_entry(
                 ValidationIssue(
                     f"{prefix}.output_type",
                     "G01_ENUM",
-                    f"invalid output_type {ot!r}",
+                    f"invalid output_type {ot!r}: use one of "
+                    f"{', '.join(sorted(OUTPUT_TYPES_BASE))}, or 'other:<name>'",
                 )
             )
 

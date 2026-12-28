@@ -144,7 +144,9 @@ def main(argv: list[str] | None = None) -> int:
     out_summary: dict[str, Any] = {
         "bundle_dir": str(res.bundle_dir),
         "record_id": res.record_id,
-        "declaration_sha256": res.declaration_sha256,
+        # A hash of the parsed declaration, not of the file: never comparable with the
+        # declaration_sha256 that `bth parity declare` prints.
+        "canonical_declaration_sha256": res.declaration_sha256,
         "ours_run_id": res.ours_run_id,
         "ref_run_id": res.ref_run_id,
         "reused_units": list(res.reused_units),

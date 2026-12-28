@@ -106,7 +106,7 @@ class ConfoundPayload(_Payload):
     into prefixed fields here and re-nested by the renderer.
 
     ``parity_run_id`` is deliberately absent: it is not author-supplied, it is bound
-    later by ``bth claim attest-parity`` once a literature-parity run exists. Keeping it
+    later by ``bth campaign attest-parity`` once a literature-parity run exists. Keeping it
     off the authoring surface removes a whole class of "already set or TOML format
     mismatch" errors at source.
     """

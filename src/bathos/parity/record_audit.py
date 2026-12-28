@@ -2122,6 +2122,10 @@ def _check_cleanroom_links(
     }
 
 
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _check_negative_controls(
     *,
     store: ParityStore,
@@ -2222,6 +2226,68 @@ def _check_negative_controls(
                 path=str(json_p),
                 run_id=rid_found,
             )
+            return rid_found
+
+        def _fail(message: str, path: Path) -> str:
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"{message}. Restore the file from a copy of the store, or record the control "
+                "again from a new finished run and regrade",
+                path=str(path),
+                run_id=rid_found,
+            )
+            return rid_found
+
+        # From 0.24.0 a control is written twice: the active file of its use and an immutable
+        # snapshot named after its run. Earlier payloads carry no nc_run_id and have no snapshot.
+        copies: list[tuple[Path, Path]] = []
+        if payload.get("nc_run_id"):
+            try:
+                uid = str(payload.get("use_id") or "")
+                nc_id = payload.get("nc_id")
+                active = _nc_path(store, record_id, uid, nc_id=nc_id)
+                snapshot = _nc_path(store, record_id, uid, nc_id=nc_id, nc_run_id=rid_found)
+            except ValueError as exc:
+                return _fail(f"Negative control evidence JSON names an unsafe path: {exc}", json_p)
+            if not snapshot[0].is_file():
+                return _fail(f"Negative control snapshot missing at {snapshot[0]}", snapshot[0])
+            if not active[0].is_file():
+                return _fail(f"Negative control evidence JSON missing at {active[0]}", active[0])
+            try:
+                active_obj = json.loads(active[0].read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                active_obj = None
+            # A control recorded again under a new run legitimately replaces the active file.
+            if (
+                not isinstance(active_obj, Mapping)
+                or str(active_obj.get("nc_run_id") or "") == rid_found
+            ):
+                copies.append((active[0], snapshot[0]))
+                if payload.get("has_npz"):
+                    copies.append((active[1], snapshot[1]))
+        for first, second in copies:
+            for side in (first, second):
+                if not side.is_file():
+                    return _fail(f"Negative control evidence arrays missing at {side}", side)
+            if _file_sha256(first) != _file_sha256(second):
+                return _fail(
+                    f"Negative control evidence at {first} and its snapshot {second} differ "
+                    "(sha256): one of them was changed after the control was recorded",
+                    first,
+                )
+
+        # A --per-input control writes no arrays: its results are in the JSON compared above.
+        if payload.get("has_npz") is False:
+            specs = payload.get("cell_specs") or ()
+            if not payload.get("per_input") and not any(
+                isinstance(cs, Mapping) and cs.get("per_input") for cs in specs
+            ):
+                return _fail(
+                    f"Negative control evidence at {json_p} holds neither arrays nor per-input "
+                    "results",
+                    json_p,
+                )
             return rid_found
         if not npz_p.is_file():
             _add_break(

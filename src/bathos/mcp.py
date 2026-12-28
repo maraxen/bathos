@@ -8524,6 +8524,7 @@ def claim_scaffold_tool(
 
     Returns the path where the template was written.
     """
+    from bathos.campaigns import ensure_base_tables
     from bathos.claim import scaffold_claim
 
     ws = _resolve_live_workspace_root(workspace_root)
@@ -8533,6 +8534,7 @@ def claim_scaffold_tool(
     if not db_path.exists():
         return {"error": _missing_catalog_message(db_path, cat_dir, project_root=ws)}
 
+    ensure_base_tables(cat_dir)
     db = connect_read(cat_dir)
     try:
         claim_path = scaffold_claim(campaign_id, db, ws)
@@ -8590,6 +8592,9 @@ def claim_validate_tool(
                 if catalog_dir
                 else _get_catalog_dir(None, project_root=ws_root)
             )
+            from bathos.campaigns import ensure_base_tables
+
+            ensure_base_tables(cat_dir)
             if catalog_readable(cat_dir):
                 db = connect_read(cat_dir, read_only=True)
         except Exception as exc:
@@ -9114,8 +9119,9 @@ def claim_author_tool(
                     "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.CATALOG_ERROR],
                 }
 
-            from bathos.campaigns import CampaignError, _resolve_campaign_id
+            from bathos.campaigns import CampaignError, _resolve_campaign_id, ensure_base_tables
 
+            ensure_base_tables(cat_dir)
             db = connect_read(cat_dir)
             try:
                 full_id = _resolve_campaign_id(db, campaign_id)
@@ -12143,6 +12149,8 @@ def parity_register_tool(
             "Result JSON retains ledger_entry_id=null to preserve result_sha256 and "
             "`bth parity grade --verify` replay invariants; query via `parity_where_registered`."
         ),
+        "headline": res.headline,
+        "claim_note": res.claim_note,
         "environment_differences": list(res.environment_differences),
         **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
         **(

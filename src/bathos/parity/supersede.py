@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,7 @@ class SupersedeReport:
     proposed_edges: list[dict[str, Any]]
     unpaired_candidates: list[dict[str, Any]]
     recorded_edges: list[dict[str, Any]]
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +59,7 @@ class SupersedeReport:
             "proposed_edges": self.proposed_edges,
             "unpaired_candidates": self.unpaired_candidates,
             "recorded_edges": self.recorded_edges,
+            "warnings": self.warnings,
         }
 
 
@@ -95,6 +97,50 @@ def _run_failed_gate_reasons(run: Run | None) -> list[str]:
     if env_comp and env_comp != "complete":
         reasons.append(f"env_completeness:{env_comp}")
     return reasons
+
+
+def _edge_ignored_because(old_id: str, new_id: str, runs: Mapping[str, Run]) -> str:
+    """Why grade does not apply the edge ``old -> new``, or "" when nothing here says so.
+
+    A replaced run that nobody holds is judged by when its evidence was stored, which the edge
+    is checked against when it is recorded.
+    """
+    new, old = runs.get(new_id), runs.get(old_id)
+    if new is None:
+        return f"the replacement {new_id} cannot be found"
+    if old is not None and not _is_strictly_later(new, old):
+        return (
+            f"{new_id} did not start after {old_id}, and only a later run replaces one; run the "
+            "cell again and supersede with the new run"
+        )
+    return ""
+
+
+def uncounted_supersessions(result: Mapping[str, Any], catalog_dir: str | Path | None) -> list[str]:
+    """One line for each supersession edge on a counted run that the grade did not apply."""
+    cells = [c for c in result.get("cells") or () if isinstance(c, Mapping)]
+    cat_dir = _resolve_catalog_dir(catalog_dir)
+    edges = [e for e in _load_run_supersession_edges(cat_dir) if e[2].strip() and e[0] != e[1]]
+    ids = {rid for old, new, _ in edges for rid in (old, new)}
+    if not cells or not ids:
+        return []
+    runs = _load_runs_by_id(cat_dir, sorted(ids))
+    lines: list[str] = []
+    for cell in cells:
+        counted = set(cell.get("evidence_run_ids") or ())
+        applied = set(cell.get("superseded_run_ids") or ())
+        for old, new, _reason in edges:
+            if old not in counted or old in applied:
+                continue
+            why = _edge_ignored_because(old, new, runs)
+            if not why and new not in counted:
+                why = f"{new} has no evidence for this cell"
+            lines.append(
+                f"SUPERSESSION DOES NOT COUNT [{str(cell.get('cell_id'))[:12]}]: {old} -> {new}: "
+                f"{why or 'the replacement is not a usable run of this project'}. "
+                f"Run {old} is still counted."
+            )
+    return lines
 
 
 def supersede_parity_runs(
@@ -190,10 +236,16 @@ def supersede_parity_runs(
     runs_by_id = _load_runs_by_id(cat_dir, all_rids) if all_rids else {}
     validity_by_id = resolve_validity(all_rids, cat_dir) if all_rids else {}
     existing_edges = _load_run_supersession_edges(cat_dir)
+    successors = sorted({sid for eid, sid, _ in existing_edges if eid in cells_by_run})
+    edge_runs = {**runs_by_id, **(_load_runs_by_id(cat_dir, successors) if successors else {})}
     superseded_by_map: dict[str, list[str]] = {}
+    ignored_edges: set[str] = set()
     for eid, sid, rsn in existing_edges:
         if rsn.strip() and eid in cells_by_run:
-            superseded_by_map.setdefault(eid, []).append(sid)
+            if _edge_ignored_because(eid, sid, edge_runs):
+                ignored_edges.add(eid)
+            else:
+                superseded_by_map.setdefault(eid, []).append(sid)
 
     run_rows: list[dict[str, Any]] = []
     run_meta_by_id: dict[str, dict[str, Any]] = {}
@@ -212,6 +264,10 @@ def supersede_parity_runs(
         outcome = str(getattr(run, "outcome", None) or "") if run is not None else ""
         ts = str(getattr(run, "timestamp", None) or "") if run is not None else ""
 
+        # The catalog calls any run with an edge superseded; grade ignores some of those edges.
+        only_ignored = rid in ignored_edges and not superseded_by_map.get(rid)
+        if only_ignored and val is not None and val.state == "superseded":
+            val = None
         already_superseded = bool(superseded_by_map.get(rid)) or (
             val is not None and val.state == "superseded"
         )
@@ -270,7 +326,9 @@ def supersede_parity_runs(
         and r["outcome"] not in ("fail", "invariant_fail", "invalid_measurement")
         and r["run_id"] in runs_by_id
         and not (
-            (val_entry := validity_by_id.get(str(r["run_id"]))) is not None and val_entry.is_hidden
+            (val_entry := validity_by_id.get(str(r["run_id"]))) is not None
+            and val_entry.is_hidden
+            and not (val_entry.state == "superseded" and str(r["run_id"]) in ignored_edges)
         )
     ]
 
@@ -320,6 +378,7 @@ def supersede_parity_runs(
     clean_reason = reason.strip()
 
     recorded_edges: list[dict[str, Any]] = []
+    warnings: list[str] = []
     if wants_record:
         if not clean_reason:
             raise ParitySupersedeError(
@@ -399,6 +458,14 @@ def supersede_parity_runs(
                 known_ids=known,
             )
             recorded_edges.append(edge.to_dict())
+            why = _edge_ignored_because(
+                old_rid, new_rid, _load_runs_by_id(cat_dir, [old_rid, new_rid])
+            )
+            if why:
+                warnings.append(
+                    f"supersession {old_rid} -> {new_rid} is recorded but does not count in a "
+                    f"grade: {why}. Run {old_rid} is still counted."
+                )
 
     return SupersedeReport(
         record_id=eff_record_id,
@@ -409,4 +476,5 @@ def supersede_parity_runs(
         proposed_edges=proposed_edges,
         unpaired_candidates=unpaired_candidates,
         recorded_edges=recorded_edges,
+        warnings=warnings,
     )

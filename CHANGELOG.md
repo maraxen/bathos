@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parity-run` 0.1.1 records the file and commit of the program it started.
 
 ### Fixed
+- `bth parity audit` no longer asks a `--per-input` negative control for arrays that it does not write. The audit now compares each control's file with its recorded snapshot by sha256, so an edited, missing or empty control is reported for both kinds.
+- `bth campaign`, `bth claim` and their MCP tools no longer fail with "Table with name campaigns does not exist" on a `bathos.db` that only parity had written; the database is compacted first.
+- `bth parity register` prints the headline of what it registered (also in `--json` and the MCP tool), and says when a result gives no claim support. It still exits 0.
+- `bth parity grade` prints one `NOT PASSED` line, with the flags, for each cell that did not pass, and says when a supersession edge does not count and why. `bth parity supersede` warns when it records such an edge and no longer lists the run as superseded.
+- `bth parity grade --verify` names the run whose evidence was added after the result was graded.
+- `parity-run` prints its hash of the parsed declaration as `canonical_declaration_sha256`, so that it is not compared with the file hash of `bth parity declare`.
+- An invalid `output_type` error lists the valid values.
 - **`bth verify` in log mode no longer fails for want of `bathos.db`.** The switch renames it to `bathos.db.frozen`, so the warm tier now says in one line that it does not apply, and passes. A `bathos.db` that is there is still checked. The empty-table warning no longer advises `bth compact` in log mode.
 - **`bth outputs summary` reads the log index** instead of answering "not yet compacted" with no rows in log mode.
 - **`bth ls --limit` could leave out newer runs.** `ls`, `find` and the other run listings are now newest first, by the instant and not the written text, with ties broken by run id. A campaign's approval packet no longer misses premises of runs older than the last 200.

@@ -7909,6 +7909,22 @@ def environment_note(environment_differs: Sequence[Mapping[str, Any]]) -> str:
     return f"VERIFIED (environment differs: {listed})"
 
 
+def _runs_added_since(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) -> list[str]:
+    """``cell <id>: run <id>`` for each run the replay reads that the stored result did not."""
+    old = {
+        str(c.get("cell_id")): {str(r) for r in c.get("evidence_run_ids") or ()}
+        for c in recorded.get("cells", [])
+        if isinstance(c, Mapping)
+    }
+    return [
+        f"cell {str(cell.get('cell_id'))[:12]}: run {run_id}"
+        for cell in replayed.get("cells", [])
+        if str(cell.get("cell_id")) in old
+        for run_id in cell.get("evidence_run_ids") or ()
+        if str(run_id) not in old[str(cell.get("cell_id"))]
+    ]
+
+
 def _env_evidence_differences(
     replayed: Mapping[str, Any], recorded: Mapping[str, Any]
 ) -> list[str]:
@@ -8509,6 +8525,13 @@ def grade_parity_record(
         env_only_note: str | None = None
         env_only_diffs: list[dict[str, Any]] = []
         if replayed_bytes != existing_bytes:
+            added = _runs_added_since(replayed, existing_obj)
+            if added:
+                raise ParityVerifyError(
+                    f"Result verification failed: evidence was added after {out_p} was graded: "
+                    f"{'; '.join(added)}. Grade the record again (`bth parity grade <declaration>`) "
+                    "and verify the new result" + _withheld_note(out_p, store.root)
+                )
             # What decided G06/G07 is re-read from the store; name the run and field that changed.
             added = _runs_added_since(replayed, existing_obj)
             if added:
