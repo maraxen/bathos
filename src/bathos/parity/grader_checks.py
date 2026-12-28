@@ -1194,7 +1194,11 @@ def run_reexecution(
 
     updated_payload["cells"] = cells
     if "headline_counts" in updated_payload:  # a changed verdict changes what is counted
-        updated_payload["headline_counts"] = headline_counts(cells)
+        weak = updated_payload["headline_counts"].get("relaxed_gates")
+        updated_payload["headline_counts"] = {
+            **headline_counts(cells),
+            **({"relaxed_gates": weak} if weak else {}),
+        }
     updated_payload["clauses"] = clauses
     updated_payload["gates"] = gates
     updated_payload["cell_counts"] = merged_counts

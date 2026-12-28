@@ -216,6 +216,8 @@ A passing result says what is missing beside the pass word. The stored clause va
 | `PASSES (base chain-a-v1 coverage unknown: regrade)` | A chained record graded before 0.24.1 did not keep what its base missed. Regrade it. Where the base result cannot be read from this store the text says `restore its base result, then regrade`. |
 | `PASSES (coverage unknown: regrade)` | A result of 0.24.0 or earlier that can be read two ways about which cells it counted, or the `as registered` side of any dual display graded before 0.24.1. Regrade it. |
 | `PASSES (2 inputs refused by the port)` | A passing per-input use tolerated port refusals (`refused by one side` when a 0.24.0 result cannot say which). |
+| `PASSES (1 input refused by both)` | Both sides refused it, as `rejects_with` declares: nothing was compared on it. |
+| `PASSES (weaker gate stages than shipped: G01)` | The grade read a gate folder that lowers these gates below what bathos ships. |
 
 In a dual display each side counts its own gaps: the `as registered` text names what the registered declaration's run missed, even where an amendment dropped those inputs or cells.
 

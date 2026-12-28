@@ -48,6 +48,7 @@ from bathos.parity.grader import (
     grade_parity_record,
     serialize_result,
 )
+from bathos.parity.input_store import not_held_note
 from bathos.parity.ledger import (
     KIND_REGISTRATION,
     ParityLedgerEntry,
@@ -87,6 +88,8 @@ class RegisterResult:
     ledger_entry: ParityLedgerEntry | None
     environment_differences: tuple[str, ...] = ()
     registered_ledger_entry_id: str | None = None
+    #: A line about inputs the parity store does not hold, when the result names any.
+    inputs_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -363,6 +366,7 @@ def register_parity_record(
         ledger_entry=ledger_entry,
         environment_differences=env_diffs,
         registered_ledger_entry_id=eff_entry_id,
+        inputs_note=not_held_note(verified_result),
     )
 
 

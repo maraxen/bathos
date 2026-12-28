@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Without `rejects_with`, a stored refusal is a crash.** A per-input status `rejected` that the script wrote was believed when the use declared no `rejects_with` list (or an empty one), so the cell could pass. It now counts as `crashed`, whoever wrote it, and the reason names the exception and says how to declare it (before any result is recorded). With a list declared nothing changes.
+- **A refusal by both sides is named** (`PASSES (1 input refused by both)`), on every surface that shows the headline. A use in which no counted cell compared an output is no longer passed by refusals: its refusal-only cells are `inconclusive`. A cell of refusals beside a comparing cell of the same use still passes.
+- **A lost or altered input is refused.** A result records which of the inputs its evidence names the parity store held (`grade_inputs.inputs_held`, `inputs_not_held`). `grade --verify` and `register` refuse when a held input is missing, or any named input's stored bytes are altered, and say which file to restore. Inputs withheld from an import may be missing. A fresh `grade` does not fail: it prints a note, and keeps an input held that an earlier result of the record held. `regrade` and `report`, which verify the result they build on, refuse. An input that was never stored (named by digest only) is noted by `grade`, `register` and the report. A result graded before this records nothing and is not checked for lost inputs.
+- **A gate folder near the declaration no longer decides how a result is verified.** `--verify`, `register` and `import` use the gate stages stored in the result (an explicit `--mode-state-dir` still overrides). A fresh grade that reads stages from a folder other than the shipped one prints that folder, and a result graded with any gate weaker than shipped says so in its headline (`weaker gate stages than shipped: ...`).
+
 ## [0.24.1rc1] - 2026-12-27
 
 ### Upgrading from 0.24.0

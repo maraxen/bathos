@@ -4232,6 +4232,8 @@ def parity_grade_cmd(
             print("result_verified: true")
         print(graded_line(res.stored_result or res.result))
         _print_not_checked(unchecked)
+        for note in res.input_notes:
+            print(f"INPUTS: {note}")
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -4258,6 +4260,10 @@ def parity_grade_cmd(
             summary += f" · partial ({not_run_total} not run)"
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
         print(graded_line(res.result))
+        if res.gate_stage_folder:
+            print(f"GATE STAGES: read from {res.gate_stage_folder}, not the shipped defaults")
+        for note in res.input_notes:
+            print(f"INPUTS: {note}")
         rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
         if rule in LOOSER_SAME_AGENT_RULES:
             print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
@@ -4380,6 +4386,8 @@ def parity_regrade_cmd(
         if res.resolved_options.from_config or record.strip():
             print(res.resolved_options.format_summary())
         print(res.format_summary())
+        for note in res.notes:
+            print(note)
         for sp in res.stale_declaration_pooled_runs:
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "
@@ -4597,6 +4605,7 @@ def parity_register_cmd(
             "`bth parity grade --verify` replay invariants; query via `bth parity where-registered`."
         ),
         "environment_differences": list(res.environment_differences),
+        **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
         **({"not_checked": unchecked} if unchecked else {}),
     }
     if json_out:
@@ -4614,6 +4623,8 @@ def parity_register_cmd(
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
         _print_not_checked(unchecked)
+        if res.inputs_note:
+            print(f"INPUTS: {res.inputs_note}")
         print(
             "note: result JSON keeps ledger_entry_id=null to preserve result_sha256 / --verify; "
             "run `bth parity where-registered <result>` to inspect registration.",

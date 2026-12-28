@@ -17,7 +17,9 @@ from bathos.parity.headline import (
     cells_not_run,
     coverage_unknown,
     inputs_not_run,
+    own_counts,
     port_refusals,
+    relaxed_gates,
 )
 from bathos.parity.schema import (
     ALL_G_CODES,
@@ -716,14 +718,21 @@ def _missing_from_base(base_result: Mapping[str, Any]) -> dict[str, Any]:
 
     ``not_run`` is always present: a chained base without it was graded before 0.24.1.
     """
-    refused, one_side = port_refusals(base_result)
+    refused, one_side, both = port_refusals(base_result)
+    weak = relaxed_gates(own_counts(base_result), base_result)
     not_run = cells_not_run(base_result)
     own = {"not_run": not_run, "inputs_not_run": inputs_not_run(base_result)}
     if coverage_unknown(base_result):
         own["unknown"] = True
     gaps = [{"record_id": base_result.get("record_id"), **{k: v for k, v in own.items() if v}}]
     gaps = [g for g in gaps if len(g) > 1] + [dict(g) for g in base_gaps(base_result)]
-    counts = {"gaps": gaps, "port_refusals": refused, "one_side_refusals": one_side}
+    counts = {
+        "gaps": gaps,
+        "port_refusals": refused,
+        "one_side_refusals": one_side,
+        "both_refusals": both,
+        "relaxed_gates": weak,
+    }
     return {"not_run": not_run, **{k: v for k, v in counts.items() if v}}
 
 
