@@ -1,0 +1,23 @@
+{
+  "case_id": "g24_pos_04_reference_called_during_ours",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 defect: the g24_dispatch witness records reference calls during the port's call. Added for 0.24.1rc2 by the release session, in place of g24_pos_01.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "dispatch_count": 4,
+            "delegated_to_reference": false,
+            "reference_calls_during_ours": 3,
+            "passed": false
+          }
+        }
+      }
+    }
+  }
+}

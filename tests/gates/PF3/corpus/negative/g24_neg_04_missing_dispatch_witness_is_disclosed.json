@@ -1,0 +1,16 @@
+{
+  "case_id": "g24_neg_04_missing_dispatch_witness_is_disclosed",
+  "family": "PF3",
+  "expected_positive": false,
+  "label_source": "at_work",
+  "author_session_id": "wp35e-non-implementer-261209",
+  "description": "G24 clean: a reference_implementation comparison without witnesses.g24_dispatch is disclosed under 'cannot establish' and does not fail. Was g24_pos_01, labelled a defect; relabelled for 0.24.1rc2 after the owner's decision of 2026-12-28 that what is merely not shown passes and is said.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {}
+      }
+    }
+  }
+}
