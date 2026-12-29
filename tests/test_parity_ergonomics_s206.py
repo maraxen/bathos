@@ -690,7 +690,19 @@ def test_supersede_workflow_and_stale_decl_grade_output(
 
     grade_after = cli_runner.invoke(cli_app, ["parity", "grade", "--record", "sup-rec-v1"])
     assert grade_after.exit_code == 0, grade_after.output
-    assert "r-old-decl" not in grade_after.output
+    # No longer pooled or warned about: the only line that names it says that it was replaced.
+    named = [line for line in grade_after.output.splitlines() if "r-old-decl" in line]
+    assert len(named) == 1, grade_after.output
+    assert named[0].startswith("Superseded runs (1), replaced by later runs: r-old-decl.")
+    assert "cites declaration" not in grade_after.output
+    graded = json.loads(
+        cli_runner.invoke(
+            cli_app, ["parity", "supersede", "--record", "sup-rec-v1", "--json"]
+        ).output
+    )
+    pooling = {r["run_id"]: r["current_pooling"] for r in graded["evidence_runs"]}
+    assert not pooling["r-old-decl"].startswith("pooled"), pooling
+    assert pooling["r-new-decl"] == "pooled"
 
 
 def test_supersede_ignores_unhealthy_replacement_targets(
