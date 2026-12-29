@@ -71,6 +71,14 @@ def not_shown_blocks(_ref_kind: str, _manifest: Mapping[str, Any]) -> bool:
 
 #: What to do about a reason, by a part of its text. The first match counts.
 _STEPS = (
+    ("cannot be told apart", "Check that identity commit is the commit that the reference ran from."),
+    (
+        "call of the reference",
+        "Record the reference by calling its own function directly in "
+        'compared_call(side="reference"), in this process and thread. Its files must lie outside '
+        "[implementation] paths, and a declared entrypoint must name that function. If it can only "
+        "run in another process or thread, this stays unknown.",
+    ),
     ("does not say which code", _MEASURE),
     ("no call of the port is recorded", _MEASURE),
     ("from no repository or installed package", "Commit that file and run the cell again."),
@@ -91,12 +99,25 @@ _STEPS = (
         "unknown.",
     ),
     ("no function of a", "Call the port through a function of a module in its repository."),
-    ("cannot be told apart", "Check that identity commit is the commit that the reference ran from."),
     (
-        "is also the file with the declared",
-        "If the port may use that file, declare the reference's entrypoint and record its call; if "
-        "not, take the file out of [implementation] paths or out of the port's call.",
+        "that was loaded when",
+        "If it is a copy of the reference, the port must not run it; if not, keep one file of it.",
     ),
+    (
+        "[implementation] paths is not declared",
+        "List the port's files, and none of the reference's, in [implementation] paths.",
+    ),
+    (
+        "ran on the reference's side too",
+        "If it is a helper of neither side, move it to a package that both sides use installed. If "
+        "one file holds both sides, split it. If the reference is an older version of the port, "
+        "declare kind own_prior_version. Otherwise the port must not run it.",
+    ),
+    (
+        "has the declared executable_sha256",
+        "The port must not run that file. If it is not the reference's, correct executable_sha256.",
+    ),
+    ("of a third repository", "Install that repository as a package."),
     (
         "[implementation] paths",
         "If that file is the port's, add it to [implementation] paths; if not, pass the port's own "
@@ -195,6 +216,8 @@ class _Sides:
         self.impl_repo = repo_sha256(impl.get("repo"))
         self.impl_paths = tuple(str(p).strip("/") for p in impl.get("paths") or ())
         self.run_commit = run_commit.strip().lower()
+        #: Set where missing paths have a line of their own (:func:`_not_kept_apart`).
+        self.told_by_paths = False
         #: The port and the reference live in one repository.
         self.shared = (self.repo is not None and self.repo == self.impl_repo) or (
             self.run_commit in self.commits
@@ -220,6 +243,13 @@ class _Sides:
 
     def is_entrypoint(self, name: str) -> bool:
         return bool(self.entrypoint) and name.replace(":", ".") == self.entrypoint
+
+    def is_entry_module(self, path: str) -> bool:
+        """Whether *path* is the file of the declared entrypoint's module."""
+        name = self.entry_module.replace(".", "/")
+        return bool(name) and any(
+            f"/{path}".endswith(f"/{name}{end}") for end in (".py", "/__init__.py")
+        )
 
     def is_port_path(self, path: str) -> bool:
         return any(path == p or path.startswith(p + "/") for p in self.impl_paths)
@@ -272,7 +302,7 @@ class _Sides:
         # The port and the reference share a repository, and this is the reference's commit.
         if self.run_commit and self.run_commit not in self.commits:
             return "unclear", f"{what}, the reference's and not the run's"
-        if self.impl_paths:
+        if self.impl_paths or self.told_by_paths:
             return "port", what
         return "unclear", (
             f"{what}, which holds both the port and the reference; [implementation] paths does not "
@@ -310,10 +340,6 @@ def _entry(call: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, str, str,
     return origin, str(entry.get("qualname") or ""), path, str(sha or "")
 
 
-#: Folders in which a project keeps unmodified libraries of others.
-_CARRIED = {"_vendor", "vendor", "vendored", "third_party", "thirdparty", "extern", "externals"}
-
-
 class _Reference:
     """What the recorded call of the reference ran, and what its sealed dump says was loaded."""
 
@@ -325,6 +351,7 @@ class _Reference:
         loaded: Iterable[Mapping[str, Any]] = (),
     ) -> None:
         self.sides, self.kind = sides, kind
+        self.calls = list(calls)
         #: sha256 to path (None when only declared) of the files that hold the reference's code.
         self.files: dict[str, str | None] = {sides.entry_sha: None} if sides.entry_sha else {}
         self.libraries: set[tuple[str, ...]] = set()
@@ -335,7 +362,7 @@ class _Reference:
         self.tops = {sides.entrypoint.partition(".")[0]} - {""}
         self.recorded = self.found = False
         self.measured = True
-        for call in calls:
+        for call in self.calls:
             self.recorded = True
             run = call.get("code_run")
             if not isinstance(run, Mapping) or run.get("status") != "measured":
@@ -368,8 +395,6 @@ class _Reference:
         self.loaded: dict[str, str] = {}
         #: Files of the declared upstream that the dump lists as loaded.
         self.upstream: set[str] = set()
-        #: Libraries that the reference's repository carries: named, but not taken for the reference.
-        self.carried: dict[str, str] = {}
         for source in loaded:
             urls = set(source.get("repo_sha256s") or ())
             for file_sha, where in _files(source).items():
@@ -381,12 +406,41 @@ class _Reference:
                 ):
                     self.files.setdefault(file_sha, where)
                     self.upstream.add(file_sha)
-        if kind == "sealed_dump" and not sides.shared:
-            for file_sha, carried in list(self.files.items()):
-                parts = (carried or "").lower().split("/")[:-1]
-                if file_sha not in self.entry_files and _CARRIED & set(parts):
-                    self.carried[file_sha] = str(carried)
-                    del self.files[file_sha]
+        #: Files that are the reference itself: a recorded call entered them, or they are declared.
+        self.itself = self.entry_files | ({sides.entry_sha} - {""})
+        self.itself |= {sha for sha, path in self.files.items() if sides.is_entry_module(path or "")}
+        #: One repository holds both sides, so commit and repository do not tell them apart.
+        self.one_repository = kind != "own_prior_version" and (sides.shared or self._vendored())
+        sides.told_by_paths = self.one_repository
+
+    def _vendored(self) -> bool:
+        """Whether the declared file ran from the port's repository, and nothing from elsewhere."""
+        if self.kind == "sealed_dump":  # there the loaded files tell, see _Sides.join
+            return False
+        whose = {
+            sides_say
+            for call in self.calls
+            for source in _sources(call)
+            for sha, path in _files(source).items()
+            if sha in self.files
+            for sides_say in [self.sides.place(source, "", path)[0]]
+        }
+        return bool(whose) and REFERENCE not in whose and "port" in whose
+
+    def is_itself(self, call: Mapping[str, Any], sha: str) -> bool:
+        """Whether an equal file in the port's *call* is shown to be the reference, not a library.
+
+        It is the file that a recorded call entered or the declaration names, or *call* ran all of the
+        reference that a fully measured call of the reference ran.
+        """
+        return sha in self.itself or any(self._all_ran(call, theirs) for theirs in self.calls)
+
+    def _all_ran(self, ours: Mapping[str, Any], theirs: Mapping[str, Any]) -> bool:
+        run = theirs.get("code_run")
+        if not isinstance(run, Mapping) or run.get("status") != "measured":
+            return False
+        ran = {(fn, sha) for fn, sha in _functions_by_content(theirs) if sha in self.files}
+        return bool(ran) and ran <= _functions_by_content(ours)
 
     def ran_the_same(self, call: Mapping[str, Any]) -> bool:
         """Whether *call* and the reference's call, both fully measured, ran the same functions."""
@@ -452,10 +506,14 @@ def _functions(
                 yield source, str(fn.get("name") or ""), str(fn.get("path") or "")
 
 
-def _named(items: Iterable[str]) -> str:
+def _few(items: Iterable[str]) -> list[str]:
     unique = list(dict.fromkeys(items))
-    more = f" and {len(unique) - _MAX_NAMED} more" if len(unique) > _MAX_NAMED else ""
-    return "; ".join(unique[:_MAX_NAMED]) + more
+    more = [f"{len(unique) - _MAX_NAMED} more"] if len(unique) > _MAX_NAMED else []
+    return unique[:_MAX_NAMED] + more
+
+
+def _named(items: Iterable[str]) -> str:
+    return "; ".join(_few(items))
 
 
 def _files_read(calls: Iterable[Mapping[str, Any]]) -> Iterator[tuple[Mapping[str, Any], str, str]]:
@@ -614,10 +672,16 @@ def _judge_code(
     unclear: list[str] = []
     said: set[str] = set()
     others: dict[str, None] = {}
+    equal: dict[str, None] = {}
     for call in ours:
         origin, name, file, sha = _entry(call)
         whose, what = sides.place(origin, name, file) if origin else ("", "")
-        if whose != REFERENCE and ref.holds(sha, name, file, whose):
+        from_package = (origin or {}).get("kind") == "package"
+        if (
+            whose != REFERENCE
+            and ref.holds(sha, name, file, whose)
+            and (not from_package or ref.is_itself(call, sha))
+        ):
             whose, what = REFERENCE, _same_content(sha)
         if whose == REFERENCE:
             taken.append(f"the call recorded as the port's is {name} in {file} ({what})")
@@ -643,7 +707,7 @@ def _judge_code(
             said.add(f"it ran {name}, from no repository or installed package")
             entered.append(f"the function that it enters, {name}, is not the port's ({of})")
         for source in _sources(call):
-            _judge_source(call, source, sides, ref, (name, file), taken, unclear, others, entered)
+            _judge_source(call, source, sides, ref, (name, file), taken, unclear, others, equal)
         if isinstance(run, Mapping) and run.get("no_file"):
             made = [str(n) for n in run["no_file"]]
             made = [n for n in made if n != "<module>"] or made
@@ -655,7 +719,7 @@ def _judge_code(
             for _call, read, path in _files_read([call])
             if ref.holds(read, "", path, "other")
         )
-        if _nothing_of_its_own(call, sides, ref):
+        if _nothing_of_its_own(call, ref):
             unclear.append(
                 "every function and file of a repository that it ran also ran in the reference's call"
             )
@@ -687,48 +751,56 @@ def _judge_code(
             "own, and run the cell again.",
         )
 
-    reasons = entered + [
-        line
-        for line in _why_not_shown(ref, ref_kind, ours) + unclear
-        if line not in said  # of the function that the call enters
-    ]
     witness = g24_witness(manifest)
-    note = _not_checked(code, ref) if ref_kind == "sealed_dump" else ""
+    limits = _why_not_shown(ref, ref_kind, ours) + unclear
+    seen = _not_kept_apart(sides, ref, ours) + entered
+    if ref.one_repository or not _is_counter(witness):  # a counter stands in for a measurement only
+        seen += [line for line in limits if line not in said]  # of the function that the call enters
+    reasons = list(dict.fromkeys(seen))
+    note = ""
+    if ref_kind == "sealed_dump":
+        note = _not_checked(code, ref)
+    elif ref_kind != "own_prior_version" and not _from_parity_run(manifest):
+        note = _partly_seen(ref)
     after = f" Also, {note}" if note else ""
-    beside = ""
+    also: list[str] = []
     if others:
-        beside = f"it also ran {', '.join(others)}, " + (
-            "which is not known to be the port's and did not run in the reference's call."
-            if ref.recorded
-            else "which is not known to be the port's, and no call of the reference is recorded to "
-            "compare it with."
+        also.append(
+            f"it also ran {', '.join(others)}, which is not known to be the port's"
+            + (
+                " and is not among the packages and repositories recorded in the reference's call."
+                if ref.recorded
+                else ", and no call of the reference is recorded to compare it with."
+            )
         )
-    if not reasons or (_is_counter(witness) and not entered):
-        started = "a function of the port's repository ran"
-        in_both = [
-            "{1} in {2}".format(*_entry(call))
-            for call in ours
-            if not any(sides.is_port_path(path) for _source, _fn, path in _functions(call))
-        ]
-        if sides.shared and in_both:  # it may be the reference's function
-            started = f"the call entered {_named(in_both)}, in the repository that holds both sides"
-        if not beside:
+    if equal:
+        also.append(
+            f"it ran {_named(equal)}. That may be a library that both sides carry, or a part of the "
+            "reference. If it is a library, let the port use its installed package, which is listed "
+            "as other code; if it is a part of the reference, the port must not run it."
+        )
+    if not reasons:
+        if not also:
             return (
-                OwnPath(SHOWN, f"{started}, but {note}", _OTHER_LINE_START)
+                OwnPath(
+                    SHOWN, f"a function of the port's repository ran, but {note}", _OTHER_LINE_START
+                )
                 if note
                 else OwnPath(SHOWN)
             )
+        if not equal:
+            also.append("Nothing to do unless some of it is a copy of the reference.")
         return OwnPath(
             SHOWN,
-            f"{started}, and {beside} Nothing to do unless some of it is a copy "
-            f"of the reference.{after}",
+            f"a function of the port's repository ran, and {_sentences(also)}{after}",
             _OTHER_LINE_START,
         )
+    beside = f" {_sentences(also, capital=True)}" if also else ""
     if witness is not None and not _is_counter(witness):
         return OwnPath(
             DECLARED,
             "the g24_dispatch witness was declared by the user, not measured by bathos "
-            f"({_named(reasons)}).{after}",
+            f"({_named(reasons)}).{beside}{after}",
         )
     if _from_parity_run(manifest):
         same = any(_entry(call)[3] in ref.entry_files for call in ours)
@@ -738,8 +810,12 @@ def _judge_code(
             + (" Both sides started the same file." if same else "")
             + after,
         )
-    beside = f" {beside[0].upper()}{beside[1:]}" if beside else ""
     return OwnPath(NOT_SHOWN, f"{_named(reasons)}.{beside} {_steps(reasons)}".strip() + after)
+
+
+def _sentences(parts: Sequence[str], *, capital: bool = False) -> str:
+    done = [p[0].upper() + p[1:] if i or capital else p for i, p in enumerate(parts)]
+    return " ".join(done)
 
 
 def _mappings(items: Any) -> list[Mapping[str, Any]]:
@@ -753,26 +829,51 @@ def _dump_code(producer: Any) -> Mapping[str, Any] | None:
     return code if known else None
 
 
-def _covers(call: Mapping[str, Any], ref: _Reference) -> bool:
-    """Whether a reference call that a sealed dump records shows which code is the reference's.
+def _lacks(call: Mapping[str, Any], ref: _Reference) -> str:
+    """Why a recorded call of the reference does not show which code is the reference's, or ''.
 
-    It must be measured in full and have run files of the declared upstream. Where both sides share a
-    repository it must enter one named function too, as only what it ran tells them apart.
+    It must be measured in full and have run a file of the declared reference, by origin: a declared
+    sha256 names no origin. Where one repository holds both sides, a file inside the port's paths, or
+    a script's own function, is no such file.
     """
     run = call.get("code_run")
-    if not isinstance(run, Mapping) or run.get("status") != "measured" or run.get("files_truncated"):
-        return False
-    return _ran_upstream(call, ref) and (not ref.sides.shared or _one_whole_function(call))
+    run = run if isinstance(run, Mapping) else {}
+    if run.get("status") != "measured" or run.get("files_truncated"):
+        limits = [str(line) for line in run.get("limits") or ()] or [str(run.get("reason") or "")]
+        return "could not be measured in full" + (f" ({_named(limits)})" if any(limits) else "")
+    found = [path for path in _reference_files(call, ref) if not ref.sides.is_port_path(path)]
+    if not ref.one_repository:
+        return "" if found else "ran no file of the declared upstream commit or repository"
+    if not found:
+        return (
+            "ran no file of the declared upstream commit or repository that lies outside "
+            "[implementation] paths"
+        )
+    module = ref.sides.entry_module
+    if module and not any(
+        fn.replace(":", ".").startswith(f"{module}.") for _s, fn, _path in _functions(call)
+    ):
+        return f"ran no function of {module}, the module of the declared entrypoint"
+    return ""
 
 
-def _ran_upstream(call: Mapping[str, Any], ref: _Reference) -> bool:
-    """Whether *call* ran a file of the declared upstream, by origin: a declared sha256 names no origin."""
-    return any(
-        sha in ref.upstream or (not ref.sides.shared and ref._is_mine(source, "", path))
-        for source in _sources(call)
-        for sha, path in _files(source).items()
-        if sha not in ref.carried
-    )
+def _reference_files(call: Mapping[str, Any], ref: _Reference) -> Iterator[str]:
+    """Paths of the files that *call* ran and that may be the declared reference's."""
+    for source in _sources(call):
+        names: dict[str, list[str]] = {}
+        for _source, fn, path in _functions(call, source):
+            names.setdefault(path, []).append(fn)
+        for sha, path in _files(source).items():
+            if ref.kind == "sealed_dump" and ref.sides.shared:
+                mine = sha in ref.upstream  # it does not list the script that wrote the dump
+            elif ref.one_repository:
+                whose = ref.sides.place(source, "", path)[0]
+                mine = whose == REFERENCE or (source.get("kind") == "repository" and whose != "other")
+                mine = mine and any(not fn.startswith("__main__.") for fn in names.get(path, [""]))
+            else:
+                mine = sha in ref.upstream or ref.sides.place(source, "", path)[0] == REFERENCE
+            if mine:
+                yield path
 
 
 def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
@@ -782,7 +883,7 @@ def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
     wrapper that ran no file of the reference and a declared sha256 show a part at most.
     """
     calls = _mappings(code.get("calls")) if code else []
-    partly = next((c for c in calls if not _covers(c, ref)), None)
+    partly = next((c for c in calls if _lacks(c, ref)), None)
     if calls and partly is None:
         return ""
     looked_for = [path for path in ref.files.values() if path]
@@ -794,20 +895,10 @@ def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
         why = "the sealed dump does not record the sha256 of the reference's files, because it was "
         why += "written by an older bathos or another tool"
     elif partly is not None:
-        run = partly.get("code_run")
-        run = run if isinstance(run, Mapping) else {}
         why = f"the recorded call of the reference, {_entry(partly)[1] or 'without a name'}, "
-        if run.get("status") != "measured" or run.get("files_truncated"):
-            limits = [str(line) for line in run.get("limits") or ()] or [str(run.get("reason") or "")]
-            why += "could not be measured in full"
-            why += f" ({_named(limits)})" if any(limits) else ""
-        elif not _ran_upstream(partly, ref):
-            why += "ran no file of the declared upstream commit or repository"
-            if _one_whole_function(partly):
-                looked_for.append("all that this call ran, taken together")
-        else:
-            why += "is a lambda or nested function, or ran more than was listed, and the port and the "
-            why += "reference share a repository"
+        why += _lacks(partly, ref)
+        if _one_whole_function(partly):
+            looked_for.append("all that this call ran, taken together")
     elif ref.loaded:
         why = "the port and the reference share a repository, and the sealed dump does not record "
         why += "which functions ran as the reference"
@@ -826,6 +917,106 @@ def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
     )
 
 
+def _partly_seen(ref: _Reference) -> str:
+    """Why a copy of a live reference in a repository of its own may go unnoticed, or ''.
+
+    Its recorded call then did some of the work out of sight. One repository: see _not_kept_apart.
+    """
+    if ref.one_repository:
+        return ""
+    for call in ref.calls:
+        run = call.get("code_run")
+        run = run if isinstance(run, Mapping) else {}
+        if run.get("status") != "measured" or run.get("files_truncated"):
+            return (
+                "whether an unmodified copy of the reference ran could not be checked: the recorded "
+                f"call of the reference, {_entry(call)[1] or 'without a name'}, {_lacks(call, ref)}. "
+                "Only copies of what was seen of it were looked for. To have it checked, record a "
+                "call that runs the reference's own function directly, in the script's process and "
+                "thread. If the reference can only run elsewhere, this stays unknown."
+            )
+    return ""
+
+
+def _not_kept_apart(
+    sides: _Sides, ref: _Reference, ours: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """What is missing to tell the two sides apart when one repository holds both, or [].
+
+    [] needs all of this: [implementation] paths is declared and holds every file of a repository that
+    the port's calls ran; the recorded calls of the reference show code outside those paths; and no
+    file ran on both sides or has the declared executable_sha256. These lines never fail a cell.
+    """
+    prior = ref.kind == "own_prior_version"  # there both sides are the same files by definition
+    if not ref.one_repository and not (prior and sides.shared):
+        return []
+    paths_there = {
+        path
+        for call in ref.calls
+        for source in _sources(call)
+        if source.get("kind") == "repository" and sides.place(source, "", "")[0] != "other"
+        for path in [*_files(source).values(), *(p for _s, _fn, p in _functions(call, source))]
+    }
+    outside: dict[str, None] = {}
+    both: dict[str, None] = {}
+    declared: dict[str, None] = {}
+    third: dict[str, None] = {}
+    unknown: dict[str, None] = {}
+    for call in ours:
+        run = call.get("code_run")
+        if isinstance(run, Mapping) and run.get("status") == "partial" and not run.get("limits"):
+            unknown["all that it ran"] = None
+        for source in _sources(call):
+            files = {path: sha for sha, path in _files(source).items()}
+            names: dict[str, str] = {}
+            for _source, fn, path in _functions(call, source):
+                if path not in names or (fn, path) in ref.functions:
+                    names[path] = fn
+            for path in dict.fromkeys([*names, *files]):
+                fn = names.get(path, "")
+                whose = sides.place(source, fn, path)[0]
+                if source.get("kind") != "repository" and whose != "port":
+                    continue
+                what = f"{fn} in {path}" if fn else path
+                sha = files.get(path, "")
+                strange = whose != "other" and bool(sides.impl_paths) and not sides.is_port_path(path)
+                if strange and not (prior and path == _entry(call)[2]):
+                    outside[what] = None
+                if prior:
+                    continue
+                if not sha:
+                    unknown[what] = None
+                if sha and sha == sides.entry_sha:
+                    declared[what] = None
+                elif sha in ref.all_files or (whose != "other" and path in paths_there):
+                    both[what] = None
+                elif whose == "other" and _identity(source) in ref.libraries:
+                    third[what] = None
+    lines: list[str] = []
+    if not sides.impl_paths and not prior:
+        lines.append(
+            "both sides' code is declared or recorded in one repository, and [implementation] paths "
+            "is not declared, so whose the files are cannot be told"
+        )
+    if ref.kind != "sealed_dump" and not prior:  # of a sealed dump, see _not_checked
+        partly = next((c for c in ref.calls if _lacks(c, ref)), None)
+        if not ref.calls:
+            lines.append("no call of the reference is recorded")
+        elif partly is not None:
+            name = _entry(partly)[1] or "without a name"
+            lines.append(f"the recorded call of the reference, {name}, {_lacks(partly, ref)}")
+    for found, why in (
+        (declared, "which has the declared executable_sha256 of the reference"),
+        (both, "which ran on the reference's side too"),
+        (outside, "which is outside [implementation] paths"),
+        (third, "of a third repository, which the reference's call used too"),
+        (unknown, "but the evidence does not say which code that is"),
+    ):
+        if found:
+            lines.append(f"it ran {', '.join(_few(found))}, {why}")
+    return lines
+
+
 def _tail(name: str, path: str) -> str:
     """*name* without its module, which differs between a file and a copy of it elsewhere."""
     parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
@@ -833,12 +1024,14 @@ def _tail(name: str, path: str) -> str:
     return tail if found else name
 
 
-def _repository_functions(call: Mapping[str, Any]) -> set[tuple[str, str]]:
-    """``(function, sha256 of its file)`` of all that *call* ran of repositories, wherever it lies."""
+def _functions_by_content(
+    call: Mapping[str, Any], kinds: tuple[str, ...] = ("repository", "package")
+) -> set[tuple[str, str]]:
+    """``(function, sha256 of its file)`` of all that *call* ran of *kinds*, wherever it lies."""
     return {
         (_tail(fn, path), sha)
         for s in _sources(call)
-        if s.get("kind") == "repository"
+        if s.get("kind") in kinds
         for shas in [{where: sha for sha, where in _files(s).items()}]
         for _s, fn, path in _functions(call, s)
         for sha in [shas.get(path, "")]
@@ -867,7 +1060,7 @@ def _holds_the_call(ours: Mapping[str, Any], theirs: Mapping[str, Any]) -> str:
     if not _one_whole_function(theirs):
         return ""
     _origin, name, path, sha = _entry(theirs)
-    ran, held = _repository_functions(theirs), _repository_functions(ours)
+    ran, held = (_functions_by_content(c, ("repository",)) for c in (theirs, ours))
     files = {f for s in _sources(theirs) if s.get("kind") == "repository" for f in _files(s)}
     libraries, linked = (
         {normalised_dist(s.get("name")) for s in _sources(c) if s.get("kind") == "package"}
@@ -902,21 +1095,18 @@ def _judge_source(
     taken: list[str],
     unclear: list[str],
     others: dict[str, None],
-    seen: list[str],
+    equal: dict[str, None],
 ) -> None:
     """Sort what *call* ran of one repository or package into the lists.
 
-    *seen* is for files that may be the reference's: no dispatch counter outweighs those.
+    *equal* is for files with the content of one of the reference's that are not shown to be it.
     """
     names: dict[str, str] = {}
-    ran: dict[str, set[tuple[str, str]]] = {}
     whose_path: dict[str, str] = {}
     foreign: list[str] = []
-    shas = {path: sha for sha, path in _files(source).items()}
     for _source, fn, path in _functions(call, source):
         if path not in names or sides.is_entrypoint(fn):
             names[path] = fn
-        ran.setdefault(path, set()).add((fn, path))
         whose, what = sides.place(source, fn, path)
         whose_path[path] = whose
         where = f" in {path}" if path else ""
@@ -926,14 +1116,6 @@ def _judge_source(
             unclear.append(f"it ran {fn}{where} ({what}), a module named like the reference's")
         elif whose == "other":
             foreign.append(path)
-        elif whose == "outside" and shas.get(path) in ref.all_files:
-            if "<lambda>" not in fn:
-                unclear.append(
-                    f"it ran {fn}{where}, which ran in the reference's call too and is outside "
-                    "[implementation] paths"
-                )
-        elif whose == "outside" and path != entry[1]:
-            others[f"{path}, which is outside [implementation] paths"] = None
         elif whose == "unclear":
             unclear.append(f"it ran {fn}{where} ({what})")
         elif source.get("truncated") and source.get("commit") in sides.commits:
@@ -944,60 +1126,29 @@ def _judge_source(
     for sha, path in _files(source).items():
         whose = whose_path.get(path) or sides.place(source, "", path)[0]
         fn = names.get(path, "")
-        if sha in ref.carried:
-            others[f"{path}, the same as {ref.carried[sha]} that the reference's repository carries"] = None
-        elif sha in ref.loaded and ref.loaded[sha] != path:
+        if sha in ref.loaded and ref.loaded[sha] != path:
             unclear.append(
                 f"it ran {path}, a copy of {ref.loaded[sha]} that was loaded when the sealed dump was "
                 "written"
             )
-        if whose != REFERENCE and ref.holds(sha, fn, path, whose):
-            taken.append(f"the port's call {entry[0]} ran {f'{fn} in ' if fn else ''}{path} ({_same_content(sha)})")
-        elif why := _whose_is_unclear(sha, path, ran.get(path, set()), whose, sides, ref):
-            seen.append(f"it ran {f'{fn} in ' if fn else ''}{path}, {why}")
-
-
-def _whose_is_unclear(
-    sha: str,
-    path: str,
-    ran: set[tuple[str, str]],
-    whose: str,
-    sides: _Sides,
-    ref: _Reference,
-) -> str:
-    """Why a file of the repository that holds both sides may be the reference's, or ''."""
-    if not sides.shared or whose == "other" or ref.kind == "own_prior_version":
-        return ""
-    both = {f for f in ran & ref.functions if "<" not in f[0] and not f[0].startswith("__main__.")}
-    if sha == sides.entry_sha:
-        if not sides.is_port_path(path):
-            return (
-                "the file with the declared executable_sha256 of the reference; without "
-                "[implementation] paths it cannot be told whose it is"
-            )
-        # One file may hold both sides. Then the entrypoint and the reference's call tell which is which.
-        if both or not (ref.recorded and sides.entrypoint):
-            return (
-                "which [implementation] paths names as the port's and which is also the file with the "
-                "declared executable_sha256 of the reference"
-            )
-    if whose != "port" or sides.impl_paths:
-        return ""
-    if both or sha in ref.all_files:
-        return (
-            "a file that ran in the reference's call too; without [implementation] paths it cannot be "
-            "told whose it is"
-        )
-    return ""
+        if whose == REFERENCE or not ref.holds(sha, fn, path, whose):
+            continue
+        what = f"{fn} in {path}" if fn else path
+        if ref.is_itself(call, sha):
+            taken.append(f"the port's call {entry[0]} ran {what} ({_same_content(sha)})")
+        elif source.get("kind") != "package" and not ref.one_repository:
+            where = ref.files[sha] or "the declared file"
+            too = ", which ran in the reference's call too" if sha in ref.all_files else ""
+            equal[f"{what}, the same content as {where} of the reference{too}"] = None
 
 
 def _checkout(source: Mapping[str, Any], path: str) -> str:
     return f"{path} of another repository at commit {str(source.get('commit') or '')[:12]}"
 
 
-def _nothing_of_its_own(call: Mapping[str, Any], sides: _Sides, ref: _Reference) -> bool:
+def _nothing_of_its_own(call: Mapping[str, Any], ref: _Reference) -> bool:
     """Whether all that ran of repositories also ran, unchanged, in the reference's call."""
-    if not (sides.shared or ref.kind == "own_prior_version"):
+    if ref.kind != "own_prior_version":
         return False
     sources = [s for s in _sources(call) if s.get("kind") == "repository"]
     files = {sha for s in sources for sha in _files(s)}
@@ -1038,7 +1189,7 @@ def _why_not_shown(
             elif read.get("status") != "measured":
                 reasons.append(f"which files it read could not be measured ({read.get('reason')})")
     # The reference must be recognised where it does run, or its absence would mean nothing.
-    if ref_kind != "sealed_dump" and not reasons and not ref.found:
+    if ref_kind != "sealed_dump" and not (reasons or ref.found or ref.one_repository):
         reasons.append(
             "the recorded call of the reference did not run code of the declared reference "
             "commit or package either, so the two cannot be told apart"

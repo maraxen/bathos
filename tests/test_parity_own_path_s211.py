@@ -347,8 +347,13 @@ def _call(name: str, path: str, commit: str, **origin: Any) -> dict[str, Any]:
 def test_a_port_in_the_references_repository(name: str, path: str, status: str) -> None:
     identity = {"repo": REF_URL, "commit": "a" * 40, "entrypoint": "pkg.ref:f"}
     reference_call = {**_call("pkg.ref:f", "pkg/ref.py", "a" * 40), "side": "reference"}
+    call = _call(name, path, "a" * 40)
+    for made in (call, reference_call):
+        [source] = made["code_run"]["sources"]
+        where = source["functions"][0]["path"]
+        source["files"] = {hashlib.sha256(where.encode()).hexdigest(): where}
     own = judge_own_path(
-        {"compared_calls": [_call(name, path, "a" * 40), reference_call]},
+        {"compared_calls": [call, reference_call]},
         declaration={"implementation": {"repo": REF_URL, "paths": ["pkg/port.py"]}},
         reference={"kind": "reference_implementation", "identity": identity},
         run_commit="a" * 40,

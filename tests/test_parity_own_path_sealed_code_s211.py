@@ -193,10 +193,15 @@ MODES = ["plain", "calls", "lambda"]
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("name", ["copy_inside", "copy_of_a_part", "entered"])
-def test_an_unmodified_copy_fails_a_sealed_record(two: dict[str, Any], mode: str, name: str) -> None:
+def test_an_unmodified_copy_fails_or_is_named(two: dict[str, Any], mode: str, name: str) -> None:
+    """It fails when shown to be the reference: entered, or all that a recorded call ran."""
     own = _judge(two, name, two["dumps"][mode])
-    assert own.status == REFERENCE, own.detail
-    assert "the same file content" in own.detail
+    if name == "entered" or (name == "copy_inside" and mode != "plain"):
+        assert own.status == REFERENCE, own.detail
+        assert "the same file content" in own.detail
+    else:
+        assert own.status == SHOWN
+        assert "src/portpkg/copied/inner.py, the same content as src/refpkg/inner.py" in own.detail
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -208,7 +213,8 @@ def test_an_honest_port_passes_a_sealed_record(two: dict[str, Any], mode: str, n
     if name == "own" and mode == "calls":
         assert own == OwnPath(SHOWN)  # numpy ran on both sides, in one version
     if name == "carried_library":
-        assert "src/refpkg/_vendor/six.py that the reference's repository carries" in own.detail
+        assert "the same content as src/refpkg/_vendor/six.py of the reference" in own.detail
+        assert "in the reference's call too" not in own.detail  # loaded, not run
 
 
 def test_the_dump_lists_only_the_references_files(two: dict[str, Any]) -> None:
@@ -438,7 +444,9 @@ def test_code_that_both_sides_share_never_fails_an_honest_port(
     if name == "own" and mode == "calls":
         # The vendored copy of an upstream that is not here: no file of that upstream ran.
         foreign = one["kind"] == "genuine_upstream"
-        assert own.status == SHOWN and (UNCHECKED in own.detail) is foreign
+        assert (own.status, UNCHECKED in own.detail) == (SHOWN if paths else NOT_SHOWN, foreign)
+        assert ("paths is not declared" in own.detail) is (paths is None)
+        assert bool(own.detail) is (foreign or paths is None)
         assert ("vendored_ref.core.scores, ran no file of the declared" in own.detail) is foreign
 
 
@@ -450,7 +458,10 @@ def test_without_a_named_recorded_call_one_repository_is_disclosed(
 ) -> None:
     own = _judge(one, name, one["dumps"][mode], paths=paths)
     assert own.status in (SHOWN, NOT_SHOWN)
-    assert UNCHECKED in own.detail and "compared_calls=" in own.detail
+    if mode == "lambda" and one["kind"] != "genuine_upstream":  # it shows which files are the reference's
+        assert "vendored_ref/core.py" in own.detail and "on the reference's side too" in own.detail
+    else:
+        assert UNCHECKED in own.detail and "compared_calls=" in own.detail
     assert "the port's own function ran" not in own.detail  # it may be the reference's
 
 
@@ -460,7 +471,7 @@ def test_one_function_of_the_vendored_reference_is_named(
 ) -> None:
     own = _judge(one, "one_inner", one["dumps"]["calls"], paths=paths)
     assert own.status == NOT_SHOWN and "src/vendored_ref/inner.py" in own.detail
-    assert "add it to [implementation] paths" in own.detail
+    assert "move it to a package that both sides use installed" in own.detail
 
 
 def test_what_was_compared_in_one_repository_is_named_in_full(one: dict[str, Any]) -> None:
@@ -528,3 +539,193 @@ def test_declaring_more_never_hides_a_copy_in_two_repositories(two: dict[str, An
                 for exe, paths, calls in variants
             }
         )
+
+
+# --- one repository: silent only when the two sides are shown to be kept apart ---------------------------
+
+GRID_KERNEL = """
+from portpkg.copied import core as copied
+from common.util import one
+import refpkg.core, helperlib
+def own(x): return x + 1.0
+def helper(x): return x + one()
+def helper_package(x): return x + helperlib.one()
+def copy(x): return copied.scores(x)
+def copy_of_a_part(x): return copied.inner(x)
+def direct(x): return refpkg.core.scores(x)
+def direct_part(x): return refpkg.core.inner(x)
+"""
+GRID_CORE = """
+from common.util import one
+import helperlib
+def inner(x): return x + one()
+def scores(x): return inner(x)
+def with_package(x): return x + helperlib.one()
+"""
+STARTS = """import subprocess
+def run(x):
+    subprocess.run(["true"], check=True)
+    return x + 1.0
+"""
+SAVED = "def run(x):\n    return 2.0\n"
+GRID_RECORD = """
+import json, sys
+import portpkg.kernel as k, portpkg.starts, portpkg.saved, common.starts, common.saved, refpkg.core as rc
+from bathos.parity.code_origin import reference_code
+from bathos.parity.compared_call import compared_call
+def record(side, fn):
+    with compared_call(side=side, frameworks=["none"]) as cc:
+        cc.call(fn, 1.0)
+    return cc.records
+names = "own helper helper_package copy copy_of_a_part direct direct_part".split()
+ours = {n: record("ours", getattr(k, n)) for n in names} | {
+    "entered": record("ours", rc.scores), "own_lambda": record("ours", lambda x: k.own(x))}
+refs = {n: record("reference", f) for n, f in {"direct": rc.scores, "package": rc.with_package,
+    "lambda": lambda x: rc.scores(x), "starts_inside": portpkg.starts.run, "saved_inside": portpkg.saved.run,
+    "starts_outside": common.starts.run, "saved_outside": common.saved.run}.items()} | {"none": []}
+codes = {n: reference_code(sys.argv[1], sys.argv[2], c, producer_script=__file__) for n, c in refs.items()}
+json.dump({"ours": ours, "refs": refs, "codes": codes}, sys.stdout)
+"""
+GRID_PATHS = {"none": None, "port": ["portpkg"], "both": ["portpkg", "refpkg", "common"], "wrong": ["nowhere"]}
+GRID_PATHS["with_helper"] = ["portpkg", "common"]
+HONEST = ("own", "own_lambda", "helper", "helper_package")
+STYLES = (
+    "direct", "package", "lambda", "starts_inside", "saved_inside", "starts_outside", "saved_outside", "none",
+)
+
+
+@pytest.fixture(scope="module")
+def grid(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    top = tmp_path_factory.mktemp("grid")
+    files = {f"{d}/__init__.py": "" for d in ("portpkg", "portpkg/copied", "refpkg", "common")} | {
+        "portpkg/kernel.py": GRID_KERNEL, "portpkg/copied/core.py": GRID_CORE, "refpkg/core.py": GRID_CORE,
+        "portpkg/starts.py": STARTS, "portpkg/saved.py": SAVED, "common/starts.py": STARTS + "# 2\n",
+        "common/saved.py": SAVED + "# 2\n", "common/util.py": "def one():\n    return 1.0\n",
+        "record.py": GRID_RECORD, ".gitignore": "env/\n__pycache__/\n",
+    }
+    head = _repo(top / "r", files, PORT_URL)
+    site = top / "r/env/lib/site-packages"
+    (site / "helperlib-1.0.dist-info").mkdir(parents=True)
+    (site / "helperlib.py").write_text("def one():\n    return 1.0\n# installed\n", encoding="utf-8")
+    (site / "helperlib-1.0.dist-info/METADATA").write_text(
+        "Metadata-Version: 2.1\nName: helperlib\nVersion: 1.0\n", encoding="utf-8"
+    )
+    (site / "helperlib-1.0.dist-info/RECORD").write_text("helperlib.py,,\n", encoding="utf-8")
+    path = [Path(__file__).parents[1] / "src", top / "r", site]
+    return {"head": head, **json.loads(_python(top / "r/record.py", path, PORT_URL, head))}
+
+
+def _on_grid(grid: dict[str, Any], kind: str, port: str, style: str, paths: str, **identity: str) -> OwnPath:
+    declared = GRID_PATHS[paths]
+    sealed = kind == "sealed_dump"
+    code = {"upstream_repo": PORT_URL, "reference_code": grid["codes"][style]}
+    return judge_own_path(
+        {"compared_calls": [*grid["ours"][port], *([] if sealed else grid["refs"][style])]},
+        declaration={"implementation": {"repo": PORT_URL, **({"paths": declared} if declared else {})}},
+        reference={"kind": kind, "identity": {"repo": PORT_URL, "commit": grid["head"], **identity}},
+        dump={"producer": code} if sealed else None,
+        run_commit=grid["head"],
+    )
+
+
+def _ran(records: list[dict[str, Any]]) -> dict[str, str]:
+    """``{path: sha256}`` of the repository files in the records, read without the code under test."""
+    return {
+        path: sha
+        for call in records
+        for source in call["code_run"]["sources"]
+        if source["kind"] == "repository"
+        for sha, path in source["files"].items()
+    }
+
+
+def _kept_apart(grid: dict[str, Any], port: str, style: str, paths: str, exe: str) -> bool:
+    """The four conditions, from the raw records."""
+    inside = GRID_PATHS[paths] or []
+    ours, theirs = _ran(grid["ours"][port]), _ran(grid["refs"][style])
+    in_paths = {p for p in (*ours, *theirs) if p.split("/")[0] in inside}
+    return (
+        bool(inside)
+        and set(ours) <= in_paths
+        and all(c["code_run"]["status"] == "measured" for c in grid["refs"][style])
+        and bool(set(theirs) - in_paths - {"record.py"})
+        and not (set(ours) & set(theirs) or set(ours.values()) & set(theirs.values()))
+        and exe not in ours.values()
+    )
+
+
+@pytest.mark.parametrize("kind", ["upstream_live", "reference_implementation", "sealed_dump"])
+@pytest.mark.parametrize("declared", ["nothing", "sha", "entrypoint"])
+def test_one_repository_is_silent_only_when_both_sides_are_kept_apart(
+    grid: dict[str, Any], kind: str, declared: str
+) -> None:
+    core = _ran(grid["ours"]["entered"])["refpkg/core.py"]
+    identity = {
+        "nothing": {}, "sha": {"executable_sha256": core}, "entrypoint": {"entrypoint": "refpkg.core:scores"},
+    }[declared]
+    silent = set()
+    for port in grid["ours"]:
+        for style in STYLES:
+            for paths in GRID_PATHS:
+                own = _on_grid(grid, kind, port, style, paths, **identity)
+                at = (port, style, paths)
+                assert port not in HONEST or own.status in (SHOWN, NOT_SHOWN), (at, own.detail)
+                if own.status != REFERENCE and not own.detail:
+                    silent.add(at)
+                    assert _kept_apart(grid, port, style, paths, identity.get("executable_sha256", "")), at
+    # Ordinary honest records stay without a line.
+    ordinary = {("own", style, "port") for style in ("direct", "package", "lambda")}
+    assert ordinary <= silent and ("helper_package", "package", "port") in silent
+    # What is left: a function outside the paths that only returns saved values looks like a reference.
+    others = {at for at in silent if at[0] not in HONEST}
+    left = {("copy", "saved_outside", "port"), ("copy_of_a_part", "saved_outside", "port")}
+    assert others <= (left if declared == "nothing" and kind != "sealed_dump" else set()), others
+
+
+@pytest.mark.parametrize("kind", ["upstream_live", "reference_implementation", "sealed_dump"])
+@pytest.mark.parametrize("cut", ["files_truncated", "one file without sha256", "no sha256", "functions"])
+def test_incomplete_evidence_of_the_port_is_never_silent(grid: dict[str, Any], kind: str, cut: str) -> None:
+    """In one repository, the record that is silent when complete gets a line when it is cut short."""
+    assert _on_grid(grid, kind, "own", "direct", "port") == OwnPath(SHOWN)
+    short = json.loads(json.dumps(grid))
+    [call] = short["ours"]["own"]
+    [source] = [s for s in call["code_run"]["sources"] if s["kind"] == "repository"]
+    if cut == "files_truncated":
+        call["code_run"]["files_truncated"] = True
+    elif cut == "functions":
+        source["truncated"] = True
+    elif cut == "no sha256":
+        del source["files"]
+    else:
+        source["functions"].append({"name": "portpkg.more.f", "path": "portpkg/more.py"})
+    own = _on_grid(short, kind, "own", "direct", "port")
+    assert own.status != REFERENCE and own.detail
+
+
+@pytest.mark.parametrize("kind", ["upstream_live", "sealed_dump"])
+@pytest.mark.parametrize("paths", GRID_PATHS)
+@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("port", HONEST)
+def test_the_printed_advice_reaches_silence_for_an_honest_port(
+    grid: dict[str, Any], kind: str, port: str, style: str, paths: str
+) -> None:
+    detail = ""
+    for _step in range(8):
+        detail = _on_grid(grid, kind, port, style, paths).detail
+        if not detail or "Nothing to do" in detail:  # a package that the reference does not use
+            return
+        before = (port, style, paths)
+        if "none of the reference's, in [implementation] paths" in detail:
+            paths = "port"
+        if "calling its own function directly" in detail or "compared_calls=<" in detail:
+            style = style if style in ("direct", "package") else "direct"
+            paths = "port" if "outside [implementation] paths" in detail else paths
+        if "pass the port's own function to cc.call" in detail:
+            port = "own" if port == "own_lambda" else port
+            if "add it to [implementation] paths" in detail:
+                paths = "with_helper" if "common/util.py" in detail else "port"
+        if "move it to a package that both sides use" in detail:
+            port, style = ("helper_package", "package") if port == "helper" else (port, style)
+            port = "own" if port == "own_lambda" else port  # "the port must not run it"
+        assert (port, style, paths) != before, detail
+    raise AssertionError(detail)

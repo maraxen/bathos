@@ -292,12 +292,42 @@ def test_one_declared_repository_does_not_make_its_wheel_the_port(places: dict[s
     assert own.status == NOT_SHOWN and "names the reference's repository" in own.detail
 
 
+@pytest.mark.parametrize("kind", [*LIVE, "sealed_dump"])
+@pytest.mark.parametrize("place", ["repository", "package"])
+def test_an_equal_library_is_named_and_never_fails(kind: str, place: str) -> None:
+    """The reference's entry function uses a small library that the port carries or has installed."""
+    a, b, sha = "a" * 40, "b" * 40, "9" * 64
+    files = {"refpkg/core.py": ["refpkg.core.scores"], "kept/lib.py": ["kept.lib.peak"]}
+    ref = _one_repo_call("reference", a, files, {"kept/lib.py": sha})
+    own = _one_repo_call("ours", b, {"portpkg/k.py": ["portpkg.k.f"]}, {})
+    package = {"kind": "package", "name": "lib", "version": "1.2"}
+    source = {"kind": "repository", "commit": b} if place == "repository" else package
+    functions = [{"name": "lib.peak", "path": "lib/__init__.py"}]
+    own["code_run"]["sources"].append({**source, "functions": functions, "files": {sha: "lib/__init__.py"}})
+    code = {"schema": "bathos.reference_code/1", "status": "measured", "calls": [ref], "loaded": []}
+    result = judge_own_path(
+        {"compared_calls": [own] if kind == "sealed_dump" else [own, ref]},
+        declaration={"implementation": {"repo": PORT_URL}},
+        reference={"kind": kind, "identity": {"repo": REF_URL, "commit": a}},
+        dump={"producer": {"upstream_repo": REF_URL, "reference_code": code}},
+        run_commit=b,
+    )
+    assert result.status == SHOWN, result.detail
+    if place == "repository":
+        assert "the same content as kept/lib.py of the reference, which ran" in result.detail
+        assert "let the port use its installed package" in result.detail
+        assert "is not among" not in result.detail and "did not run" not in result.detail
+    else:
+        assert "package lib 1.2, which is not known to be the port's" in result.detail
+
+
 def test_a_copy_in_the_port_fails_when_both_sides_declare_one_repository(
     places: dict[str, Any],
 ) -> None:
     for kind in LIVE:
         assert _judged(places, "vendored", kind, impl=REF_URL)[0].status == REFERENCE
-        assert _judged(places, "own", kind, impl=REF_URL)[0] == OwnPath(SHOWN)
+        own, ok = _judged(places, "own", kind, impl=REF_URL)
+        assert ok and "[implementation] paths is not declared" in own.detail
 
 
 def test_a_thread_started_without_the_threading_module_is_disclosed(places: dict[str, Any]) -> None:
@@ -362,7 +392,8 @@ def test_an_unchanged_helper_is_no_sign_of_the_reference_in_one_repository() -> 
     new = _one_repo_call("ours", b, {"pkg/k.py": ["pkg.k.f"], **helper}, {"pkg/k.py": "1" * 64})
     old = _one_repo_call("reference", a, {"pkg/k.py": ["pkg.k.f"], **helper}, {})
     assert _one_repo(new, old, "own_prior_version", a, b) == OwnPath(SHOWN)
-    assert _one_repo(new, old, "reference_implementation", a, b) == OwnPath(SHOWN)
+    own = _one_repo(new, old, "reference_implementation", a, b)
+    assert own.status == NOT_SHOWN and "declare kind own_prior_version" in own.detail
     same = _one_repo_call("ours", b, {"pkg/k.py": ["pkg.k.f"], **helper}, {})
     own = _one_repo(same, old, "own_prior_version", a, b)
     assert own.status == NOT_SHOWN and "also ran in the reference's call" in own.detail
@@ -374,7 +405,8 @@ def test_two_functions_of_one_file_are_told_apart_and_a_copied_file_is_not() -> 
     util = {"pkg/util.py": ["pkg.util.g"]}
     port = _one_repo_call("ours", a, {"pkg/both.py": ["pkg.both.ours"], **util}, {})
     ref = _one_repo_call("reference", a, {"pkg/both.py": ["pkg.both.theirs"], **util}, {})
-    assert _one_repo(port, ref, "reference_implementation", a, a, **entry) == OwnPath(SHOWN)
+    own = _one_repo(port, ref, "reference_implementation", a, a, **entry)
+    assert own.status == NOT_SHOWN and "If one file holds both sides, split it." in own.detail
     assert _one_repo(ref | {"side": "ours"}, ref, "reference_implementation", a, a, **entry).status == REFERENCE
     copied = _one_repo_call(
         "ours", a, {"pkg/copy.py": ["pkg.copy.theirs"]}, {"pkg/copy.py": entry["executable_sha256"]}
@@ -406,10 +438,11 @@ def test_a_later_commit_does_not_make_the_vendored_reference_the_port() -> None:
     own = judged(vendored)
     assert own.status == NOT_SHOWN
     assert "vendored_ref/core.py is outside [implementation] paths" in own.detail
-    assert judged(port) == judged(script)
+    own = judged(script)
+    assert own.status == NOT_SHOWN and "common.run in scripts/common.py, which is outside" in own.detail
     assert judged(port).status == SHOWN and "could not be checked" in judged(port).detail
     own = judged(both)
-    assert own.status == SHOWN and "vendored_ref/core.py, which is outside" in own.detail
+    assert own.status == NOT_SHOWN and "vendored_ref/core.py, which is outside" in own.detail
     exe = hashlib.sha256(b"vendored_ref/core.py").hexdigest()
     for call in (vendored, both):
         assert judged(call, executable_sha256=exe).status == REFERENCE
@@ -475,7 +508,7 @@ def test_the_declared_file_is_named_with_the_function_that_ran(ref_at: str) -> N
     own = _live("inner", "reference_implementation", ref_at, None, **identity)
     assert own.status == NOT_SHOWN
     assert "refpkg.core.inner in refpkg/core.py" in own.detail and "executable_sha256" in own.detail
-    assert "add it to [implementation] paths" in own.detail
+    assert "The port must not run that file" in own.detail
     counter = {"schema_version": "g24_dispatch.v1", "kind": "dispatch_counter", "passed": True}
     counted = _live("inner", "reference_implementation", ref_at, None, counter, **identity)
     assert counted == own  # a counter does not outweigh what was seen to run
@@ -483,9 +516,8 @@ def test_the_declared_file_is_named_with_the_function_that_ran(ref_at: str) -> N
         assert _live(name, "reference_implementation", ref_at, None, **identity).status == REFERENCE
     # Paths cannot make the declared file the port's without a word.
     own = _live("inner", "reference_implementation", ref_at, ["portpkg", "refpkg"], **identity)
-    assert own.status == NOT_SHOWN and "is also the file with the declared" in own.detail
-    for paths in (None, ["portpkg"]):
-        assert _live("own", "reference_implementation", ref_at, paths, **identity) == OwnPath(SHOWN)
+    assert own.status == NOT_SHOWN and "which has the declared executable_sha256" in own.detail
+    assert _live("own", "reference_implementation", ref_at, ["portpkg"], **identity) == OwnPath(SHOWN)
 
 
 def test_entering_the_references_own_checkout_without_an_entrypoint_is_disclosed() -> None:
@@ -828,3 +860,29 @@ def test_a_missing_code_key_is_explained_with_a_step_that_works(flag: str) -> No
 
     text = cell_problem_text({"flags": [flag]})
     assert text.startswith(f"{flag}: ") and "a module that the script imports" in text
+
+
+@pytest.mark.parametrize("kind", ["reference_implementation", "upstream_live"])
+@pytest.mark.parametrize("name", ["portpkg.k.f", "portpkg.copied.scores"])
+def test_a_live_reference_that_works_out_of_sight_is_disclosed_with_two_repositories(
+    kind: str, name: str
+) -> None:
+    """A copy cannot be recognised then, so an honest port and a copy get the same line."""
+    path = name.rpartition(".")[0].replace(".", "/") + ".py"
+    ours = _one_repo_call("ours", "b" * 40, {path: [name]}, {})
+    theirs = _one_repo_call("reference", "a" * 40, {"refpkg/run.py": ["refpkg.run.start"]}, {})
+
+    def judged() -> OwnPath:
+        return judge_own_path(
+            {"compared_calls": [ours, theirs]},
+            declaration={"implementation": {"repo": "https://git.invalid/made-up/port"}},
+            reference={"kind": kind, "identity": {"repo": REF_URL, "commit": "a" * 40}},
+            run_commit="b" * 40,
+        )
+
+    assert judged() == OwnPath(SHOWN)
+    theirs["code_run"] |= {"status": "partial", "limits": ["it started another process"]}
+    own = judged()
+    assert own.status == SHOWN
+    assert "refpkg.run.start, could not be measured in full (it started another process)" in own.detail
+    assert "If the reference can only run elsewhere, this stays unknown." in own.detail
