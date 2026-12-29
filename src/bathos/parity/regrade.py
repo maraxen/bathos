@@ -25,7 +25,7 @@ from bathos.parity.badge import display_badge
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.graded_by import graded_line
 from bathos.parity.grader import find_stale_declaration_pooled_runs, grade_parity_record
-from bathos.parity.headline import record_headline
+from bathos.parity.headline import control_suffix, record_headline
 from bathos.parity.history import _synthesize_report_from_result, brought_by_import
 from bathos.parity.ledger import KIND_REGISTRATION, LEDGER_DIRNAME, read_entries
 from bathos.parity.record_audit import audit_parity_record
@@ -35,6 +35,7 @@ from bathos.parity.record_config import (
     next_versioned_paths,
     resolve_record_options,
 )
+from bathos.parity.registered import register_command
 from bathos.parity.report import build_parity_report, build_t3_bundle_manifest
 from bathos.parity.report_diff import diff_parity_report_files, diff_parity_reports
 from bathos.parity.store import (
@@ -84,7 +85,8 @@ class RegradeResult:
             "compared_with": self.compared_with or None,
             **({"not_compared": self.not_compared} if self.not_compared else {}),
             "resolved": self.resolved_options.to_dict(),
-            "headline": record_headline(self.report),
+            "headline": record_headline(self.report)
+            + control_suffix(self.report.get("parity_metadata")),
             "graded_by": graded_line(self.report),
             "badge": dict(
                 zip(("t0", "t1"), display_badge(self.report), strict=True),
@@ -505,5 +507,7 @@ def regrade_parity_record(
                 else []
             ),
             *(f"INPUTS: {n}" for n in grade_res.input_notes),
+            "NOT REGISTERED yet, and a claim needs a registered result. Register it with "
+            + register_command(dpath, new_result_path, store.root, eff_cat),
         ),
     )

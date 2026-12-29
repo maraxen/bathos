@@ -17,6 +17,7 @@ from typing import Any
 from bathos import runtime_info
 
 BUILD_KEY = "grader_build"
+BUILD_FIELDS = frozenset({"commit", "commit_dirty", "commit_source"})
 REPORT_BUILDER_KEY = "report_built_by"
 RUN_BY_KEY = "run_by"
 BASE_GRADERS_KEY = "base_graded_by"

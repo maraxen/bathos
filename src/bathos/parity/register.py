@@ -50,7 +50,7 @@ from bathos.parity.grader import (
     grade_parity_record,
     serialize_result,
 )
-from bathos.parity.headline import is_partial, record_headline
+from bathos.parity.headline import control_suffix, is_partial, record_headline
 from bathos.parity.input_store import not_held_note
 from bathos.parity.ledger import (
     KIND_REGISTRATION,
@@ -239,12 +239,15 @@ def registration_summary(
         if isinstance(c, Mapping)
     ]
     why = ""
-    if not values or not all(map(_clause_is_passing, values)) or is_partial(view):
+    parity = declaration.get("parity")
+    if isinstance(parity, Mapping) and parity.get("control") is True:
+        why = "This is a control record ([parity] control = true)"
+    elif not values or not all(map(_clause_is_passing, values)) or is_partial(view):
         why = "This result is not a full pass"
     elif str((declaration.get("parity") or {}).get("mode") or "").strip() == "exploratory":
         why = "This record has mode='exploratory'"
     note = f"{why}: it gives no claim support. It is registered so that it is on record." if why else ""
-    return record_headline(view), note
+    return record_headline(view) + control_suffix(parity), note
 
 
 def register_parity_record(

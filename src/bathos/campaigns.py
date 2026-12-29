@@ -2620,6 +2620,10 @@ def _conclude_campaign_impl(
                 if notes:
                     print(f"WARNING: Parity confound '{confound['label']}': {'; '.join(notes)}")
 
+        for confound in parity_confounds:
+            for line in confound.get("disclosures") or []:
+                print(f"Parity confound '{confound['label']}': {line}")
+
         # Downgrade verdict to 'confounded' if any parity confound is uncontrolled
         # (except for exploration mode, which only warns)
         parity_uncontrolled = [c for c in parity_confounds if c["status"] == "uncontrolled"]

@@ -37,7 +37,7 @@ from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.evidence_pins import (
     CONTROL_ADVICE,
-    PINS_KEY,
+    PINS_FIELD,
     RECEIPT_ADVICE,
     control_problems,
     not_pinned_lines,
@@ -2396,7 +2396,7 @@ def _check_negative_controls(
                 if found_rid:
                     referenced_rids.add(found_rid)
 
-    if PINS_KEY in gi_map and pins_problem(gi_map[PINS_KEY]) is None:
+    if PINS_FIELD in gi_map and pins_problem(gi_map[PINS_FIELD]) is None:
         for line in control_problems(store.root, record_id, gi_map):
             _add_break(breaks, "NC_EVIDENCE_UNVERIFIED", f"{line}. {CONTROL_ADVICE}")
 
@@ -2915,8 +2915,8 @@ def audit_parity_record(
         breaks=breaks,
     )
 
-    if PINS_KEY in inputs:
-        if bad_pins := pins_problem(inputs[PINS_KEY]):
+    if PINS_FIELD in inputs:
+        if bad_pins := pins_problem(inputs[PINS_FIELD]):
             _add_break(breaks, "NC_EVIDENCE_UNVERIFIED", f"{resolved_res_p}: {bad_pins}")
         else:
             for line in receipt_problems(store.root, record_id, inputs):

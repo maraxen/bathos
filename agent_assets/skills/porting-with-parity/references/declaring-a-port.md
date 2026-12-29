@@ -56,7 +56,7 @@ write_cell_evidence(..., compared_calls=[*cc.records, *cr.records])
 - **What this does not see:** values that the script read from the dump before the call, files opened by compiled code itself, and work in other threads or processes (the last one is listed under "cannot establish"). Load the reference's values after the port's call, and never hand them to it.
 - **Weights:** with `[implementation.weights]` declared, load the file inside the recorded call or pass `weights_path=<the file the port loaded>` to `write_cell_evidence`. Without either, the result says `That the port ran with the declared weights in cell ...` under "cannot establish". If the evidence shows another file content than declared, the cell fails with `declared_weights_not_used`.
 - A `g24_dispatch` witness that you write yourself counts as your statement, and the result says so. It never outweighs what was measured.
-- `[parity] control = true` marks a record that compares the reference with itself on purpose.
+- `[parity] control = true` marks a record that compares the reference with itself on purpose. It shows that the comparison works, not that a port matches, so no claim can rest on it.
 
 ## A live reference
 

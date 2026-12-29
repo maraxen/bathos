@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 0.24.1rc2
+- **Register the result that a claim cites.** A claim now needs a result registered in this store: `bth parity register <declaration>`. After an import, register the record here too, and import the bundle of each record that it is chained to, with its runs.
+
+### Changed
+- **A claim rests only on the registered result.** `campaign attest-parity`, `claim validate`, `campaign conclude`, `sprint-audit` and their MCP tools compare the sha256 of the cited result with its registration in the ledger. A result that was never registered, or a file that was graded again or edited since, is refused with the command that registers it. `grade --verify`, `parity history` and `parity readiness` say when a file is not the registered result.
+- **A claim on a chained record needs bases that verify.** The replay goes down the whole chain, and the refusal names the base and what to do.
+- **A control record supports no claim.** A record with `[parity] control = true` compares the reference with itself. The claim commands refuse it, and `parity grade`, `parity regrade`, `parity register`, the report and `parity history` say so.
+- `campaign attest-parity`, `claim validate` and `campaign conclude` print what the cited result does not show: its "cannot establish" lines, weaker gate stages, and inputs named by digest only.
+
+### Fixed
+- **A result from which a key was deleted is refused.** `grade --verify` read some missing keys as the mark of an older version, so a result edited to hide weaker gates, a lost input or a "cannot establish" line verified. One table now names the keys that each grader version always writes. The headline of a result or report that lacks one says so and asks for a regrade.
+- `parity regrade` prints the command that registers the new result.
+- When a replay gives other bytes than the stored result, `grade --verify` now says what to do next.
+- `grade --verify` refuses an input listed as not held when an earlier or registered result of the record says that the store held it.
+- `parity report build <declaration>` says that it needs the result file, and names it.
+
 ## [0.24.1rc2] - 2026-12-28
 
 ### Upgrading from 0.24.1rc1 or 0.24.0

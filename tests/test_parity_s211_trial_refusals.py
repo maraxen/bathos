@@ -382,14 +382,14 @@ def test_an_input_named_by_digest_only_verifies_and_is_disclosed(tmp_path: Path)
     assert "named by digest only" in _shown(rec)
 
 
-def test_a_result_that_records_no_presence_still_verifies(tmp_path: Path) -> None:
+def test_a_result_that_lost_its_record_of_presence_is_refused(tmp_path: Path) -> None:
     from bathos.parity.grader import serialize_result
 
     rec, _ = _with_input(tmp_path, held=False)
     result, _ = _grade(rec)
     del result["grade_inputs"]["inputs_not_held"]
     _result_path(rec).write_bytes(serialize_result(result))
-    _verify(rec)
+    assert "bth parity grade" in _verify(rec, ok=False)
 
 
 # --- gate stages ------------------------------------------------------------------------------

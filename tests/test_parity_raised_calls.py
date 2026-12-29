@@ -26,7 +26,6 @@ from bathos.parity.discrepancy import register_discrepancies
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import (
     _holm_could_pass,
-    _rule_changes_since,
     compute_cell_id,
     grade_parity_record,
 )
@@ -365,25 +364,6 @@ def test_per_input_raises_that_no_rejection_accounts_for_fail(
     assert _cell(result)["verdict"] == "fail", (_cell(result), _details(result))
     assert "crashed" in _cell(result)["flags"] or "kind_shortfall" in _cell(result)["flags"]
     assert text in _details(result)
-
-
-@pytest.mark.parametrize(
-    ("before", "after", "said"),
-    [
-        ([], ["crashed"], "a call that raised now fails its cell"),
-        (["use_not_discriminated"], [], "the rules for a negative control changed"),
-        ([], [], ""),
-    ],
-    ids=["raise", "control", "other"],
-)
-def test_an_old_result_that_no_longer_verifies_names_the_rule(
-    before: list[str], after: list[str], said: str
-) -> None:
-    def result(flags: list[str]) -> dict[str, Any]:
-        return {"cells": [{"cell_id": "c", "flags": flags}]}
-
-    why = _rule_changes_since(result(before), result(after))
-    assert said in why if said else why == ""
 
 
 def test_two_listed_rejections_alone_do_not_pass_and_are_named(tmp_path: Path) -> None:

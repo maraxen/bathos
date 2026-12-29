@@ -10,6 +10,7 @@ import pytest
 
 from bathos.claim import parse_claim, validate_claim
 from bathos.parity.grader import grade_parity_record
+from bathos.parity.register import register_parity_record
 from tests import test_parity_wp51_claim_binding as wp51
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_env_seed import install_code_key_seed
@@ -48,6 +49,13 @@ def _regrade(fx: dict[str, Any], as_of: str) -> Path:
         track_run=False,
     )
     return out
+
+
+def _register(fx: dict[str, Any], path: Path) -> None:
+    """A claim needs the result it cites to be registered."""
+    register_parity_record(
+        fx["decl_path"], result_path=path, parity_store=fx["store"], catalog_dir=fx["cat"]
+    )
 
 
 def _validate(fx: dict[str, Any]) -> Any:
@@ -90,7 +98,7 @@ def test_regraded_v2_that_passes_validates_over_failing_v1(tmp_path, monkeypatch
     fx = _workspace(tmp_path, monkeypatch, do_register=False)
     first = Path(fx["graded"].result_path)
     good = json.loads(first.read_text(encoding="utf-8"))["clauses"][0]["axes"]["result"]["value"]
-    _regrade(fx, LATER)
+    _register(fx, _regrade(fx, LATER))
     _set_result(first, "FAILS", "2026-11-30T12:00:00Z")
 
     vres = _validate(fx)
@@ -159,11 +167,12 @@ def test_older_version_report_is_not_paired_with_newer_result(tmp_path, monkeypa
 
 
 def test_older_declaration_pin_says_when_the_newer_one_fails(tmp_path, monkeypatch) -> None:
-    fx = _workspace(tmp_path, monkeypatch, do_register=False)
-    decl = fx["decl_path"]
-    decl.write_bytes(decl.read_bytes() + b"\n# second declaration\n")
+    fx = _workspace(tmp_path, monkeypatch, do_register=True)
+    # In a file of its own: a registered declaration must stay as it was.
+    decl = fx["decl_path"].with_name("second.parity.bth.toml")
+    decl.write_bytes(fx["decl_path"].read_bytes() + b"\n# second declaration\n")
     wp51.declare_parity_record(decl, parity_store=fx["store"])
-    _set_result(_regrade(fx, LATER), "FAILS", LATER)
+    _set_result(_regrade({**fx, "decl_path": decl}, LATER), "FAILS", LATER)
 
     vres = _validate(fx)
 
@@ -195,6 +204,7 @@ def test_date_only_as_of_is_read_as_utc(tmp_path, monkeypatch) -> None:
     _grade_to(fx, _version(fx, 2), "2026-12-10T00:00:00Z")
     _grade_to(fx, _version(fx, 3), "2026-12-12T00:00:00Z")
 
+    _register(fx, _version(fx, 3))
     vres = _validate(fx)
 
     assert vres.ok, _messages(vres)
@@ -215,13 +225,14 @@ def test_a_readable_newer_result_settles_an_unreadable_one(tmp_path, monkeypatch
     _version(fx, 2).write_text("{not json", encoding="utf-8")
     _grade_to(fx, _version(fx, 3), "2026-12-07T12:00:00Z")
 
+    _register(fx, _version(fx, 3))
     vres = _validate(fx)
 
     assert vres.ok, _messages(vres)
 
 
 def test_another_records_unreadable_file_does_not_block(tmp_path, monkeypatch) -> None:
-    fx = _workspace(tmp_path, monkeypatch, do_register=False)
+    fx = _workspace(tmp_path, monkeypatch, do_register=True)
     (fx["store"] / "results").mkdir(exist_ok=True)
     (fx["store"] / "results" / "other-record.json").write_text("{", encoding="utf-8")
 
@@ -289,7 +300,9 @@ def test_pass_from_another_store_does_not_cover_a_fail_here(tmp_path, monkeypatc
 def test_pass_from_another_store_over_a_pass_here_validates(tmp_path, monkeypatch) -> None:
     fx = _workspace(tmp_path, monkeypatch, do_register=False)
     _set_result(Path(fx["graded"].result_path), "PASSES", "2026-11-30T12:00:00Z")
-    _graded_elsewhere(_regrade(fx, LATER), "/elsewhere/store-b")
+    newer = _regrade(fx, LATER)
+    _graded_elsewhere(newer, "/elsewhere/store-b")
+    _register(fx, newer)
 
     vres = _validate(fx)
 
@@ -319,4 +332,5 @@ def test_following_the_advice_for_a_result_without_a_usable_time(tmp_path, monke
 
     second.rename(second.with_suffix(".aside"))
     _grade_to(fx, _version(fx, 3), "2026-12-12T00:00:00Z")
+    _register(fx, _version(fx, 3))
     assert _validate_again(fx).ok

@@ -138,15 +138,18 @@ CASES = {
     "separate files, registered": (["fail1", "reg", "B2"], False, True),
     "separate files, not registered": (["fail1", "B2"], False, True),
     # The row still shows the registered report, and says it is not the newest.
-    "newer pass here afterwards": (["fail1", "reg", "B1", "pass2"], True, True),
+    "newer pass here afterwards": (["fail1", "reg", "B1", "pass2"], False, True),
     "newer pass here, registered": (["fail1", "reg", "B1", "pass2", "reg"], True, False),
     "registration superseded by a fail": (["pass1", "reg", "fail2", "reg", "B2"], False, True),
     "registration superseded by a pass": (["fail1", "reg", "pass2", "reg", "B1"], False, True),
-    "other store passes over a pass here": (["pass1", "reg", "B2"], True, True),
+    # The newest result is what counts, and nobody registered it here.
+    "other store passes over a pass here": (["pass1", "reg", "B2"], False, True),
     "nothing elsewhere": (["pass1", "reg"], True, False),
     "failing here only": (["fail1", "reg"], False, False),
-    # This store's own later grade of the same file replaces the registered result.
-    "regraded in place here": (["fail1", "reg", "pass1"], True, False),
+    # This store's own later grade of the same file replaces the registered result in history. A
+    # claim waits until it is registered.
+    "regraded in place here": (["fail1", "reg", "pass1"], False, False),
+    "regraded in place, registered": (["fail1", "reg", "pass1", "reg"], True, False),
 }
 
 
@@ -261,10 +264,15 @@ def test_no_bytes_and_graded_again_here_is_valid(tmp_path, monkeypatch, version,
     _registered_without_bytes(fx, ["pass1", "reg"], other)
     if version == 2:  # the registered file is gone before the new version is written
         _grade_here(fx, "2026-12-06T12:00:00Z")
-    _grade_here(fx, as_of, version=version)
+    out = _grade_here(fx, as_of, version=version)
+    refused = newest._validate(fx)
+    assert "is not the registered result" in newest._messages(refused)
+    row = _row(fx)
+    register_parity_record(
+        fx["decl_path"], result_path=out, parity_store=fx["store"], catalog_dir=fx["cat"]
+    )
 
     vres = newest._validate(fx)
-    row = _row(fx)
 
     assert vres.ok, newest._messages(vres)
     where = {"project_root": fx["repo"], "parity_store": fx["store"]}

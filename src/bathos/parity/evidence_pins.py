@@ -16,7 +16,7 @@ from typing import Any
 from bathos.parity.receipts import receipt_files_by_run
 from bathos.parity.store import validate_safe_store_segment
 
-PINS_KEY = "evidence_files_sha256"
+PINS_FIELD = "evidence_files_sha256"
 CONTROLS = "negative_controls"
 RECEIPTS = "standalone_runs"
 _ARRAYS = ".arrays.npz"
@@ -131,7 +131,7 @@ def _bad_active_copy(folder: Path, name: str, run_ids: Collection[str]) -> str |
 
 def control_problems(store_root: Path, record_id: str, inputs: Mapping[str, Any]) -> list[str]:
     """Each stored control file that is not the one a grade with *inputs* read."""
-    pins = (inputs.get(PINS_KEY) or {}).get(CONTROLS) or {}
+    pins = (inputs.get(PINS_FIELD) or {}).get(CONTROLS) or {}
     folder = store_root / CONTROLS / validate_safe_store_segment(record_id, "record_id")
     run_ids = {r for ids in _run_ids(inputs).values() for r in ids}
     out: list[str] = []
@@ -151,7 +151,7 @@ def control_problems(store_root: Path, record_id: str, inputs: Mapping[str, Any]
 
 def receipt_problems(store_root: Path, record_id: str, inputs: Mapping[str, Any]) -> list[str]:
     """Each changed ingest receipt. A missing one is reported as a run that is missing."""
-    pins = (inputs.get(PINS_KEY) or {}).get(RECEIPTS) or {}
+    pins = (inputs.get(PINS_FIELD) or {}).get(RECEIPTS) or {}
     by_run = receipt_files_by_run(store_root, record_id)
     changed = {by_run[r] for r, sha in pins.items() if r in by_run and _sha(by_run[r]) != sha}
     return [f"ingest receipt {p} is not the one the result was graded with" for p in sorted(changed)]
@@ -180,13 +180,13 @@ def pins_problem(pins: Any) -> str | None:
         and all(isinstance(k, str) and isinstance(v, str) for k, v in files.items())
         for files in pins.values()
     )
-    return None if ok else f"grade_inputs.{PINS_KEY} is not a table of sha256 values"
+    return None if ok else f"grade_inputs.{PINS_FIELD} is not a table of sha256 values"
 
 
 def not_pinned_lines(result: Mapping[str, Any]) -> list[str]:
     """What cannot be checked for a result that was graded before its evidence files were pinned."""
     inputs = result.get("grade_inputs")
-    if not isinstance(inputs, Mapping) or PINS_KEY in inputs:
+    if not isinstance(inputs, Mapping) or PINS_FIELD in inputs:
         return []
     lines = [CONTROLS_NOT_PINNED] if any(_run_ids(inputs).values()) else []
     return lines + ([RECEIPTS_NOT_PINNED] if result.get("provenance") == "standalone" else [])
