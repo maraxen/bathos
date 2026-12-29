@@ -8,10 +8,12 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from bathos import claim
 from bathos.parity import history
+from bathos.parity.grader import serialize_result
 from bathos.parity.rerun_advice import rerun_note
 from bathos.parity.superseded_note import superseded_line
 from tests import test_parity_nc_controls as _nc
@@ -262,6 +264,15 @@ def test_a_superseded_parity_run_run_is_still_listed_after_export_and_import(
     imported = json.loads(next((tmp_path / "paper/out").rglob("*report*.json")).read_bytes())
     line = superseded_line(imported, parity_store=other, catalog_dir=tmp_path / "no-catalog")
     assert line == f"Superseded runs (1), replaced by later runs: {wrong}.", line
+    nowhere = tmp_path / "paper" / "no-catalog"
+    nowhere.mkdir()
+    code, out = _bth(
+        capsys, "parity", "supersede", "--decl-path", tmp_path / "paper/out/decl.bth.toml",
+        "--parity-store", other,
+        "--catalog-dir", nowhere,
+    )  # fmt: skip
+    assert code == 0 and "superseded in a stored result" in out, out
+    assert "holds no such supersession" in out and f"--from-run {wrong}" in out, out
 
 
 # -- saying that runs were superseded ----------------------------------------------------------
@@ -318,3 +329,71 @@ def test_nothing_is_said_of_a_failure_that_no_stored_result_shows(tmp_path: Path
     line = superseded_line(shown, parity_store=store, catalog_dir=tmp_path / "no-catalog")
     assert line == "Superseded runs (4), replaced by later runs: a, b, c and 1 more."
     assert superseded_line({"record_id": "r1", "cells": []}, parity_store=store) == ""
+
+
+# -- a supersession that the catalog in use does not hold --------------------------------------
+
+
+def _drop_supersessions(catalog: Path) -> None:
+    for path in list(catalog.rglob("*")):
+        if path.is_file() and "supersession" in str(path.relative_to(catalog)):
+            path.unlink()
+    for db in catalog.glob("*.db"):
+        con = duckdb.connect(str(db))
+        for (table,) in con.execute("show tables").fetchall():
+            if "supersession" in table:
+                con.execute(f'delete from "{table}"')
+        con.close()
+
+
+def test_verify_register_and_listing_say_the_supersession_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    wrong, _, _ = _ingest_wrong(env, "out_f")
+    _ingest_new(env, "seed", "out_s")
+    again, again_receipt, _ = _ingest_new(env, "precision", "out_h")
+    _require_order(env, again_receipt, wrong, after=True)
+    pair = ("--from-run", wrong, "--to-run", again, "--reason", "fixed")
+    code, out = _supersede(capsys, env, *pair)
+    assert code == 0, out
+    code, out = _grade(capsys, env, store, env["cat"])
+    assert code == 0, out
+    _drop_supersessions(env["cat"])
+
+    stores = ("--parity-store", store, "--catalog-dir", env["cat"])
+    result = tmp_path / "result.json"
+    for command in (
+        ("grade", env["decl"], "--verify", "--out", result),
+        ("register", env["decl"], "--result-path", result),
+    ):
+        code, out = _bth(capsys, "parity", *command, *stores)
+        said = " ".join(out.replace("│", " ").split())
+        assert code != 0 and "supersession of that run is not in the catalog" in said, out
+        assert wrong in said and "--catalog-dir" in said and "parity supersede" in said, out
+
+    code, out = _supersede(capsys, env, *pair)
+    assert code == 0, out
+    code, out = _grade(capsys, env, store, env["cat"], "--verify")
+    assert code == 0, out
+
+
+def test_a_changed_evidence_field_is_refused_with_a_next_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_declare_seed(monkeypatch, sys.modules[_nc.__name__])
+    install_code_key_seed(monkeypatch)
+    freeze_ledger_clock(monkeypatch)
+    rec = _graded_with_control(tmp_path, "arrays")
+    result = rec.decl_path.with_name("d.parity.result.json")
+    stored = json.loads(result.read_text(encoding="utf-8"))
+    stored["cells"][0]["env_evidence"][0]["reference_env"] = "somewhere_else"
+    result.write_bytes(serialize_result(stored))
+    res = rec.cli(
+        "parity", "grade", str(rec.decl_path), "--parity-store", str(rec.store),
+        "--catalog-dir", str(rec.cat), "--verify",
+    )  # fmt: skip
+    said = " ".join(res.output.replace("│", " ").split())
+    assert res.exit_code != 0 and "field reference_env was" in said, res.output
+    assert "Grade it again with `bth parity grade" in said, res.output

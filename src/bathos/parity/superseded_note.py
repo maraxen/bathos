@@ -51,6 +51,19 @@ def superseded_line(
     return line
 
 
+def superseded_in_stored_results(
+    record_id: str, parity_store: Path | str | None, decl_path: Path | str | None
+) -> set[str]:
+    """Runs that a stored result of this record lists as superseded."""
+    ids: set[str] = set()
+    for raw in _stored_results(record_id, parity_store, decl_path):
+        with suppress(ValueError, TypeError, AttributeError, RecursionError):
+            result = json.loads(raw)
+            if str(result.get("record_id")) == record_id:
+                ids.update(map(str, result.get("superseded_run_ids") or ()))
+    return ids
+
+
 def _reasons(ids: set[str], catalog_dir: Path | str | None) -> list[str]:
     from bathos.parity.grader import _load_run_supersession_edges
     from bathos.parity.supersede import _resolve_catalog_dir
@@ -88,7 +101,7 @@ def _failed_cells(
 def _stored_results(
     record_id: str, parity_store: Path | str | None, decl_path: Path | str | None
 ) -> list[bytes]:
-    """The registered results the store keeps, and the result files beside the declaration."""
+    """The results the store keeps (registered or imported) and those beside the declaration."""
     from bathos.parity.ledger import KIND_REGISTRATION, read_entries
     from bathos.parity.record_config import discover_record_results
     from bathos.parity.store import require_parity_store, resolve_start_dir
@@ -104,8 +117,15 @@ def _stored_results(
                     data = store.get_bytes(sha)
                     if hashlib.sha256(data).hexdigest() == sha:
                         found.append(data)
+        for path in sorted((store.root / "results").glob("*.json")):
+            with suppress(OSError):
+                found.append(path.read_bytes())
     if decl_path:
+        # `parity import --out-dir` writes result.json, a name no grade gives.
+        beside = {p.resolve() for p in Path(decl_path).parent.glob("*result*.json")}
         with suppress(OSError):
-            for _version, path in discover_record_results(Path(decl_path), record_id):
+            beside.update(p for _v, p in discover_record_results(Path(decl_path), record_id))
+        for path in sorted(beside):
+            with suppress(OSError):
                 found.append(path.read_bytes())
     return found
