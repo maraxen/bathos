@@ -59,6 +59,7 @@ def _result(path: Path, minutes: float) -> str:
 
     body = {
         "record_id": "r",
+        "grader_version": "0.23.0",  # older than every key that this fragment lacks
         "record_sha256": "d",
         "cells": [{"verdict": "pass"}],
         "grade_inputs": {"as_of": (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=minutes)).isoformat()},

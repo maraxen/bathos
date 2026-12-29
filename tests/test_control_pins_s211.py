@@ -27,7 +27,7 @@ from tests._parity_compared_calls import seed_passing_nc
 from tests.test_claim_newest_parity_result_4497 import _seeds  # noqa: F401  (autouse)
 
 _cli = claims._cli
-KEY = "evidence_files_sha256"
+PINS = "evidence_files_sha256"
 
 
 def _args(fx: dict[str, Any]) -> list[Any]:
@@ -210,38 +210,22 @@ def _without_pins(fx: dict[str, Any]) -> None:
     """The result as 0.24.1rc1 wrote it."""
     path = _result_path(fx)
     obj = json.loads(path.read_text(encoding="utf-8"))
-    del obj["grade_inputs"][KEY]
+    del obj["grade_inputs"][PINS]
     path.write_bytes(grader.serialize_result(obj))
 
 
-def test_a_result_without_pins_says_what_was_not_checked(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("bathos.__version__", "0.24.1rc1")
-    fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
-    _without_pins(fx)
-    _build(fx)
-    for name, (code, out) in _commands(fx, tmp_path / "old.tar").items():
-        assert code == 0, (name, out)
-        assert "unrepeatable: negative control" in out, (name, out)
-    code, out = _cli(
-        "parity", "import", tmp_path / "old.tar", "--parity-store", tmp_path / "s2",
-        "--out-dir", tmp_path / "o2",
-    )  # fmt: skip
-    assert code == 0 and "unrepeatable: negative control" in out, out
-
-
-def test_a_later_grader_always_writes_the_pins(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(grader, "_package_version", lambda: "0.24.1")
+def test_a_result_without_pins_is_refused(tmp_path, monkeypatch) -> None:
     fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
     _without_pins(fx)
     code, out = claims._verify(fx)
-    assert code != 0 and KEY in out, out
+    assert code != 0 and PINS in out, out
 
 
 def test_a_removed_pin_is_refused(tmp_path, monkeypatch) -> None:
     fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
     path = _result_path(fx)
     obj = json.loads(path.read_text(encoding="utf-8"))
-    pins = obj["grade_inputs"][KEY]["negative_controls"]
+    pins = obj["grade_inputs"][PINS]["negative_controls"]
     assert len(pins) == 2
     pins.pop(sorted(pins)[-1])
     path.write_bytes(grader.serialize_result(obj))

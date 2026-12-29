@@ -4085,17 +4085,20 @@ def parity_scaffold_cmd(
         print(text, end="")
 
 
-def _with_headline(result: dict | None) -> dict | None:
-    """*result* as printed: it gains ``headline`` when something is missing beside a pass."""
+def _with_headline(result: dict | None, control: str = "") -> dict | None:
+    """*result* as printed: it gains ``headline`` when something is missing beside a pass.
+
+    *control* is the text for a control record, which the result itself does not record.
+    """
     from bathos.parity.base_gaps import shown_with_base_gaps
     from bathos.parity.headline import headline_qualifier, record_headline
 
     if result is None:
         return result
     view = shown_with_base_gaps(result)
-    if not headline_qualifier(view):
+    if not headline_qualifier(view) and not control:
         return result
-    return {**result, "headline": record_headline(view)}
+    return {**result, "headline": record_headline(view) + control}
 
 
 def _cells_not_passed_lines(result: dict) -> list[str]:
@@ -4133,7 +4136,7 @@ def parity_grade_cmd(
     from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityStoreError
     from bathos.parity.badge import format_kind_set
     from bathos.parity.base_gaps import shown_with_base_gaps
-    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.graded_by import graded_line
@@ -4143,7 +4146,12 @@ def parity_grade_cmd(
         find_stale_declaration_pooled_runs,
         grade_parity_record,
     )
-    from bathos.parity.headline import headline_qualifier, qualify, record_headline
+    from bathos.parity.headline import (
+        control_suffix,
+        headline_qualifier,
+        qualify,
+        record_headline,
+    )
     from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.portable import not_checked_lines
@@ -4180,6 +4188,9 @@ def parity_grade_cmd(
                 verify=verify,
                 reexecute=reexecute,
                 track_run=not no_track,
+            )
+            control = control_suffix(
+                load_parsed_declaration(Path(resolved.declaration))[1].get("parity")
             )
             unchecked = (
                 not_checked_lines(
@@ -4225,21 +4236,23 @@ def parity_grade_cmd(
             "environment_note": res.environment_note,
             "environment_differs": res.environment_differs,
             "result_path": str(res.result_path),
-            "result": _with_headline(result_obj),
+            "result": _with_headline(result_obj, control),
         }
         if reexecute:
             verify_payload["reexecuted"] = True
         if unchecked:
             verify_payload["not_checked"] = unchecked
+        if res.registration_note:
+            verify_payload["registration_note"] = res.registration_note
         print(json.dumps(verify_payload, indent=2, sort_keys=True))
     elif json_out:
-        print(json.dumps(_with_headline(res.result), indent=2, sort_keys=True))
+        print(json.dumps(_with_headline(res.result, control), indent=2, sort_keys=True))
     elif verify:
         if res.environment_note:
             print(res.environment_note)
         view = shown_with_base_gaps(res.result, parity_store)
-        if headline_qualifier(view):
-            print(record_headline(view))
+        if headline_qualifier(view) or control:
+            print(record_headline(view) + control)
         if reexecute and not res.verified:
             print(f"REEXECUTION MISMATCH: {res.result_path}")
             print("result_verified: false")
@@ -4250,6 +4263,8 @@ def parity_grade_cmd(
         _print_not_checked(unchecked)
         for note in res.input_notes:
             print(f"INPUTS: {note}")
+        if res.registration_note:
+            print(f"NOT THE REGISTERED RESULT: {res.registration_note}")
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -4274,6 +4289,7 @@ def parity_grade_cmd(
         not_run_total = coverage_not_run_total(res.result)
         if not_run_total > 0:
             summary += f" · partial ({not_run_total} not run)"
+        summary += control
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
         print(graded_line(res.result))
         if res.gate_stage_folder:

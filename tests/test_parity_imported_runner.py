@@ -92,7 +92,7 @@ def _export_runner_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *more
             record_id=record_id,
             instrumentation="black_box",
             parity_kind="within_tolerance",
-            control=True,
+            control=False,
             ref_exe_sha=py_sha,
         )
         if number == 0:

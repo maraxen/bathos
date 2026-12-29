@@ -453,7 +453,7 @@ def test_verify_stable_when_a_later_declaration_shares_the_pair_identity(tmp_pat
 
 
 def test_result_without_recorded_mark_is_refused_for_verify(tmp_path: Path) -> None:
-    """A result that predates the recorded mark is refused, not replayed against the whole ledger."""
+    """A result without the recorded mark is refused, not replayed against the whole ledger."""
     _repo, store, cat, decl_path, decl = _workspace(tmp_path)
     declare_parity_record(decl_path, parity_store=store)
     _write_evidence(store, cat, decl, _anchored(decl_path, "run-old"))
@@ -463,7 +463,7 @@ def test_result_without_recorded_mark_is_refused_for_verify(tmp_path: Path) -> N
     del stored["grade_inputs"]["ledger_high_water_mark"]
     graded.result_path.write_text(json.dumps(stored), encoding="utf-8")
 
-    with pytest.raises(ParityVerifyError, match="predates grade_inputs.ledger_high_water_mark"):
+    with pytest.raises(ParityVerifyError, match="has no grade_inputs.ledger_high_water_mark"):
         grade_parity_record(decl_path, parity_store=store, catalog_dir=cat, verify=True)
 
 

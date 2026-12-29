@@ -11,6 +11,7 @@ import hashlib
 import html
 import json
 import re
+import shlex
 import tomllib
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -61,6 +62,7 @@ from bathos.parity.grader_registry import waiver_matches_cell
 from bathos.parity.headline import (
     BASE_HEADLINE_KEYS,
     cell_problem_text,
+    control_suffix,
     headline_qualifier,
     record_headline,
     undetermined_commit_note,
@@ -593,6 +595,23 @@ def _runner_versions(store: ParityStore, result: Mapping[str, Any]) -> list[str]
     return sorted(versions)
 
 
+def _wants_the_result(decl_path: Path) -> str:
+    """What to say when the declaration was given in place of the result."""
+    from bathos.parity.record_config import discover_record_results
+
+    decl = shlex.quote(str(decl_path))
+    found = discover_record_results(decl_path)
+    what_to_do = (
+        f"run `bth parity report build {shlex.quote(str(found[-1][1]))} --decl-path {decl}`"
+        if found
+        else f"there is none beside it yet, so grade first with `bth parity grade {decl}`"
+    )
+    return (
+        f"{decl_path} is a declaration, and a report is built from a result file "
+        f"(*.parity.result.json): {what_to_do}"
+    )
+
+
 def build_parity_report(
     result_path: Path | str,
     *,
@@ -623,6 +642,8 @@ def build_parity_report(
     once it accepts the report.
     """
     rpath = Path(result_path).resolve()
+    if rpath.suffix == ".toml":
+        raise ParityReportVerifyError(_wants_the_result(rpath))
     res_bytes = rpath.read_bytes()
     result = json.loads(res_bytes.decode("utf-8"))
     result_sha = hashlib.sha256(res_bytes).hexdigest()
@@ -3005,6 +3026,7 @@ def _overall_verdict_label(report: Mapping[str, Any]) -> str:
     required = int(counts.get("required") or 0)
     counted = f"{passing}/{required} passing"
     report = shown_with_base_gaps(report)
+    counted += control_suffix(report.get("parity_metadata"))
     if not headline_qualifier(report):
         return counted
     pending = any(

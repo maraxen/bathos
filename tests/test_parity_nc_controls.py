@@ -758,11 +758,7 @@ def test_per_input_statuses(
     assert (found or {}).get("reason") == reason
 
 
-@pytest.mark.parametrize(("version", "legacy"), [("0.24.0", True), ("0.24.1", False)])
-def test_a_result_without_the_rule_verifies_only_if_its_grader_predates_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, legacy: bool
-) -> None:
-    monkeypatch.setattr("bathos.parity.grader._package_version", lambda: version)
+def test_a_result_without_the_rule_does_not_verify(tmp_path: Path) -> None:
     rec = Rec(tmp_path, sealed=True)
     rec.control(stamp="run-good")
     rec.grade()
@@ -774,10 +770,8 @@ def test_a_result_without_the_rule_verifies_only_if_its_grader_predates_it(
     out.write_bytes(serialize_result(old))
     _set_rule(rec, "require_dispatch_id")
     _, res = rec.grade("--verify")
-    if legacy:
-        assert res.exit_code == 0, res.output
-    else:
-        assert "missing grade_inputs.same_agent_rule" in res.output
+    assert res.exit_code != 0
+    assert "has no grade_inputs.same_agent_rule" in res.output
 
 
 def test_readiness_accepts_a_control_recorded_cell_by_cell(tmp_path: Path) -> None:

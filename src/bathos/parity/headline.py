@@ -9,7 +9,8 @@ An input of a passing per-input cell that no run wrote a result for is named the
 
 A result stores what this needs (``headline_counts``, for itself and for its dual display). Only a
 result of 0.24.0 or earlier is inferred from its cells, and one that can be read two ways says
-``coverage unknown: regrade``.
+``coverage unknown: regrade``. One that lacks a key its grader always writes
+(:mod:`bathos.parity.result_keys`) was edited or damaged: it is never a bare pass either.
 
 An input both sides refused, as declared, is counted too: nothing was compared on it.
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from bathos.parity.result_keys import missing_keys, name_some
 from bathos.parity.schema import DATA_TIER_RANK
 
 PASS_WORDS = ("PASSES", "VALID")
@@ -146,6 +148,8 @@ def own_counts(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
             ]
         ).get("both_refusals")
         return {**stored, "both_refusals": both} if both else stored
+    if "headline_counts" in record or "headline_counts" in missing_keys(record):
+        return None  # damaged or taken out: the cells must not stand in for it
     cells = [c for c in record.get("cells") or () if isinstance(c, Mapping)]
     clauses = _clauses(record)
     total = sum(
@@ -215,6 +219,7 @@ def is_partial(record: Mapping[str, Any]) -> bool:
         or coverage_unknown(record)
         or inputs_not_run(record)
         or base_gaps(record)
+        or missing_keys(record)
     )
 
 
@@ -224,6 +229,8 @@ def partial_reason(record: Mapping[str, Any]) -> str:
     known = any(g.get("not_run") or g.get("inputs_not_run") for g in gaps)
     if cells_not_run(record) or inputs_not_run(record) or known:
         return "is partial"
+    if missing := missing_keys(record):
+        return f"lacks {name_some(missing)}, which its grader always writes"
     return "has unknown coverage" if coverage_unknown(record) else "has unknown base coverage"
 
 
@@ -273,7 +280,8 @@ def headline_qualifier(record: Mapping[str, Any], *, dual: Mapping[str, Any] | N
     for count, unit in ((cells_not_run(graded), ""), (inputs, "input")):
         if count:
             own.append(f"{_counted_noun(count, unit)} not run")
-    unknown: list[str] = [] if counts is not None else ["coverage unknown: regrade"]
+    missing = missing_keys(record)
+    unknown: list[str] = [] if missing or counts is not None else ["coverage unknown: regrade"]
     for link in base_gaps(record):
         name = f" {link['record_id']}" if link.get("record_id") else ""
         if link.get("unknown"):
@@ -291,6 +299,8 @@ def headline_qualifier(record: Mapping[str, Any], *, dual: Mapping[str, Any] | N
         if count:
             noun = "input" if count == 1 else "inputs"
             parts.append(f"{count} {noun} refused by {who}")
+    if missing:
+        parts.append(f"lacks {name_some(missing)}, which its grader always writes: regrade")
     if weak := relaxed_gates(counts, record):
         named = ", ".join(weak) if len(weak) <= 3 else f"{len(weak)} gates"
         parts.append(f"weaker gate stages than shipped: {named}")
@@ -329,6 +339,12 @@ def record_headline(record: Mapping[str, Any]) -> str:
         return "NO RESULT"
     value = str(((clauses[0].get("axes") or {}).get("result") or {}).get("value") or "NO RESULT")
     return qualify(value, headline_qualifier(record))
+
+
+def control_suffix(parity: Any) -> str:
+    """What follows the headline of a control record, given its ``[parity]`` table, else ``""``."""
+    is_control = isinstance(parity, Mapping) and parity.get("control") is True
+    return " · control record: gives no claim support" if is_control else ""
 
 
 _NO_CODE_KEY = (

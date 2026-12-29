@@ -37,7 +37,7 @@ from typing import Any, NotRequired, TypedDict
 from bathos.errors import ParityStoreError
 from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.graded_by import graded_line, run_by_lines
-from bathos.parity.headline import qualify, safe_qualifier
+from bathos.parity.headline import control_suffix, qualify, safe_qualifier
 from bathos.parity.history import (
     _parse_json_obj,
     _upgrade_if_needed,
@@ -450,7 +450,7 @@ def _overall_text(view: dict[str, Any]) -> str:
         value = qualify(value, safe_qualifier(view))
         if value and value not in found:
             found.append(value)
-    return "; ".join(found)
+    return "; ".join(found) + (control_suffix(view.get("parity_metadata")) if found else "")
 
 
 def _verdict_text(view: dict[str, Any]) -> str:

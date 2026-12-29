@@ -7,40 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1rc2] - 2026-12-28
+
+### Upgrading from 0.24.1rc1 or 0.24.0
+- **Grade every parity record again**, then build its report and register it.
+- **Run the counted cells again.** Evidence recorded before this version does not hold which code ran, so a result can only say that this is not shown.
+- **Declare refusals in `rejects_with`.** A refusal that no list names now counts as a crash.
+- **Claims need the cited runs.** `campaign attest-parity`, `claim validate` and `campaign conclude` replay the result, so give them the catalog that holds its runs (`--catalog-dir`, or `catalog_dir` in `.bth.toml`).
+- For `parity-run`, install the runner from this version's tag (0.1.1).
+- **Register the result that a claim cites.** A claim now needs a result registered in this store: `bth parity register <declaration>`. After an import, register the record here too, and import the bundle of each record that it is chained to, with its runs.
+
 ### Changed
+- **A claim rests only on the registered result.** `campaign attest-parity`, `claim validate`, `campaign conclude`, `sprint-audit` and their MCP tools compare the sha256 of the cited result with its registration in the ledger. A result that was never registered, or a file that was graded again or edited since, is refused with the command that registers it. `grade --verify`, `parity history` and `parity readiness` say when a file is not the registered result.
+- **A claim on a chained record needs bases that verify.** The replay goes down the whole chain, and the refusal names the base and what to do.
+- **A control record supports no claim.** A record with `[parity] control = true` compares the reference with itself. The claim commands refuse it, and `parity grade`, `parity regrade`, `parity register`, the report and `parity history` say so.
+- `campaign attest-parity`, `claim validate` and `campaign conclude` print what the cited result does not show: its "cannot establish" lines, weaker gate stages, and inputs named by digest only.
 - **What is merely not shown no longer fails a cell, for any kind of reference.** A live `reference_implementation` recorded in a script failed with `own_path_not_shown` when the evidence could not show whose code ran. It now passes with a line under "cannot establish", like the other kinds. Shown use of the reference still fails, as does a `g24_dispatch` witness of your own that is malformed or says that the port did not run. The line names the next step for its own reason.
+- **Results say when it is not shown that the port ran its own code.** The result, report and `parity history` list it under "cannot establish", with the cells and the reason. This is always so for `parity-run`, which starts the port as a separate program. It does not change the verdict, except for a live `reference_implementation` recorded in a script, which fails as before.
+- Results graded by 0.24.1rc1 must be graded again: `--verify` and claims accept only results of the running version. Evidence recorded before this version does not hold where its code came from, so a regrade can only list it under "cannot establish", also when the call did run the reference: run the cell again to have it checked. The exception is a recorded call of exactly the declared `entrypoint` with the declared `executable_sha256`: it fails now, and an older result is refused with the advice to regrade.
+- `parity-run` 0.1.1 records the file and commit of the program it started.
+- **Results say when it is not shown which weights the port used.** With `[implementation.weights]` declared, a cell whose evidence does not show the port's weights is listed under "cannot establish". Load the file inside the recorded call, or pass the new `weights_path=` to `write_cell_evidence`. The verdict does not change.
 
 ### Fixed
+- **A result from which a key was deleted is refused.** `grade --verify` read some missing keys as the mark of an older version, so a result edited to hide weaker gates, a lost input or a "cannot establish" line verified. One table now names the keys that each grader version always writes. The headline of a result or report that lacks one says so and asks for a regrade.
+- `parity regrade` prints the command that registers the new result.
+- When a replay gives other bytes than the stored result, `grade --verify` now says what to do next.
+- `grade --verify` refuses an input listed as not held when an earlier or registered result of the record says that the store held it.
+- `parity report build <declaration>` says that it needs the result file, and names it.
 - **A local reference is compared too.** `identity.repo` may be a local path, a `file://` URL or an `ssh` address whose host has no dot.
 - **`[implementation].paths` decides what is the port's when both sides share a repository**, also at a later commit than the reference's. A vendored reference that is called as the port is named, and fails if its content is known (a recorded call of the reference, or a declared `executable_sha256`).
 - **A sealed dump records the reference's code, so a copy of it fails without `executable_sha256` (G24).** `write_sealed_dump` stores the sha256 of the reference's files that the process has loaded, in the dump's manifest. An unmodified copy that runs in the port's call fails with `own_path_not_shown`. If both sides share a repository, also pass the recorded call of the reference as the new `compared_calls=`: loaded files do not tell there which code is the reference's. A library in a folder such as `_vendor` or `third_party` of the reference's repository is named and does not fail. For a dump that does not say enough, such as one written by an older version, the result says under "cannot establish" that this could not be checked, and why.
-- **A file of the sealed dump that holds only inputs is no longer called mixed** (`dump_read_unclear`).
 - **`code_key_absent` is explained:** a function defined in the run script itself does not identify the port's package. The advice on weights says so too.
 - **A copy of the reference no longer passes as the port (G24).** `compared_call` now records the sha256 of the files whose functions ran, on both sides. If a file of the declared reference also ran in the port's call, the cell fails with `own_path_not_shown`, wherever that file lies: an installed package, a fork or a vendored copy. A declared `executable_sha256` counts the same way for every kind of reference. `parity-run` compares the file that it starts for each side.
 - **"Shown to be the port's" must now be earned.** The function that the recorded call enters must be from the port's repository, or from a package that names it. Before, code from any third package or repository counted as the port's, and the answer could depend on the `origin` of a checkout. When both sides declare one repository, a package that names it is not taken for the port.
 - **Other code that ran in the port's call is listed by name** under "cannot establish": packages and repositories that are neither the port's nor ran on the reference's side, and code compiled from text with `exec`. This does not change the verdict.
 - **More ways to read the sealed dump or other weights are noticed:** files in `site-packages`, files opened with `a+b` or `O_CREAT`, files that the call changes after it reads them, and data files called `.pth`, `.py`, `.pyc` or `.so`. Only what Python itself opens, to import or show source, is left out.
 - **Weights declared by a bare file name are compared** with a file of that name that the port's call read.
-
-## [0.24.1rc2] - 2026-12-28
-
-### Upgrading from 0.24.1rc1 or 0.24.0
-- **Declare refusals in `rejects_with`.** A refusal that no list names now counts as a crash. Do this first: evidence is tied to the declaration's content, so runs made before an edit no longer count.
-- For `parity-run`, install the runner from this version's tag (0.1.1).
-- **Grade every parity record again.** Do it for each record in this order, with `--decl-path <declaration>` on the commands that take `--record`:
-  1. Run the counted cells again, because evidence recorded before this version does not hold which code ran, so a result can only say that this is not shown. Run the script that records a cell with `bth run`, or `parity-run run` and then `bth parity ingest <out>/bundle`. Run every cell that the old run has evidence for. Skip this step and the next if "not shown" is acceptable and no cell asks for a new run.
-  2. Supersede every old run by the new one: `bth parity supersede --record <id> --decl-path <declaration> --from-run <old run> --to-run <new run> --reason <why>` (without `--from-run` and `--to-run` it lists the runs). Without this step the old evidence still counts beside the new, and the cell stays as it was or turns inconclusive.
-  3. `bth parity regrade --record <id> --decl-path <declaration>`. When it lists changes, read them and repeat it with `--accept-changes --reason <why>`. It builds the report too.
-  4. `bth parity register <declaration> --result-path <the result that regrade names>`, then `bth claim validate`. Run `bth campaign attest-parity` first only if the claim does not name the record yet (it refuses a claim that already does). If they say that the file versions do not show which result is newest (the older result was written elsewhere with `--out`), repeat steps 3 and 4 at least 60 seconds later.
-- **Claims need the cited runs.** `campaign attest-parity`, `claim validate` and `campaign conclude` replay the result, so give them the catalog that holds its runs (`--catalog-dir`, or `catalog_dir` in `.bth.toml`).
-
-### Changed
-- **Results say when it is not shown that the port ran its own code.** The result, report and `parity history` list it under "cannot establish", with the cells and the reason. This is always so for `parity-run`, which starts the port as a separate program. It does not change the verdict, except for a live `reference_implementation` recorded in a script, which fails as before.
-- Results graded by 0.24.1rc1 must be graded again: `--verify` and claims accept only results of the running version. Evidence recorded before this version does not hold where its code came from, so a regrade can only list it under "cannot establish", also when the call did run the reference: to have it checked, run the cell again and supersede the old run, in the order under "Upgrading". The exception is a recorded call of exactly the declared `entrypoint` with the declared `executable_sha256`: it fails now, and an older result is refused with the advice to regrade.
-- `parity-run` 0.1.1 records the file and commit of the program it started.
-- **Results say when it is not shown which weights the port used.** With `[implementation.weights]` declared, a cell whose evidence does not show the port's weights is listed under "cannot establish". Load the file inside the recorded call, or pass the new `weights_path=` to `write_cell_evidence`. The verdict does not change.
-
-### Fixed
 - `bth parity audit` no longer asks a `--per-input` negative control for arrays that it does not write. The audit now compares each control's file with its recorded snapshot by sha256, so an edited, missing or empty control is reported for both kinds.
 - `bth campaign`, `bth claim` and their MCP tools no longer fail with "Table with name campaigns does not exist" on a `bathos.db` that only parity had written; the database is compacted first.
 - `bth parity register` prints the headline of what it registered (also in `--json` and the MCP tool), and says when a result gives no claim support. It still exits 0.
@@ -80,13 +82,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `parity register`, `export` and `where-registered` print which bathos graded the result.
 - `bth sprint-audit` no longer skips a project whose `bathos.db` only parity had written.
 - A negative control recorded again with `--per-input` removes the active array file of the control before it, when a snapshot keeps the same arrays.
-- `bth parity supersede` accepts a run made by `parity-run` whose receipt is in the store, on both ends; only a later run replaces an earlier one, and the result and report list the superseded runs. Before, it refused such a run as not found, so a cell ingested by an older bathos could not be replaced.
-- Where a result or report asks for a cell to be run again and it already has evidence, `parity grade` and the report now give the whole order: run, supersede, regrade, register.
-- `bth parity register` and `readiness` on a store or catalog that cannot be written say which place it is and what to do, in place of a bare "Permission denied".
-- `bth parity history` gives one advice for a registered row whose store has another result: register it.
-- `bth parity register` no longer reports an environment difference when the same store is only named another way (flag, `BTH_PARITY_STORE`, config).
-- The `bathos-campaigns` skill no longer names a `bth lineage --format` option that does not exist.
-
 
 ## [0.24.1rc1] - 2026-12-27
 

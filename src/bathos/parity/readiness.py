@@ -651,7 +651,8 @@ def _replay_problem(
     decl_path: Path | None,
     result_path: Path | None,
 ) -> str:
-    """Why ``parity grade --verify`` does not pass on this result, or ``""``.
+    """Why ``parity grade --verify`` does not pass on this result, or that it is not the
+    registered one, or ``""``.
 
     The audit follows links and hashes; only the replay notices, for example, edited weights.
     It uses the gate stages the result recorded; C1 judges those of the folder given here.
@@ -661,7 +662,7 @@ def _replay_problem(
     from bathos.parity.grader import ParityGradeError, grade_parity_record
 
     try:
-        grade_parity_record(
+        replay = grade_parity_record(
             decl_path,
             parity_store=store.root,
             catalog_dir=cat_dir,
@@ -673,7 +674,7 @@ def _replay_problem(
         return f"result does not verify: {exc}"
     except Exception as exc:  # noqa: BLE001 - a replay that cannot run has shown nothing
         return f"result could not be replayed: {exc or type(exc).__name__}"
-    return ""
+    return replay.registration_note or ""
 
 
 def _evaluate_c2(

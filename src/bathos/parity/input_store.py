@@ -15,6 +15,9 @@ from typing import Any
 from bathos.parity.schema import is_sha256_hex
 from bathos.parity.store import ParityStore
 
+#: Where a result records what the store held.
+PRESENCE_FIELDS = ("inputs_held", "inputs_not_held")
+
 
 class InputStoreError(RuntimeError):
     """Raised when an input blob in the parity store is missing or fails verification."""
@@ -109,6 +112,24 @@ def input_record(store: ParityStore, named: set[str], earlier: set[str]) -> dict
     held = {s for s in named if s in earlier or input_state(store, s) == "held"}
     out = {"inputs_held": sorted(held), "inputs_not_held": sorted(named - held)}
     return {key: value for key, value in out.items() if value}
+
+
+def presence_problem(recorded: Mapping[str, Any], named: set[str]) -> str:
+    """Why the two lists of *recorded* are not what a grade writes about *named*, or ``""``.
+
+    Both are absent only when the evidence names no input.
+    """
+    held, absent = (recorded.get(key, []) for key in PRESENCE_FIELDS)
+    well_formed = all(
+        isinstance(v, list) and all(isinstance(s, str) for s in v) and v == sorted(set(v))
+        for v in (held, absent)
+    ) and all(recorded[key] for key in PRESENCE_FIELDS if key in recorded)
+    if well_formed and {*held, *absent} == named and not set(held) & set(absent):
+        return ""
+    return (
+        "does not list the inputs its evidence names, each once, in grade_inputs.inputs_held or "
+        "inputs_not_held"
+    )
 
 
 def lost_inputs(

@@ -6525,7 +6525,7 @@ def campaign_attest_parity_tool(
                             return {"error": target_err}
             except (CampaignError, ValueError):
                 pass
-            attest_parity(
+            disclosures = attest_parity(
                 campaign_id,
                 parity_run_id,
                 db,
@@ -6538,7 +6538,13 @@ def campaign_attest_parity_tool(
                 return {
                     "campaign_id": campaign_id,
                     "parity_record": parity_record,
-                    "message": f"Attested parity record {parity_record} on campaign {campaign_id}",
+                    "message": "\n".join(
+                        [
+                            f"Attested parity record {parity_record} on campaign {campaign_id}",
+                            *disclosures,
+                        ]
+                    ),
+                    **({"disclosures": disclosures} if disclosures else {}),
                 }
             return {
                 "campaign_id": campaign_id,

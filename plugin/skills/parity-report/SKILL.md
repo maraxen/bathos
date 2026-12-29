@@ -25,7 +25,7 @@ bth parity scaffold my-port-v1 --out decl.parity.bth.toml
 
 `bth parity scaffold` defaults to `instrumentation = "instrumented"`, `[[reference]].kind = "sealed_dump"`, `[[cell_plan]].pairing = "fixture"`, and `[[tolerance]].basis = "owner_stated"`. For live third-party `parity-run` black-box comparisons, override these fields in `decl.parity.bth.toml`:
 
-- `[parity]`: `instrumentation = "black_box"`, `mode = "confirmatory"`, `prior_runs = []` (set `control = true` for reference-vs-itself checks such as CLI vs `python_callable`).
+- `[parity]`: `instrumentation = "black_box"`, `mode = "confirmatory"`, `prior_runs = []` (set `control = true` only for a record that compares the reference with itself, such as CLI vs `python_callable`; no claim can rest on such a record).
 - `[[reference]]`: `kind = "reference_implementation"` (or `"upstream_live"`) with `identity = { commit = ..., repo = ..., entrypoint = ..., executable_sha256 = ... }`.
 - `[[cell_plan]]`: `pairing = "live"`, `pooling_rule = "all_runs"`, matching `tolerance_id`.
 - `[[tolerance]]`: `basis = "published_precision"` (with `basis_evidence` supplying `source` / `citation` plus `max_atol` / `max_rtol` / `unit` / `decimal_places`, or `run_id` / `dump_sha256` to satisfy G11) or `"owner_stated"` / `"decomposition_floor"`.

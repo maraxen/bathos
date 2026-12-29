@@ -449,13 +449,23 @@ def test_after_a_regrade(tmp_path, monkeypatch) -> None:
         "--catalog-dir", fx["cat"], "--project-root", fx["repo"], "--no-track",
     )  # fmt: skip
     assert code == 0, out
-    assert set(fx["repo"].rglob("*.result.json")) - before, out
+    (new,) = set(fx["repo"].rglob("*.result.json")) - before
+    assert "bth parity register" in out, out
+    _attested, refused = _attest(_campaign(fx))
+    assert "is not the registered result" in " ".join(refused.split()), refused
+    register_parity_record(
+        fx["decl_path"], result_path=new, parity_store=fx["store"], catalog_dir=fx["cat"]
+    )
     _passes(_campaign(fx))
 
 
 def test_runner_record_and_a_second_ingest(tmp_path, monkeypatch, capsys) -> None:
     from tests import test_parity_bundle_elsewhere as elsewhere
 
+    make = elsewhere._make_control_declaration
+    monkeypatch.setattr(
+        elsewhere, "_make_control_declaration", lambda **kw: make(**{**kw, "control": False})
+    )
     env = elsewhere._make(tmp_path, monkeypatch)
     store = env["store"].root
     monkeypatch.setenv("BTH_PARITY_STORE", str(store))

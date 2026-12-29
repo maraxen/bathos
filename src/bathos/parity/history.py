@@ -36,7 +36,7 @@ from bathos.parity.badge import (
 )
 from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.graded_by import graded_line, run_by_lines
-from bathos.parity.headline import safe_qualifier, safe_record_headline
+from bathos.parity.headline import control_suffix, safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
@@ -521,6 +521,33 @@ def unordered_remedy(unreadable: Sequence[tuple[int, Path]], untimed: Sequence[P
     return remedy
 
 
+def _registered_file_note(
+    store: ParityStore,
+    slot: Mapping[str, Any],
+    record_id: str,
+    decl_sha: str,
+    entries: Sequence[ParityLedgerEntry],
+    brought: Callable[[Path], bool],
+    imp_root: Path,
+) -> str:
+    """Says that the file a registration names no longer holds a registered result, or ``""``."""
+    from bathos.parity.registered import not_registered_note, register_command, registered_results
+
+    path = Path(slot["result_path"])
+    if not path.is_file() or is_imported_file(path, imp_root):
+        return ""
+    registered = registered_results(store, record_id, decl_sha, entries=entries, brought=brought)
+    if not registered:
+        return ""
+    return not_registered_note(
+        store,
+        registered,
+        hashlib.sha256(_read_file_bytes(path, source=str(path))).hexdigest(),
+        path,
+        register_command(slot["decl_path"] or "<declaration>", path, store.root),
+    )
+
+
 def stale_result_note(
     report_sha: str,
     results: Iterable[tuple[int, Path]],
@@ -925,6 +952,13 @@ def _synthesize_report_from_result(
         "evidence_level": ev_level,
         "bundle_sha256": result_obj.get("bundle_sha256") or ("0" * 64),
     }
+    if result_obj.get("grader_version"):
+        # Which keys the headline may miss depends on it.
+        body["generator"] = {
+            "name": "bathos",
+            "version": str(result_obj["grader_version"]),
+            "schema": REPORT_SCHEMA_VERSION,
+        }
     raw_cb = gi.get("chained_base")
     if isinstance(raw_cb, Mapping):
         body["chained_base"] = dict(raw_cb)
@@ -1537,6 +1571,13 @@ def _collect_versions(
                 if elsewhere:
                     notes.append(elsewhere)
 
+            if slot["registered"] and slot["result_path"]:
+                changed = _registered_file_note(
+                    store, slot, rec_id, decl_sha, ledger_entries, brought, imp_root
+                )
+                if changed:
+                    notes.append(changed)
+
             # Merge upgrade/version metadata across declaration, result, and report views
             eff_meta = next(
                 (m for m in (rep_meta, res_meta, decl_meta) if m.get("upgraded") or m.get("label")),
@@ -1610,6 +1651,9 @@ def _collect_versions(
                 notes.append(
                     "two different reports claim the version shown; do not rely on this badge"
                 )
+            control = control_suffix(parity_sec or (rep_obj or {}).get("parity_metadata"))
+            if control:
+                notes.append(control.removeprefix(" · "))
             withheld = _imported_withheld(store, rec_id, decl_sha, skips)
             unchecked: list[str] = []
             if not from_import:
@@ -1655,7 +1699,8 @@ def _collect_versions(
                     "report_versions": _report_versions(local_reports, local_results),
                     "headline": safe_record_headline(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
-                    ),
+                    )
+                    + control,
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
