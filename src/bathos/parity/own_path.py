@@ -909,12 +909,32 @@ def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
         why = "no file of the declared upstream commit or repository was loaded when the sealed dump "
         why += "was written"
     only = f" Only copies of {_named(looked_for)} were looked for." if looked_for else ""
+    if partly is not None and (package := _unplaced_package(partly, ref)):
+        return (
+            "whether an unmodified copy of the reference ran could not be checked: the recorded call "
+            f"of the reference, {_entry(partly)[1]}, ran {package}, which names neither the declared "
+            f"upstream commit nor its repository, so whether it is that reference is not known.{only} "
+            "To have it checked, write the dump with the reference installed from the declared "
+            "repository or run from a checkout of it, at the declared commit, and declare the new "
+            "dump. If the package names another address of the same repository, declare that one as "
+            "upstream_repo. If neither can be done, this stays unknown."
+        )
     return (
         f"whether an unmodified copy of the reference ran could not be checked: {why}.{only} To have "
         "it checked, write the dump with compared_calls=<the records of a "
         'compared_call(side="reference") that calls a named function of the declared upstream '
         "directly, in that process and thread> and declare the new dump."
     )
+
+
+def _unplaced_package(call: Mapping[str, Any], ref: _Reference) -> str:
+    """The installed package that a fully measured reference call entered, if its origin is unknown."""
+    origin = _entry(call)[0] or {}
+    run = call.get("code_run")
+    whole = isinstance(run, Mapping) and run.get("status") == "measured"
+    if not whole or run.get("files_truncated") or ref.one_repository:
+        return ""
+    return _package(origin) if origin.get("kind") == "package" else ""
 
 
 def _partly_seen(ref: _Reference) -> str:

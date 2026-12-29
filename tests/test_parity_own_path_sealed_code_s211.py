@@ -729,3 +729,70 @@ def test_the_printed_advice_reaches_silence_for_an_honest_port(
             port = "own" if port == "own_lambda" else port  # "the port must not run it"
         assert (port, style, paths) != before, detail
     raise AssertionError(detail)
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_reference_package_that_names_no_repository_gets_advice_that_can_be_followed(
+    named: bool,
+) -> None:
+    """The dump has its compared_calls already, so asking for them again would never end."""
+    url = "https://git.invalid/made-up/ref"
+    urls = [hashlib.sha256(url.removeprefix("https://").encode()).hexdigest()] if named else []
+    package = {"kind": "package", "name": "refpkg", "version": "1.0", "repo_sha256s": urls}
+    sha = hashlib.sha256(b"core").hexdigest()
+    path = "refpkg/core.py"
+    source = {
+        **package,
+        "functions": [{"name": "refpkg.core.scores", "path": path}],
+        "files": {sha: path},
+    }
+    call = {
+        "side": "reference",
+        "entry": {
+            "qualname": "refpkg.core.scores",
+            "file": path,
+            "file_sha256": sha,
+            "origin": {**package, "path": path},
+        },
+        "code_run": {"status": "measured", "sources": [source]},
+    }
+    code = reference_code_block(call, source)
+    ours = {
+        "side": "ours",
+        "entry": {
+            "qualname": "portpkg.k.f",
+            "file": "portpkg/k.py",
+            "file_sha256": "1" * 64,
+            "origin": {"kind": "repository", "commit": "b" * 40, "path": "portpkg/k.py"},
+        },
+        "code_run": {
+            "status": "measured",
+            "sources": [
+                {
+                    "kind": "repository",
+                    "commit": "b" * 40,
+                    "functions": [{"name": "portpkg.k.f", "path": "portpkg/k.py"}],
+                    "files": {"1" * 64: "portpkg/k.py"},
+                }
+            ],
+        },
+    }
+    own = judge_own_path(
+        {"compared_calls": [ours]},
+        declaration={"implementation": {"repo": PORT_URL}},
+        reference={"kind": "sealed_dump", "identity": {"dump_sha256": "d" * 64}},
+        dump={"producer": {"upstream_repo": url, "upstream_commit": "a" * 40, "reference_code": code}},
+        run_commit="b" * 40,
+    )
+    assert own.status == SHOWN
+    if named:
+        assert own == OwnPath(SHOWN)
+    else:
+        assert "ran package refpkg 1.0, which names neither the declared upstream" in own.detail
+        assert "run from a checkout" in own.detail and "compared_calls=" not in own.detail
+
+
+def reference_code_block(call: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    from bathos.parity.own_path import REFERENCE_CODE_SCHEMA
+
+    return {"schema": REFERENCE_CODE_SCHEMA, "calls": [call], "loaded": [source]}
