@@ -278,18 +278,28 @@ def test_the_references_own_code_never_passes_as_the_port(
 def test_the_ports_own_code_is_shown_without_a_witness(
     world: dict[str, Any], kind: str, name: str
 ) -> None:
-    assert _judge(world, name, kind) == (OwnPath(SHOWN), True), world["calls"][name]
+    own, ok = _judge(world, name, kind)
+    assert (own.status, ok) == (SHOWN, True), world["calls"][name]
+    # A library that did not run in a recorded call of the reference is named, and nothing more.
+    named = {"similar": "", "method": "", "imports": "", "helper": "package helper-lib 1.0"}
+    assert named.get(name, "package numpy") in own.detail
+    assert bool(own.detail) is bool(named.get(name, "numpy"))
 
 
 @pytest.mark.parametrize("name", ["child", "threaded", "wheel"])
-def test_what_cannot_be_told_is_disclosed_and_blocks_only_where_it_did(
+def test_what_cannot_be_told_is_disclosed_and_never_fails(
     world: dict[str, Any], name: str
 ) -> None:
-    own, ok = _judge(world, name, "upstream_live")
-    assert (own.status, ok) == (NOT_SHOWN, True)
-    own, ok = _judge(world, name, "reference_implementation")
-    assert (own.status, ok) == (NOT_SHOWN, False)
-    assert 'compared_call(side="ours")' in own.detail
+    for kind in KINDS:
+        own, ok = _judge(world, name, kind)
+        assert (own.status, ok) == (NOT_SHOWN, True)
+    step = {
+        "child": "Call the port's function directly",
+        "threaded": "Run the port in one thread",
+        "wheel": "Run the port from its own checkout",
+    }[name]
+    assert step in own.detail
+    assert "Record the port's call with compared_call" not in own.detail  # that was done
     [line] = own_path_lines([("cell-a", own), ("cell-b", own)])
     assert line.startswith("That the port ran its own code in cells cell-a, cell-b: ")
 

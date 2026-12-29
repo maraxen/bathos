@@ -553,6 +553,17 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
 _MAX_UNWRAP_STEPS = 64
 
 
+def _wrapped_by_library(obj: Any) -> Any:
+    """What ``torch.compile(module)`` or ``numpy.vectorize(fn)`` wraps: they set no ``__wrapped__``."""
+    own = getattr(obj, "__dict__", None)
+    if not isinstance(own, dict):
+        return None
+    if type(obj).__module__.partition(".")[0] == "numpy":
+        return own.get("pyfunc")
+    modules = own.get("_modules")
+    return modules.get("_orig_mod") if isinstance(modules, dict) else None
+
+
 def resolve_callable(entry: Any) -> Any:
     """The callable that *entry* really runs: partial ``.func``, bound method ``__func__``, wrapped
     ``__wrapped__`` (``inspect.unwrap``), repeated. Returns *entry* itself if resolution fails. Never raises.
@@ -570,6 +581,8 @@ def resolve_callable(entry: Any) -> Any:
                 obj = partial_method.func
             elif hasattr(obj, "__wrapped__"):
                 obj = obj.__wrapped__
+            elif (inner := _wrapped_by_library(obj)) is not None:
+                obj = inner
             else:
                 break
         return obj

@@ -5210,18 +5210,23 @@ def _seed_two_matching_runs(
         write_cell_evidence(**kwargs)
 
 
+_REFERENCE_RAN_WITNESS = {
+    "g24_dispatch": {"dispatch_count": 1, "delegated_to_reference": True, "passed": False}
+}
+
+
 @pytest.mark.parametrize(
     ("path_name", "flag", "witnesses", "ref_implementation"),
     [
         ("custom", "rng_check_failed", _FAILING_RNG_WITNESS, False),
         ("custom", "c_np_failed", _FAILING_CNP_WITNESS, False),
-        ("custom", "own_path_not_shown", {}, True),
+        ("custom", "own_path_not_shown", _REFERENCE_RAN_WITNESS, True),
         ("builtin", "rng_check_failed", _FAILING_RNG_WITNESS, False),
         ("builtin", "c_np_failed", _FAILING_CNP_WITNESS, False),
-        ("builtin", "own_path_not_shown", {}, True),
+        ("builtin", "own_path_not_shown", _REFERENCE_RAN_WITNESS, True),
         ("behavioural", "rng_check_failed", _FAILING_RNG_WITNESS, False),
         ("behavioural", "c_np_failed", _FAILING_CNP_WITNESS, False),
-        ("behavioural", "own_path_not_shown", {}, True),
+        ("behavioural", "own_path_not_shown", _REFERENCE_RAN_WITNESS, True),
     ],
 )
 def test_pooling_does_not_overwrite_g13_g14_g24_failures(
