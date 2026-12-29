@@ -612,8 +612,8 @@ def write_sealed_dump(
 
     The manifest records the sha256 of the reference's files that this process has loaded, so that a
     copy of them is recognised in the port's calls. *compared_calls* takes the records of
-    ``compared_call(side="reference")``; they also tell which functions the reference ran, which is
-    needed when the port and the reference share a repository.
+    ``compared_call(side="reference")``; they also tell which code ran as the reference.
+    Without them the grade says that a copy of the reference could not be checked for.
     """
     if isinstance(compared_calls, Mapping) or not all(
         isinstance(c, Mapping) and c.get("side") == "reference" for c in compared_calls

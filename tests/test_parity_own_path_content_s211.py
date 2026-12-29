@@ -413,7 +413,92 @@ def test_a_later_commit_does_not_make_the_vendored_reference_the_port() -> None:
     exe = hashlib.sha256(b"vendored_ref/core.py").hexdigest()
     for call in (vendored, both):
         assert judged(call, executable_sha256=exe).status == REFERENCE
-    assert judged(port, executable_sha256=exe) == OwnPath(SHOWN)
+    own = judged(port, executable_sha256=exe)
+    assert own.status == SHOWN
+    assert "Only copies of the file with the declared executable_sha256 were looked for" in own.detail
+
+
+CORE_FILE, UTIL_FILE = "refpkg/core.py", "refpkg/util.py"
+LIVE_PORTS = {
+    "own": {"portpkg/k.py": ["portpkg.k.own"]},
+    "inner": {"portpkg/k.py": ["portpkg.k.f"], CORE_FILE: ["refpkg.core.inner"]},
+    "unrelated": {"portpkg/k.py": ["portpkg.k.f"], CORE_FILE: ["refpkg.core.other"]},
+    "helper": {"portpkg/k.py": ["portpkg.k.f"], UTIL_FILE: ["refpkg.util.g"]},
+    "outer": {"portpkg/k.py": ["portpkg.k.f"], CORE_FILE: ["refpkg.core.inner", "refpkg.core.outer"]},
+    "entered": {CORE_FILE: ["refpkg.core.outer", "refpkg.core.inner"], UTIL_FILE: ["refpkg.util.g"]},
+}
+
+
+def _live(
+    name: str, kind: str, ref_at: str, paths: list[str] | None, witness: Any = None, **identity: str
+) -> OwnPath:
+    """The reference is declared at commit a, the port runs at commit b of the same repository."""
+    theirs = LIVE_PORTS["entered"]
+    remote = {"remote_sha256": hashlib.sha256(b"git.invalid/made-up/refpkg").hexdigest()}
+    calls = [_one_repo_call("ours", "b" * 40, LIVE_PORTS[name], {})]
+    calls.append(_one_repo_call("reference", ref_at, theirs, {}))
+    for call in calls:
+        call["entry"]["origin"] |= remote
+        call["code_run"]["sources"][0] |= remote
+    return judge_own_path(
+        {"compared_calls": calls, "witnesses": {"g24_dispatch": witness} if witness else {}},
+        declaration={"implementation": {"repo": REF_URL, **({"paths": paths} if paths else {})}},
+        reference={"kind": kind, "identity": {"repo": REF_URL, "commit": "a" * 40, **identity}},
+        run_commit="b" * 40,
+    )
+
+
+@pytest.mark.parametrize("kind", LIVE)
+@pytest.mark.parametrize("ref_at", ["a" * 40, "b" * 40])
+@pytest.mark.parametrize("name", [n for n in LIVE_PORTS if n != "own"])
+def test_declaring_more_never_hides_a_live_reference_in_one_repository(
+    kind: str, ref_at: str, name: str
+) -> None:
+    core = {"executable_sha256": hashlib.sha256(CORE_FILE.encode()).hexdigest()}
+    entry = {"entrypoint": "refpkg.core:outer"} if kind == "reference_implementation" else {}
+    ranks = {}
+    for exe, more in {"": {}, "right": core, "other": {"executable_sha256": "ab" * 32}}.items():
+        for paths in (None, ["portpkg"]):
+            own = _live(name, kind, ref_at, paths, **entry, **more)
+            ranks[exe, bool(paths)] = 0 if own.status == REFERENCE else 1 if own.detail else 2
+            if name == "helper":
+                assert own.status != REFERENCE or paths  # it may be the port's as well
+    assert 2 not in ranks.values(), ranks  # never silent, also for a function that its call did not run
+    for (exe, paths), rank in ranks.items():
+        assert rank <= ranks["", paths] and rank <= ranks[exe, False], ranks
+
+
+@pytest.mark.parametrize("ref_at", ["a" * 40, "b" * 40])
+def test_the_declared_file_is_named_with_the_function_that_ran(ref_at: str) -> None:
+    exe = hashlib.sha256(CORE_FILE.encode()).hexdigest()
+    identity = {"entrypoint": "refpkg.core:outer", "executable_sha256": exe}
+    own = _live("inner", "reference_implementation", ref_at, None, **identity)
+    assert own.status == NOT_SHOWN
+    assert "refpkg.core.inner in refpkg/core.py" in own.detail and "executable_sha256" in own.detail
+    assert "add it to [implementation] paths" in own.detail
+    counter = {"schema_version": "g24_dispatch.v1", "kind": "dispatch_counter", "passed": True}
+    counted = _live("inner", "reference_implementation", ref_at, None, counter, **identity)
+    assert counted == own  # a counter does not outweigh what was seen to run
+    for name in ("outer", "entered"):  # the declared entrypoint, with the declared content
+        assert _live(name, "reference_implementation", ref_at, None, **identity).status == REFERENCE
+    # Paths cannot make the declared file the port's without a word.
+    own = _live("inner", "reference_implementation", ref_at, ["portpkg", "refpkg"], **identity)
+    assert own.status == NOT_SHOWN and "is also the file with the declared" in own.detail
+    for paths in (None, ["portpkg"]):
+        assert _live("own", "reference_implementation", ref_at, paths, **identity) == OwnPath(SHOWN)
+
+
+def test_entering_the_references_own_checkout_without_an_entrypoint_is_disclosed() -> None:
+    """One function there may start compiled code of either side, so this does not fail."""
+    call = _one_repo_call("ours", "a" * 40, LIVE_PORTS["entered"], {})
+    ref = call | {"side": "reference"}
+    own = judge_own_path(
+        {"compared_calls": [call, ref]},
+        declaration={"implementation": {"repo": REF_URL}},
+        reference={"kind": "upstream_live", "identity": {"repo": REF_URL, "commit": "a" * 40}},
+        run_commit="b" * 40,
+    )
+    assert own.status == NOT_SHOWN and "the reference's and not the run's" in own.detail
 
 
 def test_a_live_vendored_reference_is_known_at_a_later_commit_too() -> None:
