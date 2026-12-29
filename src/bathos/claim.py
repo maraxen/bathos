@@ -8,8 +8,9 @@ import logging
 import math
 import os
 import re
+import shlex
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -966,7 +967,21 @@ def _resolve_parity_record_bundle(
                     f"Parity record '{ref}' is only imported, not registered in this store. Register "
                     f"it with `bth parity register {beside} --result-path {imported}`"
                 )
-        raise ValueError(f"Parity record '{ref}' is ungraded; run 'bth parity grade' first")
+        register = (
+            "`bth parity register <declaration> --result-path <result> "
+            f"--parity-store {shlex.quote(str(store.root))}`"
+        )
+        if _declaration_was_imported(store, record_id, brought):
+            raise ValueError(
+                f"Parity record '{ref}' is only imported, not registered in this store. Register it "
+                f"with {register}. After `bth parity import --out-dir` both files are in that folder; "
+                "if they are nowhere, import the record's own bundle again"
+            )
+        raise ValueError(
+            f"Parity record '{ref}' is ungraded, as far as this store knows. Grade it with "
+            "`bth parity grade <declaration>` and register it, or, if a result was written "
+            f"elsewhere, by `--out` or by `bth parity import --out-dir`, register that with {register}"
+        )
 
     report_obj: dict[str, Any] | None = None
     report_candidates: list[Path] = [
@@ -1037,6 +1052,21 @@ def _resolve_parity_record_bundle(
         "result_problem": result_problem,
         "newer_note": newer_note,
     }
+
+
+def _declaration_was_imported(
+    store: ParityStore, record_id: str, brought: Callable[[Path], bool]
+) -> bool:
+    """Whether an import brought what this store holds of the record's declaration."""
+    from bathos.parity.ledger import KIND_DECLARATION, LEDGER_DIRNAME, readable_entries
+
+    held = [
+        store.root / LEDGER_DIRNAME / f"entry_{e.entry_id}.parquet"
+        for e in readable_entries(store.root)
+        if e.record_id == record_id and e.kind == KIND_DECLARATION
+    ]
+    held += (store.root / "declarations" / record_id).glob("*.json")
+    return bool(held) and all(map(brought, held))
 
 
 def _declaration_beside(result_path: Path, decl_sha: str) -> Path | None:
@@ -1138,6 +1168,16 @@ def _replay_refusal(
         )
     elif is_imported_file(result, store.root / "imported"):
         advice = "Restore the imported files by importing the bundle again"
+    elif not holds and elsewhere and bundle["result_path"] and not result.is_file():
+        advice = (
+            f"{result} and its declaration are not there any more. Restore them; if they were "
+            f"imported, import the bundle again with `--out-dir {shlex.quote(str(result.parent))}`"
+        )
+    elif not holds and bundle.get("is_base"):
+        advice = (
+            f"Restore what this names. {decl} has another declaration by now; leave it as it is, "
+            f"because declaration {decl_sha[:12]} was read from the store"
+        )
     elif not holds:
         advice = (
             f"The claim pins declaration {decl_sha[:12]}, which {decl} no longer holds. Bind the "
@@ -1282,10 +1322,15 @@ def _own_record_paths(
 ) -> tuple[list[Path], Path | None]:
     """Where this store says the declaration files of a record are, and the file of one result.
 
-    What an import brought names the exporter's paths; the imported files themselves are found
-    in the store.
+    What an import brought names the exporter's paths. The imported files themselves are found in
+    the store, or, after ``parity import --out-dir``, through ``registrations/``: registering the
+    record here writes their paths there, also when the ledger has the exporter's entry already.
     """
-    from bathos.parity.history import brought_by_import, configured_declaration
+    from bathos.parity.history import (
+        brought_by_import,
+        configured_declaration,
+        is_imported_file,
+    )
     from bathos.parity.ledger import (
         KIND_DECLARATION,
         KIND_REGISTRATION,
@@ -1294,8 +1339,13 @@ def _own_record_paths(
     )
 
     brought = brought_by_import(store.root)
-    decls: list[Path] = []
-    result: Path | None = None
+    stated: list[tuple[str, Mapping[str, Any]]] = []
+    meta = store.root / "registrations" / f"{record_id}.json"
+    if meta.is_file() and not brought(meta):
+        with suppress(OSError, ValueError):
+            payload = json.loads(meta.read_bytes())
+            if isinstance(payload, Mapping):
+                stated.append((str(payload.get("declaration_sha256")), payload))
     for entry in read_entries(store.root):
         if (
             entry.record_id != record_id
@@ -1307,18 +1357,25 @@ def _own_record_paths(
             payload = json.loads(entry.payload)
         except (TypeError, ValueError):
             continue
-        if not isinstance(payload, Mapping):
-            continue
+        if isinstance(payload, Mapping):
+            stated.append((str(entry.declaration_sha256), payload))
+    decls: list[Path] = []
+    results: list[Path] = []
+    for sha, payload in stated:
         decls += [Path(str(payload[k])) for k in ("source_path", "decl_path") if payload.get(k)]
         if (
-            str(entry.declaration_sha256).lower() == decl_sha
-            and payload.get("result_sha256") == result_sha
+            sha.lower() == decl_sha
+            and str(payload.get("result_sha256")).lower() == result_sha
             and payload.get("result_path")
         ):
-            result = Path(str(payload["result_path"]))
+            results.append(Path(str(payload["result_path"])))
+    imported_root = store.root / "imported"
+    # A file that is still there, then one of this store's own, then the latest.
+    ranked = sorted(results, key=lambda p: (p.is_file(), not is_imported_file(p, imported_root)))
+    result = ranked[-1] if ranked else None
     if configured := configured_declaration(record_id, start_dir):
         decls.append(Path(configured))
-    if result is None:
+    if result is None or not result.is_file():
         for path in sorted((store.root / "imported" / record_id).rglob("*.result.json")):
             with suppress(OSError):
                 if hashlib.sha256(path.read_bytes()).hexdigest() == result_sha:
@@ -1365,6 +1422,7 @@ def _chained_bases(
             found.append(
                 {
                     "ref": name,
+                    "is_base": True,
                     "record_id": record_id,
                     "decl_sha": decl_sha,
                     "declaration": base_decl,
@@ -1400,13 +1458,19 @@ def _base_refusal(
         if not (why := _replay_refusal(base, catalog, replays)):
             continue
         if not base["decl_path"] and base["result_path"] is None:
-            why += (
-                ". This store holds only the result of that base, as after an import of the "
-                "chained record: import the base's own bundle too"
+            # Without its files the replay ran in this project's folder: what it said is not so.
+            root = shlex.quote(str(base["store"].root))
+            return (
+                f"{named}, and this store does not know where that base's declaration and result "
+                "files are, so the base was not checked. If its own bundle is not imported yet, "
+                f"import it with `bth parity import <bundle> --parity-store {root}`. If it was "
+                "imported with `--out-dir`, register it with `bth parity register <declaration> "
+                f"--result-path <result> --parity-store {root}`, or import it again without "
+                "`--out-dir`"
             )
         return (
-            f"{named}, and of that base {why}. If this gives the base a new result, declare this "
-            "record again with the sha256 of that result as base_result_sha256, run and grade it, "
+            f"{named}, and of that base {why.rstrip('.')}. If this gives the base a new result, "
+            "declare this record again with the sha256 of that result as base_result_sha256, run and grade it, "
             "register it, and bind the claim to it"
         )
     return unread

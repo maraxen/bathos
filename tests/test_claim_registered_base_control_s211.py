@@ -260,7 +260,7 @@ def test_an_imported_chain_needs_the_bundles_of_its_bases(
     there.update(campaign=cid, claim=claim)
 
     code, out = claims._attest(there)
-    assert code != 0 and "import the base's own bundle too" in _flat(out), out
+    assert code != 0 and "bundle is not imported yet, import it" in _flat(out), out
 
     for name in ("link-0", "headline-v1"):
         import_portable_record(tars[name], parity_store=store)
