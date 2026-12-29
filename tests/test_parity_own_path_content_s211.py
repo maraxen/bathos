@@ -886,3 +886,37 @@ def test_a_live_reference_that_works_out_of_sight_is_disclosed_with_two_reposito
     assert own.status == SHOWN
     assert "refpkg.run.start, could not be measured in full (it started another process)" in own.detail
     assert "If the reference can only run elsewhere, this stays unknown." in own.detail
+
+
+@pytest.mark.parametrize("kind", ["reference_implementation", "upstream_live"])
+@pytest.mark.parametrize("owner", ["port", "library"])
+def test_a_copy_in_the_ports_own_package_is_not_taken_for_a_library(kind: str, owner: str) -> None:
+    """Only a package of neither side is exempt: that one is listed as other code."""
+    ref_files = {"refpkg/api.py": ["refpkg.api.run"], "refpkg/core.py": ["refpkg.core.scores"]}
+    theirs = _one_repo_call("reference", "a" * 40, ref_files, {})
+    port_url = "https://git.invalid/made-up/port"
+    urls = [hashlib.sha256(b"git.invalid/made-up/port").hexdigest()] if owner == "port" else []
+    copied = hashlib.sha256(b"refpkg/core.py").hexdigest()
+
+    def judged(*names: str) -> OwnPath:
+        files = {("pk/core.py" if n == "pk.core.scores" else "pk/k.py"): [n] for n in names}
+        ours = _one_repo_call("ours", "b" * 40, files, {"pk/core.py": copied})
+        package = {"kind": "package", "name": "pk", "version": "1.0", "repo_sha256s": urls}
+        ours["entry"]["origin"] = {**package, "path": ours["entry"]["file"]}
+        [source] = ours["code_run"]["sources"]
+        ours["code_run"]["sources"] = [{**source, **package, "commit": None}]
+        return judge_own_path(
+            {"compared_calls": [ours, theirs]},
+            declaration={"implementation": {"repo": port_url}},
+            reference={"kind": kind, "identity": {"repo": REF_URL, "commit": "a" * 40}},
+            run_commit="b" * 40,
+        )
+
+    calls, enters = judged("pk.k.f", "pk.core.scores"), judged("pk.core.scores")
+    if owner == "port":
+        assert judged("pk.k.f") == OwnPath(SHOWN)
+        assert calls.status == SHOWN and "pk.core.scores in pk/core.py, the same content" in calls.detail
+        assert enters.status == REFERENCE
+    else:
+        assert calls.status != REFERENCE and "package pk 1.0" in calls.detail
+        assert enters.status != REFERENCE and enters.detail

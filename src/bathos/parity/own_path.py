@@ -676,11 +676,11 @@ def _judge_code(
     for call in ours:
         origin, name, file, sha = _entry(call)
         whose, what = sides.place(origin, name, file) if origin else ("", "")
-        from_package = (origin or {}).get("kind") == "package"
+        library = (origin or {}).get("kind") == "package" and whose == "other"  # of neither side
         if (
             whose != REFERENCE
             and ref.holds(sha, name, file, whose)
-            and (not from_package or ref.is_itself(call, sha))
+            and (not library or ref.is_itself(call, sha))
         ):
             whose, what = REFERENCE, _same_content(sha)
         if whose == REFERENCE:
@@ -1136,7 +1136,7 @@ def _judge_source(
         what = f"{fn} in {path}" if fn else path
         if ref.is_itself(call, sha):
             taken.append(f"the port's call {entry[0]} ran {what} ({_same_content(sha)})")
-        elif source.get("kind") != "package" and not ref.one_repository:
+        elif not ref.one_repository and (source.get("kind"), whose) != ("package", "other"):
             where = ref.files[sha] or "the declared file"
             too = ", which ran in the reference's call too" if sha in ref.all_files else ""
             equal[f"{what}, the same content as {where} of the reference{too}"] = None
