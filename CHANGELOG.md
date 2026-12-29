@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **What is merely not shown no longer fails a cell, for any kind of reference.** A live `reference_implementation` recorded in a script failed with `own_path_not_shown` when the evidence could not show whose code ran. It now passes with a line under "cannot establish", like the other kinds. Shown use of the reference still fails, as does a `g24_dispatch` witness of your own that is malformed or says that the port did not run. The line names the next step for its own reason.
+
+### Fixed
+- **A local reference is compared too.** `identity.repo` may be a local path, a `file://` URL or an `ssh` address whose host has no dot.
+- **`[implementation].paths` decides what is the port's when both sides share a repository**, also at a later commit than the reference's. A vendored reference that is called as the port is named, and fails if its content is known (a recorded call of the reference, or a declared `executable_sha256`).
+- **A sealed dump records the reference's code, so a copy of it fails without `executable_sha256` (G24).** `write_sealed_dump` stores the sha256 of the reference's files that the process has loaded, in the dump's manifest. An unmodified copy that runs in the port's call fails with `own_path_not_shown`. If both sides share a repository, also pass the recorded call of the reference as the new `compared_calls=`: loaded files do not tell there which code is the reference's. A library in a folder such as `_vendor` or `third_party` of the reference's repository is named and does not fail. For a dump that does not say enough, such as one written by an older version, the result says under "cannot establish" that this could not be checked, and why.
+- **A file of the sealed dump that holds only inputs is no longer called mixed** (`dump_read_unclear`).
+- **`code_key_absent` is explained:** a function defined in the run script itself does not identify the port's package. The advice on weights says so too.
+- **A copy of the reference no longer passes as the port (G24).** `compared_call` now records the sha256 of the files whose functions ran, on both sides. If a file of the declared reference also ran in the port's call, the cell fails with `own_path_not_shown`, wherever that file lies: an installed package, a fork or a vendored copy. A declared `executable_sha256` counts the same way for every kind of reference. `parity-run` compares the file that it starts for each side.
+- **"Shown to be the port's" must now be earned.** The function that the recorded call enters must be from the port's repository, or from a package that names it. Before, code from any third package or repository counted as the port's, and the answer could depend on the `origin` of a checkout. When both sides declare one repository, a package that names it is not taken for the port.
+- **Other code that ran in the port's call is listed by name** under "cannot establish": packages and repositories that are neither the port's nor ran on the reference's side, and code compiled from text with `exec`. This does not change the verdict.
+- **More ways to read the sealed dump or other weights are noticed:** files in `site-packages`, files opened with `a+b` or `O_CREAT`, files that the call changes after it reads them, and data files called `.pth`, `.py`, `.pyc` or `.so`. Only what Python itself opens, to import or show source, is left out.
+- **Weights declared by a bare file name are compared** with a file of that name that the port's call read.
+
 ## [0.24.1rc2] - 2026-12-28
 
 ### Upgrading from 0.24.1rc1 or 0.24.0

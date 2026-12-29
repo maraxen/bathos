@@ -331,7 +331,14 @@ def record_headline(record: Mapping[str, Any]) -> str:
     return qualify(value, headline_qualifier(record))
 
 
+_NO_CODE_KEY = (
+    "the evidence does not identify the code of the port's package. One cause: cc.call was given "
+    "a function that is defined in the run script itself. Pass a function of a module that the "
+    "script imports, commit it, and run the cell again"
+)
 _CELL_FLAG_TEXT = {
+    "code_key_absent": _NO_CODE_KEY,
+    "code_key_script_scope": _NO_CODE_KEY,
     "tier_shortfall": (
         "the evidence does not record input_shapes within the registry's bounds for this "
         "data_tier, or the registry has no bounded axis for it; record shapes within the bounds "
@@ -353,8 +360,9 @@ _CELL_FLAG_TEXT = {
         "otherwise declare no framework for that side. Then run the cell again"
     ),
     "own_path_not_shown": (
-        "the evidence does not show that the port ran its own code, or shows that it used the "
-        "reference's; the 'cannot establish' line for the cell gives the reason and what to do"
+        "the port's call used the reference's code or stored values, or the g24_dispatch witness "
+        "that you wrote is malformed or says that the port's code did not run; for the former, the "
+        "'cannot establish' line for the cell gives the reason and what to do"
     ),
 }
 

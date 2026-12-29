@@ -1112,9 +1112,9 @@ def test_g24_nc_zero_counter_even_with_lowering_marker_fails(tmp_path: Path) -> 
     assert cell["verdict"] == "fail"
     assert "own_path_not_shown" in cell["flags"]
 
-    # Missing g24_dispatch on reference_implementation -> fail, own_path_not_shown
+    # Missing g24_dispatch on reference_implementation is disclosed, not failed
     ok_miss, fl_miss, _ = evaluate_g24_witness({"witnesses": {}}, ref_kind="reference_implementation")
-    assert ok_miss is False and "own_path_not_shown" in fl_miss
+    assert ok_miss is True and fl_miss == []
 
     # Passing g24_dispatch on reference_implementation -> pass
     dp_ok = _make_live_ref_decl(
