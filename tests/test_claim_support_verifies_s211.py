@@ -566,7 +566,7 @@ def test_imported_record(tmp_path, monkeypatch, registered_first, chosen_folder)
     unregistered = _campaign(there, with_member_run=False)
     code, out = _attest(unregistered)
     assert code != 0, out
-    assert ("ungraded" if chosen_folder else "only imported, not registered") in out, out
+    assert "only imported, not registered" in out and "bth parity register" in out, out
 
     register = ("parity", "register", imp["decl_path"], "--result-path", imp["result_path"],
                 "--parity-store", store, "--catalog-dir", cat)  # fmt: skip
