@@ -51,7 +51,7 @@ from bathos.parity.grader_kinds import (
 )
 from bathos.parity.grader_registry import VERIFIED_DRIFT_STATUSES, evaluate_registry_drift
 from bathos.parity.headline import is_partial, partial_reason, record_headline
-from bathos.parity.ledger import KIND_DECLARATION, read_entries
+from bathos.parity.ledger import KIND_DECLARATION, not_writable_text, read_entries
 from bathos.parity.nc_checks import load_sealed_reference
 from bathos.parity.pins import assess_record_staleness
 from bathos.parity.record_audit import (
@@ -710,7 +710,8 @@ def _evaluate_c2(
             track_run=False,
         )
     except (AuditUsageError, OSError, ValueError) as exc:
-        issues.append(f"parity audit error: {exc}")
+        why = not_writable_text(exc, "The parity audit") if isinstance(exc, OSError) else ""
+        issues.append(f"parity audit error: {why or exc}")
 
     replay_note = _replay_problem(
         store=store,

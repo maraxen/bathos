@@ -316,6 +316,24 @@ def _graded_since(
         return False
 
 
+def _since_registration(
+    store: ParityStore, entries: Iterable[ParityLedgerEntry], record_id: str, declaration_sha: str
+) -> Callable[[Path], bool]:
+    """Whether a result file was graded here after the latest registration of this version."""
+    ledger = {e.entry_id: e for e in entries}
+    registrations = [
+        e
+        for e in ledger.values()
+        if e.kind == KIND_REGISTRATION
+        and e.record_id == record_id
+        and e.declaration_sha256.lower() == declaration_sha
+    ]
+    latest = max(registrations, key=lambda e: e.entry_id, default=None)
+    return lambda path: latest is not None and _graded_since(
+        store, path, latest, ledger, declaration_sha
+    )
+
+
 def registered_result(
     store: ParityStore,
     entries: Iterable[ParityLedgerEntry],
@@ -509,6 +527,7 @@ def stale_result_note(
     record_id: str,
     declaration_sha: str,
     cache: dict[Path, ResultSummary | None],
+    graded_since_registration: Callable[[Path], bool] | None = None,
 ) -> str:
     """Why a report may not be the report of the newest local result, or ``""``.
 
@@ -556,10 +575,22 @@ def stale_result_note(
             f"`bth parity register <declaration> --result-path {newest}`"
         )
     listed = "; ".join(sorted({f"version {v}: {counts or 'no cells'}" for v, _p, counts, _w in rivals}))
+    shown = ""
+    if graded_since_registration is not None and not unreadable:  # the row is registered
+        newest = max(rivals, key=lambda r: r[0])[1]
+        if graded_since_registration(newest):
+            # Registering it settles the order; another regrade would only add one.
+            return (
+                f"OUT OF DATE or unclear: this store has a local result ({listed}) graded "
+                "after the registered one. This row shows the registered report: register the "
+                "newer result to clear this, with `bth parity register <declaration> "
+                f"--result-path {display_path(str(newest))}`"
+            )
+        shown = ". This row shows the registered report: after the regrade, register the new result"
     return (
         f"OUT OF DATE or unclear: this store has a local result ({listed}) that "
         "this report does not grade, and the file versions and grading times do not show "
-        f"that the graded result is newer; {unordered_remedy(unreadable, untimed)}"
+        f"that the graded result is newer; {unordered_remedy(unreadable, untimed)}{shown}"
     )
 
 
@@ -1480,6 +1511,8 @@ def _collect_versions(
                 if check:
                     notes.insert(0, f"this report failed its integrity check, do not rely on the badge ({why})")
             if rep_obj is not None and report_source != "imported":
+                graded = str(rep_obj.get("result_sha256") or "")
+                registered = slot["registered"] and graded == slot["result_sha256"]
                 stale = stale_result_note(
                     str(rep_obj.get("result_sha256") or ""),
                     this_store_results(
@@ -1488,16 +1521,15 @@ def _collect_versions(
                     rec_id,
                     decl_sha,
                     result_cache,
+                    graded_since_registration=_since_registration(
+                        store, ledger_entries, rec_id, decl_sha
+                    )
+                    if registered
+                    else None,
                 )
                 if stale:
-                    graded = str(rep_obj.get("result_sha256") or "")
-                    registered = slot["registered"] and graded == slot["result_sha256"]
-                    # Registering clears a note about rival results, not one about unreadable ones.
-                    if registered and stale.startswith(("OUT OF DATE or unclear", NEWER_RESULT)):
-                        stale += (
-                            ". This row shows the registered report: register the newest "
-                            "result with `bth parity register` to clear this"
-                        )
+                    if registered and stale.startswith(NEWER_RESULT):
+                        stale += ". This row shows the registered report"
                     notes.insert(0, stale)
                 elsewhere = (
                     other_store_note(rep_obj, store.root) if report_source == "local" else ""

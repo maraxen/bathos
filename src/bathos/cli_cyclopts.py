@@ -4316,11 +4316,18 @@ def parity_grade_cmd(
                 print(undetermined_commit_note(declared))
         for line in _cells_not_passed_lines(res.result):
             print(line)
-        for line in uncounted_supersessions(res.result, resolved.catalog or None):
+        for line in uncounted_supersessions(
+            res.result, resolved.catalog or None, resolved.store or None
+        ):
             print(line)
         establish = res.result.get("what_this_run_can_and_cannot_establish") or {}
         for line in establish.get("cannot_establish") or ():
             print(f"Cannot establish: {line}")
+        from bathos.parity.pathdisplay import display_path
+        from bathos.parity.rerun_advice import rerun_note
+
+        for line in rerun_note(res.result, display_path(str(resolved.declaration))):
+            print(line)
         for c in res.result.get("cells") or ():
             if "stored_mask_not_applied" in (c.get("flags") or ()):
                 print(f"STORED MASK [{c['cell_id'][:12]}]: {c['metric_values']['reason']}")
