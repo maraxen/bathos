@@ -93,6 +93,11 @@ _STEPS = (
     ("no function of a", "Call the port through a function of a module in its repository."),
     ("cannot be told apart", "Check that identity commit is the commit that the reference ran from."),
     (
+        "is also the file with the declared",
+        "If the port may use that file, declare the reference's entrypoint and record its call; if "
+        "not, take the file out of [implementation] paths or out of the port's call.",
+    ),
+    (
         "[implementation] paths",
         "If that file is the port's, add it to [implementation] paths; if not, pass the port's own "
         "function to cc.call.",
@@ -213,6 +218,9 @@ class _Sides:
         if any(s.get("kind") == "repository" and places(s) & of_port for s in theirs):
             self.shared = True
 
+    def is_entrypoint(self, name: str) -> bool:
+        return bool(self.entrypoint) and name.replace(":", ".") == self.entrypoint
+
     def is_port_path(self, path: str) -> bool:
         return any(path == p or path.startswith(p + "/") for p in self.impl_paths)
 
@@ -255,7 +263,7 @@ class _Sides:
             return "other", f"{what}, neither the run's commit nor the reference's"
         if not ours and not self.shared:
             return REFERENCE, f"{what} of the reference's repository"
-        if at_reference and self.entrypoint and name == self.entrypoint:
+        if at_reference and self.is_entrypoint(name):
             return REFERENCE, f"the declared reference entrypoint, {what}"
         if self.shared and self.impl_paths and not self.is_port_path(path):
             return "outside", f"{path} is outside [implementation] paths, {what}"
@@ -358,6 +366,8 @@ class _Reference:
         self.tops -= {"__main__"}
         #: Files that the dump's producer had loaded from a repository that holds both sides.
         self.loaded: dict[str, str] = {}
+        #: Files of the declared upstream that the dump lists as loaded.
+        self.upstream: set[str] = set()
         #: Libraries that the reference's repository carries: named, but not taken for the reference.
         self.carried: dict[str, str] = {}
         for source in loaded:
@@ -365,10 +375,12 @@ class _Reference:
             for file_sha, where in _files(source).items():
                 if sides.shared:
                     self.loaded.setdefault(file_sha, where)
+                    self.upstream.add(file_sha)
                 elif self._is_mine(source, "", where) or (
                     sides.repo in urls and sides.impl_repo not in urls
                 ):
                     self.files.setdefault(file_sha, where)
+                    self.upstream.add(file_sha)
         if kind == "sealed_dump" and not sides.shared:
             for file_sha, carried in list(self.files.items()):
                 parts = (carried or "").lower().split("/")[:-1]
@@ -414,6 +426,8 @@ class _Reference:
         if not self.sides.shared or whose == "other":
             return True
         theirs, sides = self.files[sha], self.sides
+        if sha == sides.entry_sha and sides.is_entrypoint(name):
+            return True
         if sha == sides.entry_sha and sides.impl_paths and not sides.is_port_path(path):
             return True  # the declared reference file, which the port does not claim
         if theirs is None:
@@ -629,7 +643,7 @@ def _judge_code(
             said.add(f"it ran {name}, from no repository or installed package")
             entered.append(f"the function that it enters, {name}, is not the port's ({of})")
         for source in _sources(call):
-            _judge_source(call, source, sides, ref, (name, file), taken, unclear, others)
+            _judge_source(call, source, sides, ref, (name, file), taken, unclear, others, entered)
         if isinstance(run, Mapping) and run.get("no_file"):
             made = [str(n) for n in run["no_file"]]
             made = [n for n in made if n != "<module>"] or made
@@ -690,19 +704,27 @@ def _judge_code(
             "compare it with."
         )
     if not reasons or (_is_counter(witness) and not entered):
+        started = "a function of the port's repository ran"
+        in_both = [
+            "{1} in {2}".format(*_entry(call))
+            for call in ours
+            if not any(sides.is_port_path(path) for _source, _fn, path in _functions(call))
+        ]
+        if sides.shared and in_both:  # it may be the reference's function
+            started = f"the call entered {_named(in_both)}, in the repository that holds both sides"
         if not beside:
             return (
-                OwnPath(SHOWN, f"the port's own function ran, but {note}", _OTHER_LINE_START)
+                OwnPath(SHOWN, f"{started}, but {note}", _OTHER_LINE_START)
                 if note
                 else OwnPath(SHOWN)
             )
         return OwnPath(
             SHOWN,
-            f"the port's own function ran, and {beside} Nothing to do unless some of it is a copy "
+            f"{started}, and {beside} Nothing to do unless some of it is a copy "
             f"of the reference.{after}",
             _OTHER_LINE_START,
         )
-    if witness is not None:
+    if witness is not None and not _is_counter(witness):
         return OwnPath(
             DECLARED,
             "the g24_dispatch witness was declared by the user, not measured by bathos "
@@ -731,32 +753,76 @@ def _dump_code(producer: Any) -> Mapping[str, Any] | None:
     return code if known else None
 
 
+def _covers(call: Mapping[str, Any], ref: _Reference) -> bool:
+    """Whether a reference call that a sealed dump records shows which code is the reference's.
+
+    It must be measured in full and have run files of the declared upstream. Where both sides share a
+    repository it must enter one named function too, as only what it ran tells them apart.
+    """
+    run = call.get("code_run")
+    if not isinstance(run, Mapping) or run.get("status") != "measured" or run.get("files_truncated"):
+        return False
+    return _ran_upstream(call, ref) and (not ref.sides.shared or _one_whole_function(call))
+
+
+def _ran_upstream(call: Mapping[str, Any], ref: _Reference) -> bool:
+    """Whether *call* ran a file of the declared upstream, by origin: a declared sha256 names no origin."""
+    return any(
+        sha in ref.upstream or (not ref.sides.shared and ref._is_mine(source, "", path))
+        for source in _sources(call)
+        for sha, path in _files(source).items()
+        if sha not in ref.carried
+    )
+
+
 def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
-    """Why an unmodified copy of the reference could not be looked for, or ''."""
+    """What of a sealed dump's reference could not be looked for in the port's call, or ''.
+
+    Silent only when every recorded call of the reference covers it. Files that were merely loaded, a
+    wrapper that ran no file of the reference and a declared sha256 show a part at most.
+    """
     calls = _mappings(code.get("calls")) if code else []
-    if ref.sides.entry_sha or any(_one_whole_function(c) for c in calls):
+    partly = next((c for c in calls if not _covers(c, ref)), None)
+    if calls and partly is None:
         return ""
-    if ref.files and not ref.sides.shared and not (code or {}).get("truncated"):
-        return ""
+    looked_for = [path for path in ref.files.values() if path]
+    if ref.sides.entry_sha:
+        looked_for.insert(0, "the file with the declared executable_sha256")
+    if ref.loaded:
+        looked_for.insert(0, "files loaded when the dump was written, at another path")
     if code is None:
         why = "the sealed dump does not record the sha256 of the reference's files, because it was "
         why += "written by an older bathos or another tool"
-    elif calls:
-        why = "the call of the reference that the sealed dump records is a lambda or nested function, "
-        why += "or could not be measured in full"
+    elif partly is not None:
+        run = partly.get("code_run")
+        run = run if isinstance(run, Mapping) else {}
+        why = f"the recorded call of the reference, {_entry(partly)[1] or 'without a name'}, "
+        if run.get("status") != "measured" or run.get("files_truncated"):
+            limits = [str(line) for line in run.get("limits") or ()] or [str(run.get("reason") or "")]
+            why += "could not be measured in full"
+            why += f" ({_named(limits)})" if any(limits) else ""
+        elif not _ran_upstream(partly, ref):
+            why += "ran no file of the declared upstream commit or repository"
+            if _one_whole_function(partly):
+                looked_for.append("all that this call ran, taken together")
+        else:
+            why += "is a lambda or nested function, or ran more than was listed, and the port and the "
+            why += "reference share a repository"
     elif ref.loaded:
         why = "the port and the reference share a repository, and the sealed dump does not record "
         why += "which functions ran as the reference"
-    elif ref.files:
-        why = "the reference has more files than the sealed dump records"
+    elif any(ref.files.values()):
+        why = "the sealed dump lists files of the reference that were loaded when it was written, and "
+        why += "not which of them ran"
     else:
         why = "no file of the declared upstream commit or repository was loaded when the sealed dump "
         why += "was written"
+    only = f" Only copies of {_named(looked_for)} were looked for." if looked_for else ""
     return (
-        f"whether an unmodified copy of the reference ran could not be checked: {why}. To have it "
-        "checked, write the dump with compared_calls=<the records of a "
-        'compared_call(side="reference") of a named function> and declare the new dump, or declare '
-        "the reference file's executable_sha256 in its identity."
+        f"whether an unmodified copy of the reference ran could not be checked: {why}.{only} To have "
+        "it checked, write the dump with compared_calls=<the records of a "
+        'compared_call(side="reference") that calls a named function of the declared upstream '
+        "directly, in that process and thread> and declare the new dump."
     )
 
 
@@ -836,14 +902,21 @@ def _judge_source(
     taken: list[str],
     unclear: list[str],
     others: dict[str, None],
+    seen: list[str],
 ) -> None:
-    """Sort what *call* ran of one repository or package into the three lists."""
+    """Sort what *call* ran of one repository or package into the lists.
+
+    *seen* is for files that may be the reference's: no dispatch counter outweighs those.
+    """
     names: dict[str, str] = {}
+    ran: dict[str, set[tuple[str, str]]] = {}
     whose_path: dict[str, str] = {}
     foreign: list[str] = []
     shas = {path: sha for sha, path in _files(source).items()}
     for _source, fn, path in _functions(call, source):
-        names.setdefault(path, fn)
+        if path not in names or sides.is_entrypoint(fn):
+            names[path] = fn
+        ran.setdefault(path, set()).add((fn, path))
         whose, what = sides.place(source, fn, path)
         whose_path[path] = whose
         where = f" in {path}" if path else ""
@@ -878,15 +951,44 @@ def _judge_source(
                 f"it ran {path}, a copy of {ref.loaded[sha]} that was loaded when the sealed dump was "
                 "written"
             )
-        elif (
-            ref.kind == "sealed_dump" and sides.shared and not sides.impl_paths
-        ) and (whose == "port" and sha in ref.all_files):
-            unclear.append(
-                f"it ran {path}, which ran in the reference's call too; without [implementation] paths "
-                "it cannot be told whose it is"
-            )
         if whose != REFERENCE and ref.holds(sha, fn, path, whose):
             taken.append(f"the port's call {entry[0]} ran {f'{fn} in ' if fn else ''}{path} ({_same_content(sha)})")
+        elif why := _whose_is_unclear(sha, path, ran.get(path, set()), whose, sides, ref):
+            seen.append(f"it ran {f'{fn} in ' if fn else ''}{path}, {why}")
+
+
+def _whose_is_unclear(
+    sha: str,
+    path: str,
+    ran: set[tuple[str, str]],
+    whose: str,
+    sides: _Sides,
+    ref: _Reference,
+) -> str:
+    """Why a file of the repository that holds both sides may be the reference's, or ''."""
+    if not sides.shared or whose == "other" or ref.kind == "own_prior_version":
+        return ""
+    both = {f for f in ran & ref.functions if "<" not in f[0] and not f[0].startswith("__main__.")}
+    if sha == sides.entry_sha:
+        if not sides.is_port_path(path):
+            return (
+                "the file with the declared executable_sha256 of the reference; without "
+                "[implementation] paths it cannot be told whose it is"
+            )
+        # One file may hold both sides. Then the entrypoint and the reference's call tell which is which.
+        if both or not (ref.recorded and sides.entrypoint):
+            return (
+                "which [implementation] paths names as the port's and which is also the file with the "
+                "declared executable_sha256 of the reference"
+            )
+    if whose != "port" or sides.impl_paths:
+        return ""
+    if both or sha in ref.all_files:
+        return (
+            "a file that ran in the reference's call too; without [implementation] paths it cannot be "
+            "told whose it is"
+        )
+    return ""
 
 
 def _checkout(source: Mapping[str, Any], path: str) -> str:
