@@ -4164,6 +4164,7 @@ def parity_grade_cmd(
         allow_in_repo_parity_store,
     )
     from bathos.parity.supersede import uncounted_supersessions
+    from bathos.parity.superseded_note import superseded_line
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -4260,6 +4261,13 @@ def parity_grade_cmd(
             print(f"VERIFIED: {res.result_path}")
             print("result_verified: true")
         print(graded_line(res.stored_result or res.result))
+        if line := superseded_line(
+            res.stored_result or res.result,
+            parity_store=resolved.store,
+            catalog_dir=resolved.catalog or None,
+            decl_path=resolved.declaration,
+        ):
+            print(line)
         _print_not_checked(unchecked)
         for note in res.input_notes:
             print(f"INPUTS: {note}")
@@ -4331,6 +4339,15 @@ def parity_grade_cmd(
             if declared:
                 print(undetermined_commit_note(declared))
         for line in _cells_not_passed_lines(res.result):
+            print(line)
+        if not verify and (
+            line := superseded_line(
+                res.result,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog or None,
+                decl_path=resolved.declaration,
+            )
+        ):
             print(line)
         for line in uncounted_supersessions(
             res.result, resolved.catalog or None, resolved.store or None
@@ -4603,6 +4620,7 @@ def parity_register_cmd(
         ParityStoreUnavailableError,
         allow_in_repo_parity_store,
     )
+    from bathos.parity.superseded_note import superseded_line
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -4648,6 +4666,14 @@ def parity_register_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
+    superseded = ""
+    with contextlib.suppress(OSError, ValueError):
+        superseded = superseded_line(
+            json.loads(Path(res.result_path).read_bytes()),
+            parity_store=resolved.store,
+            catalog_dir=resolved.catalog or None,
+            decl_path=res.decl_path,
+        )
     payload = {
         "ok": True,
         "record_id": res.record_id,
@@ -4669,6 +4695,7 @@ def parity_register_cmd(
         "headline": res.headline,
         "graded_by": res.graded_by,
         "claim_note": res.claim_note,
+        **({"superseded_note": superseded} if superseded else {}),
         **({"not_checked": unchecked} if unchecked else {}),
     }
     if json_out:
@@ -4687,6 +4714,8 @@ def parity_register_cmd(
         )
         print(f"headline: {res.headline}")
         print(res.graded_by)
+        if superseded:
+            print(superseded)
         if res.claim_note:
             print(res.claim_note)
         _print_not_checked(unchecked)
@@ -6459,6 +6488,8 @@ def parity_history_cmd(
         )
         if rec["graded_by"]:
             print(f"    {rec['graded_by']}")
+        if rec.get("superseded_note"):
+            print(f"    {_one_line(rec['superseded_note'])}")
         for line in rec["run_by"]:
             print(f"    {line}")
         versions = rec.get("report_versions") or []

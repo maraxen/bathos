@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from bathos import claim
 from bathos.parity import history
 from bathos.parity.rerun_advice import rerun_note
+from bathos.parity.superseded_note import superseded_line
 from tests import test_parity_nc_controls as _nc
 from tests._parity_clock import freeze_ledger_clock
 from tests._parity_env_seed import install_code_key_seed
 from tests._parity_judgements import install_declare_seed
 from tests.test_parity_bundle_elsewhere import (
+    REC,
     _bth,
     _grade,
     _ingest_new,
@@ -253,3 +258,63 @@ def test_a_superseded_parity_run_run_is_still_listed_after_export_and_import(
     reports = sorted((tmp_path / "paper/out").rglob("*report*.json"))
     code, text = _bth(capsys, "parity", "report", "render", reports[0] if reports else report)
     assert code == 0 and "superseded runs (1)" in text and wrong in text, text[:3000]
+    # The imported store holds no registered failing result and no catalog holds the reason.
+    imported = json.loads(next((tmp_path / "paper/out").rglob("*report*.json")).read_bytes())
+    line = superseded_line(imported, parity_store=other, catalog_dir=tmp_path / "no-catalog")
+    assert line == f"Superseded runs (1), replaced by later runs: {wrong}.", line
+
+
+# -- saying that runs were superseded ----------------------------------------------------------
+
+
+def test_every_output_says_which_run_was_superseded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _make(tmp_path, monkeypatch)
+    store = env["store"].root
+    wrong, _, _ = _ingest_wrong(env, "out_f")
+    _ingest_new(env, "seed", "out_s")
+    stores = ("--parity-store", store, "--catalog-dir", env["cat"])
+
+    def grade(out_path: Path, *extra: str) -> tuple[int, str]:
+        return _bth(
+            capsys, "parity", "grade", env["decl"], *stores, "--out", out_path, "--no-track", *extra
+        )
+
+    _code, out = grade(tmp_path / f"{REC}.v1.parity.result.json")
+    assert "FAILS" in out and "Superseded runs" not in out, out
+    again, again_receipt, _ = _ingest_new(env, "precision", "out_h")
+    _require_order(env, again_receipt, wrong, after=True)
+    code, out = _supersede(capsys, env, "--from-run", wrong, "--to-run", again, "--reason", "port fixed")
+    assert code == 0, out
+
+    said = f"Superseded runs (1), replaced by later runs: {wrong}."
+    result = tmp_path / f"{REC}.v2.parity.result.json"
+    code, out = grade(result)
+    assert code == 0 and said in out and '"port fixed"' in out and "read fail on cell" in out, out
+    assert "Superseded runs" not in result.read_text(encoding="utf-8")  # derived, never stored
+    code, out = grade(result, "--verify")
+    assert code == 0 and said in out and "VERIFIED" in out, out
+    code, out = _bth(
+        capsys, "parity", "register", env["decl"], "--result-path", result, *stores
+    )
+    assert code == 0 and said in out, out
+    code, out = _bth(capsys, "parity", "history", *stores)
+    assert code == 0 and said in out, out
+
+    bundle = claim._resolve_parity_record_bundle(
+        f"{REC}@{hashlib.sha256(env['decl'].read_bytes()).hexdigest()[:12]}",
+        parity_store=store,
+        workspace_root=tmp_path,
+        catalog_dir=env["cat"],
+    )
+    assert any(said in line for line in claim._disclosures(bundle, env["cat"]))
+
+
+def test_nothing_is_said_of_a_failure_that_no_stored_result_shows(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir()
+    shown = {"record_id": "r1", "cells": [{"superseded_run_ids": ["a", "b", "c", "d"]}]}
+    line = superseded_line(shown, parity_store=store, catalog_dir=tmp_path / "no-catalog")
+    assert line == "Superseded runs (4), replaced by later runs: a, b, c and 1 more."
+    assert superseded_line({"record_id": "r1", "cells": []}, parity_store=store) == ""

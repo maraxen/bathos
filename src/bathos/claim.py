@@ -1181,12 +1181,13 @@ def _not_registered(bundle: Mapping[str, Any], catalog: Path | None) -> str:
     return f"a claim rests only on a registered result. {note}" if note else ""
 
 
-def _disclosures(bundle: Mapping[str, Any]) -> list[str]:
+def _disclosures(bundle: Mapping[str, Any], catalog: Path | None) -> list[str]:
     """What the cited result says it does not show, and what qualifies its pass."""
     from bathos.parity.base_gaps import with_base_gaps
     from bathos.parity.headline import headline_qualifier, record_headline
     from bathos.parity.input_store import not_held_note
     from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
+    from bathos.parity.superseded_note import superseded_line
 
     out: list[str] = []
     view = with_base_gaps(bundle["result"], bundle["store"].root)
@@ -1204,6 +1205,13 @@ def _disclosures(bundle: Mapping[str, Any]) -> list[str]:
         out += [f"{prefix}Cannot establish: {line}" for line in block.get("cannot_establish") or ()]
         if note := not_held_note(result):
             out.append(f"{prefix}{note}")
+        if line := superseded_line(
+            result,
+            parity_store=bundle["store"].root,
+            catalog_dir=catalog,
+            decl_path=source.get("decl_path"),
+        ):
+            out.append(f"{prefix}{line}")
     return list(dict.fromkeys(out))
 
 
@@ -1230,7 +1238,7 @@ def _parity_record_support(
         or _not_registered(bundle, catalog)
         or _base_refusal(bundle, catalog, replays)
     )
-    res["disclosures"] = [] if refusal else _disclosures(bundle)
+    res["disclosures"] = [] if refusal else _disclosures(bundle, catalog)
     if refusal:
         reason = f"Parity record '{bundle['ref']}': {refusal}"
         res.update(
