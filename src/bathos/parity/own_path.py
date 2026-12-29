@@ -117,7 +117,12 @@ _STEPS = (
 def _steps(reasons: Iterable[str]) -> str:
     """The next steps for *reasons*, each once. Only steps that can help in that case."""
     found = (next((step for part, step in _STEPS if part in reason), "") for reason in reasons)
-    return " ".join(dict.fromkeys(step for step in found if step))
+    steps = " ".join(dict.fromkeys(step for step in found if step))
+    # Each step changes the script, its environment or the declaration, so it needs a new run.
+    # ``rerun_advice`` finds these words and adds how to replace the old evidence.
+    if steps and "run the cell again" not in steps.lower():
+        steps += " Then run the cell again."
+    return steps
 
 
 _LINE_START = "That the port ran its own code in "
