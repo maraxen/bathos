@@ -406,7 +406,8 @@ def test_a_later_commit_does_not_make_the_vendored_reference_the_port() -> None:
     own = judged(vendored)
     assert own.status == NOT_SHOWN
     assert "vendored_ref/core.py is outside [implementation] paths" in own.detail
-    assert judged(port) == judged(script) == OwnPath(SHOWN)
+    assert judged(port) == judged(script)
+    assert judged(port).status == SHOWN and "could not be checked" in judged(port).detail
     own = judged(both)
     assert own.status == SHOWN and "vendored_ref/core.py, which is outside" in own.detail
     exe = hashlib.sha256(b"vendored_ref/core.py").hexdigest()
@@ -458,7 +459,7 @@ def test_a_helper_outside_the_declared_paths_is_no_issue_in_the_ports_own_reposi
         reference={"kind": "sealed_dump", "identity": {"repo": REF_URL, "upstream_commit": "a" * 40}},
         run_commit=b,
     )
-    assert own == OwnPath(SHOWN)
+    assert own.status == SHOWN and "tools/h.py" not in own.detail
 
 
 @pytest.mark.parametrize(
@@ -600,7 +601,7 @@ def test_a_dump_file_that_holds_inputs_only_is_no_issue(tmp_path: Path) -> None:
         reference=reference,
         dump=declared_dump(store, reference),
     )
-    assert "sealed dump" not in own.detail and own.status != REFERENCE
+    assert "a file of the sealed dump" not in own.detail and own.status == NOT_SHOWN
 
 
 def test_what_python_reads_and_what_the_call_itself_makes_are_not_inputs(tmp_path: Path) -> None:

@@ -22,7 +22,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import CodeType, FunctionType, TracebackType
 from typing import Any
@@ -451,6 +451,65 @@ class CodeWatch:
             **({"no_file": [_shown(n) for n in list(no_file)[:MAX_FUNCTIONS]]} if no_file else {}),
             **({"files_truncated": True} if truncated else {}),
         }
+
+
+REFERENCE_CODE_SCHEMA = "bathos.reference_code/1"
+
+
+def reference_code(
+    upstream_repo: str,
+    upstream_commit: str,
+    calls: Sequence[Mapping[str, Any]] = (),
+    *,
+    producer_script: str = "",
+) -> dict[str, Any]:
+    """What a sealed dump records of the reference's code. Never raises.
+
+    ``loaded`` lists the files that this process has loaded from the upstream commit or repository, or
+    from a package that names either, by sha256. Loaded is not run: it is what can be told without a
+    recorded call. ``calls`` holds the entry and the measured code of each recorded call.
+    """
+    out: dict[str, Any] = {
+        "schema": REFERENCE_CODE_SCHEMA,
+        "calls": [{k: c[k] for k in ("side", "entry", "code_run") if k in c} for c in calls],
+    }
+    try:
+        repo, commit = repo_sha256(upstream_repo), upstream_commit.strip().lower()
+        script = os.path.realpath(producer_script) if producer_script else ""
+        sources: dict[str, dict[str, Any]] = {}
+        count = 0
+        files = {
+            f
+            for name, mod in list(sys.modules.items())
+            if name not in ("__main__", "__mp_main__")
+            and isinstance(f := getattr(mod, "__file__", None), str)
+        }
+        for file in sorted(files):
+            if os.path.realpath(file) == script:
+                continue
+            origin = _cached_origin(file)
+            places = {origin.get("remote_sha256"), origin.get("checkout_sha256")}
+            places |= set(origin.get("repo_sha256s") or ())
+            named = repo is not None and repo in places
+            if origin["kind"] not in ("repository", "package") or not (
+                named or (origin.get("commit") == commit)
+            ):
+                continue
+            if count >= MAX_CODE_FILES:
+                out["truncated"] = True
+                break
+            try:
+                digest = _file_sha256(file)
+            except OSError:
+                continue
+            count += 1
+            about = {k: v for k, v in origin.items() if k != "path"}
+            item = sources.setdefault(repr(sorted(about.items(), key=str)), {**about, "files": {}})
+            item["files"][digest] = origin.get("path") or path_for_record(file)
+        out |= {"status": "measured", "loaded": list(sources.values())}
+    except Exception as exc:  # noqa: BLE001 - recording never stops the dump from being written
+        out |= {"status": "not_measured", "reason": type(exc).__name__, "loaded": []}
+    return out
 
 
 FILES_READ_SCHEMA = "bathos.files_read/1"

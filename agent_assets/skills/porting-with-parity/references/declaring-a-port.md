@@ -42,7 +42,7 @@ from bathos.parity.compared_call import compared_call
 
 with compared_call(side="ours") as cc:
     ours = cc.call(port_fn, x)
-with compared_call(side="reference") as cr:   # not for a sealed dump
+with compared_call(side="reference") as cr:   # for a sealed dump: when it is written, see below
     ref = cr.call(reference_fn, x)
 write_cell_evidence(..., compared_calls=[*cc.records, *cr.records])
 ```
@@ -54,10 +54,13 @@ write_cell_evidence(..., compared_calls=[*cc.records, *cr.records])
 - **Pass the port's own function to `cc.call`.** It must be defined in the port's repository, or in an installed package that names the port's repository, and in a module that the script imports. With a function defined in the run script itself the cell does not pass (`code_key_absent`), because the evidence then identifies the script and not the port's package. A library's function that calls the port is "not shown": wrap it in a function of such a module.
 - **Other code beside the port's:** the result says `That no code of the reference ran in the port's call of cell ...` under "cannot establish" and lists the packages, foreign repositories and code compiled from text (`exec`) that ran in the port's call. This never fails a cell. Libraries that ran in the same version on the reference's side are left out. Under a sealed dump no call of the reference is recorded, so every library is listed.
 - **Commit both sides.** Code is recognised by its commit, or by package name and version. If the port shares a repository with the reference, list the port's files in `[implementation].paths`: a file outside them is not taken for the port's, at any commit. `identity.repo` may be a URL, an `ssh` address or the absolute path of a local checkout.
+- **When you write a sealed dump,** record the reference's call and pass it on: `write_sealed_dump(..., compared_calls=cr.records)`, with `cr` from `compared_call(side="reference")` as above. Use a named function of the reference, not a lambda. The dump then records which files and functions are the reference's, and an unmodified copy of them in the port's call fails. Without `compared_calls` the dump still lists the reference's files that the process had loaded from `upstream_commit` or `upstream_repo`. That is enough when the port has its own repository, and not when both share one. If a copy could not be looked for, also with a dump of an older version, the result says so under "cannot establish".
 - **The port's call read the sealed dump:** `compared_call` records the sha256 and path of the data files that the port's call opens. A file of the dump that holds only reference values fails the cell with `own_path_not_shown`. A file that also holds inputs makes it `inconclusive` with `dump_read_unclear`, as copying cannot be told from reading an input. The result names the file. So pass the inputs to the port as arguments, or store them in a file of their own, which is never an issue.
 - **What this does not see:**
   - A copy of the reference that was edited, even by one character, when it lies in the port's own repository. In a package or another repository it is listed by name.
-  - A copy of the reference in the port's repository under a sealed dump, unless its `executable_sha256` is declared in the reference's `identity` (which a sealed dump may have too). If `[implementation].paths` is declared and does not hold the copy, the result lists it.
+  - A copy of the reference under a sealed dump that does not record the reference's code well enough: written by an older version, without the reference loaded, or without a recorded call of a named function when both sides share a repository. The result says so. Declaring the file's `executable_sha256` in the reference's `identity` also has it checked.
+  - Part of a reference that shares the port's repository: under a sealed dump the cell fails when everything that the reference's call ran also ran in the port's. If both calls enter the same function and the port's ran more besides, the cell passes with a line, because one function may start either side. A single function of it may be a shared helper, so it is named and does not fail.
+  - Whether a library that the reference's repository carries (`_vendor`, `vendor`, `vendored`, `third_party`, `extern`) is the reference: under a sealed dump it is listed, not failed.
   - Values that the script read from the dump before the call, or a copy of them saved in another form.
   - Files opened by compiled code itself, for example by `safetensors` or `h5py`.
   - What compiled code calls by itself, and work in other threads or processes. The latter is listed under "cannot establish".

@@ -283,7 +283,9 @@ def test_the_ports_own_code_is_shown_without_a_witness(
     # A library that did not run in a recorded call of the reference is named, and nothing more.
     named = {"similar": "", "method": "", "imports": "", "helper": "package helper-lib 1.0"}
     assert named.get(name, "package numpy") in own.detail
-    assert bool(own.detail) is bool(named.get(name, "numpy"))
+    old_dump = "could not be checked: the sealed dump does not record" in own.detail
+    assert old_dump is (kind == "sealed_dump")
+    assert bool(own.detail) is (bool(named.get(name, "numpy")) or old_dump)
 
 
 @pytest.mark.parametrize("name", ["child", "threaded", "wheel"])
@@ -797,7 +799,7 @@ def test_what_a_port_took_from_a_file_that_also_holds_inputs_cannot_be_told(
 
 def test_a_port_may_read_an_input_that_is_stored_on_its_own(sealed: dict[str, Any]) -> None:
     own = _sealed_call(sealed, lambda: np.load(sealed["input"]) + 1.0)
-    assert own.status == NOT_SHOWN and "sealed dump" not in own.detail
+    assert own.status == NOT_SHOWN and "a file of the sealed dump" not in own.detail
 
 
 @pytest.mark.parametrize(
