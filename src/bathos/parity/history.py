@@ -77,6 +77,7 @@ from bathos.parity.store import (
     require_parity_store,
     resolve_start_dir,
 )
+from bathos.parity.superseded_note import superseded_line
 
 HISTORY_SCHEMA_VERSION = "parity_history.v1"
 HISTORY_DIFF_SCHEMA_VERSION = "parity_history_diff.v1"
@@ -1718,6 +1719,8 @@ def _collect_versions(
                     "report_check": check,
                     "report_stale": bool(stale),
                     "_report_obj": rep_obj,
+                    "_shown_obj": rep_obj or res_obj or {},
+                    "_decl_path": str(slot.get("decl_path") or ""),
                 }
             )
         except (
@@ -1756,7 +1759,6 @@ def query_parity_history(
     own_version: str = STANDARD_VERSION,
 ) -> dict[str, Any]:
     """Query immutable parity record versions in chronological order (WP47)."""
-    _ = catalog_dir  # accepted for signature parity with other bth parity commands
     eff_start = resolve_start_dir(start_dir) if parity_store is None else start_dir
     store, store_res = require_parity_store(explicit=parity_store, start_dir=eff_start)
     all_records, skips, unledgered = _collect_versions(
@@ -1791,7 +1793,14 @@ def query_parity_history(
             continue
         if want_ref and not _matches_reference(rec.get("references") or (), want_ref):
             continue
-        public = {k: v for k, v in rec.items() if k != "_report_obj"}
+        public = {k: v for k, v in rec.items() if not k.startswith("_")}
+        if note := superseded_line(
+            rec.get("_shown_obj") or {},
+            parity_store=store.root,
+            catalog_dir=catalog_dir,
+            decl_path=rec.get("_decl_path") or None,
+        ):
+            public["superseded_note"] = note
         filtered.append(public)
 
     unreadable, other_count = _split_unreadable(skips, {want_rec} if want_rec else set())
