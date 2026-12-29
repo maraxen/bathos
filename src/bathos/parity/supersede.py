@@ -111,12 +111,16 @@ def _edge_ignored_because(old_id: str, new_id: str, runs: Mapping[str, Run]) -> 
     if old is not None and not _is_strictly_later(new, old):
         return (
             f"{new_id} did not start after {old_id}, and only a later run replaces one; run the "
-            "cell again and supersede with the new run"
+            "cell again, supersede with the new run, then regrade and register"
         )
     return ""
 
 
-def uncounted_supersessions(result: Mapping[str, Any], catalog_dir: str | Path | None) -> list[str]:
+def uncounted_supersessions(
+    result: Mapping[str, Any],
+    catalog_dir: str | Path | None,
+    parity_store: str | Path | None = None,
+) -> list[str]:
     """One line for each supersession edge on a counted run that the grade did not apply."""
     cells = [c for c in result.get("cells") or () if isinstance(c, Mapping)]
     cat_dir = _resolve_catalog_dir(catalog_dir)
@@ -125,6 +129,10 @@ def uncounted_supersessions(result: Mapping[str, Any], catalog_dir: str | Path |
     if not cells or not ids:
         return []
     runs = _load_runs_by_id(cat_dir, sorted(ids))
+    if parity_store is not None and str(parity_store).strip():
+        store, _ = require_parity_store(explicit=parity_store, start_dir=resolve_start_dir(None))
+        standalone, _receipts = _load_standalone_runs(store, str(result.get("record_id") or ""))
+        runs = {**standalone, **runs}
     lines: list[str] = []
     for cell in cells:
         counted = set(cell.get("evidence_run_ids") or ())
@@ -233,11 +241,17 @@ def supersede_parity_runs(
             manifest_decl_sha_by_run[rid] = m_dsha
 
     all_rids = sorted(cells_by_run)
-    runs_by_id = _load_runs_by_id(cat_dir, all_rids) if all_rids else {}
+    # A run made by parity-run is in no catalog: its receipt in the store is its record.
+    standalone, _receipts = _load_standalone_runs(store, eff_record_id)
+    runs_by_id = {**standalone, **(_load_runs_by_id(cat_dir, all_rids) if all_rids else {})}
     validity_by_id = resolve_validity(all_rids, cat_dir) if all_rids else {}
     existing_edges = _load_run_supersession_edges(cat_dir)
     successors = sorted({sid for eid, sid, _ in existing_edges if eid in cells_by_run})
-    edge_runs = {**runs_by_id, **(_load_runs_by_id(cat_dir, successors) if successors else {})}
+    edge_runs = {
+        **standalone,
+        **runs_by_id,
+        **(_load_runs_by_id(cat_dir, successors) if successors else {}),
+    }
     superseded_by_map: dict[str, list[str]] = {}
     ignored_edges: set[str] = set()
     for eid, sid, rsn in existing_edges:
@@ -422,15 +436,14 @@ def supersede_parity_runs(
 
         # A run that the record's evidence cites but that nothing holds any more may be superseded
         # when both ends are named, and the replacement is a run that can be read.
-        standalone, _receipts = _load_standalone_runs(store, eff_record_id)
         for old_rid, new_rid in pairs_to_write:
-            known: set[str] = set()
+            # A receipt in the store is what shows that a standalone run exists.
+            known: set[str] = {old_rid, new_rid} & set(standalone)
             if (
                 clean_from
                 and clean_to
                 and old_rid in cells_by_run
                 and old_rid not in runs_by_id
-                and old_rid not in standalone
             ):
                 new_known = new_rid in runs_by_id or new_rid in standalone
                 if not new_known or not cells_by_run[old_rid] & cells_by_run.get(new_rid, set()):
@@ -444,7 +457,8 @@ def supersede_parity_runs(
                     raise ParitySupersedeError(
                         f"Run {new_rid!r} cannot replace {old_rid!r}, which cannot be found: it "
                         "did not start after the evidence of that run was stored (or the order "
-                        "cannot be known); run the cell again and use the new run."
+                        "cannot be known); run the cell again, supersede with the new run, then "
+                        "regrade and register."
                     )
                 known = {old_rid, new_rid}
             edge = add_supersession_edge(
@@ -459,7 +473,9 @@ def supersede_parity_runs(
             )
             recorded_edges.append(edge.to_dict())
             why = _edge_ignored_because(
-                old_rid, new_rid, _load_runs_by_id(cat_dir, [old_rid, new_rid])
+                old_rid,
+                new_rid,
+                {**standalone, **_load_runs_by_id(cat_dir, [old_rid, new_rid])},
             )
             if why:
                 warnings.append(

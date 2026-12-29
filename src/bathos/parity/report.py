@@ -77,6 +77,7 @@ from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
 from bathos.parity.raised_calls import shown_detail
 from bathos.parity.record_config import declaration_stem
+from bathos.parity.rerun_advice import rerun_note
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
     INPUT_CLASSES,
@@ -3420,6 +3421,9 @@ def render_report_markdown(
         l1_lines.extend(["", "## Stored masks", ""])
         l1_lines.extend(f"- {ln}" for ln in _stored_mask_lines(report))
 
+    if again := rerun_note(report):
+        l1_lines.extend(["", "## Running a cell again", "", again[0], "", *again[1:]])
+
     blocking, exceptions = _problem_cells(cells)
     l1_lines.extend(["", "## Cell Spotlight", ""])
     if not blocking and not exceptions:
@@ -4156,6 +4160,9 @@ def render_report_html(
         )
     else:
         est_html = ""
+    if again := rerun_note(report):
+        steps = "".join(f"<li>{_e(line.split('. ', 1)[1].replace('`', ''))}</li>" for line in again[1:])
+        est_html += f"<h2>Running a cell again</h2><p>{_e(again[0])}</p><ol>{steps}</ol>"
 
     t1_groups = split_t1_groups(str(badge["t1"]))
     if _risk_box_needed(report, str(badge["t1"])):

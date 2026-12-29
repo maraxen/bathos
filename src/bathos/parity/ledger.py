@@ -37,6 +37,7 @@ Supported filesystem semantics:
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -974,6 +975,20 @@ def indexed_prior_count(
         if entry.kind == KIND_DECLARATION and entry.record_id in counted and entry.pair_key == pk:
             _verify_ledgered_blob(store, entry)
     return len(counted)
+
+
+_NOT_WRITABLE = (errno.EACCES, errno.EPERM, errno.EROFS)
+
+
+def not_writable_text(exc: OSError, doing: str) -> str:
+    """What to say when *doing* needs to write and cannot; ``""`` for any other error."""
+    if exc.errno not in _NOT_WRITABLE:
+        return ""
+    return (
+        f"No access to {exc.filename} ({exc.strerror}). {doing} needs to write in the parity "
+        "store and the catalog. Make that place writable (check the mount and who owns it), or "
+        "run this command where it can be written."
+    )
 
 
 @contextmanager

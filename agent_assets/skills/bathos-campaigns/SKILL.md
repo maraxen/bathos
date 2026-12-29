@@ -227,17 +227,15 @@ for fig in manifest.figures:
 
 ```bash
 bth lineage <run-id>
-bth lineage <run-id> --format prov
+bth lineage <run-id> --graph
 ```
 
-Shows parent-child run relationships. `--format prov` outputs W3C PROV-JSON annotated with validity metadata:
+Prints W3C PROV-JSON (there is no format option) annotated with validity metadata. `--graph` follows every parent edge instead of the single parent chain; `--depth` limits the hops.
 - Attaches `bth:validity_state`, `bth:validity_reason`, and `bth:estimand_marker` to each entity.
 - Emits `prov:wasInvalidatedBy` links for runs in `void` or `affected` states.
 - Emits `prov:wasRevisionOf` links for `superseded` runs pointing to their replacement successor run.
 
-**Note:** `--format dot` is listed in `--help` but is **not actually implemented** — it errors with 'dot format not yet implemented' (exit 1). Only `text` and `prov` currently work.
-
-**Multi-parent DAG:** `bathos.provenance.format_prov_json` supports multi-parent DAG lineage via a `run_parent_edges` parameter, but neither `bth lineage --format prov` nor the `lineage_prov` MCP tool currently passes it in — today's PROV output is always single-parent. See **bathos-rigor-gates** for the library-only multi-parent API (`bathos.campaign_edges`).
+**Multi-parent DAG:** `bathos.provenance.format_prov_json` also takes a `run_parent_edges` parameter; for the library-only multi-parent API (`bathos.campaign_edges`) see **bathos-rigor-gates**.
 
 ### Citation String
 

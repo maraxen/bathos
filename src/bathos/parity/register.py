@@ -15,12 +15,13 @@ Implements Spec 261123 §3.11, §3.17.3, and §12.2 WP04:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +57,7 @@ from bathos.parity.ledger import (
     KIND_REGISTRATION,
     ParityLedgerEntry,
     append_registration_once,
+    not_writable_text,
     pair_identity_key,
     pair_key_string,
     read_entries,
@@ -149,9 +151,11 @@ def _verify_result_per_spec(
     )
     stored_obj = grade_res.stored_result if grade_res.stored_result is not None else grade_res.result
     existing_bytes = serialize_result(stored_obj)
-    env_diffs = tuple(
-        f"{d['field']} {d['replay']} vs {d['recorded']}" for d in grade_res.environment_differs
-    )
+    differs = list(grade_res.environment_differs)
+    if not any(d["field"] == "parity_store.path" for d in differs):
+        # The same store named another way (flag, variable, config) is the same environment.
+        differs = [d for d in differs if d["field"] != "parity_store.layer"]
+    env_diffs = tuple(f"{d['field']} {d['replay']} vs {d['recorded']}" for d in differs)
     return dict(stored_obj), existing_bytes, env_diffs
 
 
@@ -247,6 +251,22 @@ def registration_summary(
     return record_headline(view), note
 
 
+def _say_what_is_not_writable[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    """Turn a bare permission error of *fn* into a refusal that says what to do."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return fn(*args, **kwargs)
+        except OSError as exc:
+            if text := not_writable_text(exc, "Registration"):
+                raise ParityRegisterError(text) from exc
+            raise
+
+    return wrapper
+
+
+@_say_what_is_not_writable
 def register_parity_record(
     decl_path: Path | str,
     *,
