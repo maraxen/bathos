@@ -47,7 +47,11 @@ def test_pf3_corpus_integrity_and_spec_named_ncs() -> None:
 
     for case in cases:
         assert case.family == "PF3"
-        assert case.author_session_id == PF3_AUTHOR_SESSION_ID
+        # g24_pos_04 was added for 0.24.1rc2 by a reviewer who did not write the gate
+        assert case.author_session_id in (
+            PF3_AUTHOR_SESSION_ID,
+            "s211-independent-reviewer-261228",
+        )
         assert case.label_source in ("at_work", "owner_confirmed")
 
     by_id = {c.case_id: c for c in cases}
