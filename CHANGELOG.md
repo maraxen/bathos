@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A result from which a key was deleted is refused.** `grade --verify` read some missing keys as the mark of an older version, so a result edited to hide weaker gates, a lost input or a "cannot establish" line verified. One table now names the keys that each grader version always writes. The headline of a result or report that lacks one says so and asks for a regrade.
 - `parity regrade` prints the command that registers the new result.
 - When a replay gives other bytes than the stored result, `grade --verify` now says what to do next.
+- When the stored result left out a superseded run and the catalog in use does not hold that supersession, `grade --verify` and `register` say so and what to do, instead of naming fields that differ. `bth parity supersede` marks such a run in its listing and warns.
 - `grade --verify` refuses an input listed as not held when an earlier or registered result of the record says that the store held it.
 - `parity report build <declaration>` says that it needs the result file, and names it.
 - **A local reference is compared too.** `identity.repo` may be a local path, a `file://` URL or an `ssh` address whose host has no dot.

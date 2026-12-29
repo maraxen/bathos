@@ -29,6 +29,7 @@ from bathos.parity.record_config import ResolvedRecordOptions, resolve_record_op
 from bathos.parity.run_order import AFTER, started_after_stored
 from bathos.parity.schema import evidence_run_counts_as_dirty
 from bathos.parity.store import require_parity_store, resolve_start_dir
+from bathos.parity.superseded_note import superseded_in_stored_results
 from bathos.schema import Run
 from bathos.supersession import add_supersession_edge
 from bathos.validity import resolve_validity
@@ -346,6 +347,17 @@ def supersede_parity_runs(
         )
     ]
 
+    # A result can list a run as superseded while this catalog holds no such supersession (an
+    # imported record, or another catalog). A new grade here then counts the run: say both.
+    elsewhere: list[str] = []
+    replaced_here = {eid for eid, _sid, rsn in existing_edges if rsn.strip()}
+    listed = superseded_in_stored_results(eff_record_id, store.root, dpath)
+    for row in run_rows:
+        rid = str(row["run_id"])
+        if rid in listed and rid not in replaced_here and not row["already_superseded"]:
+            row["current_pooling"] += ", superseded in a stored result"
+            elsewhere.append(rid)
+
     proposed_edges: list[dict[str, Any]] = []
     unpaired_candidates: list[dict[str, Any]] = []
     for row in run_rows:
@@ -393,6 +405,15 @@ def supersede_parity_runs(
 
     recorded_edges: list[dict[str, Any]] = []
     warnings: list[str] = []
+    if not wants_record:
+        warnings += [
+            f"a stored result of this record lists run {rid} as superseded, but the catalog used "
+            f"here ({cat_dir}) holds no such supersession, so a new grade here counts it. Use the "
+            "catalog that holds it (--catalog-dir), or record it here: `bth parity supersede "
+            f"--record {eff_record_id} --from-run {rid} --to-run <the run that replaced it> "
+            "--reason <why>`, with the same --decl-path and store options."
+            for rid in elsewhere
+        ]
     if wants_record:
         if not clean_reason:
             raise ParitySupersedeError(
