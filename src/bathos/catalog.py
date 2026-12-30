@@ -94,7 +94,7 @@ def read_runs(catalog_dir: Path) -> list[Run]:
 
 
 def read_runs_report(catalog_dir: Path) -> tuple[list[Run], list[CorruptFragment]]:
-    """Read all runs from Parquet fragments, sorted by timestamp DESC.
+    """Read all runs from Parquet fragments, sorted by timestamp DESC, then id.
 
     Returns (runs, corrupt_fragments). One corrupt fragment in one project must
     never abort catalog maintenance for every project (260827_bathos-catalog-
@@ -146,7 +146,9 @@ def read_runs_report(catalog_dir: Path) -> tuple[list[Run], list[CorruptFragment
         string_list_columns=("tags", "argv", "output_paths"),
         promote_options="permissive",
     )
-    order = getattr(pc, "sort_indices")(combined, sort_keys=[("timestamp", "descending")])
+    order = getattr(pc, "sort_indices")(
+        combined, sort_keys=[("timestamp", "descending"), ("id", "ascending")]
+    )
     combined = combined.take(order)
     pydict = combined.to_pydict()
     runs = [Run.from_arrow_row(pydict, i) for i in range(combined.num_rows)]

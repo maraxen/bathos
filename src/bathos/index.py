@@ -774,7 +774,9 @@ def _warn_ignored_registries(con: duckdb.DuckDBPyConnection) -> None:
             print(f"WARNING: {notice}", file=sys.stderr)
 
 
-def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: Path) -> None:
+def _wire_validity_cache_and_views(
+    con: duckdb.DuckDBPyConnection, catalog_dir: Path, *, attach_cache: bool = True
+) -> None:
     """Add `validity_cache` and `runs_current` to a read connection.
 
     A cache that is missing or stale is never read as "nothing is hidden": the
@@ -787,7 +789,7 @@ def _wire_validity_cache_and_views(con: duckdb.DuckDBPyConnection, catalog_dir: 
         "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'runs'"
     ).fetchone()
     try:
-        if not _attach_current_validity_cache(con, catalog_dir):
+        if not (attach_cache and _attach_current_validity_cache(con, catalog_dir)):
             load_validity_into_temp_table(con, catalog_dir)
     except Exception as exc:
         reason = (
@@ -893,9 +895,19 @@ def connect_read(
             if missing == "empty":
                 return duckdb.connect("")
             raise FileNotFoundError(f"catalog database not found: {db_path}")
-        con = duckdb.connect(str(db_path), read_only=read_only)
+        attach_cache = True
+        try:
+            con = duckdb.connect(str(db_path), read_only=read_only)
+        except duckdb.ConnectionException as exc:
+            if not read_only or "different configuration" not in str(exc).lower():
+                raise
+            # This process already has the file open for writing (attest, conclude), so
+            # another process is shut out anyway. Read beside that connection. An ATTACH would
+            # be visible to it, so the validity goes into a temp table of this one.
+            con = duckdb.connect(str(db_path), read_only=False)
+            attach_cache = False
         if wire_validity:
-            _wire_validity_cache_and_views(con, cd)
+            _wire_validity_cache_and_views(con, cd, attach_cache=attach_cache)
         return con
 
     idx_path = index_db_path(cd)

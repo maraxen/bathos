@@ -2442,8 +2442,11 @@ def import_run_bundle(
         raise RunBundleLegacyCatalogError(
             f"Cannot import run bundle into legacy (non-log-mode) catalog {cd}: "
             "no cutover.json marker is present, so imported `.bth/log/imported/` events "
-            "cannot be ingested or read by this catalog. Run `bth migrate --to-log` on "
-            f"{cd} or pass a log-mode catalog with `--catalog-dir`."
+            "cannot be ingested or read by this catalog. To switch it to log mode (this "
+            f"applies to every project that uses it), run `BTH_CATALOG_DIR={cd} bth migrate "
+            "--to-log` and then the same command with `--accept-residual <the sha it prints>`; "
+            "add `--no-scheduler` to both on a machine without SLURM. Then import again. Or "
+            "pass a log-mode catalog with `--catalog-dir`."
         )
     if os.environ.get("SLURM_JOB_ID") or os.environ.get("BTH_NO_INGEST") == "1":
         raise RunBundleInvalidError(

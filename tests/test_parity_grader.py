@@ -1351,10 +1351,12 @@ class TestMinimalGraderAndNCs:
         assert graded.grade_run_id is not None
         assert any(r.id == graded.grade_run_id for r in read_runs(cat))
 
-        # Tampering gate_stages or comparison_backend fails --verify
+        # Weakening a stored gate stage fails --verify. Replay reads the stored stages, so that a
+        # result verifies on a machine without the folder it was graded beside; what a weakened
+        # stage changes is that the headline must name it.
         obj = json.loads(graded.result_path.read_text(encoding="utf-8"))
-        obj["grade_inputs"]["gate_stages"]["G01"] = "enforce"
-        obj["gates"][0]["stage"] = "enforce"
+        obj["grade_inputs"]["gate_stages"]["G01"] = "shadow"
+        obj["gates"][0]["stage"] = "shadow"
         graded.result_path.write_text(
             json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
@@ -5208,18 +5210,23 @@ def _seed_two_matching_runs(
         write_cell_evidence(**kwargs)
 
 
+_REFERENCE_RAN_WITNESS = {
+    "g24_dispatch": {"dispatch_count": 1, "delegated_to_reference": True, "passed": False}
+}
+
+
 @pytest.mark.parametrize(
     ("path_name", "flag", "witnesses", "ref_implementation"),
     [
         ("custom", "rng_check_failed", _FAILING_RNG_WITNESS, False),
         ("custom", "c_np_failed", _FAILING_CNP_WITNESS, False),
-        ("custom", "own_path_not_shown", {}, True),
+        ("custom", "own_path_not_shown", _REFERENCE_RAN_WITNESS, True),
         ("builtin", "rng_check_failed", _FAILING_RNG_WITNESS, False),
         ("builtin", "c_np_failed", _FAILING_CNP_WITNESS, False),
-        ("builtin", "own_path_not_shown", {}, True),
+        ("builtin", "own_path_not_shown", _REFERENCE_RAN_WITNESS, True),
         ("behavioural", "rng_check_failed", _FAILING_RNG_WITNESS, False),
         ("behavioural", "c_np_failed", _FAILING_CNP_WITNESS, False),
-        ("behavioural", "own_path_not_shown", {}, True),
+        ("behavioural", "own_path_not_shown", _REFERENCE_RAN_WITNESS, True),
     ],
 )
 def test_pooling_does_not_overwrite_g13_g14_g24_failures(

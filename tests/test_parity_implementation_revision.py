@@ -254,7 +254,7 @@ def test_result_without_the_measured_commit_fails_verify(tmp_path, monkeypatch) 
     assert "implementation_revision" not in old["grade_inputs"]
     monkeypatch.setattr(grader_mod, "_package_version", lambda: old["grader_version"])
 
-    with pytest.raises(ParityVerifyError, match="no grade_inputs.implementation_revision"):
+    with pytest.raises(ParityVerifyError, match="has no .*grade_inputs.implementation_revision"):
         grade_parity_record(
             decl,
             parity_store=work / "store",

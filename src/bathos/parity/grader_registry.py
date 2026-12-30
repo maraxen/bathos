@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.errors import ParityVerifyError
+from bathos.parity.own_path import PARITY_RUN_ADAPTER
 from bathos.parity.schema import DATA_TIER_RANK, is_sha256_hex
 from bathos.parity.store import ParityStore, validate_safe_store_segment
 from bathos.registry.alias_map import alias_map_sha256
@@ -771,24 +773,76 @@ def _resolve_manifest_dataset_sha(
     return ""
 
 
+_MEASURED_AXIS_RE = re.compile(r"^.+\.\d+$")
+
+
+def _name_axes_by_length(
+    shapes: Mapping[str, Any], bounds: Mapping[str, tuple[int, int]]
+) -> tuple[Mapping[str, Any], dict[str, list[str]]]:
+    """*shapes* with the registry's dimension names given to measured axes (``x.0``), and which.
+
+    Only when no name is there yet and the lengths leave one choice: every axis is inside the bounds
+    of exactly one name, every name has an axis, and the axes of a name have one length.
+    """
+    axes = {k: v for k, v in shapes.items() if _MEASURED_AXIS_RE.match(k)}
+    if not axes or any(dim in shapes for dim in bounds):
+        return shapes, {}
+    given: dict[str, list[str]] = {dim: [] for dim in bounds}
+    for axis, length in axes.items():
+        fits = [dim for dim, (lo, hi) in bounds.items() if lo <= length <= hi]
+        if len(fits) != 1:
+            return shapes, {}
+        given[fits[0]].append(axis)
+    if any(len({axes[a] for a in found}) != 1 for found in given.values()):
+        return shapes, {}
+    return {**shapes, **{dim: axes[found[0]] for dim, found in given.items()}}, given
+
+
+def _how_to_give_shapes(manifest: Mapping[str, Any], shapes: Mapping[str, Any] | None) -> str:
+    adapter = manifest.get("adapter")
+    if not (isinstance(adapter, Mapping) and adapter.get("name") == PARITY_RUN_ADAPTER):
+        return (
+            "Give write_cell_evidence the real lengths, input_shapes={<registry dimension>: "
+            "<length>, ...}, and run the cell again."
+        )
+    if not shapes:
+        return "Run the cell again with parity-run and ingest the new bundle: that measures them."
+    measured = ", ".join(f"{k}={v}" for k, v in shapes.items() if _MEASURED_AXIS_RE.match(k))
+    return (
+        f"Measured input axes: {measured or 'none'}. If the lengths are right, name the axes in "
+        '[io.input_dims] of the adapter manifest (<registry dimension> = "<input>.<axis>", for '
+        'example items = "x.0") and run parity-run and ingest again.'
+    )
+
+
 def check_cell_tier_bounds(
     plan_cell: Mapping[str, Any],
     usable_manifests: Sequence[Mapping[str, Any]],
     snapshot: RegistrySnapshot | None,
+    *,
+    notes_out: list[str] | None = None,
+    cell_id: str = "",
 ) -> tuple[str | None, list[str]]:
     """Evaluate G19 ``production_shape`` axis bounds across ALL pooled *usable_manifests*.
 
     Returns ``("fail", ["tier_shortfall"])`` on any missing/violated bound or missing ``input_shapes``,
-    or ``(None, [])`` when compliant or not applicable.
+    or ``(None, [])`` when compliant or not applicable. *notes_out* gets the reason of a failure, and
+    a note when parity-run's measured axes were given their registry names by length.
     """
     if str(plan_cell.get("data_tier", "")) != "production_shape" or not usable_manifests:
         return None, []
-    if snapshot is None:
+    notes = notes_out if notes_out is not None else []
+
+    def fail(why: str) -> tuple[str, list[str]]:
+        notes.append(f"That cell {cell_id[:12]} ran at production shape: {why}")
         return "fail", [FLAG_TIER_SHORTFALL]
+
+    if snapshot is None:
+        return fail("no verified registry gives the production_shape bounds.")
 
     prod_axes: list[AxisEntry] = [ax for ax in snapshot.axes if ax.tier == "production_shape"]
     if not prod_axes:
-        return "fail", [FLAG_TIER_SHORTFALL]
+        return fail("the registry has no axis of tier production_shape.")
 
     axis_value = plan_cell.get("axis_value")
     if isinstance(axis_value, Mapping):
@@ -796,24 +850,40 @@ def check_cell_tier_bounds(
         applicable = matched if matched else prod_axes
         for ax in matched:
             if ax.values and axis_value[ax.name] not in ax.values:
-                return "fail", [FLAG_TIER_SHORTFALL]
+                return fail(
+                    f"{ax.name}={axis_value[ax.name]!r} is not one of the registry's values."
+                )
     else:
         applicable = prod_axes
 
     for ax in applicable:
         if ax.bounds is None or not ax.bounds.is_populated():
-            return "fail", [FLAG_TIER_SHORTFALL]
+            return fail(f"registry axis {ax.name!r} has no bounds.")
 
+    named = {d: b for ax in applicable if ax.bounds for d, b in ax.bounds.shapes.items()}
+    given: dict[str, None] = {}
     for manifest in usable_manifests:
         shapes_list = _extract_manifest_shapes(manifest)
         if not shapes_list:
-            return "fail", [FLAG_TIER_SHORTFALL]
+            return fail(
+                f"the evidence has no input_shapes. {_how_to_give_shapes(manifest, None)}"
+            )
         ds_sha = _resolve_manifest_dataset_sha(manifest, plan_cell)
-        for shapes in shapes_list:
+        for raw_shapes in shapes_list:
+            shapes, by_length = _name_axes_by_length(raw_shapes, named)
             for ax in applicable:
                 assert ax.bounds is not None
                 violations = ax.bounds.validate_input_shapes(shapes, dataset_sha256=ds_sha)
                 if violations:
-                    return "fail", [FLAG_TIER_SHORTFALL]
+                    return fail(
+                        f"{'; '.join(violations)}. {_how_to_give_shapes(manifest, raw_shapes)}"
+                    )
+            given.update(dict.fromkeys(f"{d} = {', '.join(a)}" for d, a in by_length.items()))
 
+    if given:
+        notes.append(
+            f"That the input axes of cell {cell_id[:12]} are the ones the registry names: they were "
+            f"matched by length alone ({'; '.join(given)}). Name them in [io.input_dims] of the "
+            "adapter manifest to settle it."
+        )
     return None, []

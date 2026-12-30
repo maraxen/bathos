@@ -99,7 +99,7 @@ wheels = [
 
 [[package]]
 name = "bathos"
-version = "0.24.1rc1"
+version = "0.24.1rc2"
 source = { editable = "." }
 dependencies = [
     { name = "cisternal" },
@@ -203,7 +203,7 @@ dev = [
 
 [[package]]
 name = "bathos-parity-runner"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/bathos-parity-runner" }
 dependencies = [
     { name = "cisternal-core" },

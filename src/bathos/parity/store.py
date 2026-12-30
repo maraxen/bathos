@@ -51,6 +51,7 @@ from typing import Any
 import zstandard
 
 from bathos.errors import ParityStoreError
+from bathos.parity.code_origin import note_blob_read
 
 logger = logging.getLogger(__name__)
 
@@ -1100,6 +1101,7 @@ class ParityStore:
         """Read bytes for *sha256* from loose or packed CAS layout and verify digest."""
         digest = sha256.lower()
         path = self.blob_path(digest)
+        note_blob_read(digest)
         if path.is_file():
             data = _read_regular_no_follow(self.root, path, label=f"{digest[:2]}/{digest}")
             actual = hashlib.sha256(data).hexdigest()

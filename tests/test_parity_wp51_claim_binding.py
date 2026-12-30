@@ -872,8 +872,7 @@ hypothesis_ids = ["H_primary", "H_null"]
 
         fx = _setup_parity_workspace(tmp_path, record_id="demo-catcfg-v1")
         custom_cat = tmp_path / "custom_catalog"
-        init_catalog(custom_cat)
-        compact(custom_cat)
+        fx["cat"].rename(custom_cat)  # the project's catalog holds the runs the record cites
         (fx["repo"] / ".bth.toml").write_text(
             f'[project]\nslug = "demo"\nroot = "{fx["repo"]}"\ncatalog_dir = "{custom_cat}"\n',
             encoding="utf-8",

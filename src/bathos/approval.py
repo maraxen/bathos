@@ -1954,7 +1954,8 @@ def _collect_effective_premises_for_campaign(
 
     out: list[dict[str, Any]] = []
     with contextlib.suppress(Exception):
-        runs = [r for r in list_runs(eff_cat, limit=200) if r.campaign_id == campaign_id]
+        members = list_runs(eff_cat, limit=100_000)  # filtered below, so take them all
+        runs = [r for r in members if r.campaign_id == campaign_id]
         seen: set[tuple[str, str]] = set()
         for r in runs:
             for ep in effective_premises(r.id, catalog_dir=eff_cat, workspace_root=workspace_root):

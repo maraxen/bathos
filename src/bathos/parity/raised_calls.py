@@ -76,7 +76,7 @@ def unagreed_raises(
             if (
                 isinstance(status, Mapping)
                 and status.get("status") == "rejected"
-                and (not listed or is_listed_rejection(c, listed))
+                and is_listed_rejection(c, listed)
             ):
                 continue
         elif (
@@ -86,7 +86,11 @@ def unagreed_raises(
             and not {(side, sha), (other, sha)} & returned
         ):
             continue
-        if not is_sha256_hex(sha):
+        stated = entries.get(sha) if isinstance(entries, Mapping) else None
+        own = stated.get(side) if isinstance(stated, Mapping) else None
+        if not listed and isinstance(own, Mapping) and own.get("status") == "rejected":
+            answer = _declare_how(exception_label(c))
+        elif not is_sha256_hex(sha):
             answer = "its input has no digest, so it cannot be matched to a call on the other side"
         elif (other, sha) in returned:
             answer = f"the {_NAMES[other]} returned a result"
@@ -111,6 +115,49 @@ def unagreed_raises(
     return out
 
 
+def _declare_how(exception: str) -> str:
+    return (
+        "no `rejects_with` is declared for this use, so it counts as a crash, not a refusal; if "
+        f"the refusal is intended, list {exception} in the use's `rejects_with` in a declaration "
+        "made before any result is recorded, then record the results"
+    )
+
+
+def unlisted_status_details(
+    manifests: Sequence[Mapping[str, Any]], use: Mapping[str, Any]
+) -> list[str]:
+    """For a use without ``rejects_with``: inputs stored as rejected with no recorded raise
+    (:func:`unagreed_raises` names the ones that have one)."""
+    if listed_rejections(use):
+        return []
+    found: dict[tuple[str, str], list[str]] = {}
+    for m in manifests:
+        entries = m.get("per_input")
+        if not isinstance(entries, Mapping):
+            continue
+        raised, _ = _raised(m)
+        seen = {(str(c.get("side")), str(c.get("input_sha256", ""))) for c in raised}
+        for sha, entry in entries.items():
+            for side in _NAMES:
+                own = entry.get(side) if isinstance(entry, Mapping) else None
+                if not isinstance(own, Mapping) or own.get("status") != "rejected":
+                    continue
+                if (side, str(sha)) in seen:
+                    continue
+                said = str(own.get("refusal_code") or own.get("reason") or "").strip()
+                name = said.split(":", 1)[0].split("(", 1)[0].strip()
+                found.setdefault((side, name), []).append(str(sha)[:12])
+    out = []
+    for (side, name), inputs in sorted(found.items()):
+        named = name or "the exception (the record names none)"
+        more = f" (and {len(inputs) - 1} more)" if len(inputs) > 1 else ""
+        out.append(
+            f"the {_NAMES[side]} is stored as rejected on input {inputs[0]}{more}; "
+            f"{_declare_how(named)}"
+        )
+    return out
+
+
 def agreed_only_details(manifest: Mapping[str, Any]) -> list[str]:
     """For a manifest whose only calls are rejections both sides agree on: it cannot pass.
 
@@ -124,6 +171,13 @@ def agreed_only_details(manifest: Mapping[str, Any]) -> list[str]:
     return [
         f"both sides refused input {sha[:12]} with {names}; no output was compared in this cell"
     ]
+
+
+def shown_detail(detail: object) -> str:
+    """A stored detail as it is printed. The stored text is compared on verify and stays."""
+    return str(detail).replace(
+        "on input an unrecorded input", "on an input that was not recorded"
+    )
 
 
 def raise_details(items: Sequence[Mapping[str, str]]) -> list[str]:

@@ -6,10 +6,12 @@ Implements Spec 261123 §9.1, §9.2, §9.3.3, §9.3.4, and §12.2 WP30a.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import html
 import json
 import re
+import shlex
 import tomllib
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -57,7 +59,15 @@ from bathos.parity.grader import (
 from bathos.parity.grader_env import resolve_chained_base_result
 from bathos.parity.grader_kinds import STORED_MASK_FLAG
 from bathos.parity.grader_registry import waiver_matches_cell
-from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_qualifier, record_headline
+from bathos.parity.headline import (
+    BASE_HEADLINE_KEYS,
+    cell_problem_text,
+    control_suffix,
+    headline_qualifier,
+    record_headline,
+    undetermined_commit_note,
+)
+from bathos.parity.input_store import not_held_note
 from bathos.parity.judgement import (
     LOOSER_SAME_AGENT_RULES,
     SAME_AGENT_RULE_SESSION,
@@ -67,6 +77,9 @@ from bathos.parity.judgement import (
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
+from bathos.parity.raised_calls import shown_detail
+from bathos.parity.record_config import declaration_stem
+from bathos.parity.rerun_advice import rerun_note
 from bathos.parity.schema import (
     ENVIRONMENT_STORE_KEYS,
     INPUT_CLASSES,
@@ -81,6 +94,7 @@ from bathos.parity.schema import (
     evidence_run_counts_as_dirty,
     get_probe_contract_version,
     implementation_revision_block,
+    is_sha256_hex,
     measured_revision_token,
     parse_base_record_ref,
     resolve_authoritative_reference,
@@ -89,6 +103,7 @@ from bathos.parity.schema import (
 )
 from bathos.parity.shared_stages import evaluate_shared_stages
 from bathos.parity.store import (
+    ParityBundleIntegrityError,
     ParityStore,
     atomic_write_bytes,
     require_parity_store,
@@ -108,6 +123,7 @@ class BuildReportResult(tuple[Path, dict[str, Any]]):
 
     environment_note: str | None
     environment_differs: list[dict[str, Any]]
+    replaced_note: str | None
 
     def __new__(
         cls,
@@ -116,10 +132,12 @@ class BuildReportResult(tuple[Path, dict[str, Any]]):
         *,
         environment_note: str | None = None,
         environment_differs: Sequence[Mapping[str, Any]] = (),
+        replaced_note: str | None = None,
     ) -> BuildReportResult:
         inst = super().__new__(cls, (report_path, report))
         inst.environment_note = environment_note
         inst.environment_differs = [dict(d) for d in environment_differs]
+        inst.replaced_note = replaced_note
         return inst
 
 
@@ -480,13 +498,66 @@ def build_t3_bundle_manifest(
     return bundle_sha, manifest
 
 
-def _default_report_path(result_path: Path, record_id: str) -> Path:
+_VERSIONED_RESULT_RE = re.compile(r"^((.+)\.v\d+)\.parity\.result\.json$")
+
+
+def _default_report_path(result_path: Path, record_id: str, stem: str | None = None) -> Path:
     safe_rid = validate_safe_store_segment(record_id, "record_id")
     parent_dir = result_path.parent.resolve()
-    target = (parent_dir / f"{safe_rid}.parity.report.json").resolve()
+    # A versioned result keeps its version, under the name `parity regrade` writes.
+    versioned = _VERSIONED_RESULT_RE.match(result_path.name)
+    # `.vN` marks a version only after the record id or the declaration's stem.
+    name = versioned.group(1) if versioned and versioned.group(2) in (safe_rid, stem) else safe_rid
+    target = (parent_dir / f"{name}.parity.report.json").resolve()
     if target.parent != parent_dir:
         raise ValueError(f"Report path escapes result directory: {record_id!r}")
     return target
+
+
+def _refuse_foreign_report(
+    out_p: Path, result_path: Path, record_id: str, result_sha: str, stem: str
+) -> str | None:
+    """Refuse to replace a file that is not the report of this result.
+
+    A report of the same result is rebuilt. So is the report of a result that was graded again in
+    place, when it has the name this result gives and no other result file holds what it reported;
+    the returned line says so.
+    """
+    if not out_p.exists():
+        return None
+    advice = "Name another file with --out, or move the existing one away first."
+    try:
+        old = json.loads(out_p.read_text(encoding="utf-8"))
+        old_rid, old_sha = str(old["record_id"]), str(old["result_sha256"])
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        raise ParityReportVerifyError(
+            f"Refusing to overwrite {out_p}: it is not a parity report. {advice}"
+        ) from exc
+    if old_rid != record_id:
+        raise ParityReportVerifyError(
+            f"Refusing to overwrite {out_p}: it is a report of record {old_rid!r}. {advice}"
+        )
+    if old_sha == result_sha:
+        return None
+    for folder in dict.fromkeys((out_p.parent, result_path.parent)):
+        for other in sorted(folder.glob("*.parity.result.json")):
+            if other != result_path and hashlib.sha256(other.read_bytes()).hexdigest() == old_sha:
+                raise ParityReportVerifyError(
+                    f"Refusing to overwrite {out_p}: it is the report of {other}. {advice}"
+                )
+    own_stem = result_path.name.removesuffix(".parity.result.json")
+    if out_p not in (
+        _default_report_path(result_path, record_id, stem),
+        result_path.parent / f"{own_stem}.parity.report.json",
+    ):
+        raise ParityReportVerifyError(
+            f"Refusing to overwrite {out_p}: it reports another result (sha256 {old_sha[:12]}) than "
+            f"{result_path}. {advice}"
+        )
+    return (
+        f"note: replaced {out_p}, the report of an earlier result (sha256 {old_sha[:12]}) that "
+        "no result file beside it holds any more."
+    )
 
 
 def _default_decl_path(result_path: Path) -> Path:
@@ -524,6 +595,23 @@ def _runner_versions(store: ParityStore, result: Mapping[str, Any]) -> list[str]
     return sorted(versions)
 
 
+def _wants_the_result(decl_path: Path) -> str:
+    """What to say when the declaration was given in place of the result."""
+    from bathos.parity.record_config import discover_record_results
+
+    decl = shlex.quote(str(decl_path))
+    found = discover_record_results(decl_path)
+    what_to_do = (
+        f"run `bth parity report build {shlex.quote(str(found[-1][1]))} --decl-path {decl}`"
+        if found
+        else f"there is none beside it yet, so grade first with `bth parity grade {decl}`"
+    )
+    return (
+        f"{decl_path} is a declaration, and a report is built from a result file "
+        f"(*.parity.result.json): {what_to_do}"
+    )
+
+
 def build_parity_report(
     result_path: Path | str,
     *,
@@ -544,13 +632,18 @@ def build_parity_report(
     member_status_overrides: Mapping[Any, Mapping[str, Any]] | None = None,
     pinned_headline: bool | None = None,
     pinned_report: Mapping[str, Any] | None = None,
+    write_bundle: bool | None = None,
 ) -> BuildReportResult:
     """Build T2 report JSON (`parity_report.v1`), T3 manifest, and T0/T1 badge.
 
     `pinned_store_meta` is used only by `verify_parity_report`: it pins the recorded store path and layer
     so that the rebuilt report is compared on content, with the store as an environment difference.
+    `write_bundle` (default: as `write`) is off for a caller that publishes the T3 manifest itself
+    once it accepts the report.
     """
     rpath = Path(result_path).resolve()
+    if rpath.suffix == ".toml":
+        raise ParityReportVerifyError(_wants_the_result(rpath))
     res_bytes = rpath.read_bytes()
     result = json.loads(res_bytes.decode("utf-8"))
     result_sha = hashlib.sha256(res_bytes).hexdigest()
@@ -610,12 +703,13 @@ def build_parity_report(
         if pinned_store_meta is not None
         else {"path": display_path(str(store.root)), "layer": store_res.source}
     )
+    # Published below, once the report is accepted: a refused build writes nothing into the store.
     bundle_sha, _ = build_t3_bundle_manifest(
         result=result,
         declaration=declaration,
         store=store,
         store_meta=store_meta,
-        write=write,
+        write=False,
         member_status_overrides=member_status_overrides,
     )
 
@@ -936,8 +1030,21 @@ def build_parity_report(
     out_p = (
         Path(output_path).resolve()
         if output_path is not None
-        else _default_report_path(rpath, str(result["record_id"]))
+        else _default_report_path(rpath, str(result["record_id"]), declaration_stem(dpath))
     )
+    replaced_note = None
+    if write:
+        replaced_note = _refuse_foreign_report(
+            out_p, rpath, res_rid, result_sha, declaration_stem(dpath)
+        )
+    if write if write_bundle is None else write_bundle:
+        build_t3_bundle_manifest(
+            result=result,
+            declaration=declaration,
+            store=store,
+            store_meta=store_meta,
+            member_status_overrides=member_status_overrides,
+        )
     if write:
         atomic_write_bytes(out_p, canonical_report_bytes(full_report))
     return BuildReportResult(
@@ -945,6 +1052,7 @@ def build_parity_report(
         full_report,
         environment_note=replay.environment_note,
         environment_differs=replay.environment_differs,
+        replaced_note=replaced_note,
     )
 
 
@@ -1360,10 +1468,8 @@ def verify_parity_report(
                 f"TIER_LINK_BROKEN:T3 bundle_sha256 mismatch: stored={bundle_sha!r}, recomputed={recomputed_bundle_sha!r}"
             )
 
+        rebuild_opt = {"audit": _replay_audit_section(report, store)}
         try:
-            rebuild_opt = (
-                {"audit": "not computed"} if report.get("audit") == "not computed" else None
-            )
             _rebuilt_path, rebuilt_report = build_parity_report(
                 res_p,
                 decl_path=dpath,
@@ -1420,6 +1526,7 @@ def verify_parity_report(
         "result_verified": result_verified,
         "environment_differs": environment_differs,
         "environment_note": environment_note(environment_differs) if environment_differs else None,
+        **({"audit_note": note} if (note := _current_audit_note(report, store)) else {}),
     }
 
 
@@ -1840,52 +1947,95 @@ def _build_provenance_section(
     }
 
 
-def _build_audit_section(*, record_id: str, store: ParityStore) -> Any:
-    """Read anchored WP29a audit record from ``<store>/audits/<record_id>.json`` (pointer.v1 or legacy)."""
+def _audit_bytes_match(data: bytes, sha: str) -> bool:
+    """Whether *data* is the audit record named *sha*.
+
+    The store blob hashes to *sha*. The files under ``audits/`` hold the same record with an added
+    ``audit_sha256`` key, so they are compared without it. The key itself is never trusted.
+    """
+    if hashlib.sha256(data).hexdigest() == sha:
+        return True
     try:
-        seg = validate_safe_store_segment(record_id, "record_id")
-    except ValueError:
-        return "not computed"
-    audit_file = store.root / "audits" / f"{seg}.json"
-    if not audit_file.is_file():
-        return "not computed"
+        obj = json.loads(data.decode("utf-8"))
+        if not isinstance(obj, Mapping):
+            return False
+        body = {k: v for k, v in obj.items() if k != "audit_sha256"}
+        return hashlib.sha256((canonical_json(body) + "\n").encode("utf-8")).hexdigest() == sha
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return False
+
+
+def load_pinned_audit(
+    store: ParityStore, record_id: str, audit_sha: str
+) -> tuple[bytes, Mapping[str, Any]]:
+    """Return the bytes and content of the stored audit named *audit_sha*; read only.
+
+    An audit is kept as ``audits/<record_id>/<sha>.json`` and as the store blob ``<sha>``; a store
+    from before the pointer layout has the blob and one ``audits/<record_id>.json``. Each copy at a
+    content-addressed place must match the hash. The single file is replaced by later audits, so one
+    that does not match is only another audit.
+    """
+    seg = validate_safe_store_segment(record_id, "record_id")
+    history = store.root / "audits" / seg / f"{audit_sha}.json"
+    blob = f"{audit_sha[:2]}/{audit_sha}"
+    edited: list[str] = []
+    good: bytes | None = None
     try:
-        obj = json.loads(audit_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return "not computed"
-    if not isinstance(obj, Mapping) or str(obj.get("record_id", "")) != record_id:
-        return "not computed"
-    sv = obj.get("schema_version")
-    if sv == "parity_audit_pointer.v1":
-        audit_sha = str(obj.get("audit_sha256") or "").strip().lower()
-        if not audit_sha:
-            return "not computed"
-        resolved_obj: Mapping[str, Any] | None = None
-        hist_file = store.root / "audits" / seg / f"{audit_sha}.json"
-        if hist_file.is_file():
-            try:
-                loaded = json.loads(hist_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, Mapping):
-                    resolved_obj = loaded
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                return "not computed"
-        elif store.has(audit_sha):
-            try:
-                loaded = json.loads(store.get_bytes(audit_sha).decode("utf-8"))
-                if isinstance(loaded, Mapping):
-                    resolved_obj = loaded
-            except (FileNotFoundError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
-                return "not computed"
-        if resolved_obj is None or resolved_obj.get("schema_version") != "parity_audit_record.v1":
-            return "not computed"
-        if str(resolved_obj.get("record_id", "")) != record_id:
-            return "not computed"
-        obj = dict(resolved_obj, audit_sha256=resolved_obj.get("audit_sha256") or audit_sha)
-    elif sv != "parity_audit_record.v1":
-        return "not computed"
+        if history.is_file():
+            data = history.read_bytes()
+            if _audit_bytes_match(data, audit_sha):
+                good = data
+            else:
+                edited.append(str(history))
+        try:
+            good = store.get_bytes(audit_sha)
+        except FileNotFoundError:
+            pass
+        except ParityBundleIntegrityError:
+            edited.append(str(store.root / blob))
+        if good is None and not edited:
+            single = store.root / "audits" / f"{seg}.json"
+            if single.is_file():
+                data = single.read_bytes()
+                if _audit_bytes_match(data, audit_sha):
+                    good = data
+    except OSError as exc:
+        raise ParityReportVerifyError(
+            f"PINNED_AUDIT_UNREADABLE: audit {audit_sha} of record {record_id} cannot be read: {exc}"
+        ) from exc
+    if edited:
+        raise ParityReportVerifyError(
+            f"PINNED_AUDIT_EDITED: {', '.join(edited)} no longer matches audit {audit_sha} of record "
+            f"{record_id}: the file was changed after it was written. Restore it from a backup; no "
+            "report that pins this audit is verified until then."
+        )
+    obj: Any = None
+    if good is not None:
+        with contextlib.suppress(UnicodeDecodeError, ValueError):
+            obj = json.loads(good.decode("utf-8"))
+    if good is None:
+        raise ParityReportVerifyError(
+            f"PINNED_AUDIT_MISSING: audit {audit_sha} of record {record_id} is not in the store "
+            f"{store.root}: neither {history} nor the blob {blob} is there. Restore either file from "
+            "a backup. Without it this report cannot be verified; `bth parity report build` makes a "
+            "new report that pins the store's current audit."
+        )
+    if (
+        not isinstance(obj, Mapping)
+        or obj.get("schema_version") != "parity_audit_record.v1"
+        or str(obj.get("record_id", "")) != record_id
+    ):
+        raise ParityReportVerifyError(
+            f"PINNED_AUDIT_EDITED: blob {audit_sha} in {store.root} is not an audit of record "
+            f"{record_id}. Restore the audit from a backup."
+        )
+    return good, obj
+
+
+def _audit_section(obj: Mapping[str, Any], audit_sha: Any) -> dict[str, Any]:
     return {
         "schema_version": str(obj.get("schema_version")),
-        "audit_sha256": obj.get("audit_sha256"),
+        "audit_sha256": audit_sha,
         "ok": bool(obj.get("ok")),
         "exit_code": int(obj.get("exit_code", 0)),
         "declaration_sha256": obj.get("declaration_sha256"),
@@ -1895,6 +2045,83 @@ def _build_audit_section(*, record_id: str, store: ParityStore) -> Any:
         "absent_member_count": int(obj.get("absent_member_count") or 0),
         "audited_at": obj.get("audited_at"),
     }
+
+
+def _current_audit_file(store: ParityStore, record_id: str) -> Mapping[str, Any] | None:
+    """``<store>/audits/<record_id>.json`` (pointer.v1 or legacy), or None when unusable."""
+    try:
+        seg = validate_safe_store_segment(record_id, "record_id")
+        obj = json.loads((store.root / "audits" / f"{seg}.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(obj, Mapping) or str(obj.get("record_id", "")) != record_id:
+        return None
+    if obj.get("schema_version") not in ("parity_audit_pointer.v1", "parity_audit_record.v1"):
+        return None
+    return obj
+
+
+def _build_audit_section(*, record_id: str, store: ParityStore) -> Any:
+    """The audit section of a new report: the store's current WP29a audit, checked by its hash."""
+    obj = _current_audit_file(store, record_id)
+    if obj is None:
+        return "not computed"
+    audit_sha = str(obj.get("audit_sha256") or "").strip().lower()
+    pointer = obj.get("schema_version") == "parity_audit_pointer.v1"
+    if not is_sha256_hex(audit_sha):
+        return "not computed" if pointer else _audit_section(obj, obj.get("audit_sha256"))
+    try:
+        _data, audit = load_pinned_audit(store, record_id, audit_sha)
+    except ParityReportVerifyError as exc:
+        if pointer and str(exc).startswith("PINNED_AUDIT_MISSING"):
+            return "not computed"
+        if not pointer and str(exc).startswith("PINNED_AUDIT_MISSING"):
+            return _audit_section(obj, obj.get("audit_sha256"))
+        raise
+    return _audit_section(audit, audit_sha)
+
+
+def _replay_audit_section(report: Mapping[str, Any], store: ParityStore) -> Any:
+    """The audit section a report is rebuilt with: the audit it pins, not the current one."""
+    pinned = report.get("audit")
+    if pinned == "not computed":
+        return "not computed"
+    record_id = str(report.get("record_id", ""))
+    sha = pinned.get("audit_sha256") if isinstance(pinned, Mapping) else None
+    if isinstance(sha, str) and is_sha256_hex(sha):
+        try:
+            _data, audit = load_pinned_audit(store, record_id, sha)
+        except ParityReportVerifyError as exc:
+            raise ParityReportVerifyError(f"TIER_LINK_BROKEN:T2 {exc}") from exc
+        return _audit_section(audit, sha)
+    current = _build_audit_section(record_id=record_id, store=store)
+    if current != pinned:
+        raise ParityReportVerifyError(
+            "TIER_LINK_BROKEN:T2 the report's audit section names no audit hash and is not the "
+            "store's current audit, so it cannot be checked against any stored audit. Build the "
+            "report again with `bth parity report build`."
+        )
+    return current
+
+
+def _current_audit_note(report: Mapping[str, Any], store: ParityStore) -> str | None:
+    """One line when the store's current audit is another than the pinned one and is not ok."""
+    record_id = str(report.get("record_id", ""))
+    obj = _current_audit_file(store, record_id)
+    if obj is None or obj.get("ok") is not False:
+        return None
+    pinned = report.get("audit")
+    pinned_sha = pinned.get("audit_sha256") if isinstance(pinned, Mapping) else None
+    sha = str(obj.get("audit_sha256") or "")
+    if sha == pinned_sha:
+        return None
+    result_sha = str(obj.get("result_sha256") or "")[:12] or "none"
+    return (
+        f"note: the store's current audit of record {record_id} is not ok (audit {sha[:12]}, of "
+        f"result sha256 {result_sha}). This report pins "
+        f"{'audit ' + pinned_sha[:12] if isinstance(pinned_sha, str) else 'no audit'}; run "
+        "`bth parity audit` to see what breaks."
+    )
 
 
 def _build_amendments_section(*, result: Mapping[str, Any]) -> Any:
@@ -2711,13 +2938,15 @@ def _control_report_fields(result: Mapping[str, Any]) -> dict[str, Any]:
         out["negative_controls_untied"] = [dict(p) for p in result["negative_controls_untied"]]
     if result.get("raised_calls"):
         out["raised_calls"] = [dict(p) for p in result["raised_calls"]]
+    if note := not_held_note(result):
+        out["inputs_not_held"] = note
     return out
 
 
 def _raised_lines(report: Mapping[str, Any]) -> list[str]:
     """One line per cell and kind of call that raised or was refused."""
     return [
-        f"`{str(item.get('cell_id'))[:12]}`: {item.get('detail')}"
+        f"`{str(item.get('cell_id'))[:12]}`: {shown_detail(item.get('detail'))}"
         for item in report.get("raised_calls") or ()
     ]
 
@@ -2797,6 +3026,7 @@ def _overall_verdict_label(report: Mapping[str, Any]) -> str:
     required = int(counts.get("required") or 0)
     counted = f"{passing}/{required} passing"
     report = shown_with_base_gaps(report)
+    counted += control_suffix(report.get("parity_metadata"))
     if not headline_qualifier(report):
         return counted
     pending = any(
@@ -2915,7 +3145,7 @@ def _render_t2_traceability_markdown(
     if isinstance(stale, Mapping):
         lines.append(f"- **Freshness:** {_format_staleness_summary(stale)}")
         reasons = [str(r) for r in (stale.get("reasons") or ()) if str(r).strip()]
-        lines.append(f"- **Reasons:** {', '.join(reasons) if reasons else 'none'}")
+        lines.append(f"- **Staleness reasons:** {', '.join(reasons) if reasons else 'none'}")
         for sc in stale.get("stale_cells") or ():
             if isinstance(sc, Mapping):
                 lines.append(
@@ -3063,6 +3293,20 @@ def _not_found_notes(report: Mapping[str, Any]) -> list[tuple[str, str]]:
     return notes
 
 
+def _spotlight_md(cell: Mapping[str, Any]) -> str:
+    """One cell of the spotlight: its verdict and why it did not pass."""
+    why = cell_problem_text(cell)
+    tail = f" — {why}" if why else ""
+    return f"`{cell.get('cell_id')}` verdict={cell.get('verdict')}{tail}"
+
+
+def _undetermined_notes(report: Mapping[str, Any]) -> list[str]:
+    """Why the report names no implementation commit, when it names none."""
+    if str(report["tool"]["revision"]) != "undetermined":
+        return []
+    return [undetermined_commit_note(_report_instrumentation(report))]
+
+
 def _retrospective_after_retiring_note(report: Mapping[str, Any]) -> str:
     """One sentence for a `retrospective` record that had a run superseded, else ""."""
     retired = any(c.get("superseded_run_ids") for c in report.get("cells") or ())
@@ -3155,6 +3399,7 @@ def render_report_markdown(
         f"- **Versions:** standard `{report.get('standard_version', '1.0.0')}`, probe contract `{report.get('probe_contract_version', get_probe_contract_version())}`",
         f"- **Evidence level:** {report.get('evidence_level', 'self_reported')}",
         f"- **Implementation:** `{tool['name']}@{impl_rev_disp}` ({tool['licence']})",
+        *(f"- {note}" for note in _undetermined_notes(report)),
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
         f"- **Input classes ({ic_var_label}):** {ic_line}",
@@ -3187,6 +3432,9 @@ def render_report_markdown(
         l1_lines.extend(["", "## Negative controls that did not count", ""])
         l1_lines.extend(f"- {ln}" for ln in _control_lines(report))
 
+    if report.get("inputs_not_held"):
+        l1_lines.extend(["", "## Inputs not held", "", str(report["inputs_not_held"])])
+
     if report.get("raised_calls"):
         l1_lines.extend(["", "## Calls that raised", ""])
         l1_lines.extend(f"- {ln}" for ln in _raised_lines(report))
@@ -3194,6 +3442,9 @@ def render_report_markdown(
     if _stored_mask_lines(report):
         l1_lines.extend(["", "## Stored masks", ""])
         l1_lines.extend(f"- {ln}" for ln in _stored_mask_lines(report))
+
+    if again := rerun_note(report):
+        l1_lines.extend(["", "## Running a cell again", "", again[0], "", *again[1:]])
 
     blocking, exceptions = _problem_cells(cells)
     l1_lines.extend(["", "## Cell Spotlight", ""])
@@ -3203,11 +3454,11 @@ def render_report_markdown(
         if blocking:
             l1_lines.append("- **Blocking problems:**")
             for cell in blocking:
-                l1_lines.append(f"  - `{cell.get('cell_id')}` verdict={cell.get('verdict')}")
+                l1_lines.append(f"  - {_spotlight_md(cell)}")
         if exceptions:
             l1_lines.append("- **Non-passing exceptions:**")
             for cell in exceptions:
-                l1_lines.append(f"  - `{cell.get('cell_id')}` verdict={cell.get('verdict')}")
+                l1_lines.append(f"  - {_spotlight_md(cell)}")
 
     l2_lines: list[str] = []
     if ic_rep_cells:
@@ -3682,6 +3933,8 @@ def render_report_html(
                 if wid not in ("", "—"):
                     extras.append(_link("waiver", wid))
                 extra_s = (" · " + " · ".join(extras)) if extras else ""
+                if why := cell_problem_text(cell):
+                    extra_s = f" — {_e(why)}{extra_s}"
                 spot_items.append(
                     f'<li id="{_e(spot_id)}" data-bth-entity="cell" data-bth-id="{_e(cid)}" '
                     f'data-bth-verdict="{_e(cell.get("verdict"))}">'
@@ -3929,6 +4182,9 @@ def render_report_html(
         )
     else:
         est_html = ""
+    if again := rerun_note(report):
+        steps = "".join(f"<li>{_e(line.split('. ', 1)[1].replace('`', ''))}</li>" for line in again[1:])
+        est_html += f"<h2>Running a cell again</h2><p>{_e(again[0])}</p><ol>{steps}</ol>"
 
     t1_groups = split_t1_groups(str(badge["t1"]))
     if _risk_box_needed(report, str(badge["t1"])):
@@ -4034,6 +4290,7 @@ details {{ margin: 0.75rem 0; }}
   <li><strong>Evidence level:</strong> {_e(report.get("evidence_level", "self_reported"))}</li>
   {_control_html(report, _e)}
   <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code> repo {tool_repo_html}</li>
+  {"".join(f"<li>{_e(note)}</li>" for note in _undetermined_notes(report))}
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
   <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
   <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>

@@ -30,8 +30,9 @@ from bathos.parity.schema import (
 
 # Word 'parity' MUST be followed by one of: a kind word, "record(s)", or "report(s)" (§9.3.4, Rev 9 L2260).
 # Hyphenated/underscored identifiers (e.g. "aminx-parity-v1", "my_parity_check") are excluded.
+#: A command quoted as code (`` `bth parity regrade` ``) names a program and claims nothing.
 _BARE_PARITY_RE = re.compile(
-    r"(?<![\w./-])parity(?![\w/-]|\.\w)(?!\s+(?:bitwise|within[- ]tolerance|distributional|behavioural|association|approximate|records?|reports?)\b)",
+    r"(?<!`bth )(?<![\w./-])parity(?![\w/-]|\.\w)(?!\s+(?:bitwise|within[- ]tolerance|distributional|behavioural|association|approximate|records?|reports?)\b)",
     re.IGNORECASE,
 )
 _PASSES_OR_VALID_RE = re.compile(r"\b(?:PASSES|VALID)\b")

@@ -15,12 +15,13 @@ Implements Spec 261123 §3.11, §3.17.3, and §12.2 WP04:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,7 +41,9 @@ from bathos.errors import (
     ParityRegisterError,
 )
 from bathos.index import connect_read
+from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
+from bathos.parity.graded_by import graded_line
 from bathos.parity.grader import (
     CellOverlayHook,
     ContextCellHook,
@@ -48,10 +51,13 @@ from bathos.parity.grader import (
     grade_parity_record,
     serialize_result,
 )
+from bathos.parity.headline import control_suffix, is_partial, record_headline
+from bathos.parity.input_store import not_held_note
 from bathos.parity.ledger import (
     KIND_REGISTRATION,
     ParityLedgerEntry,
     append_registration_once,
+    not_writable_text,
     pair_identity_key,
     pair_key_string,
     read_entries,
@@ -87,6 +93,11 @@ class RegisterResult:
     ledger_entry: ParityLedgerEntry | None
     environment_differences: tuple[str, ...] = ()
     registered_ledger_entry_id: str | None = None
+    #: A line about inputs the parity store does not hold, when the result names any.
+    inputs_note: str | None = None
+    headline: str = ""
+    claim_note: str = ""
+    graded_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -140,9 +151,11 @@ def _verify_result_per_spec(
     )
     stored_obj = grade_res.stored_result if grade_res.stored_result is not None else grade_res.result
     existing_bytes = serialize_result(stored_obj)
-    env_diffs = tuple(
-        f"{d['field']} {d['replay']} vs {d['recorded']}" for d in grade_res.environment_differs
-    )
+    differs = list(grade_res.environment_differs)
+    if not any(d["field"] == "parity_store.path" for d in differs):
+        # The same store named another way (flag, variable, config) is the same environment.
+        differs = [d for d in differs if d["field"] != "parity_store.layer"]
+    env_diffs = tuple(f"{d['field']} {d['replay']} vs {d['recorded']}" for d in differs)
     return dict(stored_obj), existing_bytes, env_diffs
 
 
@@ -214,6 +227,49 @@ def _registration_meta_path(store: ParityStore, record_id: str) -> Path:
     return target
 
 
+def registration_summary(
+    result: Mapping[str, Any], declaration: Mapping[str, Any], parity_store: Path
+) -> tuple[str, str]:
+    """``(headline, note)`` of what was registered; the note is empty for a full pass.
+
+    A failure is registered so that it stays on record, so the command says what it is.
+    """
+    from bathos.claim import _clause_is_passing
+
+    view = shown_with_base_gaps(result, parity_store)
+    values = [
+        str(((c.get("axes") or {}).get("result") or {}).get("value") or "")
+        for c in result.get("clauses") or ()
+        if isinstance(c, Mapping)
+    ]
+    why = ""
+    parity = declaration.get("parity")
+    if isinstance(parity, Mapping) and parity.get("control") is True:
+        why = "This is a control record ([parity] control = true)"
+    elif not values or not all(map(_clause_is_passing, values)) or is_partial(view):
+        why = "This result is not a full pass"
+    elif str((declaration.get("parity") or {}).get("mode") or "").strip() == "exploratory":
+        why = "This record has mode='exploratory'"
+    note = f"{why}: it gives no claim support. It is registered so that it is on record." if why else ""
+    return record_headline(view) + control_suffix(parity), note
+
+
+def _say_what_is_not_writable[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    """Turn a bare permission error of *fn* into a refusal that says what to do."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return fn(*args, **kwargs)
+        except OSError as exc:
+            if text := not_writable_text(exc, "Registration"):
+                raise ParityRegisterError(text) from exc
+            raise
+
+    return wrapper
+
+
+@_say_what_is_not_writable
 def register_parity_record(
     decl_path: Path | str,
     *,
@@ -352,6 +408,7 @@ def register_parity_record(
         decl_path=dpath,
     )
 
+    headline, claim_note = registration_summary(verified_result, declaration, store.root)
     return RegisterResult(
         record_id=record_id,
         declaration_sha256=decl_sha,
@@ -363,6 +420,10 @@ def register_parity_record(
         ledger_entry=ledger_entry,
         environment_differences=env_diffs,
         registered_ledger_entry_id=eff_entry_id,
+        inputs_note=not_held_note(verified_result),
+        headline=headline,
+        claim_note=claim_note,
+        graded_by=graded_line(verified_result),
     )
 
 
@@ -615,6 +676,33 @@ def read_registered_parity_record(
     )
 
 
+def _graded_by(
+    store: ParityStore | None, result_sha: str | None, *paths: Path | str | None
+) -> str:
+    """Who graded the result with *result_sha*, from a file or the store; ``""`` without one."""
+    if not result_sha:
+        return ""
+    raw: bytes | None = None
+    for path in paths:
+        if path and Path(path).is_file():
+            data = Path(path).read_bytes()
+            if hashlib.sha256(data).hexdigest() == result_sha:
+                raw = data
+                break
+    if raw is None and store is not None:
+        try:
+            raw = store.get_bytes(result_sha)
+        except Exception:  # the store does not hold it: the line then says it is unknown
+            raw = None
+    if raw is None:
+        return "graded by: not known, this store does not hold the result"
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    return graded_line(obj)
+
+
 def where_registered(
     target: Path | str | None = None,
     *,
@@ -797,5 +885,11 @@ def where_registered(
             else None
         ),
         "result_file_ledger_entry_id": result_file_ledger_entry_id,
+        "graded_by": _graded_by(
+            store_obj,
+            resolved_res_sha,
+            tpath if target_kind == "result" else None,
+            ledger_info.get("result_path") if ledger_info else None,
+        ),
         "note": note,
     }

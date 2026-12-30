@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.code_origin import reference_code
 from bathos.parity.compared_call import (
     DECLARABLE_FRAMEWORKS,
     RUNTIME_FRAMEWORKS,
@@ -605,8 +606,21 @@ def write_sealed_dump(
     input_pairs: Sequence[Mapping[str, str]] | None = None,
     out_dir: Path | str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    compared_calls: Sequence[Mapping[str, Any]] = (),
 ) -> SealedDumpWriteResult:
-    """Write a canonical ``sealed_dump.v1`` archive and manifest using pure Python stdlib."""
+    """Write a canonical ``sealed_dump.v1`` archive and manifest using pure Python stdlib.
+
+    The manifest records the sha256 of the reference's files that this process has loaded, so that a
+    copy of them is recognised in the port's calls. *compared_calls* takes the records of
+    ``compared_call(side="reference")``; they also tell which code ran as the reference.
+    Without them the grade says that a copy of the reference could not be checked for.
+    """
+    if isinstance(compared_calls, Mapping) or not all(
+        isinstance(c, Mapping) and c.get("side") == "reference" for c in compared_calls
+    ):
+        raise SealedDumpError(
+            'compared_calls takes the records of compared_call(side="reference"): pass cr.records'
+        )
     if arrays is not None and cases is not None:
         raise SealedDumpError("Pass exactly one of 'arrays' or 'cases', not both")
     if arrays is None and cases is None:
@@ -749,6 +763,9 @@ def write_sealed_dump(
     }
     if eff_run_id is not None:
         producer_block["producer_run_id"] = eff_run_id
+    producer_block["reference_code"] = reference_code(
+        norm_repo, norm_commit, compared_calls, producer_script=str(script_p)
+    )
     if norm_weights_sha is not None:
         producer_block["weights_sha256"] = norm_weights_sha
     if norm_env_sha is not None:

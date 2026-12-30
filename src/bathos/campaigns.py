@@ -211,6 +211,50 @@ def ingest_cool_campaigns(db, catalog_dir: Path) -> int:
     return n
 
 
+# A database that compaction built, or that a campaign was written to, holds at least one of these.
+_BASE_TABLES = ("runs", "campaign_runs")
+# Tables that a writer other than compaction creates in ``bathos.db`` on its own.
+_SIDE_TABLES = (
+    "sidecar_anchors",
+    "campaigns",
+    "blast_radius_ledger",
+    "trust_ledger",
+    "archived_items",
+    "stepback_reviews",
+    "stepback_escalations",
+)
+
+
+def ensure_base_tables(catalog_dir: Path) -> None:
+    """Compact a ``bathos.db`` that was created without the catalog's own tables.
+
+    Parity, anchor and ledger writes each create ``bathos.db`` with only their table. Such a file
+    is treated like a missing one: ``compact`` builds the tables and fills them from the cool tier.
+    An empty ``runs`` table would not do, as readers take it to mean the warm tier is complete.
+    Legacy (pre cut-over) catalogs only.
+    """
+    catalog_dir = Path(catalog_dir)
+    if not (catalog_dir / "bathos.db").is_file():
+        return
+    try:
+        con = connect_read(catalog_dir, read_only=True, wire_validity=False)
+        try:
+            found = {
+                str(row[0])
+                for row in con.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+                ).fetchall()
+            }
+        finally:
+            con.close()
+    except duckdb.Error:
+        return  # busy or damaged: the caller's own open reports it
+    if found.isdisjoint(_BASE_TABLES) and (not found or not found.isdisjoint(_SIDE_TABLES)):
+        from bathos.compact import compact
+
+        compact(catalog_dir)
+
+
 def connect_catalog_db(catalog_dir: Path, *, read_only: bool = True):
     """Open the catalog if available; otherwise return None.
 
@@ -242,6 +286,7 @@ def connect_catalog_db(catalog_dir: Path, *, read_only: bool = True):
         return connect_read(catalog_dir, read_only=True)
     if not path.exists():
         return None
+    ensure_base_tables(catalog_dir)
     if read_only:
         return connect_read(catalog_dir, read_only=True)
     return duckdb.connect(str(path), read_only=False)
@@ -421,6 +466,7 @@ def prepare_catalog_for_conclude(catalog_dir: Path) -> None:
         run_ingest(catalog_dir, require_log_mode=False)
         return
     db_path = catalog_dir / "bathos.db"
+    ensure_base_tables(catalog_dir)
     cool = read_runs(catalog_dir)
     if not db_path.exists():
         compact(catalog_dir)
@@ -2559,7 +2605,9 @@ def _conclude_campaign_impl(
         # Check for uncontrolled reference_parity confounds and downgrade if needed
         from bathos.claim import parity_confound_check
 
-        parity_result = parity_confound_check(abs_path, db, campaign_id=full_id)
+        parity_result = parity_confound_check(
+            abs_path, db, campaign_id=full_id, catalog_dir=catalog_dir
+        )
         parity_confounds = parity_result.get("confounds", [])
 
         for confound in parity_confounds:
@@ -2571,6 +2619,10 @@ def _conclude_campaign_impl(
                 ]
                 if notes:
                     print(f"WARNING: Parity confound '{confound['label']}': {'; '.join(notes)}")
+
+        for confound in parity_confounds:
+            for line in confound.get("disclosures") or []:
+                print(f"Parity confound '{confound['label']}': {line}")
 
         # Downgrade verdict to 'confounded' if any parity confound is uncontrolled
         # (except for exploration mode, which only warns)
@@ -2595,7 +2647,7 @@ def _conclude_campaign_impl(
                     elif regime_status and regime_status != "not_declared":
                         detail = f" (regime_status={regime_status})"
                     flag_reasons = confound.get("flag_reasons") or []
-                    if flag_reasons and not detail:
+                    if flag_reasons and regime_status != "scope-differs":
                         detail = f" ({'; '.join(str(r) for r in flag_reasons)})"
                     print(f"Parity confound check: '{confound['label']}' is uncontrolled{detail}")
                 print("Parity confound check: verdict downgraded to 'confounded'")

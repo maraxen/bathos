@@ -32,7 +32,9 @@ def _seeds(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _cannot(result: dict[str, Any]) -> list[str]:
-    return list((result.get("what_this_run_can_and_cannot_establish") or {})["cannot_establish"])
+    """The lines, without those on which code ran (test_parity_own_path_s211.py)."""
+    block = result.get("what_this_run_can_and_cannot_establish") or {}
+    return [x for x in block.get("cannot_establish", ()) if "ran its own code" not in x]
 
 
 def test_line_in_result_report_and_cli_output(tmp_path: Path) -> None:
@@ -96,7 +98,7 @@ def test_line_wording_across_cells(unit: str) -> None:
 def test_other_kinds_get_no_line(tmp_path: Path) -> None:
     values = {"samples": masks._values()}
     graded, *_ = masks._grade(tmp_path, [(values, values)], kind="association")
-    assert "what_this_run_can_and_cannot_establish" not in graded.result
+    assert _cannot(graded.result) == []
 
 
 def test_a_side_with_one_value_was_not_compared() -> None:

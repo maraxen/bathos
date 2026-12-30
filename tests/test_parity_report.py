@@ -500,6 +500,9 @@ class TestReportGenerationAndNegativeControls:
         )
         assert issues_bare
         assert lint_rendered_text("Our parity report shows 4/4.", checks_pending=False) == []
+        # A quoted command is no claim; the same word in prose beside it still is
+        assert lint_rendered_text("Run `bth parity regrade`.", checks_pending=False) == []
+        assert lint_rendered_text("Run `bth parity regrade` for parity.", checks_pending=False)
 
         # PASSES without PROVISIONAL while checks_pending=True fails lint
         issues_prov = lint_rendered_text("PASSES WITHIN-TOLERANCE 4/4", checks_pending=True)

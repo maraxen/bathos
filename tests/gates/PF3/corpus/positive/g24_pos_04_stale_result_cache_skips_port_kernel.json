@@ -1,0 +1,31 @@
+{
+  "case_id": "g24_pos_04_stale_result_cache_skips_port_kernel",
+  "family": "PF3",
+  "expected_positive": true,
+  "label_source": "at_work",
+  "author_session_id": "s211-independent-reviewer-261228",
+  "description": "G24 defect: the port's entry function returned a result cached on disk by an earlier run, so its kernel was never entered (dispatch_count=0) although the entry was called once and the reference was not called. Witness recorded with run_with_dispatch_counter on a small synthetic port.",
+  "payload": {
+    "g24_dispatch": {
+      "ref_kind": "reference_implementation",
+      "manifest": {
+        "witnesses": {
+          "g24_dispatch": {
+            "schema_version": "g24_dispatch.v1",
+            "kind": "dispatch_counter",
+            "dispatch_count": 0,
+            "raw_entry_calls": 1,
+            "reference_calls_during_ours": 0,
+            "delegated_to_reference": false,
+            "passed": false,
+            "reason": "own_path_not_shown",
+            "declared_impl": "__main__.energy_kernel",
+            "ours_code_key": null,
+            "reference_code_key": null,
+            "code_keys_differ": null
+          }
+        }
+      }
+    }
+  }
+}

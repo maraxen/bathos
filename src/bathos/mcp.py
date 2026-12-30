@@ -6525,7 +6525,7 @@ def campaign_attest_parity_tool(
                             return {"error": target_err}
             except (CampaignError, ValueError):
                 pass
-            attest_parity(
+            disclosures = attest_parity(
                 campaign_id,
                 parity_run_id,
                 db,
@@ -6538,7 +6538,13 @@ def campaign_attest_parity_tool(
                 return {
                     "campaign_id": campaign_id,
                     "parity_record": parity_record,
-                    "message": f"Attested parity record {parity_record} on campaign {campaign_id}",
+                    "message": "\n".join(
+                        [
+                            f"Attested parity record {parity_record} on campaign {campaign_id}",
+                            *disclosures,
+                        ]
+                    ),
+                    **({"disclosures": disclosures} if disclosures else {}),
                 }
             return {
                 "campaign_id": campaign_id,
@@ -8524,6 +8530,7 @@ def claim_scaffold_tool(
 
     Returns the path where the template was written.
     """
+    from bathos.campaigns import ensure_base_tables
     from bathos.claim import scaffold_claim
 
     ws = _resolve_live_workspace_root(workspace_root)
@@ -8533,6 +8540,7 @@ def claim_scaffold_tool(
     if not db_path.exists():
         return {"error": _missing_catalog_message(db_path, cat_dir, project_root=ws)}
 
+    ensure_base_tables(cat_dir)
     db = connect_read(cat_dir)
     try:
         claim_path = scaffold_claim(campaign_id, db, ws)
@@ -8590,6 +8598,9 @@ def claim_validate_tool(
                 if catalog_dir
                 else _get_catalog_dir(None, project_root=ws_root)
             )
+            from bathos.campaigns import ensure_base_tables
+
+            ensure_base_tables(cat_dir)
             if catalog_readable(cat_dir):
                 db = connect_read(cat_dir, read_only=True)
         except Exception as exc:
@@ -9114,8 +9125,9 @@ def claim_author_tool(
                     "resolution_hint": RESOLUTION_HINTS[BathosErrorCode.CATALOG_ERROR],
                 }
 
-            from bathos.campaigns import CampaignError, _resolve_campaign_id
+            from bathos.campaigns import CampaignError, _resolve_campaign_id, ensure_base_tables
 
+            ensure_base_tables(cat_dir)
             db = connect_read(cat_dir)
             try:
                 full_id = _resolve_campaign_id(db, campaign_id)
@@ -9680,8 +9692,9 @@ def outputs_summary_tool(
         else _get_catalog_dir(None, project_root=eff_root)
     )
 
-    db_path = cat / "bathos.db"
-    if not db_path.exists():
+    from bathos.index import catalog_readable
+
+    if not catalog_readable(cat):
         return {
             "rows": [],
             "since": since,
@@ -9714,7 +9727,9 @@ def outputs_summary_tool(
                 hours = num / 60
             else:
                 hours = num * 24
-            query += " AND timestamp > now() - interval '" + str(int(hours)) + " hour'"
+            # Text in the log index, a timestamp in the warm tier.
+            query += " AND TRY_CAST(timestamp AS TIMESTAMPTZ) > now() - interval '"
+            query += str(int(hours)) + " hour'"
 
     rows_data = con.execute(query, params).fetchall()
     con.close()
@@ -12140,7 +12155,11 @@ def parity_register_tool(
             "Result JSON retains ledger_entry_id=null to preserve result_sha256 and "
             "`bth parity grade --verify` replay invariants; query via `parity_where_registered`."
         ),
+        "headline": res.headline,
+        "graded_by": res.graded_by,
+        "claim_note": res.claim_note,
         "environment_differences": list(res.environment_differences),
+        **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
         **(
             {"not_checked": unchecked}
             if (
@@ -12919,6 +12938,8 @@ def parity_audit_tool(
                 f"{res_prefix}OK: parity record {verdict['record_id']} clean "
                 f"(breaks=0{dg_note}{sup_note}, audit_sha256={str(verdict.get('audit_sha256', ''))[:12]})"
             )
+            for line in verdict.get("not_checked") or ():
+                verdict["message"] += f"\nunrepeatable: {line}"
         return verdict
 
     try:

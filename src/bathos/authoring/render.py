@@ -50,7 +50,7 @@ POSITIVE_CONTROL_GUIDANCE = (
     "this clause is proven by a [differential] pre-flight run"
 )
 
-# An unbound parity confound always starts empty; `bth claim attest-parity` binds it
+# An unbound parity confound always starts empty; `bth campaign attest-parity` binds it
 # later by locating this exact literal. It is not author-supplied, which is why
 # ConfoundPayload has no parity_run_id field.
 EMPTY_PARITY_RUN_ID = 'parity_run_id = ""'

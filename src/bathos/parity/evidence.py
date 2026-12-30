@@ -40,6 +40,7 @@ from bathos.parity.npy_stdlib import (
     encode_npz,
     normalize_dtype_str,
 )
+from bathos.parity.pathdisplay import path_for_record
 from bathos.parity.store import ParityStore, atomic_write_json, validate_safe_store_segment
 
 CELL_EVIDENCE_SCHEMA_VERSION = "cell_evidence.v1"
@@ -454,11 +455,13 @@ def write_cell_evidence(
     per_input: Mapping[str, Mapping[str, Any]] | None = None,
     corpus_sha256: str | None = None,
     input_shapes: Mapping[str, int] | None = None,
+    weights_path: Path | str | None = None,
     _index_target_override: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Write cell arrays (`.npz`) and a validated ``cell_evidence.v1`` manifest to *store*.
 
-    Runs purely on Python's standard library (no NumPy required).
+    Runs purely on Python's standard library (no NumPy required). *weights_path* is the weights file
+    that the port loaded: its sha256 is stored and compared with ``[implementation.weights]``.
     Returns ``(manifest_sha256, manifest_dict)``.
     """
     if compared_calls is None:
@@ -474,6 +477,15 @@ def write_cell_evidence(
         if _index_target_override is not None
         else _safe_evidence_index_path(parity_store, safe_record_id, safe_run_id, safe_cell_id)
     )
+
+    weights: dict[str, str] = {}
+    if weights_path is not None:
+        try:
+            with open(weights_path, "rb") as fh:
+                weights["weights_sha256"] = hashlib.file_digest(fh, "sha256").hexdigest()
+        except OSError as exc:
+            raise CellEvidenceError(f"weights_path cannot be read: {exc}") from exc
+        weights["weights_path"] = path_for_record(str(weights_path))
 
     ours_bundle_sha: str | None = None
     ours_desc: dict[str, dict[str, Any]] | None = None
@@ -628,6 +640,7 @@ def write_cell_evidence(
         manifest["evidence_level"] = str(evidence_level)
     if norm_top_input_shapes is not None:
         manifest["input_shapes"] = norm_top_input_shapes
+    manifest.update(weights)
 
     errors = validate_cell_evidence(manifest, store=parity_store, corpus_sha256=corpus_sha256)
     if errors:

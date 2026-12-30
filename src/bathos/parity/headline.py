@@ -9,7 +9,10 @@ An input of a passing per-input cell that no run wrote a result for is named the
 
 A result stores what this needs (``headline_counts``, for itself and for its dual display). Only a
 result of 0.24.0 or earlier is inferred from its cells, and one that can be read two ways says
-``coverage unknown: regrade``.
+``coverage unknown: regrade``. One that lacks a key its grader always writes
+(:mod:`bathos.parity.result_keys`) was edited or damaged: it is never a bare pass either.
+
+An input both sides refused, as declared, is counted too: nothing was compared on it.
 
 Waived and not-covered cells are declared gaps. They stay on the coverage axis and are not counted
 here.
@@ -20,11 +23,19 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from bathos.parity.result_keys import missing_keys, name_some
 from bathos.parity.schema import DATA_TIER_RANK
 
 PASS_WORDS = ("PASSES", "VALID")
 # The keys a headline reads that a result of an older version does not hold.
-BASE_HEADLINE_KEYS = ("not_run", "gaps", "port_refusals", "one_side_refusals")
+BASE_HEADLINE_KEYS = (
+    "not_run",
+    "gaps",
+    "port_refusals",
+    "one_side_refusals",
+    "both_refusals",
+    "relaxed_gates",
+)
 
 
 def is_pass_value(value: str) -> bool:
@@ -63,6 +74,7 @@ def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     missing: set[str] = set()
     by_port: set[str] = set()
     by_one_side: set[str] = set()
+    by_both: set[str] = set()
     for cell in counted:
         if cell.get("verdict") in ("waived", "not_covered"):
             continue
@@ -75,6 +87,11 @@ def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         )
         if cell.get("verdict") not in ("pass", "declared_deviation"):
             continue
+        by_both.update(
+            str(sha)
+            for sha, row in rows.items()
+            if isinstance(row, Mapping) and row.get("status") == "both_rejected"
+        )
         named = cell.get("port_refused_inputs")
         if named is not None:
             by_port.update(str(s) for s in named)
@@ -90,6 +107,8 @@ def headline_counts(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "inputs_not_run": len(missing),
         "port_refusals": len(by_port),
         "one_side_refusals": len(by_one_side - by_port),
+        # Written only when there is one, so other results keep their bytes.
+        **({"both_refusals": len(by_both)} if by_both else {}),
     }
 
 
@@ -117,7 +136,20 @@ def own_counts(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """
     stored = record.get("headline_counts")
     if isinstance(stored, Mapping):
-        return stored
+        if "both_refusals" in stored:
+            return stored
+        # Stored before these were counted: its own cells still say which inputs.
+        chosen = {str(i) for i in stored.get("counted_cells") or ()}
+        both = headline_counts(
+            [
+                c
+                for c in record.get("cells") or ()
+                if isinstance(c, Mapping) and str(c.get("cell_id")) in chosen
+            ]
+        ).get("both_refusals")
+        return {**stored, "both_refusals": both} if both else stored
+    if "headline_counts" in record or "headline_counts" in missing_keys(record):
+        return None  # damaged or taken out: the cells must not stand in for it
     cells = [c for c in record.get("cells") or () if isinstance(c, Mapping)]
     clauses = _clauses(record)
     total = sum(
@@ -187,6 +219,7 @@ def is_partial(record: Mapping[str, Any]) -> bool:
         or coverage_unknown(record)
         or inputs_not_run(record)
         or base_gaps(record)
+        or missing_keys(record)
     )
 
 
@@ -196,23 +229,34 @@ def partial_reason(record: Mapping[str, Any]) -> str:
     known = any(g.get("not_run") or g.get("inputs_not_run") for g in gaps)
     if cells_not_run(record) or inputs_not_run(record) or known:
         return "is partial"
+    if missing := missing_keys(record):
+        return f"lacks {name_some(missing)}, which its grader always writes"
     return "has unknown coverage" if coverage_unknown(record) else "has unknown base coverage"
 
 
-def port_refusals(record: Mapping[str, Any]) -> tuple[int, int]:
-    """``(refused by the port, refused by one side)``: distinct inputs tolerated by passing cells."""
+def port_refusals(record: Mapping[str, Any]) -> tuple[int, int, int]:
+    """``(by the port, by one side, by both)``: distinct refused inputs of passing cells."""
     return _with_base_refusals(own_counts(record), record)
 
 
 def _with_base_refusals(
     own: Mapping[str, Any] | None, record: Mapping[str, Any]
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     own = own or {}
     base = _chained_base(record)
     return (
         int(own.get("port_refusals") or 0) + int(base.get("port_refusals") or 0),
         int(own.get("one_side_refusals") or 0) + int(base.get("one_side_refusals") or 0),
+        int(own.get("both_refusals") or 0) + int(base.get("both_refusals") or 0),
     )
+
+
+def relaxed_gates(counts: Mapping[str, Any] | None, record: Mapping[str, Any]) -> list[str]:
+    """Gates graded weaker than bathos ships them, here or in a chained base."""
+    found: set[str] = set()
+    for source in (counts or {}, _chained_base(record)):
+        found.update(str(g) for g in source.get("relaxed_gates") or ())
+    return sorted(found)
 
 
 def _counted_noun(count: int, unit: str) -> str:
@@ -236,7 +280,8 @@ def headline_qualifier(record: Mapping[str, Any], *, dual: Mapping[str, Any] | N
     for count, unit in ((cells_not_run(graded), ""), (inputs, "input")):
         if count:
             own.append(f"{_counted_noun(count, unit)} not run")
-    unknown: list[str] = [] if counts is not None else ["coverage unknown: regrade"]
+    missing = missing_keys(record)
+    unknown: list[str] = [] if missing or counts is not None else ["coverage unknown: regrade"]
     for link in base_gaps(record):
         name = f" {link['record_id']}" if link.get("record_id") else ""
         if link.get("unknown"):
@@ -249,11 +294,16 @@ def headline_qualifier(record: Mapping[str, Any], *, dual: Mapping[str, Any] | N
     parts: list[str] = [f"PARTIAL: {', '.join(own)}"] if own else []
     parts += unknown
     for count, who in zip(
-        _with_base_refusals(counts, record), ("the port", "one side"), strict=True
+        _with_base_refusals(counts, record), ("the port", "one side", "both"), strict=True
     ):
         if count:
             noun = "input" if count == 1 else "inputs"
             parts.append(f"{count} {noun} refused by {who}")
+    if missing:
+        parts.append(f"lacks {name_some(missing)}, which its grader always writes: regrade")
+    if weak := relaxed_gates(counts, record):
+        named = ", ".join(weak) if len(weak) <= 3 else f"{len(weak)} gates"
+        parts.append(f"weaker gate stages than shipped: {named}")
     return f" ({', '.join(parts)})" if parts else ""
 
 
@@ -289,3 +339,70 @@ def record_headline(record: Mapping[str, Any]) -> str:
         return "NO RESULT"
     value = str(((clauses[0].get("axes") or {}).get("result") or {}).get("value") or "NO RESULT")
     return qualify(value, headline_qualifier(record))
+
+
+def control_suffix(parity: Any) -> str:
+    """What follows the headline of a control record, given its ``[parity]`` table, else ``""``."""
+    is_control = isinstance(parity, Mapping) and parity.get("control") is True
+    return " · control record: gives no claim support" if is_control else ""
+
+
+_NO_CODE_KEY = (
+    "the evidence does not identify the code of the port's package. One cause: cc.call was given "
+    "a function that is defined in the run script itself. Pass a function of a module that the "
+    "script imports, commit it, and run the cell again"
+)
+_CELL_FLAG_TEXT = {
+    "code_key_absent": _NO_CODE_KEY,
+    "code_key_script_scope": _NO_CODE_KEY,
+    "tier_shortfall": (
+        "the evidence does not record input_shapes within the registry's bounds for this "
+        "data_tier, or the registry has no bounded axis for it; record shapes within the bounds "
+        "and run the cell again"
+    ),
+    "declared_weights_not_used": (
+        "the evidence names weights other than [implementation.weights] declares; the "
+        "'cannot establish' lines name both"
+    ),
+    "dump_read_unclear": (
+        "the port's call read a file of the sealed dump that holds both the reference's values and "
+        "other arrays, such as inputs; the 'cannot establish' line for the cell names the file; "
+        "pass the inputs to the port, or store them in a file of their own, and run the cell again"
+    ),
+    "runtime_partial": (
+        "the evidence does not record the state of a framework that [environment] frameworks "
+        "declares for that side; pass it to compared_call(frameworks=[...]) in a script. "
+        "parity-run records it for numpy only, from 0.1.1 and with a python_callable adapter; "
+        "otherwise declare no framework for that side. Then run the cell again"
+    ),
+    "own_path_not_shown": (
+        "the port's call used the reference's code or stored values, or the g24_dispatch witness "
+        "that you wrote is malformed or says that the port's code did not run; for the former, the "
+        "'cannot establish' line for the cell gives the reason and what to do"
+    ),
+}
+
+
+def cell_problem_text(cell: Mapping[str, Any]) -> str:
+    """The flags of a cell, with what they mean, and its metric's reason; ``""`` if neither."""
+    why = [
+        f"{flag}: {_CELL_FLAG_TEXT[flag]}" if flag in _CELL_FLAG_TEXT else str(flag)
+        for flag in cell.get("flags") or ()
+    ]
+    if detail := (cell.get("metric_values") or {}).get("reason"):
+        why.append(str(detail))
+    return "; ".join(why)
+
+
+def undetermined_commit_note(instrumentation: str) -> str:
+    """Why a result names no implementation commit although its declaration names one."""
+    if instrumentation == "black_box":
+        return (
+            "The implementation commit is undetermined because the record is black_box: the "
+            "commit of the run script's checkout need not be the code behind the box. Only a "
+            "commit that a parity-run bundle states is used."
+        )
+    return (
+        "The implementation commit is undetermined because a counted run has no usable git "
+        "state, or no run is counted."
+    )

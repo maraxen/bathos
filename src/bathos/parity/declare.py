@@ -124,6 +124,11 @@ def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
     if not decl_path.is_file():
         raise ParityDeclareError(f"Declaration file not found: {decl_path}")
     raw_bytes = decl_path.read_bytes()
+    return raw_bytes, parse_declaration_bytes(raw_bytes, decl_path)
+
+
+def parse_declaration_bytes(raw_bytes: bytes, decl_path: Path) -> dict[str, Any]:
+    """Parse a declaration's bytes; *decl_path* only names them in messages."""
     try:
         data = tomllib.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -142,8 +147,8 @@ def load_parsed_declaration(decl_path: Path) -> tuple[bytes, dict[str, Any]]:
                         sv_res.warning or f"Unsupported newer major schema_version {sv!r}"
                     )
                 if sv_res.warning:
-                    warnings.warn(sv_res.warning, UserWarning, stacklevel=2)
-    return raw_bytes, data
+                    warnings.warn(sv_res.warning, UserWarning, stacklevel=3)
+    return data
 
 
 def _append_declaration_entry(

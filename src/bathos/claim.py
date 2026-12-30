@@ -8,8 +8,9 @@ import logging
 import math
 import os
 import re
+import shlex
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,7 +18,11 @@ from typing import TYPE_CHECKING, Any
 
 import duckdb
 
-from bathos.errors import LaunderingTripwireError
+from bathos.errors import (
+    LaunderingTripwireError,
+    ParityEvidenceChangedError,
+    ParityRunsMissingError,
+)
 from bathos.schema import lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
 from bathos.telemetry import event
@@ -564,6 +569,12 @@ def _collect_counted_scope(
     return scope
 
 
+CONTROL_RECORD_TEXT = (
+    "is a control ([parity] control = true): it shows that the comparison works, not that a port "
+    "matches, so no claim can rest on it"
+)
+
+
 def _newest_local_result(
     files: list[tuple[int, Path]],
     record_id: str,
@@ -886,7 +897,18 @@ def _resolve_parity_record_bundle(
     result_obj, local_sha, newest_path, result_problem = _newest_local_result(
         local_files, record_id, decl_sha, store, blobs
     )
+    # The bytes this claim rests on, and the file they belong to: what the replay checks.
+    result_bytes = b""
+    result_path: Path | None = None
     if newest_path is not None:
+        result_bytes = _result_bytes(newest_path, store, blobs)
+        result_obj = json.loads(result_bytes)
+        # A blob has no name of its own; it stands for the registered file.
+        result_path = (
+            newest_path
+            if newest_path not in blobs
+            else result_paths_by_sha.get(decl_sha)
+        )
         # Said first: it names both results and both stores.
         result_problem = (
             _fail_here_behind_another_store(
@@ -911,21 +933,24 @@ def _resolve_parity_record_bundle(
         if not rp.is_file():
             continue
         try:
-            cand = json.loads(rp.read_text(encoding="utf-8"))
+            raw_cand = rp.read_bytes()
+            cand = json.loads(raw_cand)
         except (OSError, ValueError, TypeError):
             continue
         if isinstance(cand, Mapping):
             loaded = _try_load_result(cand)
             if loaded is not None:
-                result_obj = loaded
+                result_obj, result_bytes, result_path = loaded, raw_cand, rp
                 break
 
     if result_obj is None:
         res_blob_sha = result_shas_by_decl.get(decl_sha)
         if res_blob_sha and store.has(res_blob_sha):
-            parsed_res = json.loads(store.get_bytes(res_blob_sha).decode("utf-8"))
+            result_bytes = store.get_bytes(res_blob_sha)
+            parsed_res = json.loads(result_bytes.decode("utf-8"))
             if isinstance(parsed_res, Mapping):
                 result_obj = _try_load_result(parsed_res)
+                result_path = result_paths_by_sha.get(decl_sha)
 
     if result_obj is None:
         if result_problem:
@@ -935,7 +960,28 @@ def _resolve_parity_record_bundle(
                 f"Parity record '{ref}' is ungraded for declaration '{sha12}' "
                 f"(latest result is for '{mismatched_result_shas[0][:12]}')"
             )
-        raise ValueError(f"Parity record '{ref}' is ungraded; run 'bth parity grade' first")
+        for imported in sorted((store.root / "imported" / record_id).glob("*.result.json")):
+            beside = _declaration_beside(imported, decl_sha)
+            if beside is not None:
+                raise ValueError(
+                    f"Parity record '{ref}' is only imported, not registered in this store. Register "
+                    f"it with `bth parity register {beside} --result-path {imported}`"
+                )
+        register = (
+            "`bth parity register <declaration> --result-path <result> "
+            f"--parity-store {shlex.quote(str(store.root))}`"
+        )
+        if _declaration_was_imported(store, record_id, brought):
+            raise ValueError(
+                f"Parity record '{ref}' is only imported, not registered in this store. Register it "
+                f"with {register}. After `bth parity import --out-dir` both files are in that folder; "
+                "if they are nowhere, import the record's own bundle again"
+            )
+        raise ValueError(
+            f"Parity record '{ref}' is ungraded, as far as this store knows. Grade it with "
+            "`bth parity grade <declaration>` and register it, or, if a result was written "
+            f"elsewhere, by `--out` or by `bth parity import --out-dir`, register that with {register}"
+        )
 
     report_obj: dict[str, Any] | None = None
     report_candidates: list[Path] = [
@@ -997,11 +1043,248 @@ def _resolve_parity_record_bundle(
         "report": report_obj,
         "reg_meta": reg_meta,
         "decl_path": decl_path,
+        "result_bytes": result_bytes,
+        "result_path": result_path,
+        "own_decl_paths": [Path(p) for p in own_decl_paths],
+        "start_dir": start_dir,
         "has_registered_declaration": reg_decl_sha is not None,
         "catalog_dir": catalog_dir,
         "result_problem": result_problem,
         "newer_note": newer_note,
     }
+
+
+def _declaration_was_imported(
+    store: ParityStore, record_id: str, brought: Callable[[Path], bool]
+) -> bool:
+    """Whether an import brought what this store holds of the record's declaration."""
+    from bathos.parity.ledger import KIND_DECLARATION, LEDGER_DIRNAME, readable_entries
+
+    held = [
+        store.root / LEDGER_DIRNAME / f"entry_{e.entry_id}.parquet"
+        for e in readable_entries(store.root)
+        if e.record_id == record_id and e.kind == KIND_DECLARATION
+    ]
+    held += (store.root / "declarations" / record_id).glob("*.json")
+    return bool(held) and all(map(brought, held))
+
+
+def _declaration_beside(result_path: Path, decl_sha: str) -> Path | None:
+    """The declaration file in a result's folder that has *decl_sha*."""
+    for path in sorted(result_path.parent.glob("*.toml")):
+        with suppress(OSError):
+            if hashlib.sha256(path.read_bytes()).hexdigest() == decl_sha:
+                return path
+    return None
+
+
+def _replay_declaration_path(bundle: Mapping[str, Any]) -> tuple[Path, bool]:
+    """``(path, holds)``: where the pinned declaration belongs, and whether that file holds it.
+
+    The replay reads the project settings from its folder. An older declaration was replaced
+    in its file since, so there the folder is what counts.
+    """
+    decl_sha = str(bundle["decl_sha"])
+    result_path = bundle["result_path"]
+    named = [p for p in (bundle["decl_path"], *reversed(bundle["own_decl_paths"])) if p is not None]
+    from bathos.parity.history import is_imported_file
+
+    if result_path is not None and is_imported_file(result_path, bundle["store"].root / "imported"):
+        beside = _declaration_beside(result_path, decl_sha)
+        if beside is not None:
+            return beside, True
+    for path in named:
+        with suppress(OSError):
+            if hashlib.sha256(path.read_bytes()).hexdigest() == decl_sha:
+                return path, True
+    for path in named:
+        if path.parent.is_dir():
+            return path, False
+    return Path(bundle["start_dir"]) / f"{bundle['record_id']}.parity.bth.toml", False
+
+
+def _replay_refusal(
+    bundle: Mapping[str, Any], catalog_dir: Path | None, replays: dict[tuple[str, ...], str]
+) -> str:
+    """Why ``bth parity grade --verify`` refuses the result a claim rests on, or ``""``.
+
+    It runs that same replay, on the very bytes the claim read. A replay that cannot run here
+    is no support either. *replays* holds one command's answers, so that several clauses or
+    campaigns on one record cost one replay.
+    """
+    from bathos.parity.grader import grade_parity_record
+    from bathos.parity.history import IMPORT_MARKER_SUFFIX, is_imported_file, other_store
+    from bathos.parity.record_config import load_record_config
+    from bathos.parity.store import ParityStoreUnavailableError
+
+    store, decl_sha = bundle["store"], str(bundle["decl_sha"])
+    raw = bundle["result_bytes"]
+    decl, holds = _replay_declaration_path(bundle)
+    result = bundle["result_path"]
+    if result is None:
+        stem = decl.name.removesuffix(".toml").removesuffix(".bth").removesuffix(".parity")
+        result = decl.parent / f"{stem}.parity.result.json"
+    try:
+        # As `parity grade --record` does: a record's own catalog setting comes first.
+        cfg = load_record_config(str(bundle["record_id"]), start_dir=bundle["start_dir"])
+    except ValueError as exc:
+        return f"its settings cannot be read, so it was not checked and supports nothing: {exc}"
+    catalog = cfg.catalog if cfg is not None and cfg.catalog is not None else catalog_dir
+    key = (str(store.root), decl_sha, hashlib.sha256(raw).hexdigest(), str(result), str(catalog))
+    if key in replays:
+        return replays[key]
+    try:
+        grade_parity_record(
+            decl,
+            parity_store=store.root,
+            catalog_dir=catalog,
+            output_path=result,
+            verify=True,
+            track_run=False,
+            stored_bytes=raw,
+            declaration_bytes=store.get_bytes(decl_sha) if store.has(decl_sha) else None,
+        )
+        replays[key] = ""
+        return ""
+    except Exception as exc:  # noqa: BLE001 - whatever stops the replay, nothing was shown
+        why = str(exc) or type(exc).__name__
+        # These say themselves what to do; a grade over missing or changed evidence would do harm.
+        says_how = (
+            isinstance(exc, (ParityRunsMissingError, ParityEvidenceChangedError))
+            or "`bth parity register" in why
+        )
+        refused = not isinstance(exc, (OSError, duckdb.Error, ParityStoreUnavailableError))
+    where = f"--parity-store {store.root}" + (f" --catalog-dir {catalog}" if catalog else "")
+    elsewhere = other_store(bundle["result"], store.root)
+    if says_how:
+        advice = ""
+    elif not refused:
+        advice = "Remove that cause and run this command again"
+    elif result.with_name(result.name + IMPORT_MARKER_SUFFIX).is_file():
+        # `parity import --out-dir` wrote it, and does not overwrite it if it was edited since.
+        advice = (
+            f"If {result} was edited, move it away; then restore the imported files by importing "
+            f"the bundle again with `--out-dir {result.parent}`"
+        )
+    elif is_imported_file(result, store.root / "imported"):
+        advice = "Restore the imported files by importing the bundle again"
+    elif not holds and elsewhere and bundle["result_path"] and not result.is_file():
+        advice = (
+            f"{result} and its declaration are not there any more. Restore them; if they were "
+            f"imported, import the bundle again with `--out-dir {shlex.quote(str(result.parent))}`"
+        )
+    elif not holds and bundle.get("is_base"):
+        advice = (
+            f"Restore what this names. {decl} has another declaration by now; leave it as it is, "
+            f"because declaration {decl_sha[:12]} was read from the store"
+        )
+    elif not holds:
+        advice = (
+            f"The claim pins declaration {decl_sha[:12]}, which {decl} no longer holds. Bind the "
+            "claim to the record's current declaration"
+        )
+    else:
+        advice = (
+            f"{f'It was graded in another store ({elsewhere}). ' if elsewhere else ''}"
+            f"Restore what changed, or grade it here with `bth parity grade {decl} --out {result} "
+            f"{where}` and register that with `bth parity register {decl} --result-path {result} "
+            f"{where}`"
+        )
+    found = "does not verify" if refused else "could not be checked here"
+    replays[key] = (
+        f"the result {found}, so it supports nothing (checked as `bth parity grade --verify` "
+        f"does, {where}): {why.rstrip('.')}. {advice}"
+    ).rstrip()
+    return replays[key]
+
+
+def _not_registered(bundle: Mapping[str, Any], catalog: Path | None) -> str:
+    """Why the result a claim rests on is not one registered in this store, or ``""``."""
+    from bathos.parity.registered import not_registered_note, register_command, registered_results
+
+    store = bundle["store"]
+    decl, holds = _replay_declaration_path(bundle)
+    path = bundle["result_path"] or decl
+    note = not_registered_note(
+        store,
+        registered_results(store, bundle["record_id"], bundle["decl_sha"]),
+        hashlib.sha256(bundle["result_bytes"]).hexdigest(),
+        path,
+        register_command(decl, path, store.root, catalog),
+    )
+    if note and not holds:
+        return (
+            f"a claim rests only on a registered result, and {path} is not registered here. The "
+            f"claim pins declaration {str(bundle['decl_sha'])[:12]}, which {decl} no longer holds. "
+            "Bind the claim to the record's current declaration, with its result registered"
+        )
+    return f"a claim rests only on a registered result. {note}" if note else ""
+
+
+def _disclosures(bundle: Mapping[str, Any], catalog: Path | None) -> list[str]:
+    """What the cited result says it does not show, and what qualifies its pass."""
+    from bathos.parity.base_gaps import with_base_gaps
+    from bathos.parity.headline import headline_qualifier, record_headline
+    from bathos.parity.input_store import not_held_note
+    from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
+    from bathos.parity.superseded_note import superseded_line
+
+    out: list[str] = []
+    view = with_base_gaps(bundle["result"], bundle["store"].root)
+    if headline_qualifier(view):
+        out.append(record_headline(view))
+    bases, _unread = _chained_bases(
+        bundle["declaration"], bundle["store"], Path(bundle["start_dir"])
+    )
+    for source, prefix in ((bundle, ""), *((b, f"base '{b['ref']}': ") for b in bases)):
+        result = source["result"]
+        rule = str((result.get("grade_inputs") or {}).get("same_agent_rule") or "")
+        if rule in LOOSER_SAME_AGENT_RULES:
+            out.append(f"{prefix}same_agent_rule={rule!r} is looser than the default 'session'")
+        block = result.get("what_this_run_can_and_cannot_establish") or {}
+        out += [f"{prefix}Cannot establish: {line}" for line in block.get("cannot_establish") or ()]
+        if note := not_held_note(result):
+            out.append(f"{prefix}{note}")
+        if line := superseded_line(
+            result,
+            parity_store=bundle["store"].root,
+            catalog_dir=catalog,
+            decl_path=source.get("decl_path"),
+        ):
+            out.append(f"{prefix}{line}")
+    return list(dict.fromkeys(out))
+
+
+def _parity_record_support(
+    bundle: Mapping[str, Any],
+    *,
+    replays: dict[tuple[str, ...], str],
+    catalog_dir: Path | None = None,
+    **evaluate: Any,
+) -> dict[str, Any]:
+    """The one answer to "does this record support the claim?" for every command that asks.
+
+    :func:`_evaluate_parity_record_for_claim` reads the stored result. If that would support
+    the claim, the result must also verify now, so an earlier attestation is never repeated
+    after its evidence changed; it must be the registered one, which alone shows that nobody
+    changed it; and each base it is chained to must verify too.
+    """
+    res = _evaluate_parity_record_for_claim(bundle, catalog_dir=catalog_dir, **evaluate)
+    if res["flagged"]:
+        return res
+    catalog = _infer_catalog_dir(evaluate.get("db"), catalog_dir, bundle["start_dir"])
+    refusal = (
+        _replay_refusal(bundle, catalog, replays)
+        or _not_registered(bundle, catalog)
+        or _base_refusal(bundle, catalog, replays)
+    )
+    res["disclosures"] = [] if refusal else _disclosures(bundle, catalog)
+    if refusal:
+        reason = f"Parity record '{bundle['ref']}': {refusal}"
+        res.update(
+            status="uncontrolled", flagged=True, refusal_reasons=[reason], flag_reasons=[reason]
+        )
+    return res
 
 
 def _extract_unprobed_load_bearing_assumptions(
@@ -1032,6 +1315,165 @@ def _extract_unprobed_load_bearing_assumptions(
             }
         )
     return out
+
+
+def _own_record_paths(
+    store: ParityStore, record_id: str, decl_sha: str, result_sha: str, start_dir: Path
+) -> tuple[list[Path], Path | None]:
+    """Where this store says the declaration files of a record are, and the file of one result.
+
+    What an import brought names the exporter's paths. The imported files themselves are found in
+    the store, or, after ``parity import --out-dir``, through ``registrations/``: registering the
+    record here writes their paths there, also when the ledger has the exporter's entry already.
+    """
+    from bathos.parity.history import (
+        brought_by_import,
+        configured_declaration,
+        is_imported_file,
+    )
+    from bathos.parity.ledger import (
+        KIND_DECLARATION,
+        KIND_REGISTRATION,
+        LEDGER_DIRNAME,
+        read_entries,
+    )
+
+    brought = brought_by_import(store.root)
+    stated: list[tuple[str, Mapping[str, Any]]] = []
+    meta = store.root / "registrations" / f"{record_id}.json"
+    if meta.is_file() and not brought(meta):
+        with suppress(OSError, ValueError):
+            payload = json.loads(meta.read_bytes())
+            if isinstance(payload, Mapping):
+                stated.append((str(payload.get("declaration_sha256")), payload))
+    for entry in read_entries(store.root):
+        if (
+            entry.record_id != record_id
+            or entry.kind not in (KIND_DECLARATION, KIND_REGISTRATION)
+            or brought(store.root / LEDGER_DIRNAME / f"entry_{entry.entry_id}.parquet")
+        ):
+            continue
+        try:
+            payload = json.loads(entry.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, Mapping):
+            stated.append((str(entry.declaration_sha256), payload))
+    decls: list[Path] = []
+    results: list[Path] = []
+    for sha, payload in stated:
+        decls += [Path(str(payload[k])) for k in ("source_path", "decl_path") if payload.get(k)]
+        if (
+            sha.lower() == decl_sha
+            and str(payload.get("result_sha256")).lower() == result_sha
+            and payload.get("result_path")
+        ):
+            results.append(Path(str(payload["result_path"])))
+    imported_root = store.root / "imported"
+    # A file that is still there, then one of this store's own, then the latest.
+    ranked = sorted(results, key=lambda p: (p.is_file(), not is_imported_file(p, imported_root)))
+    result = ranked[-1] if ranked else None
+    if configured := configured_declaration(record_id, start_dir):
+        decls.append(Path(configured))
+    if result is None or not result.is_file():
+        for path in sorted((store.root / "imported" / record_id).rglob("*.result.json")):
+            with suppress(OSError):
+                if hashlib.sha256(path.read_bytes()).hexdigest() == result_sha:
+                    result = path
+    return decls, result
+
+
+def _chained_bases(
+    declaration: Mapping[str, Any], store: ParityStore, start_dir: Path
+) -> tuple[list[dict[str, Any]], str]:
+    """``(the pinned result of every base below a record, why one cannot be read)``.
+
+    Each is what :func:`_replay_refusal` takes. A base is what the chained declaration names by
+    sha256, never a newer result of the same record.
+    """
+    from bathos.parity.grader_env import resolve_chained_base_result
+
+    found: list[dict[str, Any]] = []
+    queue: list[Mapping[str, Any]] = [declaration]
+    seen: set[str] = set()
+    while queue:
+        for ref in queue.pop(0).get("reference") or ():
+            if not isinstance(ref, Mapping) or ref.get("kind") != "chained_record":
+                continue
+            identity = ref.get("identity") if isinstance(ref.get("identity"), Mapping) else {}
+            name = str(identity.get("base_record") or "?")
+            sha = str(identity.get("base_result_sha256") or "").strip().lower()
+            if sha in seen:
+                continue
+            seen.add(sha)
+            info = resolve_chained_base_result(ref, store.root)
+            base = info.get("result")
+            decl_sha = str((base or {}).get("record_sha256") or "").lower()
+            if info.get("status") != "ok" or not decl_sha or not store.has(decl_sha):
+                return found, (
+                    f"its base '{name}' cannot be read from the parity store {store.root}. Restore "
+                    "the base's result and declaration there"
+                )
+            record_id = str((base or {})["record_id"])
+            decls, result_path = _own_record_paths(store, record_id, decl_sha, sha, start_dir)
+            base_decl = tomllib.loads(store.get_bytes(decl_sha).decode("utf-8"))
+            queue.append(base_decl)
+            stored = store.root / "results" / f"{record_id}.json"
+            found.append(
+                {
+                    "ref": name,
+                    "is_base": True,
+                    "record_id": record_id,
+                    "decl_sha": decl_sha,
+                    "declaration": base_decl,
+                    "result": base,
+                    "result_bytes": (
+                        store.get_bytes(sha) if store.has(sha) else stored.read_bytes()
+                    ),
+                    "result_path": result_path,
+                    "decl_path": decls[-1] if decls else None,
+                    "own_decl_paths": decls,
+                    "store": store,
+                    "start_dir": start_dir,
+                }
+            )
+    return found, ""
+
+
+def _base_refusal(
+    bundle: Mapping[str, Any], catalog: Path | None, replays: dict[tuple[str, ...], str]
+) -> str:
+    """Why a base below this record gives no support, or ``""``. Each base is replayed too:
+    the replay of the record itself reads only its base's stored result."""
+    try:
+        bases, unread = _chained_bases(
+            bundle["declaration"], bundle["store"], Path(bundle["start_dir"])
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return f"its chained base cannot be read: {exc}"
+    for base in bases:
+        named = f"it is chained to '{base['ref']}'"
+        if (base["declaration"].get("parity") or {}).get("control") is True:
+            return f"{named}, which {CONTROL_RECORD_TEXT}. Chain it to a record that compares a port"
+        if not (why := _replay_refusal(base, catalog, replays)):
+            continue
+        if not base["decl_path"] and base["result_path"] is None:
+            # Without its files the replay ran in this project's folder: what it said is not so.
+            root = shlex.quote(str(base["store"].root))
+            return (
+                f"{named}, and this store does not know where that base's declaration and result "
+                "files are, so the base was not checked. If its own bundle is not imported yet, "
+                f"import it with `bth parity import <bundle> --parity-store {root}`. If it was "
+                "imported with `--out-dir`, register it with `bth parity register <declaration> "
+                f"--result-path <result> --parity-store {root}`, or import it again without "
+                "`--out-dir`"
+            )
+        return (
+            f"{named}, and of that base {why.rstrip('.')}. If this gives the base a new result, "
+            "declare this record again with the sha256 of that result as base_result_sha256, run and grade it, "
+            "register it, and bind the claim to it"
+        )
+    return unread
 
 
 def _chained_base_not_run(
@@ -1118,6 +1560,8 @@ def _evaluate_parity_record_for_claim(
         refusal_reasons.append(
             f"Parity record '{ref}' has mode='exploratory' and cannot back a claim (spec §3.13, §3.17.2)"
         )
+    if parity_sec.get("control") is True:
+        refusal_reasons.append(f"Parity record '{ref}' {CONTROL_RECORD_TEXT}")
     if bundle.get("result_problem"):
         refusal_reasons.append(f"Parity record '{ref}': {bundle['result_problem']}")
 
@@ -1969,6 +2413,7 @@ def validate_claim(
     errors = []
     warnings = []
     infos = []
+    replays: dict[tuple[str, ...], str] = {}  # one replay per parity record, not per confound
 
     # AC-03: Missing headline
     if not claim.headline or claim.headline.strip() == "":
@@ -2177,8 +2622,9 @@ def validate_claim(
                 )
                 continue
 
-            eval_res = _evaluate_parity_record_for_claim(
+            eval_res = _parity_record_support(
                 bundle,
+                replays=replays,
                 claim=claim,
                 confound=confound,
                 db=db,
@@ -2201,6 +2647,7 @@ def validate_claim(
                     f"reference_parity {eval_res['status']} for '{confound_label}' "
                     f"(parity_record='{parity_record_ref}')"
                 )
+                infos.extend(f"{parity_record_ref}: {d}" for d in eval_res.get("disclosures") or ())
             continue
 
         # State 1: parity_run_id empty or missing
@@ -4096,7 +4543,7 @@ def attest_parity(
     parity_record: str = "",
     parity_store: Path | str | None = None,
     catalog_dir: Path | None = None,
-) -> None:
+) -> list[str]:
     """Bind a parity run or parity record to a campaign's claim and re-anchor the claim SHA (atomic).
 
     AC-25: the claim_sha256 UPDATE is a `campaign.claim_bound` write site behind
@@ -4133,6 +4580,9 @@ def attest_parity(
         parity_store: Optional explicit parity store path (WP51)
         catalog_dir: Optional catalog directory path
 
+    Returns:
+        What the cited parity record says it does not show, for the person who attests
+
     Raises:
         ValueError: If run/record not found, invalid, ungraded, exploratory, amended, stale, or failing
         RuntimeError: If claim file not found or campaign not found
@@ -4142,7 +4592,7 @@ def attest_parity(
     if db is None or workspace_root is None:
         raise ValueError("db and workspace_root are required for attest_parity")
     with unit_of_work(catalog_dir):
-        _attest_parity_impl(
+        return _attest_parity_impl(
             campaign_id,
             parity_run_id,
             db,
@@ -4162,7 +4612,7 @@ def _attest_parity_impl(
     parity_record: str = "",
     parity_store: Path | str | None = None,
     catalog_dir: Path | None = None,
-) -> None:
+) -> list[str]:
     import logging
     import os
     import tempfile
@@ -4224,6 +4674,7 @@ def _attest_parity_impl(
         return ref_parity if isinstance(ref_parity, Mapping) else {}
 
     cat_dir = _infer_catalog_dir(db, catalog_dir, workspace_root)
+    disclosures: list[str] = []
 
     if clean_record_ref:
         unbound_confounds = [
@@ -4242,8 +4693,9 @@ def _attest_parity_impl(
             workspace_root=workspace_root,
             catalog_dir=cat_dir,
         )
-        eval_res = _evaluate_parity_record_for_claim(
+        eval_res = _parity_record_support(
             bundle,
+            replays={},
             claim=claim,
             confound=target_confound,
             db=db,
@@ -4254,6 +4706,7 @@ def _attest_parity_impl(
             raise ValueError("; ".join(eval_res["refusal_reasons"]))
         if eval_res["flag_reasons"]:
             raise ValueError("; ".join(eval_res["flag_reasons"]))
+        disclosures = list(eval_res.get("disclosures") or ())
     else:
         # AC-12: Validate that parity_run_id is a real passing parity run
         lookup_status, run_row, match_count = _lookup_parity_run(db, clean_run_id)
@@ -4531,6 +4984,7 @@ def _attest_parity_impl(
             with suppress(Exception):
                 temp_path.unlink()
         raise
+    return disclosures
 
 
 def parity_confound_check(
@@ -4539,6 +4993,8 @@ def parity_confound_check(
     *,
     campaign_id: str | None = None,
     parity_store: Path | str | None = None,
+    catalog_dir: Path | None = None,
+    replays: dict[tuple[str, ...], str] | None = None,
 ) -> dict:
     """Check confounds with reference_parity blocks and infer their status from live runs.
 
@@ -4553,6 +5009,8 @@ def parity_confound_check(
         claim_path: Path to claim.bth.toml
         db: Optional DuckDB connection (if None, all parity confounds marked 'uncontrolled')
         campaign_id: Optional campaign ID for production-run regime aggregation
+        catalog_dir: The command's catalog; read from *db* when not given
+        replays: Pass one dict for several claims in one command, so each record replays once
 
     Returns:
         Dict with 'confounds' key containing list of confound dicts with 'status',
@@ -4566,7 +5024,8 @@ def parity_confound_check(
     ws_root: Path | None = None
     with suppress(Exception):
         ws_root = resolve_workspace(claim_path.parent).fs_root
-    cat_dir = _infer_catalog_dir(db, None, ws_root)
+    cat_dir = _infer_catalog_dir(db, catalog_dir, ws_root)
+    replays = {} if replays is None else replays
 
     eff_campaign_id: str | None = None
     if campaign_id:
@@ -4639,8 +5098,9 @@ def parity_confound_check(
                     workspace_root=ws_root or claim_path.parent,
                     catalog_dir=cat_dir,
                 )
-                eval_res = _evaluate_parity_record_for_claim(
+                eval_res = _parity_record_support(
                     bundle,
+                    replays=replays,
                     claim=claim,
                     confound=confound,
                     db=db,
@@ -4656,6 +5116,8 @@ def parity_confound_check(
                 confound_info["untested_assumptions"] = eval_res["untested_assumptions"]
                 confound_info["clause_results"] = eval_res["clause_results"]
                 confound_info["is_stale"] = eval_res["is_stale"]
+                if eval_res.get("disclosures"):
+                    confound_info["disclosures"] = eval_res["disclosures"]
                 if eval_res["stale_reasons"]:
                     confound_info["stale_reasons"] = eval_res["stale_reasons"]
             except Exception as exc:

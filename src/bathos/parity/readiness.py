@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from bathos.env_capture import pool_complete
-from bathos.errors import ParityReadinessError
+from bathos.errors import ParityReadinessError, ParityVerifyError
 from bathos.parity.amendments_g26 import STANDARD_DRIFT_MAX_AGE_DAYS, STANDARD_FLOOR_MULTIPLE
 from bathos.parity.axes import ACTIVE_G_CODES
 from bathos.parity.badge import display_badge
@@ -51,7 +51,7 @@ from bathos.parity.grader_kinds import (
 )
 from bathos.parity.grader_registry import VERIFIED_DRIFT_STATUSES, evaluate_registry_drift
 from bathos.parity.headline import is_partial, partial_reason, record_headline
-from bathos.parity.ledger import KIND_DECLARATION, read_entries
+from bathos.parity.ledger import KIND_DECLARATION, not_writable_text, read_entries
 from bathos.parity.nc_checks import load_sealed_reference
 from bathos.parity.pins import assess_record_staleness
 from bathos.parity.record_audit import (
@@ -644,6 +644,39 @@ def _evaluate_c1(
     )
 
 
+def _replay_problem(
+    *,
+    store: ParityStore,
+    cat_dir: Path | None,
+    decl_path: Path | None,
+    result_path: Path | None,
+) -> str:
+    """Why ``parity grade --verify`` does not pass on this result, or that it is not the
+    registered one, or ``""``.
+
+    The audit follows links and hashes; only the replay notices, for example, edited weights.
+    It uses the gate stages the result recorded; C1 judges those of the folder given here.
+    """
+    if decl_path is None or result_path is None:
+        return "result not replayed: the declaration or result file was not found"
+    from bathos.parity.grader import ParityGradeError, grade_parity_record
+
+    try:
+        replay = grade_parity_record(
+            decl_path,
+            parity_store=store.root,
+            catalog_dir=cat_dir,
+            output_path=result_path,
+            verify=True,
+            track_run=False,
+        )
+    except (ParityVerifyError, ParityGradeError) as exc:
+        return f"result does not verify: {exc}"
+    except Exception as exc:  # noqa: BLE001 - a replay that cannot run has shown nothing
+        return f"result could not be replayed: {exc or type(exc).__name__}"
+    return replay.registration_note or ""
+
+
 def _evaluate_c2(
     *,
     store: ParityStore,
@@ -678,7 +711,17 @@ def _evaluate_c2(
             track_run=False,
         )
     except (AuditUsageError, OSError, ValueError) as exc:
-        issues.append(f"parity audit error: {exc}")
+        why = not_writable_text(exc, "The parity audit") if isinstance(exc, OSError) else ""
+        issues.append(f"parity audit error: {why or exc}")
+
+    replay_note = _replay_problem(
+        store=store,
+        cat_dir=cat_dir,
+        decl_path=decl_path,
+        result_path=result_path,
+    )
+    if replay_note:
+        issues.append(replay_note)
 
     transcript_unavailable = 0
     bundle_absent = 0
@@ -710,6 +753,9 @@ def _evaluate_c2(
         summary = f"0 broken links, evidence paths inside store{dg_note}"
     else:
         summary = "; ".join(issues)
+    not_checked = list((audit_payload or {}).get("not_checked") or ())
+    if not_checked:
+        summary += f" (not checked: {'; '.join(not_checked)})"
 
     return (
         _criterion(
@@ -722,6 +768,7 @@ def _evaluate_c2(
                 "breaks_count": len(audit_payload.get("breaks", [])) if audit_payload else None,
                 "transcript_unavailable_count": transcript_unavailable,
                 "bundle_member_absent_count": bundle_absent,
+                **({"not_checked": not_checked} if not_checked else {}),
                 "issues": issues,
             },
         ),

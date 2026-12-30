@@ -4085,17 +4085,35 @@ def parity_scaffold_cmd(
         print(text, end="")
 
 
-def _with_headline(result: dict | None) -> dict | None:
-    """*result* as printed: it gains ``headline`` when something is missing beside a pass."""
+def _with_headline(result: dict | None, control: str = "") -> dict | None:
+    """*result* as printed: it gains ``headline`` when something is missing beside a pass.
+
+    *control* is the text for a control record, which the result itself does not record.
+    """
     from bathos.parity.base_gaps import shown_with_base_gaps
     from bathos.parity.headline import headline_qualifier, record_headline
 
     if result is None:
         return result
     view = shown_with_base_gaps(result)
-    if not headline_qualifier(view):
+    if not headline_qualifier(view) and not control:
         return result
-    return {**result, "headline": record_headline(view)}
+    return {**result, "headline": record_headline(view) + control}
+
+
+def _cells_not_passed_lines(result: dict) -> list[str]:
+    """One line for each cell that did not pass and has no line of its own (RUN NOT FOUND)."""
+    from bathos.parity.headline import cell_problem_text
+
+    lines: list[str] = []
+    for cell in result.get("cells") or ():
+        verdict = str(cell.get("verdict") or "")
+        if verdict == "pass" or cell.get("reason"):
+            continue
+        why = cell_problem_text(cell)
+        tail = f" — {why}" if why else ""
+        lines.append(f"NOT PASSED [{str(cell.get('cell_id'))[:12]}]: {verdict}{tail}")
+    return lines
 
 
 @parity_app.command(name="grade")
@@ -4118,7 +4136,7 @@ def parity_grade_cmd(
     from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityStoreError
     from bathos.parity.badge import format_kind_set
     from bathos.parity.base_gaps import shown_with_base_gaps
-    from bathos.parity.declare import ParityDeclareError
+    from bathos.parity.declare import ParityDeclareError, load_parsed_declaration
     from bathos.parity.evidence import CellEvidenceError
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.graded_by import graded_line
@@ -4128,7 +4146,12 @@ def parity_grade_cmd(
         find_stale_declaration_pooled_runs,
         grade_parity_record,
     )
-    from bathos.parity.headline import headline_qualifier, qualify, record_headline
+    from bathos.parity.headline import (
+        control_suffix,
+        headline_qualifier,
+        qualify,
+        record_headline,
+    )
     from bathos.parity.judgement import LOOSER_SAME_AGENT_RULES
     from bathos.parity.ledger import ParityLedgerError
     from bathos.parity.portable import not_checked_lines
@@ -4140,6 +4163,8 @@ def parity_grade_cmd(
         ParityStoreUnavailableError,
         allow_in_repo_parity_store,
     )
+    from bathos.parity.supersede import uncounted_supersessions
+    from bathos.parity.superseded_note import superseded_line
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -4164,6 +4189,9 @@ def parity_grade_cmd(
                 verify=verify,
                 reexecute=reexecute,
                 track_run=not no_track,
+            )
+            control = control_suffix(
+                load_parsed_declaration(Path(resolved.declaration))[1].get("parity")
             )
             unchecked = (
                 not_checked_lines(
@@ -4209,21 +4237,23 @@ def parity_grade_cmd(
             "environment_note": res.environment_note,
             "environment_differs": res.environment_differs,
             "result_path": str(res.result_path),
-            "result": _with_headline(result_obj),
+            "result": _with_headline(result_obj, control),
         }
         if reexecute:
             verify_payload["reexecuted"] = True
         if unchecked:
             verify_payload["not_checked"] = unchecked
+        if res.registration_note:
+            verify_payload["registration_note"] = res.registration_note
         print(json.dumps(verify_payload, indent=2, sort_keys=True))
     elif json_out:
-        print(json.dumps(_with_headline(res.result), indent=2, sort_keys=True))
+        print(json.dumps(_with_headline(res.result, control), indent=2, sort_keys=True))
     elif verify:
         if res.environment_note:
             print(res.environment_note)
         view = shown_with_base_gaps(res.result, parity_store)
-        if headline_qualifier(view):
-            print(record_headline(view))
+        if headline_qualifier(view) or control:
+            print(record_headline(view) + control)
         if reexecute and not res.verified:
             print(f"REEXECUTION MISMATCH: {res.result_path}")
             print("result_verified: false")
@@ -4231,7 +4261,18 @@ def parity_grade_cmd(
             print(f"VERIFIED: {res.result_path}")
             print("result_verified: true")
         print(graded_line(res.stored_result or res.result))
+        if line := superseded_line(
+            res.stored_result or res.result,
+            parity_store=resolved.store,
+            catalog_dir=resolved.catalog or None,
+            decl_path=resolved.declaration,
+        ):
+            print(line)
         _print_not_checked(unchecked)
+        for note in res.input_notes:
+            print(f"INPUTS: {note}")
+        if res.registration_note:
+            print(f"NOT THE REGISTERED RESULT: {res.registration_note}")
     else:
         clauses = res.result.get("clauses", [])
         clause_parts: list[str] = []
@@ -4256,8 +4297,13 @@ def parity_grade_cmd(
         not_run_total = coverage_not_run_total(res.result)
         if not_run_total > 0:
             summary += f" · partial ({not_run_total} not run)"
+        summary += control
         print(f"graded {res.record_id}: {prov_prefix}{summary} -> {res.result_path}")
         print(graded_line(res.result))
+        if res.gate_stage_folder:
+            print(f"GATE STAGES: read from {res.gate_stage_folder}, not the shipped defaults")
+        for note in res.input_notes:
+            print(f"INPUTS: {note}")
         rule = str(res.result.get("grade_inputs", {}).get("same_agent_rule") or "")
         if rule in LOOSER_SAME_AGENT_RULES:
             print(f"WARNING: same_agent_rule={rule!r} is looser than the default 'session'.")
@@ -4266,8 +4312,10 @@ def parity_grade_cmd(
         for p in res.result.get("negative_control_problems") or ():
             label = f"{p['use_id']} / {p['nc_id']}" if p.get("nc_id") else p["use_id"]
             print(f"NEGATIVE CONTROL NOT COUNTED [{label}]: {p['detail']}")
+        from bathos.parity.raised_calls import shown_detail
+
         for p in res.result.get("raised_calls") or ():
-            print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {p['detail']}")
+            print(f"CALLS THAT RAISED [{p['cell_id'][:12]}]: {shown_detail(p['detail'])}")
         for cell in res.result.get("cells") or ():
             if cell.get("reason"):
                 print(f"RUN NOT FOUND [{cell['cell_id'][:12]}]: {cell['reason']}")
@@ -4277,9 +4325,42 @@ def parity_grade_cmd(
                     "Nobody can show when it took place, so this record does not read "
                     "prospective; a new record version (new record_id) clears it."
                 )
+        import tomllib
+
+        from bathos.parity.headline import undetermined_commit_note
+
+        revision = (res.result.get("grade_inputs") or {}).get("implementation_revision") or {}
+        if revision.get("status") == "undetermined":
+            try:
+                parity_sec = tomllib.loads(Path(resolved.declaration).read_text("utf-8"))["parity"]
+                declared = str(parity_sec.get("instrumentation") or "instrumented")
+            except (OSError, ValueError, KeyError, AttributeError):
+                declared = ""
+            if declared:
+                print(undetermined_commit_note(declared))
+        for line in _cells_not_passed_lines(res.result):
+            print(line)
+        if not verify and (
+            line := superseded_line(
+                res.result,
+                parity_store=resolved.store,
+                catalog_dir=resolved.catalog or None,
+                decl_path=resolved.declaration,
+            )
+        ):
+            print(line)
+        for line in uncounted_supersessions(
+            res.result, resolved.catalog or None, resolved.store or None
+        ):
+            print(line)
         establish = res.result.get("what_this_run_can_and_cannot_establish") or {}
         for line in establish.get("cannot_establish") or ():
             print(f"Cannot establish: {line}")
+        from bathos.parity.pathdisplay import display_path
+        from bathos.parity.rerun_advice import rerun_note
+
+        for line in rerun_note(res.result, display_path(str(resolved.declaration))):
+            print(line)
         for c in res.result.get("cells") or ():
             if "stored_mask_not_applied" in (c.get("flags") or ()):
                 print(f"STORED MASK [{c['cell_id'][:12]}]: {c['metric_values']['reason']}")
@@ -4380,6 +4461,8 @@ def parity_regrade_cmd(
         if res.resolved_options.from_config or record.strip():
             print(res.resolved_options.format_summary())
         print(res.format_summary())
+        for note in res.notes:
+            print(note)
         for sp in res.stale_declaration_pooled_runs:
             print(
                 f"WARNING: pooled run {sp['run_id']} cites declaration "
@@ -4492,6 +4575,8 @@ def parity_supersede_cmd(
                 f"  - {re_edge['entity_id']} -> {re_edge['superseded_by_id']} "
                 f"(id={re_edge['id']}, reason={re_edge['reason']!r})"
             )
+    for note in rep.warnings:
+        print(f"WARNING: {note}")
 
 
 def _print_not_checked(lines: list[str]) -> None:
@@ -4535,6 +4620,7 @@ def parity_register_cmd(
         ParityStoreUnavailableError,
         allow_in_repo_parity_store,
     )
+    from bathos.parity.superseded_note import superseded_line
 
     try:
         resolved = _resolve_parity_record_for_cli(
@@ -4580,6 +4666,14 @@ def parity_register_cmd(
     ) as exc:
         _emit_parity_cli_error(exc, json_out=json_out)
 
+    superseded = ""
+    with contextlib.suppress(OSError, ValueError):
+        superseded = superseded_line(
+            json.loads(Path(res.result_path).read_bytes()),
+            parity_store=resolved.store,
+            catalog_dir=resolved.catalog or None,
+            decl_path=res.decl_path,
+        )
     payload = {
         "ok": True,
         "record_id": res.record_id,
@@ -4597,6 +4691,11 @@ def parity_register_cmd(
             "`bth parity grade --verify` replay invariants; query via `bth parity where-registered`."
         ),
         "environment_differences": list(res.environment_differences),
+        **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
+        "headline": res.headline,
+        "graded_by": res.graded_by,
+        "claim_note": res.claim_note,
+        **({"superseded_note": superseded} if superseded else {}),
         **({"not_checked": unchecked} if unchecked else {}),
     }
     if json_out:
@@ -4613,7 +4712,15 @@ def parity_register_cmd(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
+        print(f"headline: {res.headline}")
+        print(res.graded_by)
+        if superseded:
+            print(superseded)
+        if res.claim_note:
+            print(res.claim_note)
         _print_not_checked(unchecked)
+        if res.inputs_note:
+            print(f"INPUTS: {res.inputs_note}")
         print(
             "note: result JSON keeps ledger_entry_id=null to preserve result_sha256 / --verify; "
             "run `bth parity where-registered <result>` to inspect registration.",
@@ -4685,6 +4792,8 @@ def parity_where_registered_cmd(
         f"{status} {info['record_id']}: decl={decl_sha} result={res_sha} "
         f"ledger={ledger} anchor={info['anchor_registered']}"
     )
+    if info["graded_by"]:
+        print(info["graded_by"])
     print(f"note: {info['note']}")
 
 
@@ -4901,7 +5010,7 @@ def parity_report_build_cmd(
                 "result_path or --record <id> (with an existing result JSON) is required"
             )
         with allow_in_repo_parity_store(allow_in_repo_store):
-            out_p, report = build_parity_report(
+            built = build_parity_report(
                 eff_res_path,
                 decl_path=resolved.declaration,
                 parity_store=resolved.store,
@@ -4910,6 +5019,9 @@ def parity_report_build_cmd(
                 output_path=out or None,
                 on_verified=_on_verified,
             )
+            out_p, report = built
+            if built.replaced_note:
+                print(built.replaced_note, file=sys.stderr if json_out else sys.stdout)
             unchecked = not_checked_lines(
                 eff_res_path, parity_store=resolved.store, start_dir=resolved.declaration
             )
@@ -5048,6 +5160,8 @@ def parity_report_verify_cmd(
             f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
             f"absent={info['absent_members']}{withheld_part}, result_verified={info['result_verified']})"
         )
+        if info.get("audit_note"):
+            print(info["audit_note"])
         if info.get("skipped_cells"):
             print(f"skipped array replay for withheld cell(s): {', '.join(info['skipped_cells'])}")
         _print_not_checked(unchecked)
@@ -5358,6 +5472,14 @@ def parity_export_cmd(
             f"withheld={info['withheld_members']}, absent={info['absent_members']}, "
             f"weights_included={info['weights_included']})"
         )
+        from bathos.parity.graded_by import graded_line
+
+        try:
+            report_obj = json.loads(Path(eff_report).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report_obj = None
+        print(graded_line(report_obj))
+        _print_not_checked(info.get("not_checked", []))
 
 
 @parity_app.command(name="import")
@@ -6366,6 +6488,8 @@ def parity_history_cmd(
         )
         if rec["graded_by"]:
             print(f"    {rec['graded_by']}")
+        if rec.get("superseded_note"):
+            print(f"    {_one_line(rec['superseded_note'])}")
         for line in rec["run_by"]:
             print(f"    {line}")
         versions = rec.get("report_versions") or []
@@ -6376,6 +6500,8 @@ def parity_history_cmd(
             print(f"    note: {_one_line(rec['report_note'])}")
         for line in rec.get("not_checked") or ():
             print(f"    unrepeatable: {line}")
+        for line in rec.get("cannot_establish") or ():
+            print(f"    cannot establish: {_one_line(line)}")
         for member in rec.get("withheld") or ():
             line = (
                 f"    withheld {member.get('section') or 'member'} "

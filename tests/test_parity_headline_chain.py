@@ -24,11 +24,10 @@ from bathos.claim import (
     _resolve_parity_record_bundle,
     parity_confound_check,
 )
-from bathos.cli_cyclopts import app
 from bathos.compact import compact
 from bathos.parity import grader_checks
 from bathos.parity.axes import extract_chained_base_axes
-from bathos.parity.badge import display_badge
+from bathos.parity.badge import display_badge, render_t0, render_t1
 from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.corpus import store_corpus_list
 from bathos.parity.declare import declare_parity_record
@@ -46,10 +45,11 @@ from bathos.parity.headline import (
     partial_reason,
     record_headline,
 )
-from bathos.parity.history import query_parity_history
+from bathos.parity.history import _synthesize_report_from_result, query_parity_history
 from bathos.parity.portable import export_portable_record, import_portable_record
 from bathos.parity.report import (
     build_parity_report,
+    canonical_report_bytes,
     render_report_html,
     render_report_markdown,
     show_parity_report,
@@ -167,7 +167,9 @@ def test_a_gap_is_named_however_far_down_the_chain(tmp_path: Path, links: int) -
 def _as_0_24_0(graded: Any) -> Any:
     """Rewrite a graded result as 0.24.0 stored it: no counts kept about a chained base."""
     result = json.loads(graded.result_path.read_text(encoding="utf-8"))
-    result["grade_inputs"].pop("same_agent_rule", None)  # 0.24.0 had no such key
+    result["grader_version"] = "0.24.0"
+    for key in ("same_agent_rule", "implementation_revision", "own_path_rule"):
+        result["grade_inputs"].pop(key, None)  # 0.24.0 had no such key
     for key in ("negative_controls_untied", "raised_calls", "negative_control_problems"):
         result.pop(key, None)
     base = result["grade_inputs"].get("chained_base", {})
@@ -180,6 +182,28 @@ def _as_0_24_0(graded: Any) -> Any:
         cell.pop("port_refused_inputs", None)
     graded.result_path.write_bytes(serialize_result(result))
     return SimpleNamespace(result=result, result_path=graded.result_path)
+
+
+def _old_report(old: Any) -> tuple[Path, dict[str, Any]]:
+    """A stored report of an old result. This version refuses to build one: its replay needs
+    the grader that wrote the result."""
+    decl = Path(str(old.result_path).replace(".parity.result.json", ".parity.bth.toml"))
+    report = _synthesize_report_from_result(
+        result_obj=old.result,
+        declaration=tomllib.loads(decl.read_text(encoding="utf-8")),
+        result_sha256=hashlib.sha256(old.result_path.read_bytes()).hexdigest(),
+    )
+    del report["badge"]
+    report["parity_store"] = old.result["parity_store"]
+    t2 = hashlib.sha256(canonical_report_bytes(report)).hexdigest()
+    t1 = render_t1(report, t2)
+    t1_sha = hashlib.sha256(t1.encode("utf-8")).hexdigest()
+    report["badge"] = {
+        "t0": render_t0(report, t1_sha), "t1": t1, "t1_sha256": t1_sha, "t2_sha256": t2
+    }  # fmt: skip
+    path = Path(str(old.result_path).replace(".result.json", ".report.json"))
+    path.write_text(json.dumps(report), encoding="utf-8")
+    return path, report
 
 
 def test_a_chain_over_an_old_link_still_names_the_gap(tmp_path: Path) -> None:
@@ -236,9 +260,7 @@ def test_an_old_chained_record_is_read_against_its_stored_base(
     )
     outcome = _claim_outcome(ws, "link-0", old)
     assert any("partial" in r for r in outcome["flag_reasons"]) is not complete, outcome
-    path, report = build_parity_report(  # as 0.24.0 built it: no pinned headline
-        old.result_path, parity_store=ws["store"], catalog_dir=ws["cat"], pinned_headline=False
-    )
+    path, _report = _old_report(old)
     shown = show_parity_report(
         path,
         parity_store=ws["store"],
@@ -487,9 +509,7 @@ def test_an_exported_chain_verifies_in_another_store(tmp_path: Path, old_middle:
 
 
 @pytest.mark.usefixtures("bathos_0240")
-def test_no_surface_calls_a_complete_old_chain_unknown(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_no_surface_calls_a_complete_old_chain_unknown(tmp_path: Path) -> None:
     """0.24.0 chained record, base with nothing but a not-covered cell, base in the store."""
     ws = _not_covered_record(tmp_path)
     ws.setdefault("pstore", ParityStore(ws["store"]))
@@ -499,21 +519,7 @@ def test_no_surface_calls_a_complete_old_chain_unknown(
     records = query_parity_history(parity_store=ws["store"], start_dir=ws["repo"])["records"]
     row = {r["record_id"]: r for r in records}["link-0"]
     assert row["headline"] == "PASSES", row
-    path, report = build_parity_report(
-        old.result_path, parity_store=ws["store"], catalog_dir=ws["cat"]
-    )
-    info = verify_parity_report(path, parity_store=ws["store"], catalog_dir=ws["cat"])
-    assert info["verified"], info
-    decl = ws["repo"] / "link-0.parity.bth.toml"
-    for flags in ([], ["--json"]):
-        try:
-            app([
-                "parity", "grade", str(decl), "--parity-store", str(ws["store"]),
-                "--catalog-dir", str(ws["cat"]), "--out", str(old.result_path), "--verify",
-                "--no-track", *flags,
-            ])
-        except SystemExit as done:
-            assert done.code == 0, capsys.readouterr()
+    path, report = _old_report(old)
     texts = [
         json.dumps(row),
         *display_badge(report),
@@ -521,7 +527,6 @@ def test_no_surface_calls_a_complete_old_chain_unknown(
         render_report_html(report),
         json.dumps(diff_parity_report_files(path, path)),
         _overall_text(report),
-        capsys.readouterr().out,
     ]
     for text in texts:
         assert "coverage unknown" not in text, text[:600]
@@ -648,23 +653,14 @@ def test_an_old_dual_display_says_its_coverage_is_unknown(tmp_path: Path, shape:
     else:  # graded by this version before it stored the counts: marks, and no counts
         result = json.loads(graded.result_path.read_text(encoding="utf-8"))
         del result["headline_counts"], result["dual_display_result"]["headline_counts"]
+        result["grader_version"] = "0.24.0"
         graded.result_path.write_bytes(serialize_result(result))
-        old = graded
-    path, report = build_parity_report(
-        old.result_path, parity_store=store, catalog_dir=cat, pinned_headline=False
-    )
+        old = SimpleNamespace(result=result, result_path=graded.result_path)
+    _path, report = _old_report(old)
     now, registered = _segments(display_badge(report)[0])
     assert "(coverage unknown: regrade)" in registered, registered
     assert "unknown" not in now and "PARTIAL" not in now, now
     assert not is_partial(report)
-    if shape == "without-counts":  # a result of 0.24.0 is refused on its implementation revision
-        info = verify_parity_report(path, parity_store=store, catalog_dir=cat)
-        assert info["verified"] and info["result_verified"], info
-        path, report = build_parity_report(  # as this version builds it: the text is pinned
-            old.result_path, parity_store=store, catalog_dir=cat
-        )
-        assert "coverage unknown: regrade" in _segments(report["badge"]["t0"])[1]
-        assert verify_parity_report(path, parity_store=store, catalog_dir=cat)["verified"]
 
 
 def test_a_base_that_reads_two_ways_is_unknown_not_guessed() -> None:
@@ -694,9 +690,7 @@ def test_an_old_complete_record_with_a_bigger_exploratory_cell_reads_complete(
     assert record_headline(graded.result) == "PASSES"
     old = _as_0_24_0(graded)
     store, cat = tmp_path / "store", tmp_path / "cat"
-    path, report = build_parity_report(
-        old.result_path, parity_store=store, catalog_dir=cat, pinned_headline=False
-    )
+    path, report = _old_report(old)
     assert record_headline(report) == "PASSES", report["cells"]
     shown = show_parity_report(
         path, parity_store=store, catalog_dir=cat, layer="all", project_root=tmp_path

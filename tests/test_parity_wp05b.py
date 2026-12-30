@@ -1112,9 +1112,9 @@ def test_g24_nc_zero_counter_even_with_lowering_marker_fails(tmp_path: Path) -> 
     assert cell["verdict"] == "fail"
     assert "own_path_not_shown" in cell["flags"]
 
-    # Missing g24_dispatch on reference_implementation -> fail, own_path_not_shown
+    # Missing g24_dispatch on reference_implementation is disclosed, not failed
     ok_miss, fl_miss, _ = evaluate_g24_witness({"witnesses": {}}, ref_kind="reference_implementation")
-    assert ok_miss is False and "own_path_not_shown" in fl_miss
+    assert ok_miss is True and fl_miss == []
 
     # Passing g24_dispatch on reference_implementation -> pass
     dp_ok = _make_live_ref_decl(
@@ -1623,7 +1623,9 @@ def test_verify_reexecute_rejects_with_raised_outcome_match_and_divergence_nc(
     init_catalog(cat)
 
     inp_bad = "e" * 64
-    csha = store_corpus_list(ParityStore(store), [inp_bad])
+    inp_ok = "f" * 64
+    both = [inp_bad, inp_ok]
+    csha = store_corpus_list(ParityStore(store), both)
     extra_use = (
         "[[use]]\n"
         'id = "reject-main"\n'
@@ -1676,7 +1678,7 @@ from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.store import ParityStore
 
 store = Path(os.environ["BTH_PARITY_STORE"])
-store_corpus_list(ParityStore(store), [{inp_bad!r}])
+store_corpus_list(ParityStore(store), [{inp_bad!r}, {inp_ok!r}])
 mode = os.environ.get("TEST_REJECT_MODE", "value_error")
 x = np.array([1.0, 2.0], dtype=np.float32)
 
@@ -1689,6 +1691,7 @@ def run_side(v):
 
 calls = []
 per_entry = {{}}
+per_entry_ok = {{}}
 for side in ("ours", "reference"):
     with compared_call(side=side, frameworks=["none"]) as cc:
         try:
@@ -1700,13 +1703,22 @@ for side in ("ours", "reference"):
     rec["input_sha256"] = {inp_bad!r}
     calls.append(rec)
 
+# A second input both sides accept, so the cell compares an output.
+for side in ("ours", "reference"):
+    with compared_call(side=side, frameworks=["none"]) as cc:
+        out = cc.call(lambda v: v.copy(), x)
+        per_entry_ok.setdefault(side, {{"status": "accepted", "arrays": {{"scores": out}}}})
+    rec = dict(cc.records[0])
+    rec["input_sha256"] = {inp_ok!r}
+    calls.append(rec)
+
 write_cell_evidence(
     store=store,
     record_id="reexec-rej-v1",
     cell_id={cid!r},
     run_id="r-rej-1",
-    input_sha256={{"ours": [{inp_bad!r}], "reference": [{inp_bad!r}]}},
-    per_input={{{inp_bad!r}: per_entry}},
+    input_sha256={{"ours": [{inp_bad!r}, {inp_ok!r}], "reference": [{inp_bad!r}, {inp_ok!r}]}},
+    per_input={{{inp_bad!r}: per_entry, {inp_ok!r}: per_entry_ok}},
     compared_calls=calls,
     corpus_sha256={csha!r},
 )
@@ -1735,13 +1747,22 @@ write_cell_evidence(
         rec = dict(cc.records[0])
         rec["input_sha256"] = inp_bad
         stored_calls.append(rec)
+    accepted: dict[str, dict] = {}
+    for side in ("ours", "reference"):
+        with compared_call(side=side, frameworks=["none"]) as cc:
+            out = cc.call(lambda v: v.copy(), np.array([1.0, 2.0], dtype=np.float32))
+        accepted[side] = {"status": "accepted", "arrays": {"scores": out}}
+        rec = dict(cc.records[0])
+        rec["input_sha256"] = inp_ok
+        stored_calls.append(rec)
     write_cell_evidence(
         store=store,
         record_id="reexec-rej-v1",
         cell_id=cid,
         run_id="r-rej-1",
-        input_sha256={"ours": [inp_bad], "reference": [inp_bad]},
+        input_sha256={"ours": both, "reference": both},
         per_input={
+            inp_ok: accepted,
             inp_bad: {
                 "ours": {"status": "rejected", "reason": "rejected bad input"},
                 "reference": {"status": "rejected", "reason": "rejected bad input"},

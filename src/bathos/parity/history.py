@@ -36,7 +36,7 @@ from bathos.parity.badge import (
 )
 from bathos.parity.base_gaps import shown_with_base_gaps
 from bathos.parity.graded_by import graded_line, run_by_lines
-from bathos.parity.headline import safe_qualifier, safe_record_headline
+from bathos.parity.headline import control_suffix, safe_qualifier, safe_record_headline
 from bathos.parity.ledger import (
     KIND_DECLARATION,
     KIND_REGISTRATION,
@@ -45,6 +45,7 @@ from bathos.parity.ledger import (
     ParityLedgerError,
     read_entries,
 )
+from bathos.parity.own_path import stored_own_path_lines
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.record_config import (
     discover_record_reports,
@@ -76,6 +77,7 @@ from bathos.parity.store import (
     require_parity_store,
     resolve_start_dir,
 )
+from bathos.parity.superseded_note import superseded_line
 
 HISTORY_SCHEMA_VERSION = "parity_history.v1"
 HISTORY_DIFF_SCHEMA_VERSION = "parity_history_diff.v1"
@@ -277,6 +279,10 @@ NOT_STORED_TEXT = (
 )
 
 
+#: Starts the note on a result that a later version and a later grading time both show is newer.
+NEWER_RESULT = "OUT OF DATE: this store has a newer result"
+
+
 def only_not_stored(paths: Sequence[tuple[int, Path]], cache: Mapping[Path, Any]) -> bool:
     """True when every entry of *paths* is a registered result the store never kept."""
     return bool(paths) and all(cache.get(path) == NOT_STORED for _v, path in paths)
@@ -309,6 +315,24 @@ def _graded_since(
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return False
+
+
+def _since_registration(
+    store: ParityStore, entries: Iterable[ParityLedgerEntry], record_id: str, declaration_sha: str
+) -> Callable[[Path], bool]:
+    """Whether a result file was graded here after the latest registration of this version."""
+    ledger = {e.entry_id: e for e in entries}
+    registrations = [
+        e
+        for e in ledger.values()
+        if e.kind == KIND_REGISTRATION
+        and e.record_id == record_id
+        and e.declaration_sha256.lower() == declaration_sha
+    ]
+    latest = max(registrations, key=lambda e: e.entry_id, default=None)
+    return lambda path: latest is not None and _graded_since(
+        store, path, latest, ledger, declaration_sha
+    )
 
 
 def registered_result(
@@ -498,18 +522,47 @@ def unordered_remedy(unreadable: Sequence[tuple[int, Path]], untimed: Sequence[P
     return remedy
 
 
+def _registered_file_note(
+    store: ParityStore,
+    slot: Mapping[str, Any],
+    record_id: str,
+    decl_sha: str,
+    entries: Sequence[ParityLedgerEntry],
+    brought: Callable[[Path], bool],
+    imp_root: Path,
+) -> str:
+    """Says that the file a registration names no longer holds a registered result, or ``""``."""
+    from bathos.parity.registered import not_registered_note, register_command, registered_results
+
+    path = Path(slot["result_path"])
+    if not path.is_file() or is_imported_file(path, imp_root):
+        return ""
+    registered = registered_results(store, record_id, decl_sha, entries=entries, brought=brought)
+    if not registered:
+        return ""
+    return not_registered_note(
+        store,
+        registered,
+        hashlib.sha256(_read_file_bytes(path, source=str(path))).hexdigest(),
+        path,
+        register_command(slot["decl_path"] or "<declaration>", path, store.root),
+    )
+
+
 def stale_result_note(
     report_sha: str,
     results: Iterable[tuple[int, Path]],
     record_id: str,
     declaration_sha: str,
     cache: dict[Path, ResultSummary | None],
+    graded_since_registration: Callable[[Path], bool] | None = None,
 ) -> str:
     """Why a report may not be the report of the newest local result, or ``""``.
 
     *results* are this store's own result files as ``(version, path)``; the rule is
     :func:`unordered_results`. A report whose graded result is not among them is out of date.
     """
+    results = list(results)
     unreadable, rivals, untimed = unordered_results(
         report_sha, results, record_id, declaration_sha, cache
     )
@@ -525,11 +578,47 @@ def stale_result_note(
         )
     if not rivals:
         return ""
+    graded = [
+        (version, summary[4])
+        for version, path in results
+        if (summary := cache.get(path)) is not None and summary[2] == report_sha.lower()
+    ]
+    top, when = max(graded, key=lambda g: g[0], default=(0, None))
+    version, path, counts, latest = max(rivals, key=lambda r: r[:2])
+    # The highest version must also be clearly the last one graded, ahead of this report's and of
+    # every other rival: registering it then clears the note.
+    if (
+        when
+        and latest
+        and not unreadable
+        and version > top
+        and latest - when > CLOCK_MARGIN
+        and all(v > top and t and (v == version or latest - t > CLOCK_MARGIN) for v, *_, t in rivals)
+    ):
+        newest = display_path(str(path))
+        return (
+            f"{NEWER_RESULT} (version {version}: "
+            f"{counts or 'no cells'}) than the one this report grades. Build its report with "
+            f"`bth parity report build {newest} --decl-path <declaration>` and register it with "
+            f"`bth parity register <declaration> --result-path {newest}`"
+        )
     listed = "; ".join(sorted({f"version {v}: {counts or 'no cells'}" for v, _p, counts, _w in rivals}))
+    shown = ""
+    if graded_since_registration is not None and not unreadable:  # the row is registered
+        newest = max(rivals, key=lambda r: r[0])[1]
+        if graded_since_registration(newest):
+            # Registering it settles the order; another regrade would only add one.
+            return (
+                f"OUT OF DATE or unclear: this store has a local result ({listed}) graded "
+                "after the registered one. This row shows the registered report: register the "
+                "newer result to clear this, with `bth parity register <declaration> "
+                f"--result-path {display_path(str(newest))}`"
+            )
+        shown = ". This row shows the registered report: after the regrade, register the new result"
     return (
         f"OUT OF DATE or unclear: this store has a local result ({listed}) that "
         "this report does not grade, and the file versions and grading times do not show "
-        f"that the graded result is newer; {unordered_remedy(unreadable, untimed)}"
+        f"that the graded result is newer; {unordered_remedy(unreadable, untimed)}{shown}"
     )
 
 
@@ -864,6 +953,13 @@ def _synthesize_report_from_result(
         "evidence_level": ev_level,
         "bundle_sha256": result_obj.get("bundle_sha256") or ("0" * 64),
     }
+    if result_obj.get("grader_version"):
+        # Which keys the headline may miss depends on it.
+        body["generator"] = {
+            "name": "bathos",
+            "version": str(result_obj["grader_version"]),
+            "schema": REPORT_SCHEMA_VERSION,
+        }
     raw_cb = gi.get("chained_base")
     if isinstance(raw_cb, Mapping):
         body["chained_base"] = dict(raw_cb)
@@ -1450,6 +1546,8 @@ def _collect_versions(
                 if check:
                     notes.insert(0, f"this report failed its integrity check, do not rely on the badge ({why})")
             if rep_obj is not None and report_source != "imported":
+                graded = str(rep_obj.get("result_sha256") or "")
+                registered = slot["registered"] and graded == slot["result_sha256"]
                 stale = stale_result_note(
                     str(rep_obj.get("result_sha256") or ""),
                     this_store_results(
@@ -1458,22 +1556,28 @@ def _collect_versions(
                     rec_id,
                     decl_sha,
                     result_cache,
+                    graded_since_registration=_since_registration(
+                        store, ledger_entries, rec_id, decl_sha
+                    )
+                    if registered
+                    else None,
                 )
                 if stale:
-                    graded = str(rep_obj.get("result_sha256") or "")
-                    registered = slot["registered"] and graded == slot["result_sha256"]
-                    # Registering clears a note about rival results, not one about unreadable ones.
-                    if registered and stale.startswith("OUT OF DATE or unclear"):
-                        stale += (
-                            ". This row shows the registered report: register the newest "
-                            "result with `bth parity register` to clear this"
-                        )
+                    if registered and stale.startswith(NEWER_RESULT):
+                        stale += ". This row shows the registered report"
                     notes.insert(0, stale)
                 elsewhere = (
                     other_store_note(rep_obj, store.root) if report_source == "local" else ""
                 )
                 if elsewhere:
                     notes.append(elsewhere)
+
+            if slot["registered"] and slot["result_path"]:
+                changed = _registered_file_note(
+                    store, slot, rec_id, decl_sha, ledger_entries, brought, imp_root
+                )
+                if changed:
+                    notes.append(changed)
 
             # Merge upgrade/version metadata across declaration, result, and report views
             eff_meta = next(
@@ -1548,6 +1652,9 @@ def _collect_versions(
                 notes.append(
                     "two different reports claim the version shown; do not rely on this badge"
                 )
+            control = control_suffix(parity_sec or (rep_obj or {}).get("parity_metadata"))
+            if control:
+                notes.append(control.removeprefix(" · "))
             withheld = _imported_withheld(store, rec_id, decl_sha, skips)
             unchecked: list[str] = []
             if not from_import:
@@ -1593,16 +1700,27 @@ def _collect_versions(
                     "report_versions": _report_versions(local_reports, local_results),
                     "headline": safe_record_headline(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
-                    ),
+                    )
+                    + control,
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
                     **({"not_checked": unchecked} if unchecked else {}),
+                    **(
+                        {"cannot_establish": own_path}
+                        if (
+                            own_path := stored_own_path_lines(rep_obj or {})
+                            or stored_own_path_lines(res_obj or {})
+                        )
+                        else {}
+                    ),
                     "report_source": report_source,
                     "report_note": "; ".join(notes),
                     "report_check": check,
                     "report_stale": bool(stale),
                     "_report_obj": rep_obj,
+                    "_shown_obj": rep_obj or res_obj or {},
+                    "_decl_path": str(slot.get("decl_path") or ""),
                 }
             )
         except (
@@ -1641,7 +1759,6 @@ def query_parity_history(
     own_version: str = STANDARD_VERSION,
 ) -> dict[str, Any]:
     """Query immutable parity record versions in chronological order (WP47)."""
-    _ = catalog_dir  # accepted for signature parity with other bth parity commands
     eff_start = resolve_start_dir(start_dir) if parity_store is None else start_dir
     store, store_res = require_parity_store(explicit=parity_store, start_dir=eff_start)
     all_records, skips, unledgered = _collect_versions(
@@ -1676,7 +1793,14 @@ def query_parity_history(
             continue
         if want_ref and not _matches_reference(rec.get("references") or (), want_ref):
             continue
-        public = {k: v for k, v in rec.items() if k != "_report_obj"}
+        public = {k: v for k, v in rec.items() if not k.startswith("_")}
+        if note := superseded_line(
+            rec.get("_shown_obj") or {},
+            parity_store=store.root,
+            catalog_dir=catalog_dir,
+            decl_path=rec.get("_decl_path") or None,
+        ):
+            public["superseded_note"] = note
         filtered.append(public)
 
     unreadable, other_count = _split_unreadable(skips, {want_rec} if want_rec else set())

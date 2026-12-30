@@ -7,15 +7,18 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from bathos_parity_runner.adapter import (
+    RUNTIME_FILE_NAME,
     ParsedAdapter,
     invoke_adapter,
     parse_adapter_manifest,
 )
+from bathos_parity_runner.entry_origin import entry_origin
 from bathos_parity_runner.npy_writer import (
     atomic_write_bytes,
     canonical_digest_for_value,
@@ -23,6 +26,7 @@ from bathos_parity_runner.npy_writer import (
     encode_npz,
     to_payload,
 )
+from bathos_parity_runner.runtime_state import NOT_SEEN, not_recorded
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -77,11 +81,21 @@ def _write_side_arrays(
     return per_name, side_digest
 
 
+def _recorded_runtime(workdir: Path, declared: Sequence[str]) -> dict[str, Any]:
+    """The framework state that the child wrote, or that it is not known."""
+    try:
+        return dict(json.loads((workdir / RUNTIME_FILE_NAME).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return not_recorded(declared, NOT_SEEN)
+
+
 def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
     """Execute one cell unit in an isolated temp dir, write stamp, and atomically rename."""
     unit_dir = Path(spec["unit_dir"])
     tmp_dir = Path(spec["tmp_dir"])
     base_dir = Path(spec["base_dir"]) if spec.get("base_dir") else None
+    ref_base_dir = Path(spec["ref_base_dir"]) if spec.get("ref_base_dir") else None
+    frameworks: dict[str, list[str]] = spec.get("frameworks") or {}
     cell_id = str(spec["cell_id"])
     inputs = dict(spec["inputs"])
     knobs = dict(spec["knobs"])
@@ -115,6 +129,8 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
         ours_arrays: dict[str, Any] = {}
         ours_per_name: dict[str, str] = {}
         ours_side_digest = ""
+        origins: dict[str, Any] = {}
+        runtimes: dict[str, Any] = {}
         for run_idx in range(determinism_k):
             run_work = tmp_dir / f"work_ours_{run_idx}"
             run_work.mkdir(parents=True, exist_ok=True)
@@ -125,6 +141,7 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
                 workdir=run_work,
                 base_dir=base_dir,
                 timeout_s=unit_timeout,
+                frameworks=frameworks.get("ours", ()),
             )
             per_name = {k: canonical_digest_for_value(arrays[k]) for k in sorted(arrays)}
             run_digest = (
@@ -137,6 +154,8 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
                 ours_arrays = arrays
                 ours_per_name = per_name
                 ours_side_digest = run_digest
+                origins["ours"] = entry_origin(ours_adapter, workdir=run_work, base_dir=base_dir)
+                runtimes["ours"] = _recorded_runtime(run_work, frameworks.get("ours", ()))
             shutil.rmtree(run_work, ignore_errors=True)
 
         _write_side_arrays(tmp_dir / "ours", ours_arrays)
@@ -151,9 +170,14 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
                 inputs=inputs,
                 knobs=knobs,
                 workdir=ref_work,
-                base_dir=base_dir,
+                base_dir=ref_base_dir,
                 timeout_s=unit_timeout,
+                frameworks=frameworks.get("reference", ()),
             )
+            origins["reference"] = entry_origin(
+                ref_adapter, workdir=ref_work, base_dir=ref_base_dir
+            )
+            runtimes["reference"] = _recorded_runtime(ref_work, frameworks.get("reference", ()))
             shutil.rmtree(ref_work, ignore_errors=True)
             ref_per_name, ref_side_digest = _write_side_arrays(tmp_dir / "reference", ref_out)
         elif ref_preloaded is not None:
@@ -164,6 +188,8 @@ def execute_single_unit(spec: dict[str, Any]) -> dict[str, Any]:
             "unit_id": str(spec["unit_id"]),
             "cell_id": cell_id,
             "input_digest": str(spec["input_digest"]),
+            "entry_origin": {side: found for side, found in origins.items() if found},
+            "runtime": runtimes,
             "completed_at": datetime.now(UTC).isoformat(),
             "output_digests": {
                 "ours": ours_per_name,

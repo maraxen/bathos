@@ -140,10 +140,22 @@ def _last_seq(complete: bytes) -> tuple[int | None, bool]:
 
 
 def _inspect_segment(
-    path: Path, remote_bytes: int, prior: dict[str, Any] | None
+    path: Path, remote_bytes: int, prior: dict[str, Any] | None, *, rewritten: bool = False
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Return ``(receipt entry, problem)`` for one listed segment after the pull."""
-    if prior is not None:
+    """Return ``(receipt entry, problem)`` for one listed segment after the pull.
+
+    *rewritten* says the pulled file did not continue the copy held here and was not kept. Its size
+    is then not a count of bytes still to be received: it goes into the entry's history only, so
+    that undoing the rewrite ends the problem.
+    """
+    rejected = prior.get("rejected_rewrite") if prior is not None else None
+    if rewritten:
+        rejected = {"remote_bytes": remote_bytes, "seen_at": _now().isoformat()}
+        if prior is not None:
+            remote_bytes = prior["remote_bytes"]
+        elif path.exists():
+            remote_bytes = path.stat().st_size
+    elif prior is not None:
         # The most ever seen there, so bytes that were never received stay reported.
         remote_bytes = max(remote_bytes, prior["remote_bytes"])
     try:
@@ -170,6 +182,8 @@ def _inspect_segment(
             "last_seq": last_seq,
             "gap": gap,
         }
+    if rejected is not None:
+        entry["rejected_rewrite"] = rejected
     if entry["local_bytes"] < remote_bytes:
         return entry, "short"
     if entry["gap"]:
@@ -265,7 +279,10 @@ def sync_machine(machine: str, catalog_dir: Path, *, run_ids: Sequence[str] = ()
         ]
         for name, remote_bytes in sorted(listed.items()):
             entry, problem = _inspect_segment(
-                machine_root(machine) / name, remote_bytes, prior.get(name)
+                machine_root(machine) / name,
+                remote_bytes,
+                prior.get(name),
+                rewritten=put_back.get(name) == "rewritten",
             )
             if entry is not None:
                 segments[name] = entry

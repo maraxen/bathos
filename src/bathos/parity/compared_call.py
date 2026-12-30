@@ -32,6 +32,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.code_origin import CodeWatch, FileWatch, source_origin
 from bathos.parity.npy_stdlib import (
     RawArray,
     StringArray,
@@ -538,13 +539,29 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         if not source:
             return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
         path = path_for_record(str(source))
-        return {"qualname": name, "file": path, "file_sha256": _safe(lambda: _file_sha256(Path(source)))}
+        return {
+            "qualname": name,
+            "file": path,
+            "file_sha256": _safe(lambda: _file_sha256(Path(source))),
+            "origin": source_origin(str(source)),
+        }
     except Exception as exc:  # noqa: BLE001 - recording never fails the wrapped call
         return {"qualname": f"failed:{type(exc).__name__}", "file": "failed:identity", "file_sha256": "failed:identity"}
 
 
 #: Bound on the unwrapping loop, so a pathological wrapper chain cannot spin.
 _MAX_UNWRAP_STEPS = 64
+
+
+def _wrapped_by_library(obj: Any) -> Any:
+    """What ``torch.compile(module)`` or ``numpy.vectorize(fn)`` wraps: they set no ``__wrapped__``."""
+    own = getattr(obj, "__dict__", None)
+    if not isinstance(own, dict):
+        return None
+    if type(obj).__module__.partition(".")[0] == "numpy":
+        return own.get("pyfunc")
+    modules = own.get("_modules")
+    return modules.get("_orig_mod") if isinstance(modules, dict) else None
 
 
 def resolve_callable(entry: Any) -> Any:
@@ -564,6 +581,8 @@ def resolve_callable(entry: Any) -> Any:
                 obj = partial_method.func
             elif hasattr(obj, "__wrapped__"):
                 obj = obj.__wrapped__
+            elif (inner := _wrapped_by_library(obj)) is not None:
+                obj = inner
             else:
                 break
         return obj
@@ -1040,10 +1059,15 @@ class CompareCallSession:
         else:
             rng_cm = nullcontext(None)
 
+        watch = CodeWatch()
+        files = FileWatch() if self.side == "ours" else None
         try:
-            with rng_cm as rng_session:
+            with rng_cm as rng_session, files or nullcontext(), watch:
                 result = entry(*args, **kwargs)
         except BaseException as exc:
+            base["code_run"] = watch.result()
+            if files is not None:
+                base["files_read"] = files.result()
             rng_payload = (
                 rng_session.result.to_dict()
                 if rng_session is not None and getattr(rng_session, "result", None) is not None
@@ -1056,6 +1080,9 @@ class CompareCallSession:
             if rng_session is not None and getattr(rng_session, "result", None) is not None
             else None
         )
+        base["code_run"] = watch.result(deferred=_is_deferred(result))
+        if files is not None:
+            base["files_read"] = files.result()
         if _is_deferred(result):
             # A generator or coroutine has no output yet. Documented: outcome "deferred", no digest.
             self._append(base, outcome="deferred", output_sha256=None, rng_check=rng_payload)

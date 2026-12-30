@@ -328,37 +328,6 @@ def test_verify_of_a_result_that_counted_the_mask_asks_for_a_regrade(
         assert Path(graded.result_path).name in str(e.value)
 
 
-def test_result_from_before_the_scope_lines_still_verifies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import bathos
-    import bathos.parity.grader as grader
-
-    # Only grader 0.24.0 and earlier wrote such a result.
-    monkeypatch.setattr(bathos, "__version__", "0.24.0")
-    build = grader._build_result_payload
-
-    def before_the_rule(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        kwargs["scope_notes"] = False
-        payload = build(*args, **kwargs)
-        payload["grade_inputs"].pop("same_agent_rule", None)
-        for added in ("negative_control_problems", "negative_controls_untied", "raised_calls"):
-            payload.pop(added, None)
-        return payload
-
-    values = {"samples": _values()}
-    with monkeypatch.context() as old:
-        old.setattr(grader, "_build_result_payload", before_the_rule)
-        graded, decl_path, store, cat = _grade(tmp_path, [(values, values)])
-    assert "what_this_run_can_and_cannot_establish" not in graded.result
-    assert "same_agent_rule" not in graded.result["grade_inputs"]
-
-    verified = grade_parity_record(
-        decl_path, parity_store=store, catalog_dir=cat, verify=True, track_run=False
-    )
-    assert verified.verified
-
-
 @pytest.mark.parametrize("masked_first", [True, False])
 def test_one_sided_mask_in_one_run_and_another_mismatch_in_the_other(
     tmp_path: Path, masked_first: bool

@@ -13,6 +13,7 @@ Implements Spec 261123 §3.2, §3.4, §3.11, §3.17.1-§3.17.3, §9.3.1-§9.3.2,
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -38,7 +39,13 @@ import numpy as np
 from bathos.archived_items import read_archived_item_fragments
 from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
-from bathos.errors import ParityRecordConfigError, ParityReexecuteError, ParityVerifyError
+from bathos.errors import (
+    ParityEvidenceChangedError,
+    ParityRecordConfigError,
+    ParityReexecuteError,
+    ParityRunsMissingError,
+    ParityVerifyError,
+)
 from bathos.git import capture_git_state
 from bathos.index import connect_read
 from bathos.parity.amendments_g26 import evaluate_g26_record
@@ -62,6 +69,7 @@ from bathos.parity.declare import (
     load_declaration_baseline,
     load_declaration_version_meta,
     load_parsed_declaration,
+    parse_declaration_bytes,
 )
 from bathos.parity.discrepancy import (
     collect_discrepancy_run_ids,
@@ -80,14 +88,31 @@ from bathos.parity.evidence import (
     load_cell_evidence_for_record,
     validate_cell_evidence,
 )
+from bathos.parity.evidence_pins import (
+    BUNDLE_ADVICE,
+    CONTROL_ADVICE,
+    IMPORT_ADVICE,
+    PINS_FIELD,
+    RECEIPT_ADVICE,
+    control_problems,
+    evidence_file_pins,
+    not_pinned_lines,
+    pins_problem,
+    receipt_problems,
+)
 from bathos.parity.exit_shim import ExitShimError, load_loaded_files
 from bathos.parity.g21 import (
     _run_script_fingerprints,
     evaluate_g21_record,
     is_bug_compatible_cell,
 )
-from bathos.parity.gate_ladder import load_parity_gate_stages, mode_state_source
-from bathos.parity.graded_by import BUILD_KEY, current_build
+from bathos.parity.gate_ladder import (
+    load_parity_gate_stages,
+    local_mode_state_dir,
+    mode_state_source,
+    weaker_than_shipped,
+)
+from bathos.parity.graded_by import BUILD_FIELDS, BUILD_KEY, current_build
 from bathos.parity.grader_checks import (
     apply_default_supplementary_checks,
     apply_manifest_checks_to_eval,
@@ -162,9 +187,17 @@ from bathos.parity.grader_registry import (
     evaluate_registry_drift,
     waiver_matches_cell,
 )
-from bathos.parity.headline import BASE_HEADLINE_KEYS, headline_counts
+from bathos.parity.headline import headline_counts
+from bathos.parity.input_store import (
+    PRESENCE_FIELDS,
+    held_in,
+    input_record,
+    lost_inputs,
+    named_inputs,
+    not_held_note,
+    presence_problem,
+)
 from bathos.parity.judgement import (
-    SAME_AGENT_RULE_DISPATCH_ONLY,
     SAME_AGENT_RULES,
     active_same_agent_rule,
     judgement_root,
@@ -200,17 +233,30 @@ from bathos.parity.npy_stdlib import (
     StringArray,
     normalize_dtype_str,
 )
+from bathos.parity.own_path import (
+    MIXED_READ_FLAG,
+    OTHER_WEIGHTS_FLAG,
+    OWN_PATH_RULE,
+    OwnPath,
+    judge_own_path,
+    judge_weights,
+    own_path_lines,
+    stored_cell_notes,
+)
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import evaluate_g22_record, populate_record_pin_sets
 from bathos.parity.raised_calls import (
     agreed_only_details,
+    listed_rejections,
     port_refused_inputs,
     raise_details,
     refusal_details,
     unagreed_raises,
+    unlisted_status_details,
 )
 from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
 from bathos.parity.record_config import load_same_agent_rule
+from bathos.parity.result_keys import missing_keys, name_some
 from bathos.parity.run_order import (
     AFTER,
     BEFORE,
@@ -262,6 +308,7 @@ from bathos.parity.schema import (
 from bathos.parity.sealed_dump import (
     SealedDumpError,
     compute_sealed_dump_floor,
+    declared_dump,
     load_sealed_dump_arrays,
     load_sealed_dump_manifest,
 )
@@ -455,6 +502,39 @@ class GradeResult:
     stored_result: dict[str, Any] | None = None
     #: Cells whose array replay was skipped because a referenced member was marked ``withheld``.
     skipped_cells: tuple[str, ...] = ()
+    # A fresh grade whose gate stages came from a folder other than the shipped one.
+    gate_stage_folder: str | None = None
+    #: Lines about inputs the store does not hold, for the person who ran the grade or verify.
+    input_notes: tuple[str, ...] = ()
+    #: Set by ``--verify`` when this declaration has a registered result and this is not it.
+    registration_note: str | None = None
+
+
+def _held_before(store: ParityStore, dpath: Path, record_id: str, out_p: Path) -> set[str]:
+    """The inputs that any result of this record, as far as this store knows, says it held.
+
+    Read from the file graded into, those beside the declaration, the one in ``results/``, and
+    the bytes of each registered one.
+    """
+    from bathos.parity.history import brought_by_import  # history imports this module's users
+    from bathos.parity.record_config import discover_record_results
+
+    paths = {out_p, *(p for _, p in discover_record_results(dpath, record_id))}
+    stored = store.root / "results" / f"{validate_safe_store_segment(record_id, 'record_id')}.json"
+    if stored.is_file() and not brought_by_import(store.root)(stored):
+        paths.add(stored)
+    held: set[str] = set()
+    for path in paths:
+        with contextlib.suppress(OSError, ValueError):
+            obj = json.loads(path.read_bytes())
+            if isinstance(obj, Mapping) and obj.get("record_id") == record_id:
+                held |= held_in(obj)
+    for entry in readable_entries(store.root):
+        if entry.kind == KIND_REGISTRATION and entry.record_id == record_id:
+            with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+                sha = str(json.loads(entry.payload).get("result_sha256") or "")
+                held |= held_in(json.loads(store.get_bytes(sha)))
+    return held
 
 
 def _withheld_note(result_path: Path, store_root: Path) -> str:
@@ -482,8 +562,11 @@ def _grader_build_fields(replay: bool, stored_result: Any) -> dict[str, Any]:
     if not isinstance(stored_result, Mapping) or BUILD_KEY not in stored_result:
         return {}
     stored = stored_result[BUILD_KEY]
-    if not isinstance(stored, Mapping):
-        raise ParityVerifyError(f"Result JSON has an invalid {BUILD_KEY}: it must be an object")
+    if not isinstance(stored, Mapping) or set(stored) != BUILD_FIELDS:
+        raise ParityVerifyError(
+            f"Result JSON has an invalid {BUILD_KEY}: it must be an object with "
+            f"{', '.join(sorted(BUILD_FIELDS))}. Grade again with `bth parity grade <declaration>`"
+        )
     return {BUILD_KEY: dict(stored)}
 
 
@@ -1881,6 +1964,7 @@ def _evaluate_per_input_manifest(
     cell_earliest_ts: str | None = None,
     record_root: Path | None = None,
     prefer_cas_metrics: bool = False,
+    own_path: OwnPath | None = None,
 ) -> dict[str, Any]:
     use_id = str(plan_cell["use_id"])
     use_obj = effective_use or next(
@@ -2191,6 +2275,15 @@ def _evaluate_per_input_manifest(
                 all_within_tol = False
                 per_input_results[inp_sha] = {"agreed": False, "status": "fixture_mismatch"}
                 continue
+        # Without a `rejects_with` list nothing is a declared refusal: a stored "rejected" is a
+        # crash, whoever wrote it.
+        if "rejected" in (ours_st, ref_st) and not listed_rejections(use_obj):
+            n_crashed += 1
+            n_fail += 1
+            all_bitwise = False
+            all_within_tol = False
+            per_input_results[inp_sha] = {"agreed": False, "status": "crashed"}
+            continue
         status_ok, status_reason = compare_per_input_statuses(ours_st, ref_st)
         if ours_st == "rejected" or ref_st == "rejected":
             rej_sides = {
@@ -2695,6 +2788,7 @@ def _evaluate_per_input_manifest(
         input_keys=input_keys_nd or None,
         tol=last_tol_nd,
         allow_all_nonfinite_matching_masks=bug_compatible,
+        own_path=own_path,
     )
     apply_manifest_checks_to_eval(out_eval, checks_pi)
     return out_eval
@@ -2723,6 +2817,7 @@ def _evaluate_single_manifest(
     loaded_files_cache: dict[str, Mapping[str, Any] | None] | None = None,
     record_root: Path | None = None,
     prefer_cas_metrics: bool = False,
+    own_path: OwnPath | None = None,
 ) -> dict[str, Any]:
     rid = str(manifest["run_id"])
     m_sha = manifest.get("manifest_sha256")
@@ -2819,6 +2914,7 @@ def _evaluate_single_manifest(
             cell_earliest_ts=cell_earliest_ts,
             record_root=record_root,
             prefer_cas_metrics=prefer_cas_metrics,
+            own_path=own_path,
         )
 
     ours_arrays: dict[str, np.ndarray | StringArray] = {}
@@ -3233,6 +3329,7 @@ def _evaluate_single_manifest(
             ref_batches=[ref_arrays],
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
+            own_path=own_path,
         )
         return apply_manifest_checks_to_eval(out_non_exact, checks_ne)
 
@@ -3357,6 +3454,7 @@ def _evaluate_single_manifest(
             ref_batches=[ref_arrays],
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
+            own_path=own_path,
         )
         return apply_manifest_checks_to_eval(out_beh, checks_beh)
 
@@ -3638,6 +3736,7 @@ def _evaluate_single_manifest(
         ref_batches=[ref_arrays],
         tol=tol_for_cell,
         allow_all_nonfinite_matching_masks=bug_compatible,
+        own_path=own_path,
     )
     return apply_manifest_checks_to_eval(out_exact, checks_ex)
 
@@ -3705,33 +3804,112 @@ def _aggregate_evals(evals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _drop_headline_keys(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
-    """Drop from *replayed* what a headline reads and a result of an older version does not hold."""
-    held = {str(c.get("cell_id")) for c in stored.get("cells") or () if "port_refused_inputs" in c}
-    for cell in replayed.get("cells") or ():
-        if str(cell.get("cell_id")) not in held:
-            cell.pop("port_refused_inputs", None)
-    marked = {str(c.get("cell_id")) for c in stored.get("cells") or () if "counted" in c}
-    for cell in replayed.get("cells") or ():
-        if str(cell.get("cell_id")) not in marked:
-            cell.pop("counted", None)
-    base = replayed.get("grade_inputs", {}).get("chained_base")
-    old = (stored.get("grade_inputs") or {}).get("chained_base") or {}
-    if isinstance(base, dict):
-        for key in BASE_HEADLINE_KEYS:
-            if key not in old:
-                base.pop(key, None)
+NOTHING_COMPARED = (
+    "every input this cell counted was refused by both sides, and no counted cell of its use "
+    "compared an output, so it cannot pass; add an input both sides accept, or waive the cell"
+)
 
 
-def _drop_headline_counts(replayed: dict[str, Any], stored: Mapping[str, Any]) -> None:
-    """Drop ``headline_counts`` where the stored result, or its dual display, holds none."""
-    if "headline_counts" not in stored:
-        replayed.pop("headline_counts", None)
-    dual = replayed.get("dual_display_result")
-    if isinstance(dual, dict) and "headline_counts" not in (
-        stored.get("dual_display_result") or {}
-    ):
-        replayed["dual_display_result"] = {k: v for k, v in dual.items() if k != "headline_counts"}
+def _refusals_only(row: Mapping[str, Any]) -> bool:
+    """Whether a passing cell's inputs were all refused (or missing, or tolerated refusals)."""
+    results = row.get("per_input_results")
+    if row.get("verdict") != "pass" or not isinstance(results, Mapping):
+        return False
+    statuses = {r.get("status") for r in results.values()}
+    return "both_rejected" in statuses and statuses <= {
+        "both_rejected",
+        "missing",
+        "in_scope_refused",
+    }
+
+
+def _compared_outputs(row: Mapping[str, Any]) -> bool:
+    """Whether the cell set two outputs against each other, whatever it then concluded."""
+    if row.get("verdict") in ("waived", "not_covered", "not_run"):
+        return False
+    results = row.get("per_input_results")
+    if results:
+        return any(r.get("status") in ("agree", "disagree") for r in results.values())
+    values = row.get("metric_values") or {}
+    return row.get("verdict") == "pass" or any(
+        values.get(key) is not None for key in ("value", "rate", "max_abs_diff")
+    )
+
+
+def _uses_that_compared(
+    rows: Sequence[Mapping[str, Any]], declaration: Mapping[str, Any]
+) -> set[str]:
+    """The uses with a counted cell that compared outputs."""
+    tier = str(declaration.get("parity", {}).get("badge_min_tier", "production_shape"))
+    return {
+        str(row.get("use_id"))
+        for row in rows
+        if _compared_outputs(row)
+        and cell_is_counted(
+            row, badge_min_tier=tier, registered_exploratory=None, has_registered_declaration=False
+        )
+    }
+
+
+def _apply_nothing_compared(
+    rows: Sequence[dict[str, Any]],
+    declaration: Mapping[str, Any],
+    raised_calls_out: list[dict[str, str]] | None = None,
+    *,
+    skipped: Collection[str] = (),
+) -> None:
+    """Refusals that agree are not outputs that agree.
+
+    A cell of refusals alone keeps its pass beside a cell of the same use that compared outputs
+    (a cell of malformed inputs is an ordinary thing to plan). A use that compared none cannot pass.
+    """
+    compared = _uses_that_compared(rows, declaration)
+    for row in rows:
+        if str(row.get("cell_id")) in skipped or not _refusals_only(row):
+            continue
+        if str(row.get("use_id")) in compared:
+            continue
+        row["verdict"] = "inconclusive"
+        row["achieved_kinds"] = []
+        row["flags"] = [*row["flags"], "statistic_undefined"]
+        for run_verdict in row["run_verdicts"]:
+            if run_verdict["verdict"] == "pass":
+                run_verdict["verdict"] = "inconclusive"
+                run_verdict["flags"] = [*run_verdict["flags"], "statistic_undefined"]
+        if raised_calls_out is not None:
+            raised_calls_out.append({"cell_id": str(row["cell_id"]), "detail": NOTHING_COMPARED})
+
+
+def _new_refusal_rules(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> list[str]:
+    """Name the refusal rules of 0.24.1 that changed an old result's cells."""
+    old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
+    reasons: dict[str, None] = {}
+    for cell in replayed.get("cells") or ():
+        before = old.get(cell.get("cell_id"))
+        if before is None:
+            continue
+        rows = before.get("per_input_results") or {}
+        for sha, row in (cell.get("per_input_results") or {}).items():
+            was = (rows.get(sha) or {}).get("status")
+            if row.get("status") == "crashed" and was in (
+                "both_rejected",
+                "rejection_mismatch",
+                "in_scope_refused",
+            ):
+                reasons["a rejection with no `rejects_with` list now counts as a crash"] = None
+        if (
+            before.get("verdict") == "pass"
+            and cell.get("verdict") == "inconclusive"
+            and _refusals_only(before)
+        ):
+            reasons["a use whose inputs were all refused by both sides can no longer pass"] = None
+    return list(reasons)
+
+
+def _with_weak_gates(counts: dict[str, Any], stages: Mapping[str, str]) -> dict[str, Any]:
+    """*counts* naming the gates graded weaker than shipped, so no headline reads bare."""
+    weak = weaker_than_shipped(stages)
+    return {**counts, "relaxed_gates": weak} if weak else counts
 
 
 def _named_differences(
@@ -3747,6 +3925,13 @@ def _named_differences(
     ]
     if changed:
         named.append(f"gate stages differ ({'; '.join(changed)}), read from {stage_source()}")
+    named.extend(_new_refusal_rules(stored, replayed))
+    weak = (replayed.get("headline_counts") or {}).get("relaxed_gates")
+    if weak != (stored.get("headline_counts") or {}).get("relaxed_gates"):
+        named.append(
+            f"the gates graded weaker than shipped ({', '.join(weak or []) or 'none'}) are not the "
+            "ones the result names; regrade the record"
+        )
     base_now = (replayed.get("grade_inputs") or {}).get("chained_base")
     if base_now != (stored.get("grade_inputs") or {}).get("chained_base"):
         named.append(
@@ -3797,6 +3982,8 @@ def _evaluate_cell(
     reference_repo_roots: Sequence[str | Path] = (),
     parity_mode: str = "confirmatory",
     raised_calls_out: list[dict[str, str]] | None = None,
+    own_paths_out: list[tuple[str, OwnPath]] | None = None,
+    tier_notes_out: list[str] | None = None,
 ) -> dict[str, Any]:
     comp_id = str(plan_cell["component_id"])
     use_id = str(plan_cell["use_id"])
@@ -4099,6 +4286,17 @@ def _evaluate_cell(
             and declaration.get("parity", {}).get("mode") == "confirmatory"
         )
         g11_lookup_runs = all_runs_by_id if all_runs_by_id is not None else runs_by_id
+        dump = declared_dump(store, ref_entry)
+        own_paths = [
+            judge_own_path(
+                m,
+                declaration=declaration,
+                reference=ref_entry,
+                dump=dump,
+                run_commit=str(getattr(runs_by_id[str(m["run_id"])], "git_hash", "") or ""),
+            )
+            for m in usable_manifests
+        ]
         per_run_evals = [
             _evaluate_single_manifest(
                 manifest=m,
@@ -4122,9 +4320,17 @@ def _evaluate_cell(
                 loaded_files_cache=loaded_files_cache,
                 record_root=(decl_path.parent if decl_path is not None else None),
                 prefer_cas_metrics=prefer_cas_metrics,
+                own_path=own,
             )
-            for m in usable_manifests
+            for m, own in zip(usable_manifests, own_paths, strict=True)
         ]
+        if own_paths_out is not None:
+            own_paths_out.extend((cell_id, own) for own in own_paths)
+            own_paths_out.extend(
+                (cell_id, weights)
+                for m in usable_manifests
+                if (weights := judge_weights(m, declaration)) is not None
+            )
         latest_manifest = usable_manifests[-1]
         latest_eval = per_run_evals[-1]
 
@@ -4232,6 +4438,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
             metric_tbl = effective_use.get("metric")
@@ -4352,6 +4559,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
             if (
@@ -4475,6 +4683,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
             if declared_kind == "behavioural" and not any(f in blocking_pi for f in flags):
@@ -4560,6 +4769,9 @@ def _evaluate_cell(
 
         if (saw_unknown_run or saw_wrong_project) and verdict == "pass":
             verdict = "inconclusive"
+        if MIXED_READ_FLAG in flags and verdict == "pass":  # pooled anew above
+            verdict = "inconclusive"
+            achieved_kinds = []
 
         masks = stored_mask_keys(
             declared_kind,
@@ -4624,6 +4836,7 @@ def _evaluate_cell(
                 details += refusal_details(
                     usable_manifests, base_row.get("per_input_results") or {}
                 )
+            details += unlisted_status_details(usable_manifests, effective_use)
             raised_calls_out.extend({"cell_id": cell_id, "detail": d} for d in details)
 
     # G06 and G07 (§3.11.2, §6.4): our code key, environment, runtime and git state of the runs that
@@ -4689,6 +4902,8 @@ def _evaluate_cell(
             plan_cell,
             usable_manifests,
             registry_check.snapshot if registry_check is not None else None,
+            notes_out=tier_notes_out,
+            cell_id=cell_id,
         )
         if tier_verdict is not None:
             if base_row["verdict"] in ("pass", "inconclusive"):
@@ -5318,6 +5533,7 @@ def _build_result_payload(
     portable_context: PortableReplayContext | None = None,
     withheld_shas: frozenset[str] = frozenset(),
     stored_result: Mapping[str, Any] | None = None,
+    named_inputs_out: set[str] | None = None,
     skipped_cells_out: list[str] | None = None,
     recorded_drift_run_id: str | None = None,
     recorded_drift_sha256: str | None = None,
@@ -5333,7 +5549,6 @@ def _build_result_payload(
     recorded_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     recorded_first_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     reexec_meta_out: dict[str, Any] | None = None,
-    scope_notes: bool = True,
 ) -> dict[str, Any]:
     record_id = str(declaration["parity"]["record_id"])
     disc_sha: str | None = None
@@ -5550,6 +5765,15 @@ def _build_result_payload(
         nc_run_ids_by_use = {
             str(k): [str(r) for r in v] for k, v in sorted(recorded_nc_run_ids_by_use.items())
         }
+        first_ids = recorded_first_nc_run_ids_by_use or {}
+        if not all(nc_run_ids_by_use.values()) or any(
+            len(set(rids)) != len(rids) for rids in (*nc_run_ids_by_use.values(), *first_ids.values())
+        ):
+            raise ParityVerifyError(
+                "Result JSON names no control run, or one twice, for a use in "
+                "grade_inputs.nc_run_ids_by_use, which no grader writes. Grade again with "
+                "`bth parity grade <declaration>`"
+            )
         pinned_nc_for_main: dict[str, list[str]] | None = nc_run_ids_by_use
         for rids in nc_run_ids_by_use.values():
             for rid in rids:
@@ -5852,6 +6076,8 @@ def _build_result_payload(
     cell_ev_levels: dict[str, tuple[str, ...]] = {}
     skipped_cids_local: set[str] = set()
     raised_calls: list[dict[str, str]] = []
+    own_paths: list[tuple[str, OwnPath]] = []
+    tier_notes: list[str] = []
     evaluated_cells: list[dict[str, Any]] = []
     for plan_cell in declaration.get("cell_plan", []):
         uid = str(plan_cell["use_id"])
@@ -5880,6 +6106,9 @@ def _build_result_payload(
                 if skipped_cells_out is not None and cid not in skipped_cells_out:
                     skipped_cells_out.append(cid)
                 evaluated_cells.append(stored_c)
+                kept_own, kept_tier = stored_cell_notes(stored_result or {}, cid)
+                own_paths.extend(kept_own)
+                tier_notes.extend(kept_tier)
                 continue
         eff_plan_cell = (
             {**plan_cell, "not_exposed": True}
@@ -5927,9 +6156,21 @@ def _build_result_payload(
                 reference_repo_roots=reference_repo_roots,
                 parity_mode=parity_mode_str,
                 raised_calls_out=raised_calls,
+                own_paths_out=own_paths,
+                tier_notes_out=tier_notes,
             )
         )
     evaluated_cells.sort(key=lambda c: str(c["cell_id"]))
+    if named_inputs_out is not None:
+        graded_shas = {s for c in evaluated_cells for s in c.get("cell_evidence_sha256s") or ()}
+        named_inputs_out.update(
+            named_inputs(
+                m
+                for found in manifests_by_cell.values()
+                for m in found
+                if m.get("manifest_sha256") in graded_shas
+            )
+        )
 
     # WP59 (§3.4): re-check pairwise disjointness across corpus cells of each use;
     # overlapping non-failing/non-contested cells become inconclusive ('input_mismatch').
@@ -6374,6 +6615,7 @@ def _build_result_payload(
 
     effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
     effective_baseline_decl = registered_decl if registered_sha is not None else first_decl
+    _apply_nothing_compared(evaluated_cells, declaration, raised_calls, skipped=skipped_cids_local)
     clauses, gates, cell_counts = compute_axes_and_clauses(
         declaration=declaration,
         cells=evaluated_cells,
@@ -6849,6 +7091,7 @@ def _build_result_payload(
                     has_registered_declaration=(dual_basis == "registered"),
                 ):
                     c["counted"] = False
+            _apply_nothing_compared(first_cells, dual_decl)
             first_clauses, _first_gates, first_counts = compute_axes_and_clauses(
                 declaration=dual_decl,
                 cells=first_cells,
@@ -6927,7 +7170,7 @@ def _build_result_payload(
                 "declaration_sha256": effective_baseline_sha,
                 "clauses": first_clauses,
                 "cell_counts": first_counts,
-                "headline_counts": headline_counts(first_cells),
+                "headline_counts": _with_weak_gates(headline_counts(first_cells), gate_stages),
             }
             if baseline_sup:
                 dual_display_result["runs_superseded"] = True
@@ -6959,6 +7202,7 @@ def _build_result_payload(
     }
     grade_inputs = {
         "same_agent_rule": active_same_agent_rule(),
+        "own_path_rule": OWN_PATH_RULE,
         "as_of": as_of,
         "target_revisions": _target_revisions_from_decl(declaration, impl_rev),
         "drift_run_id": registry_check.drift_run_id,
@@ -7011,6 +7255,8 @@ def _build_result_payload(
         }
     for first_key, first_val in preserved_first_grade_inputs.items():
         grade_inputs.setdefault(first_key, first_val)
+    if pins := evidence_file_pins(store.root, record_id, grade_inputs, referenced_run_ids):
+        grade_inputs[PINS_FIELD] = pins
     if disc_sha is not None:
         grade_inputs["discrepancies_sha256"] = disc_sha
     if has_reg_disc_pin or disc_sha is not None or registered_disc_sha is not None:
@@ -7093,7 +7339,7 @@ def _build_result_payload(
         "dirty_evidence_run_ids": dirty_evidence_run_ids,
         **({"implementation_weights": verified_weights} if verified_weights is not None else {}),
         "cells": evaluated_cells,
-        "headline_counts": headline_counts(evaluated_cells),
+        "headline_counts": _with_weak_gates(headline_counts(evaluated_cells), gate_stages),
         "components": components_list,
         "consistency_flags": consistency_flags,
         "first_divergence": first_divergence,
@@ -7143,13 +7389,13 @@ def _build_result_payload(
         block = establish_block(used_receipts)
         if block is not None:
             payload["what_this_run_can_and_cannot_establish"] = block
-    scope_lines = (
-        _distributional_scope_lines(
+    scope_lines = [
+        *own_path_lines(own_paths),
+        *dict.fromkeys(tier_notes),
+        *_distributional_scope_lines(
             evaluated_cells, uses_by_id, effective_uses_by_cell_id, declaration
-        )
-        if scope_notes
-        else []
-    )
+        ),
+    ]
     if scope_lines:
         block = dict(payload.get("what_this_run_can_and_cannot_establish") or {})
         block["cannot_establish"] = [*(block.get("cannot_establish") or ()), *scope_lines]
@@ -7615,6 +7861,20 @@ def _environment_differences(
     return diffs
 
 
+def _environment_keys_missing(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) -> list[str]:
+    """The environment keys that a replay writes and *recorded* does not have, whatever the value."""
+    missing: list[str] = []
+    for table in ("comparison_backend", "parity_store"):
+        now = (replayed.get("grade_inputs") or {}).get(table) or {}
+        then = (recorded.get("grade_inputs") or {}).get(table) or {}
+        missing += [
+            f"grade_inputs.{table}.{key}"
+            for key in (*ENVIRONMENT_BACKEND_KEYS, "path", "layer")
+            if key in now and key not in then
+        ]
+    return missing
+
+
 def _strip_environment_for_compare(
     replayed: Mapping[str, Any],
     recorded: Mapping[str, Any],
@@ -7708,10 +7968,103 @@ def _env_evidence_differences(
     return out
 
 
+def _runs_added_since(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) -> list[str]:
+    """Runs whose evidence the store holds now and that no cell of the stored result names."""
+    if (recorded.get("grade_inputs") or {}).get("evidence_run_ids_filter") is not None:
+        return []  # graded on chosen runs, so an unnamed run may be an older one
+
+    def named(result: Mapping[str, Any]) -> set[str]:
+        return {
+            str(rid)
+            for cell in result.get("cells") or ()
+            if isinstance(cell, Mapping)
+            for rid in cell.get("evidence_run_ids") or ()
+        }
+
+    return sorted(named(replayed) - named(recorded))
+
+
+def _came_from_an_import(path: Path, store: ParityStore) -> bool:
+    """Also for a file edited since ``parity import --out-dir``, whose marker no longer matches."""
+    from bathos.parity.history import IMPORT_MARKER_SUFFIX, is_imported_file
+
+    marker = path.with_name(path.name + IMPORT_MARKER_SUFFIX)
+    return marker.is_file() or is_imported_file(path, store.root / "imported")
+
+
+def _is_changed_import(path: Path, result: Mapping[str, Any], store: ParityStore) -> bool:
+    """Whether *path* was imported, holds an exporter's result, and no longer fits its import."""
+    from bathos.parity.history import other_store
+    from bathos.parity.portable import _import_beside
+
+    return (
+        _came_from_an_import(path, store)
+        and bool(other_store(result, store.root))
+        and _import_beside(path, store.root) is None
+    )
+
+
+def _supersessions_not_held(
+    replayed: Mapping[str, Any], recorded: Mapping[str, Any], catalog_dir: Path | None
+) -> list[str]:
+    """Runs the stored result left out as superseded that the catalog has no supersession for."""
+    ran = {str(r) for r in replayed.get("superseded_run_ids") or ()}
+    gone = {str(r) for r in recorded.get("superseded_run_ids") or ()} - ran
+    if not gone:
+        return []
+    held = {old for old, _new, why in _load_run_supersession_edges(catalog_dir) if why.strip()}
+    return sorted(gone - held)
+
+
+def _cited_runs_missing(
+    replayed: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+    catalog_dir: Path | None,
+    store: ParityStore,
+    record_id: str,
+    portable_context: PortableReplayContext | None,
+) -> list[str]:
+    """Runs the stored result was graded on that cannot be found here."""
+    cited = [
+        str(row["run_id"])
+        for row in recorded.get("evidence_runs") or ()
+        if isinstance(row, Mapping) and row.get("run_id") and row.get("status")
+    ]
+    problems = "negative_control_problems"
+    if replayed.get(problems) and replayed.get(problems) != recorded.get(problems):
+        by_use = (recorded.get("grade_inputs") or {}).get("nc_run_ids_by_use") or {}
+        cited += [str(rid) for rids in by_use.values() for rid in rids]
+    found = _load_runs_by_id(catalog_dir, cited, portable_context=portable_context)
+    receipts, _ = _load_standalone_runs(store, record_id=record_id)
+    # A superseded run that was already lost when the result was graded is no news.
+    known_lost = {
+        str(rid)
+        for cell in recorded.get("cells") or ()
+        if isinstance(cell, Mapping)
+        for rid in cell.get("superseded_runs_not_found") or ()
+    }
+    return sorted(set(cited) - set(found) - set(receipts) - known_lost)
+
+
 def _default_result_path(decl_path: Path) -> Path:
     name = decl_path.name
     stem = name[: -len(".parity.bth.toml")] if name.endswith(".parity.bth.toml") else decl_path.stem
     return decl_path.parent / f"{stem}.parity.result.json"
+
+
+def _stored_gate_stages(
+    recorded_inputs: Mapping[str, Any], out_p: Path, regrade_how: Callable[[], str]
+) -> dict[str, str]:
+    stored = recorded_inputs.get("gate_stages")
+    valid = ("off", "shadow", "advisory", "enforce")
+    if not isinstance(stored, Mapping) or any(
+        stored.get(code) not in valid for code in ACTIVE_G_CODES
+    ):
+        raise ParityVerifyError(
+            f"Result JSON at {out_p} does not record a valid stage for every gate in "
+            "grade_inputs.gate_stages. " + regrade_how()
+        )
+    return {code: str(stored[code]) for code in ACTIVE_G_CODES}
 
 
 def _recorded_mark(recorded_inputs: Mapping[str, Any], key: str, out_p: Path) -> str | None:
@@ -7734,27 +8087,6 @@ def _holm_could_pass(row: Mapping[str, Any]) -> bool:
     """A fail for a shortfall alone, with no crash counted: Holm re-decides such a cell."""
     counts = row.get("input_counts") or {}
     return set(row["flags"]) <= {"kind_shortfall"} and not counts.get("crashed")
-
-
-def _rule_changes_since(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
-    """Name the grading rules added since 0.24.0 that changed an old result's cells."""
-    old = {c.get("cell_id"): c for c in stored.get("cells") or ()}
-    reasons: dict[str, None] = {}
-    for cell in replayed.get("cells") or ():
-        before = old.get(cell.get("cell_id"))
-        if before is None:
-            continue
-        was, now = set(before.get("flags") or ()), set(cell.get("flags") or ())
-        if "crashed" in now - was:
-            reasons["a call that raised now fails its cell"] = None
-        if "use_not_discriminated" in was ^ now:
-            reasons[
-                "the rules for a negative control changed (it needs a finished run, recorded "
-                "calls, the sealed reference and port arrays unlike any that passed)"
-            ] = None
-    if stored.get("dual_display_result") != replayed.get("dual_display_result"):
-        reasons["a newer rule changed the result under the first declaration"] = None
-    return "; ".join(reasons)
 
 
 def _newly_masked_cells(stored: Mapping[str, Any], replayed: Mapping[str, Any]) -> str:
@@ -7803,12 +8135,26 @@ def grade_parity_record(
     context_hooks: Sequence[ContextCellHook] = (),
     portable_context: PortableReplayContext | None = None,
     withheld_shas: Collection[str] | None = None,
+    stored_bytes: bytes | None = None,
+    declaration_bytes: bytes | None = None,
 ) -> GradeResult:
-    """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d)."""
+    """Grade a parity declaration against stored ``cell_evidence.v1`` (WP05d).
+
+    With ``verify``, a claim passes the exact result and declaration it rests on as
+    *stored_bytes* and *declaration_bytes*; the two paths then only say where they belong.
+    """
+    from bathos.parity.portable import imported_withheld_reasons
+
     if reexecute and not verify:
         raise ParityReexecuteError("--reexecute requires --verify")
+    if not verify and (stored_bytes is not None or declaration_bytes is not None):
+        raise ValueError("stored_bytes and declaration_bytes require verify=True")
     dpath = Path(decl_path).resolve()
-    raw_bytes, declaration = load_parsed_declaration(dpath)
+    if declaration_bytes is None:
+        raw_bytes, declaration = load_parsed_declaration(dpath)
+    else:
+        raw_bytes = declaration_bytes
+        declaration = parse_declaration_bytes(raw_bytes, dpath)
     issues = validate_declaration(declaration)
     if issues:
         raise ParityValidationError(issues)
@@ -7870,16 +8216,14 @@ def grade_parity_record(
         parity_store=store,
         record_id=record_id,
     )
-    discovered_stages = load_parity_gate_stages(
-        mode_state_dir=mode_state_dir,
-        start_dir=dpath.parent,
-    )
-    effective_gate_stages = {code: discovered_stages.get(code, "shadow") for code in ACTIVE_G_CODES}
+    def current_stages() -> dict[str, str]:
+        found = load_parity_gate_stages(mode_state_dir=mode_state_dir, start_dir=dpath.parent)
+        return {code: found.get(code, "shadow") for code in ACTIVE_G_CODES}
 
     if verify:
-        if not out_p.is_file():
+        if stored_bytes is None and not out_p.is_file():
             raise ParityVerifyError(f"Cannot verify: result file not found at {out_p}")
-        existing_bytes = out_p.read_bytes()
+        existing_bytes = out_p.read_bytes() if stored_bytes is None else stored_bytes
         try:
             existing_obj = json.loads(existing_bytes.decode("utf-8"))
         except Exception as exc:
@@ -7926,6 +8270,13 @@ def grade_parity_record(
                 f"recorded under grader {recorded_grader!r}, this is grader {running_grader!r}: "
                 "a different grader must reproduce the bytes or fail (spec §3.11). " + regrade_how()
             )
+        # Only the running version gets here, so a key it always writes is not merely new.
+        if absent := missing_keys(existing_obj, by_this_grader=True):
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} has no {name_some(absent)}. Grader {running_grader} always "
+                "writes that, so the file was edited or written by an unfinished build. "
+                + regrade_how()
+            )
         # Same grader, but the result predates the revision 11 fields: say so first, and name the fields.
         pre_rev11 = revision11_missing_fields(existing_obj)
         if pre_rev11:
@@ -7938,22 +8289,19 @@ def grade_parity_record(
         if not isinstance(recorded_inputs, Mapping) or not recorded_inputs.get("as_of"):
             raise ParityVerifyError(f"Result JSON at {out_p} missing grade_inputs.as_of")
         replay_as_of = str(recorded_inputs["as_of"])
-        # This grader always records which commit was measured, so a result without the field was
-        # either edited or written by an earlier build. Replaying it without the field would let
-        # the report name the declared commit again.
-        if "implementation_revision" not in recorded_inputs:
-            raise ParityVerifyError(
-                f"Result JSON at {out_p} has no grade_inputs.implementation_revision, so it was "
-                "edited or written by an earlier build. " + regrade_how()
-            )
         # The store path and layer are recorded twice; a result whose copies disagree is refused.
         if recorded_inputs.get("parity_store") != existing_obj.get("parity_store"):
             raise ParityVerifyError(
                 f"Result JSON at {out_p} records two different parity stores "
                 "(grade_inputs.parity_store and top-level parity_store disagree); refusing to verify"
             )
-        # Always recompute gate_stages and comparison_backend; never trust recorded values on verify.
-        replay_gate_stages = effective_gate_stages
+        # The stages are part of what was graded: a verify uses the stored ones, never a folder
+        # found near this machine's declaration. Weak ones are computed again below and named in
+        # the result. An explicit --mode-state-dir still overrides. The backend is recomputed.
+        if mode_state_dir is not None:
+            replay_gate_stages = current_stages()
+        else:
+            replay_gate_stages = _stored_gate_stages(recorded_inputs, out_p, regrade_how)
         replay_backend = dict(get_backend_identity())
         decl_metrics_for_backend = extract_declared_metrics(declaration)
         if any(bool(m.get("requires_scipy")) for m in decl_metrics_for_backend.values()):
@@ -7966,7 +8314,10 @@ def grade_parity_record(
             raw_cell_runs = recorded_inputs.get("cell_runs")
             if raw_cell_runs is None:
                 replay_cell_runs = {}
-            elif isinstance(raw_cell_runs, Mapping):
+            elif isinstance(raw_cell_runs, Mapping) and all(
+                isinstance(rids, list) and all(isinstance(r, str) for r in rids)
+                for rids in raw_cell_runs.values()
+            ):
                 replay_cell_runs = raw_cell_runs
             else:
                 raise ParityVerifyError(
@@ -8035,24 +8386,14 @@ def grade_parity_record(
 
         # The same-agent rule is content. A project that now says otherwise must regrade. An imported
         # bundle, or a declaration with no .bth.toml above it, replays the recorded rule.
-        # A result with no recorded rule predates it, and was graded with what is now dispatch_only.
-        # Only grader 0.24.0 and earlier wrote such results; on a later one the key was removed.
-        predates_rule = "same_agent_rule" not in recorded_inputs
-        from packaging.version import Version
-
-        if predates_rule and Version(str(existing_obj.get("grader_version"))) > Version("0.24.0"):
-            raise ParityVerifyError(
-                f"Result JSON at {out_p} is missing grade_inputs.same_agent_rule"
-            )
-        recorded_rule = recorded_inputs.get("same_agent_rule", SAME_AGENT_RULE_DISPATCH_ONLY)
+        recorded_rule = recorded_inputs["same_agent_rule"]
         if recorded_rule not in SAME_AGENT_RULES:
             raise ParityVerifyError(
                 f"Result JSON at {out_p} has invalid grade_inputs.same_agent_rule"
             )
         current_rule, rule_cfg = load_same_agent_rule(dpath.parent)
         if (
-            not predates_rule
-            and portable_context is None
+            portable_context is None
             and rule_cfg is not None
             and current_rule != recorded_rule
         ):
@@ -8060,6 +8401,26 @@ def grade_parity_record(
                 f"result was graded with same_agent_rule={recorded_rule!r} and {rule_cfg} now gives "
                 f"{current_rule!r}: regrade the record; regenerated bytes differ from {out_p}"
             )
+        if not_pinned_lines(existing_obj):
+            raise ParityVerifyError(
+                f"Result JSON at {out_p} has no grade_inputs.{PINS_FIELD} for the evidence files it "
+                "used, so the file was edited or written by an unfinished build. " + regrade_how()
+            )
+        if PINS_FIELD in recorded_inputs:
+            if bad := pins_problem(recorded_inputs[PINS_FIELD]):
+                raise ParityVerifyError(f"Result JSON at {out_p} is not valid: {bad}")
+            imported = _came_from_an_import(out_p, store)
+            # A replay context without an installed file: `parity import` checks a bundle.
+            in_bundle = portable_context is not None and not imported
+            for problems, advice in (
+                (control_problems, CONTROL_ADVICE),
+                (receipt_problems, RECEIPT_ADVICE),
+            ):
+                if found := problems(store.root, record_id, recorded_inputs):
+                    raise ParityEvidenceChangedError(
+                        f"Result verification failed for {out_p}: {'; '.join(found)}. "
+                        f"{BUNDLE_ADVICE if in_bundle else IMPORT_ADVICE if imported else advice}"
+                    )
         replay_nc_run_ids_by_use = _opt_nc_map("nc_run_ids_by_use")
         replay_first_nc_run_ids_by_use = _opt_nc_map("first_nc_run_ids_by_use")
         skipped_cells_list: list[str] = []
@@ -8073,6 +8434,7 @@ def grade_parity_record(
                 if isinstance(s, str) and s.strip()
             )
         reexec_meta: dict[str, Any] = {}
+        named_now: set[str] = set()
         with same_agent_rule_scope(recorded_rule):
             replayed = _build_result_payload(
                 declaration=declaration,
@@ -8100,6 +8462,7 @@ def grade_parity_record(
                 portable_context=portable_context,
                 withheld_shas=eff_withheld_shas,
                 stored_result=existing_obj,
+                named_inputs_out=named_now,
                 skipped_cells_out=skipped_cells_list,
                 recorded_drift_run_id=replay_drift_run_id,
                 recorded_drift_sha256=replay_drift_sha256,
@@ -8115,59 +8478,35 @@ def grade_parity_record(
                 recorded_nc_run_ids_by_use=replay_nc_run_ids_by_use,
                 recorded_first_nc_run_ids_by_use=replay_first_nc_run_ids_by_use,
                 reexec_meta_out=reexec_meta if reexecute else None,
-                # A result from before the rule field also predates these lines.
-                scope_notes=not predates_rule,
             )
         masked = _newly_masked_cells(existing_obj, replayed)
         if masked:
             raise ParityVerifyError(
                 f"result at {out_p} was graded under an older rule: {masked} Regrade the record"
             )
-        # A result stored without the headline's counts is not rewritten to hold them.
-        _drop_headline_counts(replayed, existing_obj)
-        added_problems: list[dict[str, str]] = []
-        if predates_rule:
-            # Compare with what such a result holds: none of the keys added since.
-            added_problems = replayed.pop("negative_control_problems", [])
-            replayed.pop("negative_controls_untied", None)
-            replayed.pop("raised_calls", None)
-            _drop_headline_keys(replayed, existing_obj)
-            replayed["grade_inputs"].pop("same_agent_rule", None)
-        replayed_bytes = serialize_result(replayed)
-        _refuse_edited_stamp(
-            store,
-            record_id=record_id,
-            decl_sha=decl_sha,
-            stored=existing_obj,
-            stored_bytes=existing_bytes,
-            stored_path=out_p,
-        )
-        if added_problems and replayed_bytes != existing_bytes:
-            why = "; ".join(f"{p['use_id']}: {p['detail']}" for p in added_problems)
-            raise ParityVerifyError(
-                f"result at {out_p} was graded before a negative control needed a finished run, "
-                "recorded calls and the sealed reference; under today's rule its control does not "
-                f"count ({why}). Record the control again from a new finished run and regrade"
+        # What the store held is a fact of the grading time: carried over, then checked.
+        inputs_problem = presence_problem(recorded_inputs, named_now)
+        if inputs_problem:
+            # Raised below, after the causes that make a replay read other evidence.
+            inputs_problem = f"Result JSON at {out_p} {inputs_problem}. {regrade_how()}"
+        else:
+            replayed["grade_inputs"].update(
+                {key: recorded_inputs[key] for key in PRESENCE_FIELDS if key in recorded_inputs}
             )
-        if predates_rule and replayed_bytes != existing_bytes:
-            why = _rule_changes_since(existing_obj, replayed)
-            if why:
-                raise ParityVerifyError(
-                    f"result at {out_p} was graded under an older rule: {why}. Regrade the record"
-                )
-        env_only_note: str | None = None
-        env_only_diffs: list[dict[str, Any]] = []
+        notes = tuple(n for n in (not_held_note(replayed),) if n)
+        replayed_bytes = serialize_result(replayed)
+        env_diffs: list[tuple[str, Any, Any]] = []
+        # Same content, different environment: verify passes and reports the environment
+        # difference. The stored file is not rewritten.
+        env_only = False
         if replayed_bytes != existing_bytes:
-            # What decided G06/G07 is re-read from the store; name the run and field that changed.
-            changed = _env_evidence_differences(replayed, existing_obj)
-            if changed:
-                raise ParityVerifyError(
-                    f"Result verification failed: {changed[0]}; regenerated bytes differ from {out_p}"
-                    + _withheld_note(out_p, store.root)
-                )
-            # Same content, different environment: verify passes and reports the environment
-            # difference. The stored file is not rewritten.
             env_diffs = _environment_differences(replayed, existing_obj)
+            # Another version is a difference between machines; no version at all is an edit.
+            if unnamed := _environment_keys_missing(replayed, existing_obj):
+                raise ParityVerifyError(
+                    f"Result JSON at {out_p} has no {', '.join(unnamed)}, which its "
+                    "grader always writes, so the file was edited. " + regrade_how()
+                )
             backend_env_differs = any(field in {"numpy", "scipy"} for field, _, _ in env_diffs)
             stored_is_canonical = serialize_result(existing_obj) == existing_bytes
             cmp_rep, cmp_rec = _strip_environment_for_compare(
@@ -8176,7 +8515,115 @@ def grade_parity_record(
                 allow_plugin_ulp=backend_env_differs,
             )
             same_content = serialize_result(cmp_rep) == serialize_result(cmp_rec)
-            if env_diffs and same_content and stored_is_canonical:
+            env_only = bool(env_diffs) and same_content and stored_is_canonical
+        # The most specific cause first: it is what the user has to put right.
+        if inputs_problem or (replayed_bytes != existing_bytes and not env_only):
+            if _is_changed_import(out_p, existing_obj, store):
+                raise ParityVerifyError(
+                    f"Result verification failed: {out_p} came from an import and is no longer "
+                    "the file that the import wrote, or the manifest beside it is not. Move the "
+                    "changed file away and import the bundle again"
+                )
+            added = _runs_added_since(replayed, existing_obj)
+            if added:
+                raise ParityVerifyError(
+                    f"Result verification failed: {out_p} was graded before run "
+                    f"{', '.join(added)} was added: grade again. {regrade_how()}"
+                )
+            # An import never brings the cited runs. If it needs them here, its files were edited.
+            missing = (
+                []
+                if _came_from_an_import(out_p, store)
+                else _cited_runs_missing(
+                    replayed, existing_obj, cat_dir, store, record_id, portable_context
+                )
+            )
+            if missing:
+                raise ParityRunsMissingError(
+                    f"Result verification failed: {out_p} cites run {', '.join(missing)}, which is "
+                    f"neither in the catalog used here ({cat_dir}) nor in a readable receipt. "
+                    "Do not grade again without it. Use the catalog that holds it (--catalog-dir, or "
+                    "catalog_dir in the project's .bth.toml), or bring it here with `bth bundle "
+                    "export` and `bth bundle import`; for a run from parity-run, ingest its bundle "
+                    "again (`bth parity ingest`), then grade and register the new result, because an "
+                    "ingest dates the evidence anew. If it is lost, run the cell again, then grade and "
+                    "register the new result"
+                )
+            if portable_context is None and (
+                unheld := _supersessions_not_held(replayed, existing_obj, cat_dir)
+            ):
+                first = unheld[0]
+                options = "".join(
+                    f" --{flag} {shlex.quote(str(value))}"
+                    for flag, value in (
+                        ("decl-path", dpath),
+                        ("parity-store", parity_store),
+                        ("catalog-dir", catalog_dir),
+                    )
+                    if value is not None
+                )
+                raise ParityVerifyError(
+                    f"Result verification failed: {out_p} leaves out run {', '.join(unheld)} as "
+                    f"superseded, and the supersession of that run is not in the catalog used here "
+                    f"({cat_dir}). Use the catalog that holds it (--catalog-dir, or catalog_dir in "
+                    "the project's .bth.toml), or record it again, once for each such run: "
+                    f"`bth parity supersede --record {record_id} --from-run {first} --to-run <the "
+                    f"run that replaced it> --reason <why>{options}`; then run this command again"
+                )
+        if inputs_problem:
+            raise ParityVerifyError(inputs_problem)
+        excused = eff_withheld_shas | set(imported_withheld_reasons(out_p, store.root))
+        held = held_in(existing_obj)
+        if portable_context is None and named_now - held:
+            # Recorded as not held, but another result of this record says that it was.
+            held |= _held_before(store, dpath, record_id, out_p)
+        if lost := lost_inputs(store, named_now, held, excused):
+            raise ParityVerifyError(f"Result verification failed for {out_p}: " + "\n".join(lost))
+        _refuse_edited_stamp(
+            store,
+            record_id=record_id,
+            decl_sha=decl_sha,
+            stored=existing_obj,
+            stored_bytes=existing_bytes,
+            stored_path=out_p,
+        )
+        registration_note: str | None = None
+        if portable_context is None:
+            from bathos.parity.registered import (
+                not_registered_note,
+                register_command,
+                registered_results,
+            )
+
+            if registered := registered_results(store, record_id, decl_sha):
+                registration_note = (
+                    not_registered_note(
+                        store,
+                        registered,
+                        hashlib.sha256(existing_bytes).hexdigest(),
+                        out_p,
+                        register_command(dpath, out_p, store.root, catalog_dir),
+                    )
+                    or None
+                )
+        env_only_note: str | None = None
+        env_only_diffs: list[dict[str, Any]] = []
+        if replayed_bytes != existing_bytes:
+            changed = _env_evidence_differences(replayed, existing_obj)
+            if changed:
+                raise ParityVerifyError(
+                    f"Result verification failed: {changed[0]}; regenerated bytes differ from {out_p}"
+                    "\nIf another catalog or store graded this result, use that one (--catalog-dir, "
+                    "--parity-store). Otherwise the file was edited, or the evidence, a setting or a "
+                    "rule changed since. "
+                    + (
+                        "Import the bundle again."
+                        if _came_from_an_import(out_p, store)
+                        else regrade_how()
+                    )
+                    + _withheld_note(out_p, store.root)
+                )
+            if env_only:
                 env_only_diffs = environment_differs_list(env_diffs)
                 env_only_note = environment_note(env_only_diffs)
                 if not reexecute:
@@ -8189,6 +8636,8 @@ def grade_parity_record(
                         environment_note=env_only_note,
                         environment_differs=env_only_diffs,
                         stored_result=existing_obj,
+                        input_notes=notes,
+                        registration_note=registration_note,
                         skipped_cells=tuple(sorted(skipped_cells_list)),
                     )
             else:
@@ -8204,7 +8653,16 @@ def grade_parity_record(
                 if env_diffs:
                     listed = "; ".join(f"{field} {rep} vs {rec}" for field, rep, rec in env_diffs)
                     message += f"\nSecondary, not the cause: environment also differs ({listed})"
-                raise ParityVerifyError(message + _withheld_note(out_p, store.root))
+                withheld = _withheld_note(out_p, store.root)
+                if not withheld and "egrade" not in message:
+                    message += (
+                        "\nThe file was edited, or the evidence, a setting or a rule changed since. "
+                    ) + (
+                        "Import the bundle again."
+                        if _came_from_an_import(out_p, store)
+                        else regrade_how()
+                    )
+                raise ParityVerifyError(message + withheld)
         if reexecute:
             reg_sha_re = reexec_meta.get("registered_sha")
             reexec_payload, all_matched = run_reexecution(
@@ -8239,6 +8697,8 @@ def grade_parity_record(
                 environment_note=env_only_note,
                 environment_differs=env_only_diffs,
                 stored_result=existing_obj,
+                input_notes=notes,
+                registration_note=registration_note,
                 skipped_cells=tuple(sorted(skipped_cells_list)),
             )
         return GradeResult(
@@ -8248,6 +8708,8 @@ def grade_parity_record(
             grade_run_id=None,
             verified=True,
             stored_result=existing_obj,
+            input_notes=notes,
+            registration_note=registration_note,
             skipped_cells=tuple(sorted(skipped_cells_list)),
         )
 
@@ -8270,6 +8732,9 @@ def grade_parity_record(
         baseline_stored_result = None
 
     effective_as_of = as_of or datetime.now(UTC).isoformat()
+    fresh_stages = current_stages()
+    stage_folder = local_mode_state_dir(mode_state_dir, start_dir=dpath.parent)
+    named_now = set()
     payload = _build_result_payload(
         declaration=declaration,
         decl_path=dpath,
@@ -8284,7 +8749,7 @@ def grade_parity_record(
         declared_cell_runs=cell_runs or {},
         expected_project_slug=expected_project_slug,
         as_of=effective_as_of,
-        gate_stages=effective_gate_stages,
+        gate_stages=fresh_stages,
         comparison_backend=fresh_backend,
         overlay_hooks=overlay_hooks,
         context_hooks=context_hooks,
@@ -8292,6 +8757,16 @@ def grade_parity_record(
         judgement_mark=judgement_mark,
         portable_context=portable_context,
         stored_result=baseline_stored_result,
+        named_inputs_out=named_now,
+    )
+    # A regrade writes a new version, and what an earlier one held stays held.
+    earlier = _held_before(store, dpath, record_id, out_p) if named_now else set()
+    payload["grade_inputs"].update(input_record(store, named_now, earlier))
+    # A grade does not need an input's bytes for its numbers: it says so and does not fail.
+    excused = set(imported_withheld_reasons(out_p, store.root))
+    notes = tuple(n for n in (not_held_note(payload),) if n) + tuple(
+        f"{line} (--verify and register refuse this result until then)"
+        for line in lost_inputs(store, named_now, held_in(payload), excused)
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)
@@ -8355,6 +8830,8 @@ def grade_parity_record(
         result=payload,
         grade_run_id=grade_run_id,
         verified=False,
+        gate_stage_folder=str(stage_folder) if stage_folder else None,
+        input_notes=notes,
     )
 
 

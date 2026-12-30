@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from bathos.campaigns import ensure_base_tables
 from bathos.index import catalog_readable, connect_read
 from bathos.runlog.mode import is_log_mode
 from bathos.schema import CURRENT_SCHEMA_VERSION
@@ -926,6 +928,7 @@ def sprint_audit(hours: int = 24) -> dict:
     from bathos.config import list_registered_projects
 
     projects = list_registered_projects()
+    parity_replays: dict[tuple[str, ...], str] = {}  # one replay per record in this audit
     audit_results: dict = {}
     warnings: list[str] = []
 
@@ -945,6 +948,8 @@ def sprint_audit(hours: int = 24) -> dict:
         # being read, not a per-project drift risk this check exists for.
         if not is_log_mode(catalog_dir):
             try:
+                with contextlib.suppress(Exception):  # the read below reports what is wrong
+                    ensure_base_tables(catalog_dir)  # parity alone may have created bathos.db
                 db_check = connect_read(catalog_dir, read_only=True)
                 version_rows = db_check.execute(
                     "SELECT value FROM _schema_meta WHERE key = 'warm_version'"
@@ -1265,7 +1270,13 @@ def sprint_audit(hours: int = 24) -> dict:
                     if not has_reference_parity:
                         continue
 
-                    parity_result = parity_confound_check(abs_claim_path, db, campaign_id=cid)
+                    parity_result = parity_confound_check(
+                        abs_claim_path,
+                        db,
+                        campaign_id=cid,
+                        catalog_dir=catalog_dir,
+                        replays=parity_replays,
+                    )
                     uncontrolled = [
                         c
                         for c in parity_result.get("confounds", [])
@@ -1279,6 +1290,8 @@ def sprint_audit(hours: int = 24) -> dict:
                             regime_detail = f" [regime scope-differs: {'; '.join(mismatches)}]"
                         elif mismatches:
                             regime_detail = f" [{'; '.join(mismatches)}]"
+                        elif confound.get("flag_reasons"):
+                            regime_detail = f" [{'; '.join(map(str, confound['flag_reasons']))}]"
                         anomalies.append(
                             f"Confirmation campaign '{cname}' ({cid[:8]}) has "
                             f"uncontrolled reference_parity confound "

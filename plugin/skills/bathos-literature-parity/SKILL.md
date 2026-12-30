@@ -122,6 +122,8 @@ In practice: if Phase 3 or 4 identifies a potential defect (e.g., "the method is
 
 **Why this matters:** The Zeinaty 2026 case in `asr` caught a mechanism-nullifying bug via this discipline: the paper's metric readout was mathematically invariant to the core mechanism (it contributed exactly zero to the reported result). Three sprints of unit tests missed this; an invariant-test specification locked in by orchestrator re-derivation found it immediately.
 
+**When the baseline runs against a live or sealed reference in a parity record,** read "Showing that the port ran its own code", "A live reference" and "Input shapes" in **porting-with-parity** (`references/declaring-a-port.md`): what to record so that the cell can pass.
+
 ## Integration with claim-tier gates
 
 Once a parity run completes successfully:

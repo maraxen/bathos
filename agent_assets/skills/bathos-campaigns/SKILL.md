@@ -227,17 +227,15 @@ for fig in manifest.figures:
 
 ```bash
 bth lineage <run-id>
-bth lineage <run-id> --format prov
+bth lineage <run-id> --graph
 ```
 
-Shows parent-child run relationships. `--format prov` outputs W3C PROV-JSON annotated with validity metadata:
+Prints W3C PROV-JSON (there is no format option) annotated with validity metadata. `--graph` follows every parent edge instead of the single parent chain; `--depth` limits the hops.
 - Attaches `bth:validity_state`, `bth:validity_reason`, and `bth:estimand_marker` to each entity.
 - Emits `prov:wasInvalidatedBy` links for runs in `void` or `affected` states.
 - Emits `prov:wasRevisionOf` links for `superseded` runs pointing to their replacement successor run.
 
-**Note:** `--format dot` is listed in `--help` but is **not actually implemented** — it errors with 'dot format not yet implemented' (exit 1). Only `text` and `prov` currently work.
-
-**Multi-parent DAG:** `bathos.provenance.format_prov_json` supports multi-parent DAG lineage via a `run_parent_edges` parameter, but neither `bth lineage --format prov` nor the `lineage_prov` MCP tool currently passes it in — today's PROV output is always single-parent. See **bathos-rigor-gates** for the library-only multi-parent API (`bathos.campaign_edges`).
+**Multi-parent DAG:** `bathos.provenance.format_prov_json` also takes a `run_parent_edges` parameter; for the library-only multi-parent API (`bathos.campaign_edges`) see **bathos-rigor-gates**.
 
 ### Citation String
 
@@ -385,6 +383,10 @@ hypothesis_ids = ["H_main_effect", "H_null_misspec"]      # cross-ref to [[hypot
 **Authoring via typed payload:** `ConfoundPayload` accepts a flat `reference_parity_regime` dict (e.g. `{"multichain": True, "scored_scope": "all"}`), which renders to `[confounds.reference_parity.regime]`. Pass `--campaign-id` to `bth claim validate` (or `campaign_id=` to MCP `claim_validate`) to verify regime compatibility against all active production runs in the campaign.
 
 **Distinction between sidecar and parity manifest:** Declare per-run `[parity.regime]` in `<script-stem>.bth.toml` (not `parity.bth.toml`, which configures the 5-phase C2 protocol inputs). `bth campaign attest-parity` (F4), `bth campaign conclude` (F2), and `bth sprint-audit` Signal 13 fail closed (`scope-differs`) when an attested parity run omits or narrows an active production regime axis. If the parity run's sidecar declares `[port_provenance]` (`#2314`, WP22), `bth cite` and `claim.py` surface `port_provenance` with the reminder **"parity proves behaviour, never independence"**, fail closed on upstream `revision` mismatches against `[confounds.reference_parity]`, and refuse independence/`clean_room` claims contradicted by `relationship` or `read_upstream_source = true`.
+
+**A parity record must still verify.** `bth campaign attest-parity`, `bth claim validate`, `bth campaign conclude` and `bth sprint-audit` (and the MCP tools) replay the cited result as `bth parity grade --verify` does, each time. If the result, a cited run, a manifest, the weights or stored arrays changed, or newer evidence is not graded yet, the claim has no support, also when it was attested before. The same holds when the replay cannot run here: missing runs, or a result graded by another bathos version. Follow the advice in the message; usually that is grading again and registering the result. Run these commands with the catalog that holds the cited runs (`--catalog-dir`, or `catalog_dir` in `.bth.toml`).
+
+**The cited result must be the registered one.** The same commands compare its sha256 with the registration in the store's ledger. After a grade or a regrade, run `bth parity register <declaration>` before you bind a claim to it. A record chained to others needs each base to verify as well, so an imported chain needs the bundles of its bases too. Import the whole chain first, then register; a base that you import with `--out-dir` must be registered too. A record with `[parity] control = true` never supports a claim.
 
 **A parity record with required cells that never ran is refused.** A `parity_record` whose graded result has required cells with verdict `not_run` (`partial (N not run)`) cannot back a claim, whatever its clause result says. `bth campaign attest-parity` (and MCP `claim_attest_parity`) refuse it; `bth claim validate` and `parity_confound_check` report it as uncontrolled; `bth campaign conclude` downgrades a confirmation or sequential campaign to `confounded` (exploration mode only warns). Coverage that is partial only because knobs are uncovered is not refused. A `decision_scope` does not exempt a missing cell. Stored grades do not change, so a claim that already cites such a record is flagged at its next validate. To clear it, run the missing cells, grade again, and register the new result.
 

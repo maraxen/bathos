@@ -253,6 +253,7 @@ def test_refusals_a_passing_per_input_use_tolerated_are_named(
     assert len(result["cells"][0]["port_refused_inputs"]) == refused
     jsonschema.validate(instance=result, schema=load_schema("parity_result.v1.json"))
     # A cell of 0.24.0 does not say which side refused.
+    result["grader_version"] = "0.24.0"
     del result["headline_counts"]
     for cell in result["cells"]:
         del cell["port_refused_inputs"]
@@ -264,7 +265,8 @@ def _record(value: str, *, not_run: int = 0, not_covered: int = 0, **extra: Any)
         "result": {"value": value},
         "coverage": {"not_run": not_run, "not_covered": not_covered},
     }
-    return {"clauses": [{"axes": axes}], **extra}
+    # A grader older than every key that these fragments lack.
+    return {"grader_version": "0.23.0", "clauses": [{"axes": axes}], **extra}
 
 
 @pytest.mark.parametrize(

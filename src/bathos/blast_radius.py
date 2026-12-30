@@ -669,9 +669,8 @@ def _campaign_read_warning(exc: duckdb.Error) -> str:
     )
 
 
-#: list_runs()/check_runs() require an int limit (no "unbounded" sentinel) and build
-#: their SQL with no ORDER BY, so the default limit=50 silently drops an ARBITRARY
-#: subset of runs on any catalog above 50 rows -- not "the 50 most recent". That is
+#: list_runs()/check_runs() require an int limit (no "unbounded" sentinel), so the
+#: default limit=50 silently drops every run but the 50 most recent. That is
 #: exactly the multi-project, many-run scale bathos is designed for (CLAUDE.md:
 #: "a single researcher across 10+ projects"), and for a tool whose entire purpose is
 #: "did I miss a run this bug affects", silent truncation is a false-negative machine,

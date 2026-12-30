@@ -40,6 +40,7 @@ from bathos.parity.badge import display_badge
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
+from bathos.parity.evidence_pins import not_pinned_lines
 from bathos.parity.graded_by import (
     current_stamp,
     describe,
@@ -81,6 +82,7 @@ from bathos.parity.report import (
     ParityReportVerifyError,
     _discover_companion_decl_path,
     _discover_companion_result_path,
+    load_pinned_audit,
     verify_parity_report,
 )
 from bathos.parity.schema import canonical_json, is_sha256_hex, parse_base_record_ref
@@ -450,10 +452,10 @@ def not_checked_lines(
     parity_store: Path | str | None = None,
     start_dir: Path | str | None = None,
 ) -> list[str]:
-    """What a check of an imported record could not cover, in the words ``parity import`` uses.
+    """What a check of a record could not cover, in the words ``parity import`` uses.
 
-    *record_file* is the record's result or report. Empty for a record this store graded
-    itself, and for an import that sent everything.
+    *record_file* is the record's result or report. For any record, the evidence files its grade
+    did not pin; for an imported one, also what the exporter did not send.
     """
     store, _ = require_parity_store(
         explicit=parity_store, start_dir=resolve_start_dir(Path(start_dir or record_file))
@@ -463,13 +465,37 @@ def not_checked_lines(
 
 def not_checked_in_store(record_file: Path | str, store_root: Path | str) -> list[str]:
     """:func:`not_checked_lines` for a caller that has the store already."""
+    unpinned = not_pinned_lines(_result_of(Path(record_file), Path(store_root)))
     found = _import_beside(record_file, store_root)
     if found is None:
-        return []
+        return unpinned
     record_dir, manifest = found
     lines = [WEIGHTS_NOT_CHECKED] if weights_not_checked(record_dir, manifest) else []
     line = withheld_line(manifest)
-    return lines + ([line] if line else [])
+    return lines + ([line] if line else []) + unpinned
+
+
+def _result_of(record_file: Path, store_root: Path) -> dict[str, Any]:
+    """The result in *record_file*, or the one that the report in it names; else empty."""
+    try:
+        obj = json.loads(record_file.read_bytes())
+        if not isinstance(obj, dict) or "grade_inputs" in obj:
+            return obj if isinstance(obj, dict) else {}
+        sha = str(obj.get("result_sha256") or "").lower()
+        store = ParityStore(store_root)
+        folder = record_file.parent
+        twin = folder / record_file.name.replace(".report.json", ".result.json")
+        # The likely places first: a folder of many records is hashed only when they fail.
+        for path in (twin, *(() if store.has(sha) else folder.glob("*.parity.result.json"))):
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == sha:
+                raw = path.read_bytes()
+                break
+        else:
+            raw = store.get_bytes(sha)
+        result = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    return result if isinstance(result, dict) else {}
 
 
 def imported_withheld_reasons(record_file: Path | str, store_root: Path | str) -> dict[str, str]:
@@ -1468,6 +1494,17 @@ def export_portable_record(
             store_rel_path=rel,
         )
 
+    # The audit the report pins: the importer replays the report with it, whatever it audits itself.
+    pinned_audit = report_obj.get("audit")
+    audit_sha = pinned_audit.get("audit_sha256") if isinstance(pinned_audit, Mapping) else None
+    if isinstance(audit_sha, str) and is_sha256_hex(audit_sha) and audit_sha not in cas_shas:
+        audit_bytes, audit_obj = load_pinned_audit(store, record_id, audit_sha)
+        if _sha256_bytes(audit_bytes) != audit_sha:  # read from audits/: rebuild the blob
+            body = {k: v for k, v in audit_obj.items() if k != "audit_sha256"}
+            audit_bytes = (canonical_json(body) + "\n").encode("utf-8")
+        rel = f"{audit_sha[:2]}/{audit_sha}"
+        _add_member(tar_path=f"store/{rel}", data=audit_bytes, kind="cas_blob", store_rel_path=rel)
+
     # Extra store files (index files, bounded ledger/judgement parquets)
     for rel in sorted(extra_store_files):
         data, kind = extra_store_files[rel]
@@ -1550,6 +1587,7 @@ def export_portable_record(
         "absent_members": len(absent_entries),
         "weights_included": bool(weights_manifest_obj["included"]),
         "verified": bool(verify_info.get("verified")),
+        **({"not_checked": gaps} if (gaps := verify_info.get("not_checked")) else {}),
     }
 
 
@@ -2133,6 +2171,7 @@ def _import_portable_record(
         unrepeatable_checks.append(WEIGHTS_NOT_CHECKED)
     if named_withheld := withheld_line(manifest):
         unrepeatable_checks.append(named_withheld)
+    unrepeatable_checks.extend(not_pinned_lines(result_obj))
     if skipped_cells:
         unrepeatable_checks.append(
             f"array replay skipped (no replay claimed) for {len(skipped_cells)} cell(s) "
