@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import types
 from collections.abc import Callable
@@ -169,3 +170,39 @@ def test_a_function_from_nowhere_stays_a_limit(
         "it ran not_loaded.fast, from no repository or installed package"
     ]
     assert "origin" not in record["entry"] or record["entry"]["origin"]["kind"] == "unknown"
+
+
+def _hashes(source: dict[str, Any]) -> dict[str, list[str]]:
+    return source["compiled"]
+
+
+def test_source_and_built_file_are_both_kept(built: dict[str, Any]) -> None:
+    record = _record(Compiled("pkg/_fast.pyx", "pkg._fast", {"__file__": str(built["so"])}), 1.0)
+    [source] = [s for s in _run(record)["sources"] if s.get("commit") == built["head"]]
+    pyx = hashlib.sha256((built["root"] / "src/pkg/_fast.pyx").read_bytes()).hexdigest()
+    assert _hashes(source) == {pyx: [hashlib.sha256(b"made up").hexdigest()]}
+    assert source["files"] == {pyx: "src/pkg/_fast.pyx"}
+
+
+@pytest.mark.parametrize("ships", [True, False])
+def test_an_installed_extension(tmp_path: Path, ships: bool) -> None:
+    """Its source is known only when the package ships it."""
+    site = tmp_path / "site-packages"
+    (site / "pkg").mkdir(parents=True)
+    (site / "pkg-1.0.dist-info").mkdir()
+    (site / "pkg-1.0.dist-info/METADATA").write_text(
+        "Metadata-Version: 2.1\nName: pkg\nVersion: 1.0\n"
+    )
+    (site / "pkg-1.0.dist-info/RECORD").write_text("pkg/_fast.so,,\npkg/_fast.pyx,,\n")
+    (site / "pkg/_fast.so").write_bytes(b"made up")
+    if ships:
+        (site / "pkg/_fast.pyx").write_text("def fast(x): return x\n")
+    record = _record(
+        Compiled("pkg/_fast.pyx", "pkg._fast", {"__file__": str(site / "pkg/_fast.so")}), 1.0
+    )
+    [source] = [s for s in _run(record)["sources"] if s.get("name") == "pkg"]
+    so = hashlib.sha256(b"made up").hexdigest()
+    if ships:
+        assert list(_hashes(source).values()) == [[so]]
+    else:
+        assert _hashes(source) == {so: []}

@@ -16,7 +16,6 @@ through unchanged. A failure while recording becomes a ``failed:<reason>`` value
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -31,7 +30,7 @@ import sys
 import sysconfig
 import warnings
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -191,9 +190,10 @@ def _array_digest(value: Any) -> str:
 
 #: Arrays of one returned value whose digests a record of the reference keeps.
 MAX_OUTPUT_ARRAYS = 1024
-#: Values looked at inside one returned value, and scalars of one list that are also kept one by one.
+#: Values looked at inside one returned value.
 _MAX_OUTPUT_VALUES = 16 * MAX_OUTPUT_ARRAYS
-_MAX_LIST_SCALARS = 64
+#: Texts of one list that are also kept one by one.
+_MAX_LIST_TEXTS = 64
 #: A list of more scalars is not kept as one array.
 _MAX_LIST_ITEMS = 1 << 20
 _SCALARS = {float: "<f8", int: "<i8", bool: "|b1"}
@@ -245,22 +245,35 @@ def _scalars_digest(value: Any, kind: Any) -> str:
     return canonical_array_digest(raw.dtype, raw.shape, raw.data)
 
 
-def output_arrays(result: Any) -> dict[str, Any]:
+def _is_row(value: Any) -> bool:
+    """Whether an item of a list is a number or a row of numbers: a part of that list, no output."""
+    if isinstance(value, (list, tuple)):
+        return _list_scalars(value)[0] is not None
+    if isinstance(value, str):
+        return False
+    return isinstance(value, (bool, int, float)) or getattr(value, "shape", None) == ()
+
+
+def output_arrays(result: Any, inputs: Collection[str] = ()) -> dict[str, Any]:
     """The digest of each array inside *result*, as a sealed dump would store that array.
 
     ``output_sha256`` is one digest for the whole value, so it cannot tell whether an array of a
-    returned tuple, mapping or dataclass is the one that a dump holds. The outer values come first.
-    ``partial`` means that something was left out: an unknown type, a device array or a long value.
+    returned tuple, mapping or dataclass is the one that a dump holds. A list counts as one array.
+    Below a list only arrays and text count, not numbers and rows, whatever holds them. Outer values
+    come first. ``partial`` means that something was left out: an unknown type, a device array or a
+    long value; ``truncated`` that there were too many. ``inputs`` lists those of the digests in
+    *inputs*, which the call was given.
     """
     found: dict[str, None] = {}
     whole = True
-    queue: deque[Any] = deque([result])
+    truncated = False
+    queue: deque[tuple[Any, bool]] = deque([(result, False)])  # with whether it is below a list
     seen: set[int] = set()
     left = _MAX_OUTPUT_VALUES
     while queue:
-        value = queue.popleft()
+        value, listed = queue.popleft()
         if len(found) >= MAX_OUTPUT_ARRAYS or left <= 0:
-            whole = False
+            whole, truncated = False, True
             break
         left -= 1
         inner: Any = ()
@@ -272,7 +285,9 @@ def output_arrays(result: Any) -> dict[str, Any]:
                     whole = False
                     continue
                 seen.add(id(value))
-            if isinstance(value, (StringArray, RawArray)) or hasattr(value, "dtype"):
+            if listed and _is_row(value):
+                whole = False
+            elif isinstance(value, (StringArray, RawArray)) or hasattr(value, "dtype"):
                 found[_stored_digest(value)] = None
             elif isinstance(value, (bool, int, float, str)):
                 kind = next(k for k in (bool, int, float, str) if isinstance(value, k))
@@ -281,25 +296,35 @@ def output_arrays(result: Any) -> dict[str, Any]:
                 inner = value.values()
             elif isinstance(value, (list, tuple)):
                 kind, count = _list_scalars(value)
-                if kind is None:
-                    inner = value
-                else:
-                    with contextlib.suppress(ValueError):  # not rectangular
+                inner = value
+                if isinstance(value, list):
+                    listed = True
+                    inner = [v for v in value if not _is_row(v)]
+                    whole = whole and (kind is not None or len(inner) == len(value))
+                if kind is not None:
+                    try:
                         found[_scalars_digest(value, kind)] = None
-                    if count <= _MAX_LIST_SCALARS:
-                        inner = value
-                    else:
+                    except ValueError:  # not rectangular
                         whole = False
+                    if count > _MAX_LIST_TEXTS:
+                        inner, whole = (), whole and kind is not str
             elif dataclasses.is_dataclass(value) and not isinstance(value, type):
                 inner = [getattr(value, f.name) for f in dataclasses.fields(value)]
             else:
                 whole = False
             room = _MAX_OUTPUT_VALUES - len(queue)
-            whole = whole and len(inner) <= room
-            queue.extend(itertools.islice(inner, max(room, 0)))
+            if len(inner) > room:
+                whole, truncated = False, True
+            queue.extend((v, listed) for v in itertools.islice(inner, max(room, 0)))
         except Exception:  # noqa: BLE001 - recording never fails the wrapped call
             whole = False
-    return {"status": "measured" if whole else "partial", "sha256s": list(found)}
+    given = [sha for sha in found if sha in inputs]
+    return {
+        "status": "measured" if whole else "partial",
+        "sha256s": list(found),
+        **({"truncated": True} if truncated else {}),
+        **({"inputs": given} if given else {}),
+    }
 
 
 def _extract_output_shape(value: Any) -> list[int] | dict[str, Any] | None:
@@ -634,6 +659,13 @@ def _runtime_complete(snapshot: Mapping[str, Any]) -> bool:
     return True
 
 
+def _position(code: Any) -> str:
+    """Line and column of a function's code: all lambdas of a file have one name."""
+    # The first instructions carry no column.
+    column = next((c for *_lines, c, _end in code.co_positions() if c), 0)
+    return f"{code.co_firstlineno}:{column}"
+
+
 def _entry_identity(entry: Any) -> dict[str, Any]:
     """Qualified name, stored defining path and its content hash. Never raises.
 
@@ -660,8 +692,10 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         if not source:
             return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
         path = path_for_record(str(source))
+        code = getattr(entry, "__code__", None)
         return {
             "qualname": name,
+            **({"at": _position(code)} if code is not None and "<lambda>" in name else {}),
             "file": path,
             "file_sha256": _safe(lambda: _file_sha256(Path(source))),
             "origin": source_origin(str(source)),
@@ -1180,7 +1214,9 @@ class CompareCallSession:
         else:
             rng_cm = nullcontext(None)
 
-        watch = CodeWatch()
+        reference = self.side == "reference"
+        given = output_arrays((args, kwargs))["sha256s"] if reference else ()
+        watch = CodeWatch(changes=reference)
         files = FileWatch() if self.side == "ours" else None
         try:
             with rng_cm as rng_session, files or nullcontext(), watch:
@@ -1220,7 +1256,7 @@ class CompareCallSession:
                 output_sha256=_safe(lambda: digest_value(result)),
                 output_shape=out_shape,
                 rng_check=rng_payload,
-                arrays=output_arrays(result) if self.side == "reference" else None,
+                arrays=output_arrays(result, given) if reference else None,
             )
         return result
 

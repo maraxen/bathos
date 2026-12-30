@@ -1969,6 +1969,22 @@ def _compared_dump_members(
     return found & set(members)
 
 
+def _stored_dump_array(
+    store: ParityStore,
+    ref_entry: Mapping[str, Any],
+    cache: dict[str, dict[str, np.ndarray | StringArray]],
+    key: str,
+) -> np.ndarray | StringArray | None:
+    """One array of the declared sealed dump, or None when the dump cannot be read."""
+    sha = str((ref_entry.get("identity") or {}).get("dump_sha256") or "").strip().lower()
+    if sha not in cache:
+        try:
+            cache[sha] = load_sealed_dump_arrays(store, sha)
+        except Exception:  # noqa: BLE001 - the cell's own evaluation reports what is wrong
+            return None
+    return cache[sha].get(key)
+
+
 def _evaluate_per_input_manifest(
     *,
     manifest: Mapping[str, Any],
@@ -4326,6 +4342,7 @@ def _evaluate_cell(
                 dump=dump,
                 run_commit=str(getattr(runs_by_id[str(m["run_id"])], "git_hash", "") or ""),
                 compared=_compared_dump_members(m, plan_cell, dump),
+                stored=lambda key: _stored_dump_array(store, ref_entry, sealed_dump_cache, key),
             )
             for m in usable_manifests
         ]
