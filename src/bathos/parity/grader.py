@@ -37,7 +37,7 @@ from typing import Any
 import numpy as np
 
 from bathos.archived_items import read_archived_item_fragments
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.errors import (
     ParityEvidenceChangedError,
@@ -96,6 +96,7 @@ from bathos.parity.evidence_pins import (
     RECEIPT_ADVICE,
     control_problems,
     evidence_file_pins,
+    newer_controls,
     not_pinned_lines,
     pins_problem,
     receipt_problems,
@@ -7984,6 +7985,45 @@ def _runs_added_since(replayed: Mapping[str, Any], recorded: Mapping[str, Any]) 
     return sorted(named(replayed) - named(recorded))
 
 
+def _holds(path: Path, sha: str) -> bool:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == sha
+    except OSError:
+        return False
+
+
+def _of_later_declaration(
+    run_id: str,
+    store: ParityStore,
+    record_id: str,
+    decl_sha: str,
+    catalog_dir: Path | None,
+    portable_context: PortableReplayContext | None,
+) -> bool:
+    """Whether a control run belongs to a declaration that replaced *decl_sha* later.
+
+    The record's versions share one folder of controls. A run that names no declaration counts for
+    the later one if it started after that was declared; when nothing can tell, it does not.
+    """
+    ledger = {e.entry_id: e for e in readable_entries(store.root)}
+    declared = sorted(
+        (e for e in ledger.values() if e.record_id == record_id and e.kind == KIND_DECLARATION),
+        key=lambda e: e.entry_id,
+    )
+    shas = [str(e.declaration_sha256).lower() for e in declared]
+    if decl_sha not in shas:
+        return False
+    later = declared[len(shas) - shas[::-1].index(decl_sha) :]
+    if not later:
+        return False
+    run = _load_runs_by_id(catalog_dir, [run_id], portable_context=portable_context).get(run_id)
+    if run is None:
+        return False
+    if named := str(run.declaration_blob_sha256 or "").lower():
+        return named in {str(e.declaration_sha256).lower() for e in later}
+    return run_vs_entry(run, later[0], ledger, store.root).value == AFTER
+
+
 def _came_from_an_import(path: Path, store: ParityStore) -> bool:
     """Also for a file edited since ``parity import --out-dir``, whose marker no longer matches."""
     from bathos.parity.history import IMPORT_MARKER_SUFFIX, is_imported_file
@@ -8406,12 +8446,12 @@ def grade_parity_record(
                 f"Result JSON at {out_p} has no grade_inputs.{PINS_FIELD} for the evidence files it "
                 "used, so the file was edited or written by an unfinished build. " + regrade_how()
             )
+        # A replay context without an installed file: `parity import` checks a bundle.
+        in_bundle = portable_context is not None and not _came_from_an_import(out_p, store)
         if PINS_FIELD in recorded_inputs:
             if bad := pins_problem(recorded_inputs[PINS_FIELD]):
                 raise ParityVerifyError(f"Result JSON at {out_p} is not valid: {bad}")
             imported = _came_from_an_import(out_p, store)
-            # A replay context without an installed file: `parity import` checks a bundle.
-            in_bundle = portable_context is not None and not imported
             for problems, advice in (
                 (control_problems, CONTROL_ADVICE),
                 (receipt_problems, RECEIPT_ADVICE),
@@ -8587,6 +8627,27 @@ def grade_parity_record(
             stored_bytes=existing_bytes,
             stored_path=out_p,
         )
+        if newer := [
+            c
+            for c in newer_controls(store.root, declaration, existing_obj)
+            if not _of_later_declaration(
+                c.run_id, store, record_id, decl_sha, cat_dir, portable_context
+            )
+        ]:
+            advice = f"grade again. {regrade_how()}"
+            if portable_context is not None and not in_bundle:
+                advice = (
+                    "it does not count here. The bundle does not have that control: it was "
+                    "recorded in this store. To check the result as it was exported, import the "
+                    "bundle into another store: `bth parity import <bundle> --parity-store "
+                    "<new folder>`"
+                )
+            elif declaration_bytes is not None and not _holds(dpath, decl_sha):
+                advice = "it does not count"  # that file moved on: the caller says what to do
+            raise ParityVerifyError(
+                f"Result verification failed: {out_p} was graded before the negative control "
+                f"{'; '.join(map(str, newer))}: {advice}"
+            )
         registration_note: str | None = None
         if portable_context is None:
             from bathos.parity.registered import (
@@ -8821,7 +8882,7 @@ def grade_parity_record(
                 f"parity_store_layer:{store_res.source}",
             ],
         )
-        write_run(run, cat_dir)
+        record_run(run, cat_dir, cwd=dpath.parent)
         grade_run_id = run.id
 
     return GradeResult(

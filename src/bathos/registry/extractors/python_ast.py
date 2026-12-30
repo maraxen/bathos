@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
 from bathos.registry.models import KnobEntry, ReferenceSurface
@@ -1375,5 +1375,5 @@ def extract_knobs_run(
             f"extractor:{extractor.name}",
         ],
     )
-    write_run(run, cat_dir)
+    record_run(run, cat_dir)  # in the project of the caller, not in the checkout
     return surface, run.id

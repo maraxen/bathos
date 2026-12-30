@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
 from bathos.parity.store import require_parity_store, resolve_start_dir
@@ -394,7 +394,7 @@ def _record_tracked_proving_run(
             ),
         ],
     )
-    write_run(run, catalog_dir)
+    record_run(run, catalog_dir, cwd=repo_root if repo_root and repo_root.is_dir() else None)
 
 
 def run_proving_tests(

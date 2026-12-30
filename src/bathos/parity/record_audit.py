@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from bathos.anchor import register_anchor
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.errors import AuditUsageError, ParityVerifyError
 from bathos.git import capture_git_state
@@ -1947,7 +1947,7 @@ def _anchor_audit_record(
             ),
             tags=["parity_audit", f"record:{record_id}"],
         )
-        write_run(run, cat_dir)
+        record_run(run, cat_dir, cwd=anchor_dir)
         audit_run_id = run.id
     return audit_sha, history_file, pointer_file, audit_run_id, len(history_entries)
 

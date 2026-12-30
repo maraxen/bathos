@@ -73,6 +73,7 @@ from bathos.parity.store import (
     validate_safe_store_segment,
 )
 from bathos.query import list_runs
+from bathos.validate import read_run_result_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +192,8 @@ def _find_grade_run_id(
                 meta = {}
         elif isinstance(meta_raw, Mapping):
             meta = dict(meta_raw)
+        if f"record:{record_id}" in tags and "record_id" not in meta:
+            meta = read_run_result_metadata(run, catalog_dir)  # a logged run keeps it in its event
         out_paths = [str(p) for p in (getattr(run, "output_paths", None) or [])]
         matches_meta = meta.get("record_id") == record_id and meta.get("record_sha256") == decl_sha
         matches_tag = f"record:{record_id}" in tags and str(result_path) in out_paths

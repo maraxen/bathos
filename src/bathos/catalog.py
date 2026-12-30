@@ -5,7 +5,7 @@ import importlib.metadata
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -54,6 +54,66 @@ def write_run(run: Run, catalog_dir: Path) -> None:
 
     # Emit telemetry event
     event("catalog.write_parquet", path=str(target), rows=1, duration_ms=int(duration_ms))
+
+
+def record_run(run: Run, catalog_dir: Path, *, cwd: Path | None = None) -> None:
+    """Record a run that bathos made itself, where this catalog keeps its runs.
+
+    Every caller that is not `bth run` goes through here, so that no one of them can write an
+    old-style file into a home that was switched to the run log. Classic mode: `write_run`.
+    Log mode: `run.started`, and `run.finished` unless *run* is still running; a finished run
+    whose start was recorded before gets the second event only.
+
+    *cwd* names the project whose log takes the run (default: the working directory). Never pass
+    a checkout of somebody else's code. A repository without a `.bth.toml` is no project: its
+    runs go to the log for runs without a project, and nothing is written into it.
+
+    Raises `OSError` when no log takes the run, as `write_run` does when it cannot write.
+    """
+    from bathos.runlog.emit import current_mode, unit_of_work
+
+    with unit_of_work(catalog_dir):
+        if current_mode():
+            _log_run(run, cwd)
+        else:
+            write_run(run, catalog_dir)
+
+
+#: Runs whose start this process recorded (`record_run` with status "running").
+_STARTED_HERE: set[str] = set()
+
+
+def _log_run(run: Run, cwd: Path | None) -> None:
+    from bathos.git_pin import ensure_bookkeeping_ignored
+    from bathos.runlog.emit import emit_event, run_event_data
+    from bathos.runlog.resolve import resolve_log_root
+
+    root = resolve_log_root(cwd)
+    if not root.unaffiliated:
+        if (root.main_root / ".bth.toml").is_file():
+            ensure_bookkeeping_ignored(root.main_root)  # the log must not make the tree dirty
+        else:
+            root = replace(root, unaffiliated=True)
+
+    def emit(kind: str, row: Run) -> None:
+        outcome = emit_event(kind=kind, entity=[run.id], data=run_event_data(row), log_root=root)
+        if not outcome.ok:
+            raise OSError(
+                f"run {run.id} ({run.command}) could not be recorded in the run log: "
+                f"{outcome.project_error}; {outcome.fallback_error}"
+            )
+
+    running = run.status == "running"
+    if running or run.id not in _STARTED_HERE:
+        emit(
+            "run.started",
+            replace(run, status="running", exit_code=-1, duration_s=0.0, outcome="", metadata="{}"),
+        )
+    if running:
+        _STARTED_HERE.add(run.id)
+    else:
+        emit("run.finished", run)
+        _STARTED_HERE.discard(run.id)
 
 
 def set_output_metadata(catalog_dir: Path, project_slug: str, run_id: str, value: str) -> None:

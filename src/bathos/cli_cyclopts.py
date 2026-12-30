@@ -6509,6 +6509,8 @@ def parity_history_cmd(
             )
             # The reason comes from an imported bundle: keep it on one line.
             print(_one_line(line))
+    if res["evidence_note"]:
+        print(res["evidence_note"])
 
 
 @parity_history_app.command(name="diff")

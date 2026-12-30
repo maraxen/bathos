@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1rc3] - Unreleased
+
+### Upgrading from 0.24.1rc2 or earlier
+- **If your catalog was switched to the run log, run `bth verify`.** Earlier versions, 0.24.0 included, wrote the runs of `bth parity grade`, `bth parity audit`, `bth registry extract`, `drift` and `prove`, and of the `@bth.experiment` decorator, as old-style files there. `bth verify` then exits 1 with `legacy_write_after_cutover`, and `bth show` does not find those runs. `bth migrate --import-legacy` copies them into the run log and deletes nothing (`--dry-run` shows what it would do). A second import adds nothing.
+- **If you recorded a negative control after you graded a result, grade that result again** and register it. `bth parity grade <declaration> --verify` says so and prints the commands.
+
+### Changed
+- **A negative control recorded after the grade ends the support of the result**, like a newer cells run. Before, a newer control that did not fail, that cited a failed run or whose call raised went unnoticed. Now `grade --verify`, `parity register`, `report build`, `report verify`, `parity export`, `campaign attest-parity` and `claim validate` refuse the older result, name the use and both runs, and print the commands to grade, report and register again. `campaign conclude` stores `confounded` instead of `success` and gives the same reason. A good newer control is refused too until you grade again. Not refused: the same control recorded again, a control that the declaration does not name, one of a use whose cells do not rest on it, and one that belongs to a later amendment of the declaration. For an imported result, a control recorded in the importing store has this effect too; import the bundle into another store to check it as it was exported.
+- `bth parity history` ends with one line that says that the list does not check the stored evidence, and names the command that does (`evidence_note` in `--json` and the MCP tool).
+
+### Fixed
+- **Every run that bathos records itself goes to the run log once the catalog was switched to it**, so `bth verify` passes and `show`, `ls`, `find`, `sql`, `sync --machine` and bundles have the run. The run of an extract or drift check is logged in the project you call it from, never in the checkout that it reads. In a repository without a `.bth.toml` it goes to the log for runs without a project. A run that no log can take is an error.
+- `bth verify` names the command that brings old-style records into the run log.
+- `bth repair --from-warm` no longer writes old-style files in log mode.
+
 ## [0.24.1rc2] - 2026-12-28
 
 ### Upgrading from 0.24.1rc1 or 0.24.0

@@ -24,6 +24,7 @@ import bathos.run_clock as run_clock
 import tests.test_parity_record_audit as audit_tests
 from bathos.catalog import write_run
 from bathos.cli_cyclopts import parity_grade_cmd
+from bathos.errors import ParityVerifyError
 from bathos.mcp import doctor_tool
 from bathos.parity.amend import amend_parity_record
 from bathos.parity.declare import declare_parity_record
@@ -133,7 +134,7 @@ def _verify(decl_path: Path, store: Path, cat: Path) -> Any:
 # --- Opus C1, C2: replay ----------------------------------------------------
 
 
-def test_verify_ignores_a_control_stored_after_the_grade(tmp_path, monkeypatch) -> None:
+def test_a_control_stored_after_the_grade_asks_for_a_new_grade(tmp_path, monkeypatch) -> None:
     repo, store, cat, decl_path, _ = _project(tmp_path, monkeypatch)
     declare_parity_record(decl_path, parity_store=store)
     _later()
@@ -141,7 +142,7 @@ def test_verify_ignores_a_control_stored_after_the_grade(tmp_path, monkeypatch) 
     amended_at = _Sim.now()
     _later()
     _run_and_manifest(repo, store, cat, decl_path)
-    first = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat)
+    grade_parity_record(decl_path, parity_store=store, catalog_dir=cat)
     _nc(
         store,
         cat,
@@ -150,7 +151,11 @@ def test_verify_ignores_a_control_stored_after_the_grade(tmp_path, monkeypatch) 
         stamp=amended_at + timedelta(seconds=30),
         jump_s=42.6,
     )
-    assert _verify(decl_path, store, cat).verified, first.result
+    # The replay still reads the control of the grade: the refusal is about the newer one only.
+    with pytest.raises(ParityVerifyError, match="recorded from run nc-later.*grade again"):
+        _verify(decl_path, store, cat)
+    again = grade_parity_record(decl_path, parity_store=store, catalog_dir=cat)
+    assert _verify(decl_path, store, cat).verified, again.result
 
 
 def test_an_imported_record_replays_with_the_grading_store_key(tmp_path, monkeypatch) -> None:

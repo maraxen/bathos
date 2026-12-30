@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import tomllib
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -1748,6 +1749,19 @@ def _collect_versions(
     return records, skips, sorted(declared - ledgered)
 
 
+def evidence_note(parity_store: Path | str | None, catalog_dir: Path | str | None) -> str:
+    """What a listing does not show: whether the evidence of its records is still there."""
+    options = "".join(
+        f" --{flag} {shlex.quote(str(value))}"
+        for flag, value in (("parity-store", parity_store), ("catalog-dir", catalog_dir))
+        if value
+    )
+    return (
+        "This list does not check the stored evidence of a record: "
+        f"`bth parity grade <declaration> --verify{options}` does."
+    )
+
+
 def query_parity_history(
     *,
     tool: str = "",
@@ -1822,6 +1836,7 @@ def query_parity_history(
         "ledger_note": ledger_gap_note(
             {rid for rid, _sha in unledgered if not want_rec or rid == want_rec}
         ),
+        "evidence_note": evidence_note(parity_store, catalog_dir) if filtered else "",
     }
 
 

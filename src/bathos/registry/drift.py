@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
 from bathos.parity.pins import diff_registry_surfaces, infer_registry_repo_and_pin
@@ -150,7 +150,7 @@ def _record_tracked_drift_run(
             f"drift_status:{record.status}",
         ],
     )
-    write_run(run, catalog_dir)
+    record_run(run, catalog_dir)  # in the project of the caller, not in the checkout
 
 
 def run_registry_drift(

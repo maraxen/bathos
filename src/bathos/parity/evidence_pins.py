@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +106,8 @@ def evidence_file_pins(
 def _bad_active_copy(folder: Path, name: str, run_ids: Collection[str]) -> str | None:
     """What is wrong with the active copy of the pinned snapshot *name*, if anything.
 
-    A control recorded again replaces the active copy, together with a snapshot of its own.
+    A control recorded again replaces the active copy, together with a snapshot of its own. That
+    is no damage, so it is not reported here: `newer_controls` says that the result is out of date.
     """
     stem = next(
         (name.removesuffix(f".{r}.json") for r in run_ids if name.endswith(f".{r}.json")), None
@@ -146,6 +148,78 @@ def control_problems(store_root: Path, record_id: str, inputs: Mapping[str, Any]
             )
         elif bad := _bad_active_copy(folder, name, run_ids):
             out.append(f"negative control: {bad}")
+    return out
+
+
+@dataclass(frozen=True)
+class NewerControl:
+    """An active control that is not the one a result was graded with."""
+
+    use_id: str
+    nc_id: str
+    run_id: str
+    graded_run_ids: tuple[str, ...]
+
+    def __str__(self) -> str:
+        name = f" ({self.nc_id})" if self.nc_id else ""
+        graded = (
+            f"graded with run {', '.join(self.graded_run_ids)}"
+            if self.graded_run_ids
+            else "graded without a control"
+        )
+        return f"of use '{self.use_id}'{name} was recorded from run {self.run_id} ({graded})"
+
+
+def _declared_controls(use: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """``(name, control)`` of each control of one declared use; a single one has no name."""
+    many = use.get("negative_controls")
+    if isinstance(many, (list, tuple)):
+        return [(str(c.get("id") or "").strip(), c) for c in many if isinstance(c, Mapping)]
+    one = use.get("negative_control")
+    return [("", one if isinstance(one, Mapping) else {})]
+
+
+def newer_controls(
+    store_root: Path, declaration: Mapping[str, Any], result: Mapping[str, Any]
+) -> list[NewerControl]:
+    """The active controls that *result* was not graded with, of the uses whose cells need one.
+
+    A grade reads the active control and recording one replaces it, so a different active control
+    was recorded after the grade: no clock is asked. The same control recorded again has the same
+    snapshot and is not listed, nor is one that no counted cell of the declaration uses.
+    """
+    inputs = result.get("grade_inputs") or {}
+    record_id = str(declaration["parity"]["record_id"])
+    folder = store_root / CONTROLS / validate_safe_store_segment(record_id, "record_id")
+    pinned = (inputs.get(PINS_FIELD) or {}).get(CONTROLS) or {}
+    graded_by_use = inputs.get("nc_run_ids_by_use") or {}
+    verdicts: dict[str, set[str]] = {}
+    for cell in result.get("cells") or ():
+        if isinstance(cell, Mapping):
+            verdicts.setdefault(str(cell.get("use_id")), set()).add(str(cell.get("verdict")))
+    out: list[NewerControl] = []
+    for use in declaration.get("use") or ():
+        use_id = str(use.get("id") or "")
+        controls = _declared_controls(use)
+        # As the control gate reads them: a failing cell rests on its control only when the
+        # control says which cells it must catch.
+        rests = {"pass", "inconclusive"}
+        if any(c.get("expect_cells") is not None for _, c in controls):
+            rests.add("fail")
+        if not verdicts.get(use_id, set()) & rests:
+            continue
+        graded = [str(r) for r in graded_by_use.get(use_id) or ()]
+        for nc_id, _control in controls:
+            stem = use_id.replace("/", "_") + (f"__{nc_id.replace('/', '_')}" if nc_id else "")
+            active = _json(folder / f"{stem}.json")
+            run_id = str(active.get("nc_run_id") or active.get("run_id") or "").strip()
+            if not run_id:
+                continue
+            # A control stored before snapshots were kept is pinned by its active file.
+            known = f"{stem}.{run_id}.json" in pinned or f"{stem}.json" in pinned
+            if not (known and run_id in graded):
+                before = [r for r in graded if f"{stem}.{r}.json" in pinned]
+                out.append(NewerControl(use_id, nc_id, run_id, tuple(before)))
     return out
 
 

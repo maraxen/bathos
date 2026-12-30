@@ -8,7 +8,7 @@ import time
 import warnings
 from pathlib import Path
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
 from bathos.schema import Run
@@ -51,7 +51,7 @@ def experiment(func):
             status="running",
         )
         catalog_dir.mkdir(parents=True, exist_ok=True)
-        write_run(run, catalog_dir)
+        record_run(run, catalog_dir, cwd=cwd)
 
         start = time.monotonic()
         exit_code = 0
@@ -69,7 +69,7 @@ def experiment(func):
                 exit_code=exit_code,
                 status=status,
             )
-            write_run(run, catalog_dir)
+            record_run(run, catalog_dir, cwd=cwd)
 
         return result
 

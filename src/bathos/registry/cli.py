@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 import cyclopts
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.errors import EXCEPTION_TO_CODE, ParityStoreError
 from bathos.git import capture_git_state
@@ -224,7 +224,7 @@ def _extract_with_plugin(
             f"extractor:{extractor.name}",
         ],
     )
-    write_run(run, cat_dir)
+    record_run(run, cat_dir)  # in the project of the caller, not in the checkout
     return surface, run.id
 
 

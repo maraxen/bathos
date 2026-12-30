@@ -431,6 +431,12 @@ def _actions_from_warm_only_runs(catalog_dir: Path) -> tuple[list[RepairAction],
     actions: list[RepairAction] = []
     warnings: list[str] = []
 
+    from bathos.runlog.mode import is_log_mode
+
+    if is_log_mode(catalog_dir):
+        # Every run lives in the log: an old-style file here is what `bth verify` refuses.
+        return [], ["--from-warm does not apply in log mode: runs are kept in the run log"]
+
     db_path = catalog_dir / "bathos.db"
     if not catalog_readable(catalog_dir):
         # No warm DB and no folded index; nothing to re-export
