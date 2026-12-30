@@ -93,6 +93,7 @@ def _judge(
         reference=reference,
         dump=declared_dump(world["store"], reference),
         run_commit=world["run_commit"],
+        compared={"y"},  # the dumps hold the input x too
     )
 
 

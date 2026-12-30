@@ -11,11 +11,12 @@ as a library, is disclosed by name and never a failure.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from bathos.parity.code_origin import REFERENCE_CODE_SCHEMA, normalised_dist, repo_sha256
+from bathos.parity.recorded_outputs import untied_outputs
 
 #: Stored in ``grade_inputs``. A result without it was graded before the port's calls were judged.
 OWN_PATH_RULE = "own_path/1"
@@ -155,6 +156,11 @@ _LINE_START = "That the port ran its own code in "
 _WEIGHTS_LINE_START = "That the port ran with the declared weights in "
 _OTHER_LINE_START = "That no code of the reference ran in the port's call of "
 _LINE_STARTS = (_LINE_START, _WEIGHTS_LINE_START, _OTHER_LINE_START)
+_LINE_BRIEFS = (
+    "not shown that the port ran its own code",
+    "not shown that the port ran with the declared weights",
+    "not shown that the port ran no code of the reference",
+)
 
 
 @dataclass(frozen=True)
@@ -240,6 +246,15 @@ class _Sides:
                 of_port |= places(source)
         if any(s.get("kind") == "repository" and places(s) & of_port for s in theirs):
             self.shared = True
+
+    def of_upstream(self, source: Mapping[str, Any], commit: str) -> bool:
+        """Whether *source* names the declared upstream, by *commit* or repository."""
+        places = {source.get("remote_sha256"), source.get("checkout_sha256")}
+        places |= set(source.get("repo_sha256s") or ())
+        at = str(source.get("commit") or "").lower()
+        return (bool(at) and at in self.commits | {commit}) or (
+            self.repo is not None and self.repo in places
+        )
 
     def is_entrypoint(self, name: str) -> bool:
         return bool(self.entrypoint) and name.replace(":", ".") == self.entrypoint
@@ -632,9 +647,13 @@ def judge_own_path(
     reference: Mapping[str, Any],
     dump: Mapping[str, Any] | None = None,
     run_commit: str = "",
+    compared: Collection[str] | None = None,
 ) -> OwnPath:
-    """Judge one evidence manifest. *dump* is the manifest of the declared sealed dump."""
-    own = _judge_code(manifest, declaration, reference, dump or {}, run_commit)
+    """Judge one evidence manifest. *dump* is the manifest of the declared sealed dump.
+
+    *compared* names the arrays of the dump that the cell compares; None stands for all of them.
+    """
+    own = _judge_code(manifest, declaration, reference, dump or {}, run_commit, compared)
     weights = judge_weights(manifest, declaration)
     if own.status != REFERENCE and weights is not None and weights.status == OTHER_WEIGHTS:
         return weights
@@ -647,6 +666,7 @@ def _judge_code(
     reference: Mapping[str, Any],
     dump: Mapping[str, Any],
     run_commit: str,
+    compared: Collection[str] | None,
 ) -> OwnPath:
     ref_kind = str(reference.get("kind") or "")
     if ref_kind not in _CODE_KINDS:
@@ -661,8 +681,11 @@ def _judge_code(
     loaded = _mappings(code.get("loaded")) if code else []
     if code:
         # A recorded call may start in the port's script, so what was loaded from upstream decides.
+        # Nothing of it is loaded where the dump is written after the calls, from their records.
         upstream = [s for s in loaded if s.get("kind") == "repository" or s.get("commit")]
-        sides.join(ours, upstream or [s for c in at_dump for s in _sources(c)])
+        ran = [s for c in at_dump for s in _sources(c)]
+        commit = str((producer or {}).get("upstream_commit") or "").lower()
+        sides.join(ours, upstream or [s for s in ran if sides.of_upstream(s, commit)] or ran)
     ref = _Reference(
         sides, ref_kind, [*(c for c in calls if c.get("side") == "reference"), *at_dump], loaded
     )
@@ -759,7 +782,7 @@ def _judge_code(
     reasons = list(dict.fromkeys(seen))
     note = ""
     if ref_kind == "sealed_dump":
-        note = _not_checked(code, ref)
+        note = _not_checked(code, ref) or untied_outputs(at_dump, dump, declaration, compared)
     elif ref_kind != "own_prior_version" and not _from_parity_run(manifest):
         note = _partly_seen(ref)
     after = f" Also, {note}" if note else ""
@@ -879,7 +902,7 @@ def _reference_files(call: Mapping[str, Any], ref: _Reference) -> Iterator[str]:
 def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
     """What of a sealed dump's reference could not be looked for in the port's call, or ''.
 
-    Silent only when every recorded call of the reference covers it. Files that were merely loaded, a
+    Silent only when every recorded call shows its code; ``untied_outputs`` then asks what they returned. Files that were merely loaded, a
     wrapper that ran no file of the reference and a declared sha256 show a part at most.
     """
     calls = _mappings(code.get("calls")) if code else []
@@ -1039,8 +1062,9 @@ def _not_kept_apart(
 
 def _tail(name: str, path: str) -> str:
     """*name* without its module, which differs between a file and a copy of it elsewhere."""
-    parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
-    _module, found, tail = f".{name.replace(':', '.')}".partition(f".{parts[-1]}.")
+    # A compiled module's file has more after its name, such as ".cpython-313-x86_64-linux-gnu.so".
+    stem = path.removesuffix(".py").removesuffix("/__init__").rpartition("/")[2].partition(".")[0]
+    _module, found, tail = f".{name.replace(':', '.')}".partition(f".{stem}.")
     return tail if found else name
 
 
@@ -1257,3 +1281,13 @@ def _stored_lines(result: Mapping[str, Any]) -> list[str]:
 def stored_own_path_lines(result: Mapping[str, Any]) -> list[str]:
     """The lines of :func:`own_path_lines` that a stored result or report holds."""
     return [line for line in _stored_lines(result) if line.startswith(_LINE_STARTS)]
+
+
+def stored_own_path_briefs(result: Mapping[str, Any]) -> list[str]:
+    """What :func:`stored_own_path_lines` says, in a few words, each once."""
+    lines = _stored_lines(result)
+    return [
+        brief
+        for start, brief in zip(_LINE_STARTS, _LINE_BRIEFS, strict=True)
+        if any(line.startswith(start) for line in lines)
+    ]

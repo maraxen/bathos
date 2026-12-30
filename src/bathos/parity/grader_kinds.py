@@ -2717,15 +2717,28 @@ def _check_path_not_in_forbidden_roots(
     metric_bytes: bytes,
     *,
     forbidden: tuple[set[Path], set[Path], set[tuple[int, int]], set[str], set[str]],
+    evidence_script_paths: Sequence[Path] = (),
 ) -> None:
     f_dirs, f_files, f_inodes, f_shas, f_remotes = forbidden
     resolved = metric_path.resolve(strict=True)
-    if resolved in f_files or any(d == resolved or d in resolved.parents for d in f_dirs):
+    root = next((d for d in (resolved, *resolved.parents) if d in f_dirs), None)
+    if resolved in f_files or root is not None:
+        where = f"is {resolved}, a file" if resolved in f_files else f"lies under {root}, a folder"
+        named = [p for p in (Path(e).resolve() for e in evidence_script_paths) if root in p.parents]
+        cause = ""
+        if named and resolved not in f_files:
+            cause = (
+                f" That folder counts because it holds {named[0]}. A file named on the run's command "
+                "line is the usual cause: each one makes its folder count, also a declaration or a "
+                "data file. Keep the metric in a folder that holds none of them, or do not name the "
+                "file there, and run again."
+            )
         raise ParityValidationError(
             _issue(
                 "G12_PLUGIN_BOUNDARY_VIOLATION",
                 "use.metric.impl",
-                f"file_pinned metric {resolved} resides inside forbidden evidence/target/reference root",
+                f"file_pinned metric {resolved.name} {where} that belongs to the run's evidence, the "
+                f"port or the reference.{cause}",
             )
         )
     st = resolved.stat()
@@ -2851,7 +2864,9 @@ def resolve_file_pinned_metric_bytes(
             reference_repo_roots=reference_repo_roots,
             loaded_files=loaded_files,
         )
-        _check_path_not_in_forbidden_roots(resolved, metric_bytes, forbidden=forbidden)
+        _check_path_not_in_forbidden_roots(
+            resolved, metric_bytes, forbidden=forbidden, evidence_script_paths=evidence_script_paths
+        )
     elif store is not None and store.has(exp_sha):
         metric_bytes = store.get_bytes(exp_sha)
     else:

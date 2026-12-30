@@ -26,7 +26,7 @@
         <td>{{ r.version or "—" }}</td>
         <td>
           {% if row_state(r) in ["LATEST", "NEWEST READABLE", "SUPERSEDED", "OLDER DECLARATION"] %}
-          {{ r.overall or "—" }}{% if r.verdicts %}<br>cells: {{ r.verdicts }}{% endif %}
+          {{ r.overall or "—" }}{% if r.not_established %}<br>{{ r.not_established }}{% endif %}{% if r.verdicts %}<br>cells: {{ r.verdicts }}{% endif %}
           {% elif r.status in ["ok", "superseded", "conflict"] %}
           do not rely on it (see State)
           {% else %}

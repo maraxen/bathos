@@ -212,6 +212,7 @@ def _report_groups(record_id: str, rows: list[pd.ParityRecordRow]) -> list[dict[
                         "note": pd.row_note(v),
                         "verdicts": v["verdicts"],
                         "overall": v["overall"],
+                        "not_established": v["not_established"],
                         "file": v["file"],
                         "graded_by": v["graded_by"],
                         "run_by": v["run_by"],

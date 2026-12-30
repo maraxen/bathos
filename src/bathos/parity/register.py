@@ -63,6 +63,7 @@ from bathos.parity.ledger import (
     read_entries,
     refresh_index,
 )
+from bathos.parity.not_established import not_established_note
 from bathos.parity.schema import ParityValidationError, validate_declaration
 from bathos.parity.store import (
     ParityStore,
@@ -95,6 +96,9 @@ class RegisterResult:
     registered_ledger_entry_id: str | None = None
     #: A line about inputs the parity store does not hold, when the result names any.
     inputs_note: str | None = None
+    #: ``passing/required`` of each clause, as ``parity grade`` prints it.
+    counts: str = ""
+    not_established: str = ""
     headline: str = ""
     claim_note: str = ""
     graded_by: str = ""
@@ -409,6 +413,10 @@ def register_parity_record(
     )
 
     headline, claim_note = registration_summary(verified_result, declaration, store.root)
+    if not claim_note:
+        from bathos.claim import unusable_base_note
+
+        claim_note = unusable_base_note(declaration, store, cat_dir, dpath.parent)
     return RegisterResult(
         record_id=record_id,
         declaration_sha256=decl_sha,
@@ -421,6 +429,10 @@ def register_parity_record(
         environment_differences=env_diffs,
         registered_ledger_entry_id=eff_entry_id,
         inputs_note=not_held_note(verified_result),
+        counts="; ".join(
+            f"{c['passing']}/{c['required']}" for c in verified_result.get("clauses") or ()
+        ),
+        not_established=not_established_note(verified_result, result_path=res_path),
         headline=headline,
         claim_note=claim_note,
         graded_by=graded_line(verified_result),

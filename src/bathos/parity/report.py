@@ -74,6 +74,7 @@ from bathos.parity.judgement import (
     JudgementError,
     load_judgement,
 )
+from bathos.parity.not_established import not_established_note
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.pins import build_staleness_report_section
 from bathos.parity.provenance import _is_clean_room_decl, project_implementer_view
@@ -1527,6 +1528,11 @@ def verify_parity_report(
         "environment_differs": environment_differs,
         "environment_note": environment_note(environment_differs) if environment_differs else None,
         **({"audit_note": note} if (note := _current_audit_note(report, store)) else {}),
+        **(
+            {"not_established": short}
+            if (short := not_established_note(report, report_path=rpath))
+            else {}
+        ),
     }
 
 

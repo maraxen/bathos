@@ -41,6 +41,7 @@ from bathos.catalog import write_run
 from bathos.config import default_catalog_dir
 from bathos.errors import (
     ParityEvidenceChangedError,
+    ParityInputLostError,
     ParityRecordConfigError,
     ParityReexecuteError,
     ParityRunsMissingError,
@@ -1936,6 +1937,34 @@ def _resolve_per_input_sealed_dump_members(
         if not ok_man or manifest_map != required_map:
             return {}, False
     return required_map, True
+
+
+def _compared_dump_members(
+    manifest: Mapping[str, Any], plan_cell: Mapping[str, Any], dump: Mapping[str, Any]
+) -> set[str] | None:
+    """The arrays of the sealed dump that this cell compares, paired as the grade pairs them.
+
+    None, which is judged as all of them, when they cannot be told.
+    """
+    members = dump.get("members") or {}
+    declared = plan_cell.get("reference_members")
+    per_input = manifest.get("per_input")
+    if not members:
+        return None
+    if not isinstance(per_input, Mapping) or not per_input:
+        return {str(k) for k in declared.values()} if declared else set(members)
+    found: set[str] = set()
+    for inp_sha in per_input:
+        pairs, ok = _resolve_per_input_sealed_dump_members(
+            inp_sha=str(inp_sha),
+            dump_all=members,
+            decl_ref_members=declared,
+            manifest_map_raw=None,
+        )
+        if not ok:
+            return None
+        found |= set(pairs.values())
+    return found & set(members)
 
 
 def _evaluate_per_input_manifest(
@@ -4294,6 +4323,7 @@ def _evaluate_cell(
                 reference=ref_entry,
                 dump=dump,
                 run_commit=str(getattr(runs_by_id[str(m["run_id"])], "git_hash", "") or ""),
+                compared=_compared_dump_members(m, plan_cell, dump),
             )
             for m in usable_manifests
         ]
@@ -8578,7 +8608,9 @@ def grade_parity_record(
             # Recorded as not held, but another result of this record says that it was.
             held |= _held_before(store, dpath, record_id, out_p)
         if lost := lost_inputs(store, named_now, held, excused):
-            raise ParityVerifyError(f"Result verification failed for {out_p}: " + "\n".join(lost))
+            raise ParityInputLostError(
+                f"Result verification failed for {out_p}: " + "\n".join(lost)
+            )
         _refuse_edited_stamp(
             store,
             record_id=record_id,

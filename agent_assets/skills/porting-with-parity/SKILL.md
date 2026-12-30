@@ -72,7 +72,7 @@ Do this before designing the port. What you remember may be out of date. Load [r
 
 ## 4. Get the golden evidence first
 
-**Prefer golden fixtures:** run the pinned reference, save its inputs and outputs, and seal them (`sealed_dump.v1`; see **parity-report**). Make them on hardware the reference supports, from a clean commit, and store the commit, environment and machine with them. Where a tolerance will rest on a measured floor, capture float32 and float64 reference results on identical inputs.
+**Prefer golden fixtures:** run the pinned reference, save its inputs and outputs, and seal them (`sealed_dump.v1`; see **parity-report**). Make them on hardware the reference supports, from a clean commit, and store the commit, environment and machine with them. Record the reference's call for every function and case, and store exactly what those calls returned: [references/declaring-a-port.md](references/declaring-a-port.md). Where a tolerance will rest on a measured floor, capture float32 and float64 reference results on identical inputs.
 
 **If the outputs are too large to keep, use an on-the-fly harness** (`parity-run`): run the reference and the port on the same inputs and compare as they go. Keep full output arrays for every case you intend to grade. For the rest, keep the input recipe, seeds, checksums and summaries, and report them as not graded. Choose this because of a measured size, not a guess.
 
