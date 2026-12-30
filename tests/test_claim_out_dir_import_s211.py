@@ -121,6 +121,7 @@ def chain(
     top = _decl(here["work"] / TOP, TOP)
     code, out = _register(here, top)
     assert code == 0, out
+    here["registered"] = _flat(out)
     here["record_ref"] = f"{TOP}@{hashlib.sha256(top.read_bytes()).hexdigest()[:12]}"
     return here
 
@@ -143,6 +144,17 @@ def test_a_chain_imported_into_chosen_folders_supports_a_claim(chain: dict[str, 
     assert code == 0, out
     code, out = claims._attest(chain)
     assert code == 0, out
+
+
+def test_register_says_that_the_base_is_still_to_be_imported(chain: dict[str, Any]) -> None:
+    said = chain["registered"]
+    assert "PASSES" in said and said.count("No claim takes this record yet") == 1, said
+    assert f"it is chained to '{BASE}@" in said and "bth parity import <bundle>" in said, said
+
+    code, out = _register(chain, _import_base(chain))
+    assert code == 0 and "No claim takes" not in out, out
+    code, out = _register(chain, _decl(chain["work"] / TOP, TOP))
+    assert code == 0 and "No claim takes" not in out, out
 
 
 def test_a_base_imported_again_without_a_folder_supports_a_claim(chain: dict[str, Any]) -> None:

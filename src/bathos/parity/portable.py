@@ -70,6 +70,7 @@ from bathos.parity.ledger import (
     pair_key_string,
     read_entries,
 )
+from bathos.parity.not_established import not_established_note
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.receipts import (
     RECEIPTS_DIR,
@@ -2224,6 +2225,15 @@ def _import_portable_record(
         "t0": display_badge(report_obj)[0],
         "t1": display_badge(report_obj)[1],
         "graded_by": graded_line(report_obj),
+        **(
+            {"not_established": note}
+            if (
+                note := not_established_note(
+                    report_obj, report_path=installed_record_paths["report"]
+                )
+            )
+            else {}
+        ),
         "run_by": run_by_lines(report_obj),
         "exported_by": _exported_by_line(manifest.get("exported_by_bathos")),
         "t1_sha256": str(verify_info["t1_sha256"]),

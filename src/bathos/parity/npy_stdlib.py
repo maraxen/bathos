@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import struct
 import sys
 import zipfile
@@ -23,6 +24,7 @@ _NPY_MAGIC = b"\x93NUMPY"
 STRING_DTYPE = "str.utf8"
 BF16_DTYPE = "bfloat16"
 RAW_VOID_BF16_DTYPE = "|V2"
+_NUMPY_STR_DESCR_RE = re.compile(r"^[<>|=]?([UST])(\d*)\Z")
 
 # Little-endian canonical numpy dtype.str -> (itemsize, struct format char)
 DTYPE_SPECS: dict[str, tuple[int, str]] = {
@@ -448,6 +450,65 @@ def coerce_to_raw_array(array_like: Any) -> RawArray:
     raise TypeError(
         f"Cannot encode object of type {type(array_like).__name__} without NumPy: pass RawArray or ndarray"
     )
+
+
+def _flatten_nested(obj: Any) -> list[Any]:
+    if not isinstance(obj, (list, tuple)):
+        return [obj]
+    out: list[Any] = []
+    for item in obj:
+        out.extend(_flatten_nested(item))
+    return out
+
+
+def coerce_to_stored_array(arr: Any) -> RawArray | StringArray:
+    """The numeric, bool or string array (``StringArray``, NumPy ``<U``/``|S``) as a dump stores it."""
+    if isinstance(arr, StringArray):
+        return arr
+
+    dtype_obj = getattr(arr, "dtype", None)
+    shape_obj = getattr(arr, "shape", None)
+    tolist_fn = getattr(arr, "tolist", None)
+    if dtype_obj is not None and shape_obj is not None and callable(tolist_fn):
+        kind = getattr(dtype_obj, "kind", None)
+        raw_descr = str(getattr(dtype_obj, "str", None) or dtype_obj)
+        m = _NUMPY_STR_DESCR_RE.match(raw_descr)
+        str_kind = kind if kind in ("U", "S", "T") else (m.group(1) if m is not None else None)
+        if str_kind in ("U", "S", "T"):
+            shape_dims: list[int] = []
+            for d in shape_obj:
+                if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+                    raise ValueError(f"Invalid dimension in shape {shape_obj!r}: {d!r}")
+                shape_dims.append(d)
+            shape = tuple(shape_dims)
+            if math.prod(shape) == 0:
+                return StringArray(shape=shape, values=())
+            if shape == ():
+                raw_items = [tolist_fn()]
+            else:
+                reshape_fn = getattr(arr, "reshape", None)
+                raw_items = (
+                    list(reshape_fn(-1).tolist())
+                    if callable(reshape_fn)
+                    else _flatten_nested(tolist_fn())
+                )
+            if str_kind == "S":
+                decoded_items: list[str] = []
+                for item in raw_items:
+                    if not isinstance(item, bytes):
+                        raise ValueError(
+                            f"Expected bytes elements for byte-string dtype {raw_descr!r}, got {type(item).__name__}"
+                        )
+                    try:
+                        decoded_items.append(item.decode("utf-8", errors="strict"))
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"Invalid UTF-8 bytes in {raw_descr!r} array element: {exc}"
+                        ) from exc
+                return StringArray(shape=shape, values=tuple(decoded_items))
+            return StringArray(shape=shape, values=tuple(raw_items))
+
+    return coerce_to_raw_array(arr)
 
 
 def canonical_array_digest(

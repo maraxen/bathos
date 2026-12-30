@@ -33,6 +33,7 @@ from bathos.parity.npy_stdlib import (
     StringArray,
     canonical_array_digest,
     coerce_to_raw_array,
+    coerce_to_stored_array,
     encode_npz,
 )
 from bathos.parity.pathdisplay import path_for_record
@@ -76,7 +77,6 @@ _ARM_ALIASES: dict[str, str] = {
     "float16": "float16",
     "fp16": "float16",
 }
-_NUMPY_STR_DESCR_RE = re.compile(r"^[<>|=]?([UST])(\d*)\Z")
 
 
 class SealedDumpError(RuntimeError):
@@ -340,65 +340,6 @@ def verify_exact_bfloat16_widening(low: Any, high: Any, *, label: str = "") -> N
             )
 
 
-def _flatten_nested(obj: Any) -> list[Any]:
-    if not isinstance(obj, (list, tuple)):
-        return [obj]
-    out: list[Any] = []
-    for item in obj:
-        out.extend(_flatten_nested(item))
-    return out
-
-
-def _coerce_dump_array(arr: Any) -> RawArray | StringArray:
-    """Coerce a numeric/bool or string array (``StringArray``, NumPy ``<U``/``|S``) without importing NumPy."""
-    if isinstance(arr, StringArray):
-        return arr
-
-    dtype_obj = getattr(arr, "dtype", None)
-    shape_obj = getattr(arr, "shape", None)
-    tolist_fn = getattr(arr, "tolist", None)
-    if dtype_obj is not None and shape_obj is not None and callable(tolist_fn):
-        kind = getattr(dtype_obj, "kind", None)
-        raw_descr = str(getattr(dtype_obj, "str", None) or dtype_obj)
-        m = _NUMPY_STR_DESCR_RE.match(raw_descr)
-        str_kind = kind if kind in ("U", "S", "T") else (m.group(1) if m is not None else None)
-        if str_kind in ("U", "S", "T"):
-            shape_dims: list[int] = []
-            for d in shape_obj:
-                if isinstance(d, bool) or not isinstance(d, int) or d < 0:
-                    raise ValueError(f"Invalid dimension in shape {shape_obj!r}: {d!r}")
-                shape_dims.append(d)
-            shape = tuple(shape_dims)
-            if math.prod(shape) == 0:
-                return StringArray(shape=shape, values=())
-            if shape == ():
-                raw_items = [tolist_fn()]
-            else:
-                reshape_fn = getattr(arr, "reshape", None)
-                raw_items = (
-                    list(reshape_fn(-1).tolist())
-                    if callable(reshape_fn)
-                    else _flatten_nested(tolist_fn())
-                )
-            if str_kind == "S":
-                decoded_items: list[str] = []
-                for item in raw_items:
-                    if not isinstance(item, bytes):
-                        raise ValueError(
-                            f"Expected bytes elements for byte-string dtype {raw_descr!r}, got {type(item).__name__}"
-                        )
-                    try:
-                        decoded_items.append(item.decode("utf-8", errors="strict"))
-                    except UnicodeDecodeError as exc:
-                        raise ValueError(
-                            f"Invalid UTF-8 bytes in {raw_descr!r} array element: {exc}"
-                        ) from exc
-                return StringArray(shape=shape, values=tuple(decoded_items))
-            return StringArray(shape=shape, values=tuple(raw_items))
-
-    return coerce_to_raw_array(arr)
-
-
 def _coerce_case_arrays(
     raw_map: Mapping[str, Any], *, context_label: str
 ) -> dict[str, RawArray | StringArray]:
@@ -414,7 +355,7 @@ def _coerce_case_arrays(
                 f"{raw_key!r} collides with {norm_key!r}"
             )
         try:
-            val = _coerce_dump_array(arr)
+            val = coerce_to_stored_array(arr)
         except (TypeError, ValueError) as exc:
             raise SealedDumpError(f"Cannot encode {context_label}[{norm_key!r}]: {exc}") from exc
         if isinstance(val, StringArray):
@@ -613,7 +554,9 @@ def write_sealed_dump(
     The manifest records the sha256 of the reference's files that this process has loaded, so that a
     copy of them is recognised in the port's calls. *compared_calls* takes the records of
     ``compared_call(side="reference")``; they also tell which code ran as the reference.
-    Without them the grade says that a copy of the reference could not be checked for.
+    Without them the grade says that a copy of the reference could not be checked for. It says so too
+    when a compared array is not one that a recorded call returned, so record every function and case,
+    and store what the calls returned.
     """
     if isinstance(compared_calls, Mapping) or not all(
         isinstance(c, Mapping) and c.get("side") == "reference" for c in compared_calls

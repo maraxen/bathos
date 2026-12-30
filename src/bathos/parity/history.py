@@ -46,6 +46,7 @@ from bathos.parity.ledger import (
     ParityLedgerError,
     read_entries,
 )
+from bathos.parity.not_established import not_established_brief
 from bathos.parity.own_path import stored_own_path_lines
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.record_config import (
@@ -1703,6 +1704,11 @@ def _collect_versions(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
                     )
                     + control,
+                    **(
+                        {"not_established": brief}
+                        if (brief := not_established_brief(rep_obj or res_obj or {}))
+                        else {}
+                    ),
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,

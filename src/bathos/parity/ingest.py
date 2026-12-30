@@ -317,6 +317,35 @@ _CODE_RUN_NOT_MEASURED = {
     "status": "not_measured",
     "reason": "parity-run starts it as a separate program",
 }
+
+
+def _tie_outputs(
+    calls: list[dict[str, Any]], side: str, arrays: Mapping[str, Any], *, cell_id: str
+) -> None:
+    """Give the calls of *side* the digest of the arrays in the container, or refuse one array.
+
+    A program's digest of several arrays is of the file that it wrote. Such a call is not shown to have
+    returned the arrays, so whatever it says of the code that ran is not a measurement of them.
+    """
+    if not arrays:
+        return
+    expected = expected_output_digests(arrays)
+    for c in calls:
+        if (
+            c.get("outcome") == "raised"
+            or c.get("side") != side
+            or c.get("output_sha256") in expected
+        ):
+            continue
+        if len(arrays) == 1:
+            raise ParityIngestError(
+                f"cell {cell_id!r} {side} compared_calls output_sha256 {c.get('output_sha256')!r} "
+                f"does not match container digest {sorted(expected)}"
+            )
+        c["output_sha256"] = sorted(expected)[0]
+        c["code_run"] = dict(_CODE_RUN_NOT_MEASURED)
+
+
 #: Members the runner adds to a cell's inputs; they are not input arrays.
 _INPUT_LABELS = frozenset({"cell_id", "axis_value", "input_id", "input_slice", "precision"})
 
@@ -805,35 +834,8 @@ def ingest_parity_bundle(
         ev_ours_arrays = {k: _decoded_to_evidence_value(v) for k, v in ours_arrays.items()}
         ev_ref_arrays = {k: _decoded_to_evidence_value(v) for k, v in ref_arrays.items()}
         calls = [dict(c) for c in (ev_obj.get("compared_calls") or []) if isinstance(c, Mapping)]
-        if ev_ours_arrays:
-            expected_ours = expected_output_digests(ev_ours_arrays)
-            for c in calls:
-                if (
-                    c.get("outcome") != "raised"
-                    and c.get("side") == "ours"
-                    and c.get("output_sha256") not in expected_ours
-                ):
-                    if len(ev_ours_arrays) == 1:
-                        raise ParityIngestError(
-                            f"cell {cell_id!r} ours compared_calls output_sha256 {c.get('output_sha256')!r} "
-                            f"does not match container digest {sorted(expected_ours)}"
-                        )
-                    c["output_sha256"] = sorted(expected_ours)[0]
-        if ev_ref_arrays:
-            expected_ref = expected_output_digests(ev_ref_arrays)
-            for c in calls:
-                if (
-                    c.get("outcome") != "raised"
-                    and c.get("side") == "reference"
-                    and c.get("output_sha256") not in expected_ref
-                ):
-                    if len(ev_ref_arrays) == 1:
-                        raise ParityIngestError(
-                            f"cell {cell_id!r} reference compared_calls output_sha256 {c.get('output_sha256')!r} "
-                            f"does not match container digest {sorted(expected_ref)}"
-                        )
-                    c["output_sha256"] = sorted(expected_ref)[0]
-
+        _tie_outputs(calls, "ours", ev_ours_arrays, cell_id=cell_id)
+        _tie_outputs(calls, "reference", ev_ref_arrays, cell_id=cell_id)
         for c in calls:
             c.setdefault("code_run", dict(_CODE_RUN_NOT_MEASURED))
         witnesses = dict(ev_obj.get("witnesses") or {})

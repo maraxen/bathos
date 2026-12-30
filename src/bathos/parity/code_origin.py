@@ -236,6 +236,38 @@ def _unwrapped(obj: Any) -> Any:
     return obj
 
 
+def compiled_file(func: Any) -> str | None:
+    """The file of a compiled function that has a ``__code__``, such as Cython's; None for any other.
+
+    Its ``co_filename`` is the source name given when it was built. That is nearly always relative and
+    says nothing about the current directory, so the function's module is asked. An extension that was
+    built in place belongs to its source, when git tracks that beside it. "" when nothing tells.
+    """
+    code = getattr(func, "__code__", None)
+    if type(func) is FunctionType or not isinstance(code, CodeType):
+        return None
+    names = getattr(func, "__globals__", None)
+    file = names.get("__file__") if isinstance(names, dict) else None
+    if not isinstance(file, str):
+        module = sys.modules.get(str(getattr(func, "__module__", "")))
+        file = getattr(module, "__file__", None)
+    named = code.co_filename
+    if not isinstance(file, str):
+        return named if os.path.isabs(named) else ""
+    if _cached_origin(file)["kind"] in ("package", "stdlib"):
+        return file
+    folder = os.path.dirname(os.path.realpath(file))
+    root = _repo_root(folder)
+    while root is not None:
+        source = os.path.join(folder, named)
+        if os.path.isfile(source) and _cached_origin(source)["kind"] == "repository":
+            return source
+        if folder == root:
+            break
+        folder = os.path.dirname(folder)
+    return file
+
+
 _THREAD_STARTS = {
     ("threading.py", "Thread.start"),
     ("thread.py", "ThreadPoolExecutor.submit"),
@@ -394,6 +426,11 @@ class CodeWatch:
             inner = _unwrapped(func)
             code = getattr(inner, "__code__", None)
             owner = inner
+            if (compiled := compiled_file(inner)) is not None:
+                module = getattr(inner, "__module__", None) or "<unknown>"
+                name = f"{module}.{getattr(inner, '__qualname__', type(inner).__name__)}"
+                seen[(compiled, name)] = None
+                continue
             if isinstance(code, CodeType):
                 hook = (code.co_filename, code.co_qualname.partition(".")[0]) in import_hooks
                 if not hook and not code.co_filename.startswith("<"):
@@ -414,7 +451,7 @@ class CodeWatch:
         for file, name in seen:
             if os.path.realpath(file) in own_files:
                 continue
-            origin = _cached_origin(file)
+            origin = _cached_origin(file) if file else {"kind": "unknown"}
             if origin["kind"] == "stdlib":
                 continue
             unknown = origin["kind"] == "unknown"
@@ -456,6 +493,9 @@ class CodeWatch:
 REFERENCE_CODE_SCHEMA = "bathos.reference_code/1"
 
 
+_CALL_FIELDS = ("side", "entry", "code_run", "outcome", "output_sha256", "output_arrays")
+
+
 def reference_code(
     upstream_repo: str,
     upstream_commit: str,
@@ -467,11 +507,12 @@ def reference_code(
 
     ``loaded`` lists the files that this process has loaded from the upstream commit or repository, or
     from a package that names either, by sha256. Loaded is not run: it is what can be told without a
-    recorded call. ``calls`` holds the entry and the measured code of each recorded call.
+    recorded call. ``calls`` holds the entry, the measured code and the output digests of each
+    recorded call.
     """
     out: dict[str, Any] = {
         "schema": REFERENCE_CODE_SCHEMA,
-        "calls": [{k: c[k] for k in ("side", "entry", "code_run") if k in c} for c in calls],
+        "calls": [{k: c[k] for k in _CALL_FIELDS if k in c} for c in calls],
     }
     try:
         repo, commit = repo_sha256(upstream_repo), upstream_commit.strip().lower()
