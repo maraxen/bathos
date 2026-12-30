@@ -170,10 +170,17 @@ def _find_grade_run_id(
     record_id: str,
     decl_sha: str,
     result_path: Path,
+    result_sha: str,
     existing_result: Mapping[str, Any],
 ) -> str | None:
-    """Find the most recent tracked ``bth parity grade`` run id matching this record+sha."""
-    candidates: list[tuple[str, str]] = []
+    """The tracked ``bth parity grade`` run that wrote this result, or ``None``.
+
+    A run counts when it recorded the sha256 of these bytes, or else when it wrote this path.
+    The path alone decides for the runs of an older bathos, which recorded no sha256. Another
+    worktree shares the catalog and grades the same declaration, so a run that shows neither is
+    not named: a missing run id is better than a wrong one.
+    """
+    candidates: list[tuple[bool, bool, str, str]] = []
     seen_ids: set[str] = set()
 
     def _consider_run(run: Any) -> None:
@@ -200,10 +207,14 @@ def _find_grade_run_id(
             meta = read_run_result_metadata(run, catalog_dir)  # a logged run keeps it in its event
         out_paths = [str(p) for p in (getattr(run, "output_paths", None) or [])]
         matches_meta = meta.get("record_id") == record_id and meta.get("record_sha256") == decl_sha
-        matches_tag = f"record:{record_id}" in tags and str(result_path) in out_paths
+        here = any(_is_written_at(p, result_path, record_id) for p in out_paths)
+        matches_tag = f"record:{record_id}" in tags and here
         if matches_meta or matches_tag:
             seen_ids.add(rid)
-            candidates.append((str(getattr(run, "timestamp", "")), rid))
+            wrote = str(meta.get("result_sha256") or "").lower()
+            if wrote == result_sha or (here and not wrote):
+                stamp = str(getattr(run, "timestamp", ""))
+                candidates.append((wrote == result_sha, here, stamp, rid))
 
     try:
         for run in list_runs(catalog_dir, limit=10_000, include_superseded=True):
@@ -218,11 +229,17 @@ def _find_grade_run_id(
         logger.debug("Cool read_runs scan failed for parity record %s: %s", record_id, exc)
 
     if candidates:
-        candidates.sort()
-        return candidates[-1][1]
+        return max(candidates)[-1]
 
     gi_rid = existing_result.get("grade_run_id") or existing_result.get("grade_inputs", {}).get("grade_run_id")
     return str(gi_rid) if isinstance(gi_rid, str) and gi_rid.strip() else None
+
+
+def _is_written_at(recorded: str, result_path: Path, record_id: str) -> bool:
+    """Whether a run's output path is *result_path*; `regrade` graded into a folder beside it."""
+    path = Path(recorded)
+    staged = path.parent.name.startswith(f".{record_id}.regrade.")
+    return (path.parent.parent / path.name if staged else path) == result_path
 
 
 def _registration_meta_path(store: ParityStore, record_id: str) -> Path:
@@ -335,6 +352,7 @@ def register_parity_record(
             record_id=record_id,
             decl_sha=decl_sha,
             result_path=res_path,
+            result_sha=result_sha,
             existing_result=verified_result,
         )
     )

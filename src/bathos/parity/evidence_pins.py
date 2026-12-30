@@ -131,15 +131,58 @@ def _bad_active_copy(folder: Path, name: str, run_ids: Collection[str]) -> str |
     return None
 
 
-def control_problems(store_root: Path, record_id: str, inputs: Mapping[str, Any]) -> list[str]:
-    """Each stored control file that is not the one a grade with *inputs* read."""
+def _replaced_by(folder: Path, name: str, run_ids: Collection[str]) -> tuple[str, bool]:
+    """``(run id, certain)`` of the control recorded over the pinned active file *name*.
+
+    A control stored before snapshots were kept has no other copy. ``("", False)`` when *name* is
+    a snapshot, or still names a run of the grade. Certain with a snapshot of the same bytes: only
+    recording a control writes both.
+    """
+    stem = name.removesuffix(_ARRAYS).removesuffix(".json")
+    if any(stem.endswith(f".{r}") for r in run_ids):
+        return "", False
+    active = folder / f"{stem}.json"
+    run_id = str(_json(active).get("nc_run_id") or _json(active).get("run_id") or "").strip()
+    if not run_id or run_id in run_ids:
+        return "", False
+    snapshot = folder / f"{stem}.{run_id}.json"
+    return run_id, snapshot.is_file() and _sha(snapshot) == _sha(active)
+
+
+def control_problems(
+    store_root: Path,
+    record_id: str,
+    inputs: Mapping[str, Any],
+    replaced: list[NewerControl] | None = None,
+) -> list[str]:
+    """Each stored control file that is not the one a grade with *inputs* read.
+
+    A control that a newer one replaced in the normal way goes to *replaced*: that is no damage.
+    """
     pins = (inputs.get(PINS_FIELD) or {}).get(CONTROLS) or {}
     folder = store_root / CONTROLS / validate_safe_store_segment(record_id, "record_id")
     run_ids = {r for ids in _run_ids(inputs).values() for r in ids}
     out: list[str] = []
     for name, sha in sorted(pins.items()):
         path = folder / validate_safe_store_segment(name, "negative control file name")
-        if not path.is_file():
+        changed = not path.is_file() or _sha(path) != sha
+        newer, certain = _replaced_by(folder, name, run_ids) if changed else ("", False)
+        if newer and certain and replaced is not None:
+            if newer not in {c.run_id for c in replaced}:
+                stem = name.removesuffix(_ARRAYS).removesuffix(".json")
+                use_id, _sep, nc_id = stem.partition("__")
+                obj = _json(folder / f"{stem}.json")
+                use_id = str(obj.get("use_id") or use_id)
+                graded = tuple(_run_ids(inputs).get(use_id) or ())
+                replaced.append(NewerControl(use_id, str(obj.get("nc_id") or nc_id), newer, graded))
+            continue
+        if newer:
+            out.append(
+                f"negative control file {path} is not the one the result was graded with. It names "
+                f"run {newer}: an older bathos may have recorded a new control there. If it did, "
+                "grade again, and nothing else is needed. If it did not, the file was changed"
+            )
+        elif not path.is_file():
             out.append(f"negative control file {path} is missing")
         elif (now := _sha(path)) != sha:
             out.append(
@@ -180,13 +223,18 @@ def _declared_controls(use: Mapping[str, Any]) -> list[tuple[str, Mapping[str, A
 
 
 def newer_controls(
-    store_root: Path, declaration: Mapping[str, Any], result: Mapping[str, Any]
+    store_root: Path,
+    declaration: Mapping[str, Any],
+    result: Mapping[str, Any],
+    instead: Mapping[str, str] | None = None,
 ) -> list[NewerControl]:
-    """The active controls that *result* was not graded with, of the uses whose cells need one.
+    """The current controls that *result* was not graded with, of the uses whose cells need one.
 
     A grade reads the active control and recording one replaces it, so a different active control
     was recorded after the grade: no clock is asked. The same control recorded again has the same
     snapshot and is not listed, nor is one that no counted cell of the declaration uses.
+    *instead* (`control_choice.controls_instead_of_active`) names the control that counts where
+    the active one belongs to another declaration; ``""`` when no control of this one is known.
     """
     inputs = result.get("grade_inputs") or {}
     record_id = str(declaration["parity"]["record_id"])
@@ -213,12 +261,16 @@ def newer_controls(
             stem = use_id.replace("/", "_") + (f"__{nc_id.replace('/', '_')}" if nc_id else "")
             active = _json(folder / f"{stem}.json")
             run_id = str(active.get("nc_run_id") or active.get("run_id") or "").strip()
+            if instead and stem in instead:
+                run_id = instead[stem] or (run_id if graded else "")
             if not run_id:
                 continue
             # A control stored before snapshots were kept is pinned by its active file.
             known = f"{stem}.{run_id}.json" in pinned or f"{stem}.json" in pinned
             if not (known and run_id in graded):
                 before = [r for r in graded if f"{stem}.{r}.json" in pinned]
+                if f"{stem}.json" in pinned and len(controls) == 1:
+                    before = graded
                 out.append(NewerControl(use_id, nc_id, run_id, tuple(before)))
     return out
 

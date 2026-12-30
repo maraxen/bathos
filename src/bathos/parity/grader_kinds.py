@@ -4980,12 +4980,18 @@ def collect_nc_run_ids(store: ParityStore, record_id: str) -> list[str]:
     return rids
 
 
-def collect_nc_run_ids_by_use(store: ParityStore, record_id: str) -> dict[str, list[str]]:
-    """Return active negative-control run_ids keyed by ``use_id``."""
+def collect_nc_run_ids_by_use(
+    store: ParityStore, record_id: str, instead: Mapping[str, str] | None = None
+) -> dict[str, list[str]]:
+    """Return active negative-control run_ids keyed by ``use_id``.
+
+    *instead* names, by file stem, the run whose control counts in place of the active one.
+    """
     by_use: dict[str, list[str]] = {}
     for _p, payload in _iter_active_nc_payloads(store, record_id):
         uid = str(payload.get("use_id") or "").strip()
         rid = str(payload.get("nc_run_id") or payload.get("run_id") or "").strip()
+        rid = (instead or {}).get(_p.stem) or rid
         if uid and rid:
             bucket = by_use.setdefault(uid, [])
             if rid not in bucket:

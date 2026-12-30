@@ -19,7 +19,7 @@ from typing import Any
 
 from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
-from bathos.git import capture_git_state
+from bathos.git import GitState, capture_git_state
 from bathos.parity.pins import diff_registry_surfaces, infer_registry_repo_and_pin
 from bathos.parity.store import require_parity_store, resolve_start_dir
 from bathos.registry.extractors import load_extractor
@@ -102,10 +102,9 @@ def _record_tracked_drift_run(
     exit_code: int,
     catalog_dir: Path,
     project_slug: str,
-    checkout_path: Path | None,
+    git_state: GitState | None,
 ) -> None:
-    if checkout_path is not None and checkout_path.is_dir():
-        git_state = capture_git_state(checkout_path)
+    if git_state is not None:
         git_hash = str(git_state.hash or "unknown")
         git_branch = str(git_state.branch or "unknown")
         git_dirty = bool(git_state.dirty)
@@ -395,6 +394,11 @@ def run_registry_drift(
         timestamp=now_iso,
         extractor_sha256=extractor_sha,
     )
+    git_state = (  # before the record is written, which may be in the checkout
+        capture_git_state(resolved_checkout)
+        if resolved_checkout is not None and resolved_checkout.is_dir()
+        else None
+    )
     record_path = save_drift_record(store, record)
     _record_tracked_drift_run(
         run_id=run_id,
@@ -403,7 +407,7 @@ def run_registry_drift(
         exit_code=exit_code,
         catalog_dir=cat_dir,
         project_slug=slug,
-        checkout_path=resolved_checkout,
+        git_state=git_state,
     )
     return DriftResult(
         record=record,

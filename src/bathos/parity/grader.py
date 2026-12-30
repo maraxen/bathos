@@ -57,6 +57,7 @@ from bathos.parity.axes import (
     extract_chained_base_axes,
 )
 from bathos.parity.base_gaps import with_base_gaps
+from bathos.parity.control_choice import controls_instead_of_active
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
@@ -95,6 +96,7 @@ from bathos.parity.evidence_pins import (
     IMPORT_ADVICE,
     PINS_FIELD,
     RECEIPT_ADVICE,
+    NewerControl,
     control_problems,
     evidence_file_pins,
     newer_controls,
@@ -257,7 +259,11 @@ from bathos.parity.raised_calls import (
     unlisted_status_details,
 )
 from bathos.parity.receipts import establish_block, read_receipts, receipts_by_run
-from bathos.parity.record_config import load_same_agent_rule
+from bathos.parity.record_config import (
+    discover_record_results,
+    load_same_agent_rule,
+    next_versioned_paths,
+)
 from bathos.parity.result_keys import missing_keys, name_some
 from bathos.parity.run_order import (
     AFTER,
@@ -519,7 +525,6 @@ def _held_before(store: ParityStore, dpath: Path, record_id: str, out_p: Path) -
     the bytes of each registered one.
     """
     from bathos.parity.history import brought_by_import  # history imports this module's users
-    from bathos.parity.record_config import discover_record_results
 
     paths = {out_p, *(p for _, p in discover_record_results(dpath, record_id))}
     stored = store.root / "results" / f"{validate_safe_store_segment(record_id, 'record_id')}.json"
@@ -1705,10 +1710,6 @@ def _extract_evidence_script_refs(
             except ValueError:
                 pass
     return paths, shas
-
-
-def _collect_nc_run_ids_by_use(store: ParityStore, record_id: str) -> dict[str, list[str]]:
-    return collect_nc_run_ids_by_use(store, record_id)
 
 
 def _resolve_first_nc_run_ids_by_use(
@@ -5811,8 +5812,10 @@ def _build_result_payload(
                 if rid not in nc_run_ids:
                     nc_run_ids.append(rid)
     else:
-        nc_run_ids_by_use = _collect_nc_run_ids_by_use(store, record_id)
-        pinned_nc_for_main = None
+        instead = _controls_instead(store, record_id, decl_sha, catalog_dir, portable_context)
+        nc_run_ids_by_use = collect_nc_run_ids_by_use(store, record_id, instead)
+        pinned_nc_for_main = nc_run_ids_by_use if any(instead.values()) else None
+        nc_run_ids += [rid for rid in instead.values() if rid and rid not in nc_run_ids]
     if replay and recorded_first_nc_run_ids_by_use is not None:
         for rids in recorded_first_nc_run_ids_by_use.values():
             for rid in rids:
@@ -8022,36 +8025,66 @@ def _holds(path: Path, sha: str) -> bool:
         return False
 
 
-def _of_later_declaration(
-    run_id: str,
+def _controls_instead(
     store: ParityStore,
     record_id: str,
     decl_sha: str,
     catalog_dir: Path | None,
     portable_context: PortableReplayContext | None,
-) -> bool:
-    """Whether a control run belongs to a declaration that replaced *decl_sha* later.
+) -> dict[str, str]:
+    """`controls_instead_of_active`, with the runs of the catalog and of ingested bundles."""
 
-    The record's versions share one folder of controls. A run that names no declaration counts for
-    the later one if it started after that was declared; when nothing can tell, it does not.
+    def load_runs(ids: Sequence[str]) -> dict[str, Run]:
+        ingested, _ = _load_standalone_runs(store, record_id=record_id)
+        found = _load_runs_by_id(catalog_dir, ids, portable_context=portable_context)
+        return {**{rid: ingested[rid] for rid in ids if rid in ingested}, **found}
+
+    return controls_instead_of_active(store.root, record_id, decl_sha, load_runs)
+
+
+def _newer_version_with_the_control(
+    store: ParityStore,
+    dpath: Path,
+    declaration: Mapping[str, Any],
+    decl_sha: str,
+    out_p: Path,
+    instead: Mapping[str, str],
+) -> Path | None:
+    """The newest version beside *out_p* that this grader graded with the current controls."""
+    results = discover_record_results(dpath, str(declaration["parity"]["record_id"]))
+    here = max((version for version, path in results if path == out_p), default=None)
+    for version, path in reversed(results):
+        if here is None or version <= here:
+            break
+        try:
+            obj = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(obj, Mapping)
+            and obj.get("record_sha256") == decl_sha
+            and obj.get("grader_version") == _package_version()
+            and not _came_from_an_import(path, store)
+            and not newer_controls(store.root, declaration, obj, instead)
+        ):
+            return path
+    return None
+
+
+def repository_state(start: Path) -> tuple[str, str, bool]:
+    """``(commit, branch, uncommitted changes)`` of the project of *start*, for a run's record.
+
+    Call it before the command writes: a file of its own would count as an uncommitted change.
     """
-    ledger = {e.entry_id: e for e in readable_entries(store.root)}
-    declared = sorted(
-        (e for e in ledger.values() if e.record_id == record_id and e.kind == KIND_DECLARATION),
-        key=lambda e: e.entry_id,
-    )
-    shas = [str(e.declaration_sha256).lower() for e in declared]
-    if decl_sha not in shas:
-        return False
-    later = declared[len(shas) - shas[::-1].index(decl_sha) :]
-    if not later:
-        return False
-    run = _load_runs_by_id(catalog_dir, [run_id], portable_context=portable_context).get(run_id)
-    if run is None:
-        return False
-    if named := str(run.declaration_blob_sha256 or "").lower():
-        return named in {str(e.declaration_sha256).lower() for e in later}
-    return run_vs_entry(run, later[0], ledger, store.root).value == AFTER
+    try:
+        state = capture_git_state(resolve_workspace(start).fs_root)
+        return (
+            str(state.hash or "failed:not_a_repo"),
+            str(state.branch or "unknown"),
+            bool(state.dirty),
+        )
+    except Exception:
+        return "failed:not_a_repo", "unknown", False
 
 
 def _came_from_an_import(path: Path, store: ParityStore) -> bool:
@@ -8328,10 +8361,17 @@ def grade_parity_record(
             if catalog_dir is not None:
                 store_args += f" --catalog-dir {shlex.quote(str(catalog_dir))}"
             decl_arg, result_arg = shlex.quote(str(dpath)), shlex.quote(str(out_p))
+            report_out = when = ""
+            if {path for _v, path in discover_record_results(dpath, record_id)} - {out_p}:
+                # Written over an older version, the new result could not be told from the others.
+                new_result, new_report = next_versioned_paths(dpath, record_id)
+                result_arg = shlex.quote(str(new_result))
+                report_out = f" --out {shlex.quote(str(new_report))}"
+                when = ", at least 60 seconds after the last grade,"
             return (
-                f"Grade it again with `bth parity grade {decl_arg} --out {result_arg}{store_args}`, "
+                f"Grade it again{when} with `bth parity grade {decl_arg} --out {result_arg}{store_args}`, "
                 f"rebuild the report with `bth parity report build {result_arg} --decl-path "
-                f"{decl_arg}{store_args}`, and register the new result with `bth parity register "
+                f"{decl_arg}{report_out}{store_args}`, and register the new result with `bth parity register "
                 f"{decl_arg} --result-path {result_arg}{store_args}`."
             )
 
@@ -8478,15 +8518,19 @@ def grade_parity_record(
             )
         # A replay context without an installed file: `parity import` checks a bundle.
         in_bundle = portable_context is not None and not _came_from_an_import(out_p, store)
+        replaced_controls: list[NewerControl] = []
         if PINS_FIELD in recorded_inputs:
             if bad := pins_problem(recorded_inputs[PINS_FIELD]):
                 raise ParityVerifyError(f"Result JSON at {out_p} is not valid: {bad}")
             imported = _came_from_an_import(out_p, store)
-            for problems, advice in (
-                (control_problems, CONTROL_ADVICE),
-                (receipt_problems, RECEIPT_ADVICE),
+            for found, advice in (
+                (
+                    control_problems(store.root, record_id, recorded_inputs, replaced_controls),
+                    CONTROL_ADVICE,
+                ),
+                (receipt_problems(store.root, record_id, recorded_inputs), RECEIPT_ADVICE),
             ):
-                if found := problems(store.root, record_id, recorded_inputs):
+                if found:
                     raise ParityEvidenceChangedError(
                         f"Result verification failed for {out_p}: {'; '.join(found)}. "
                         f"{BUNDLE_ADVICE if in_bundle else IMPORT_ADVICE if imported else advice}"
@@ -8659,14 +8703,14 @@ def grade_parity_record(
             stored_bytes=existing_bytes,
             stored_path=out_p,
         )
-        if newer := [
-            c
-            for c in newer_controls(store.root, declaration, existing_obj)
-            if not _of_later_declaration(
-                c.run_id, store, record_id, decl_sha, cat_dir, portable_context
-            )
-        ]:
+        instead = _controls_instead(store, record_id, decl_sha, cat_dir, portable_context)
+        if newer := (
+            newer_controls(store.root, declaration, existing_obj, instead) or replaced_controls
+        ):
             advice = f"grade again. {regrade_how()}"
+            graded_since = _newer_version_with_the_control(
+                store, dpath, declaration, decl_sha, out_p, instead
+            )
             if portable_context is not None and not in_bundle:
                 advice = (
                     "it does not count here. The bundle does not have that control: it was "
@@ -8676,6 +8720,14 @@ def grade_parity_record(
                 )
             elif declaration_bytes is not None and not _holds(dpath, decl_sha):
                 advice = "it does not count"  # that file moved on: the caller says what to do
+            elif graded_since is not None:
+                from bathos.parity.registered import register_command
+
+                command = register_command(dpath, graded_since, store.root, catalog_dir)
+                advice = (
+                    f"{graded_since} is a newer version, graded with it. Register that one: "
+                    f"{command}"
+                )
             raise ParityVerifyError(
                 f"Result verification failed: {out_p} was graded before the negative control "
                 f"{'; '.join(map(str, newer))}: {advice}"
@@ -8828,6 +8880,7 @@ def grade_parity_record(
     fresh_stages = current_stages()
     stage_folder = local_mode_state_dir(mode_state_dir, start_dir=dpath.parent)
     named_now = set()
+    git_hash, git_branch, git_dirty = repository_state(dpath.parent)  # before anything is written
     payload = _build_result_payload(
         declaration=declaration,
         decl_path=dpath,
@@ -8867,15 +8920,6 @@ def grade_parity_record(
     grade_run_id: str | None = None
     if track_run and cat_dir is not None:
         ws = resolve_workspace(dpath.parent)
-        try:
-            git_state = capture_git_state(ws.fs_root)
-            git_hash = str(git_state.hash or "failed:not_a_repo")
-            git_branch = str(git_state.branch or "unknown")
-            git_dirty = bool(git_state.dirty)
-        except Exception:
-            git_hash = "failed:not_a_repo"
-            git_branch = "unknown"
-            git_dirty = False
         slug = ws.slug or "bathos"
         bth_toml = ws.fs_root / ".bth.toml"
         if bth_toml.is_file():
@@ -8900,6 +8944,7 @@ def grade_parity_record(
                     "parity_store": store_meta,
                     "record_id": record_id,
                     "record_sha256": decl_sha,
+                    "result_sha256": hashlib.sha256(out_bytes).hexdigest(),
                 },
                 sort_keys=True,
             ),
@@ -8909,7 +8954,14 @@ def grade_parity_record(
                 f"parity_store_layer:{store_res.source}",
             ],
         )
-        record_run(run, cat_dir, cwd=dpath.parent)
+        try:
+            record_run(run, cat_dir, cwd=dpath.parent)
+        except OSError as exc:
+            raise OSError(
+                f"{exc}. The result file was already written: {out_p}. It is complete, but no run "
+                "shows who graded it and when. Make the log writable (the reason is named above), "
+                "then run the same command again"
+            ) from exc
         grade_run_id = run.id
 
     return GradeResult(

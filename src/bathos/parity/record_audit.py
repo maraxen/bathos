@@ -32,13 +32,13 @@ from bathos.anchor import register_anchor
 from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.errors import AuditUsageError, ParityVerifyError
-from bathos.git import capture_git_state
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.evidence import load_cell_evidence_for_record
 from bathos.parity.evidence_pins import (
     CONTROL_ADVICE,
     PINS_FIELD,
     RECEIPT_ADVICE,
+    NewerControl,
     control_problems,
     not_pinned_lines,
     pins_problem,
@@ -51,6 +51,7 @@ from bathos.parity.grader import (
     _load_standalone_runs,
     _parse_iso_utc,
     _qualifying_superseded_runs_for_cell,
+    repository_state,
 )
 from bathos.parity.grader_core import judgement_bearing_blocks
 from bathos.parity.grader_registry import evaluate_registry_drift
@@ -1795,7 +1796,11 @@ def _anchor_audit_record(
     prev_sha: str | None = None,
     prev_legacy_bytes: bytes | None = None,
     force_regression_reason: str | None = None,
+    git_state: tuple[str, str, bool] | None = None,
 ) -> tuple[str, Path, Path, str | None, int]:
+    anchor_dir = decl_path.parent if decl_path is not None else store.root
+    if track_run and git_state is None:
+        git_state = repository_state(anchor_dir)  # before anything is written
     raw_bytes = (canonical_json(payload) + "\n").encode("utf-8")
     audit_sha = store.put_bytes(raw_bytes)
     seg = validate_safe_store_segment(record_id, "record_id")
@@ -1899,17 +1904,9 @@ def _anchor_audit_record(
 
     audit_run_id: str | None = None
     if track_run:
-        anchor_dir = decl_path.parent if decl_path is not None else store.root
+        assert git_state is not None
+        git_hash, git_branch, git_dirty = git_state
         ws = resolve_workspace(anchor_dir)
-        try:
-            git_state = capture_git_state(ws.fs_root)
-            git_hash = str(git_state.hash or "failed:not_a_repo")
-            git_branch = str(git_state.branch or "unknown")
-            git_dirty = bool(git_state.dirty)
-        except Exception:
-            git_hash = "failed:not_a_repo"
-            git_branch = "unknown"
-            git_dirty = False
         slug = ws.slug or "bathos"
         bth_toml = ws.fs_root / ".bth.toml"
         if bth_toml.is_file():
@@ -1942,7 +1939,13 @@ def _anchor_audit_record(
             ),
             tags=["parity_audit", f"record:{record_id}"],
         )
-        record_run(run, cat_dir, cwd=anchor_dir)
+        try:
+            record_run(run, cat_dir, cwd=anchor_dir)
+        except OSError as exc:
+            raise OSError(
+                f"{exc}. The audit record was already written: {history_file}. Make the log "
+                "writable (the reason is named above), then run the same command again"
+            ) from exc
         audit_run_id = run.id
     return audit_sha, history_file, pointer_file, audit_run_id, len(history_entries)
 
@@ -2392,8 +2395,15 @@ def _check_negative_controls(
                     referenced_rids.add(found_rid)
 
     if PINS_FIELD in gi_map and pins_problem(gi_map[PINS_FIELD]) is None:
-        for line in control_problems(store.root, record_id, gi_map):
+        replaced: list[NewerControl] = []
+        for line in control_problems(store.root, record_id, gi_map, replaced):
             _add_break(breaks, "NC_EVIDENCE_UNVERIFIED", f"{line}. {CONTROL_ADVICE}")
+        for control in replaced:
+            _add_break(
+                breaks,
+                "NC_EVIDENCE_UNVERIFIED",
+                f"the result was graded before the negative control {control}: grade again",
+            )
 
     if referenced_rids and cat_dir.is_dir():
         runs_map = _load_runs_by_id(cat_dir, sorted(referenced_rids))
@@ -2804,9 +2814,13 @@ def audit_parity_record(
     known_dispatch_ids: Collection[str] | None = None,
     track_run: bool = True,
     force_regression_reason: str | None = None,
+    git_state: tuple[str, str, bool] | None = None,
     _require_catalog_exists: bool | None = None,
 ) -> dict[str, Any]:
-    """Audit a single parity record's provenance links and T0-T3 tier chain (WP29a)."""
+    """Audit a single parity record's provenance links and T0-T3 tier chain (WP29a).
+
+    *git_state* is `repository_state` from before the caller wrote its own files.
+    """
     norm_force_reason: str | None = None
     if force_regression_reason is not None:
         if not isinstance(force_regression_reason, str) or not force_regression_reason.strip():
@@ -3045,6 +3059,7 @@ def audit_parity_record(
         prev_sha=prev_sha,
         prev_legacy_bytes=prev_legacy_bytes,
         force_regression_reason=norm_force_reason,
+        git_state=git_state,
     )
     audit_payload["audit_sha256"] = audit_sha
     audit_payload["audit_path"] = str(history_file)

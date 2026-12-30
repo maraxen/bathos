@@ -1324,6 +1324,7 @@ def extract_knobs_run(
     ast_cfg = config if isinstance(config, PythonAstConfig) else PythonAstConfig.from_dict(config)
     resolved_checkout = resolve_explicit_checkout(checkout, env_var=checkout_env_var)
     extractor = PythonAstExtractor()
+    git_state = capture_git_state(resolved_checkout)  # before *out_path* may write into it
     surface = extractor.extract(resolved_checkout, commit, config=ast_cfg.to_dict())
 
     written_outputs: list[str] = []
@@ -1338,7 +1339,6 @@ def extract_knobs_run(
 
     cat_dir = Path(catalog_dir).resolve() if catalog_dir is not None else default_catalog_dir()
     slug = project_slug or ast_cfg.repo
-    git_state = capture_git_state(resolved_checkout)
     run = Run(
         project_slug=slug,
         command=f"bth registry extract --repo {ast_cfg.repo} --commit {commit}",

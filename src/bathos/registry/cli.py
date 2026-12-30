@@ -164,6 +164,7 @@ def _extract_with_plugin(
     )
     extractor = load_extractor(extractor_name)
     cfg_dict = _load_generic_extractor_config(config, repo=repo)
+    git_state = capture_git_state(resolved_checkout)  # before --out may write into it
     surface = extractor.extract(resolved_checkout, commit, config=cfg_dict)
 
     written_outputs: list[str] = []
@@ -187,7 +188,6 @@ def _extract_with_plugin(
     )
     inferred_repo = repo or (next(iter(surface.commits), "") if surface.commits else "registry")
     slug = project_slug or inferred_repo
-    git_state = capture_git_state(resolved_checkout)
     run = Run(
         project_slug=slug,
         command=f"bth registry extract --extractor {extractor_name} --commit {commit}",
