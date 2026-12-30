@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Every run that bathos records itself goes to the run log once the catalog was switched to it**, so `bth verify` passes and `show`, `ls`, `find`, `sql`, `sync --machine` and bundles have the run. The run of an extract or drift check is logged in the project you call it from, never in the checkout that it reads. In a repository without a `.bth.toml` it goes to the log for runs without a project. A run that no log can take is an error.
 - `bth verify` names the command that brings old-style records into the run log.
 - `bth repair --from-warm` no longer writes old-style files in log mode.
+- The runs of `parity grade`, `parity audit` and the `registry` commands store the commit, branch and uncommitted state of their repository. Before, a grade or audit run always said `failed:not_a_repo`.
 
 ## [0.24.1rc2] - 2026-12-28
 

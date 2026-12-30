@@ -8837,14 +8837,9 @@ def grade_parity_record(
         ws = resolve_workspace(dpath.parent)
         try:
             git_state = capture_git_state(ws.fs_root)
-            git_hash = str(
-                getattr(git_state, "git_hash", None)
-                or getattr(git_state, "commit", "failed:not_a_repo")
-            )
-            git_branch = str(
-                getattr(git_state, "git_branch", None) or getattr(git_state, "branch", "unknown")
-            )
-            git_dirty = bool(getattr(git_state, "git_dirty", getattr(git_state, "dirty", False)))
+            git_hash = str(git_state.hash or "failed:not_a_repo")
+            git_branch = str(git_state.branch or "unknown")
+            git_dirty = bool(git_state.dirty)
         except Exception:
             git_hash = "failed:not_a_repo"
             git_branch = "unknown"

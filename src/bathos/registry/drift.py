@@ -106,9 +106,9 @@ def _record_tracked_drift_run(
 ) -> None:
     if checkout_path is not None and checkout_path.is_dir():
         git_state = capture_git_state(checkout_path)
-        git_hash = str(getattr(git_state, "git_hash", "unknown"))
-        git_branch = str(getattr(git_state, "git_branch", "unknown"))
-        git_dirty = bool(getattr(git_state, "git_dirty", False))
+        git_hash = str(git_state.hash or "unknown")
+        git_branch = str(git_state.branch or "unknown")
+        git_dirty = bool(git_state.dirty)
     else:
         git_hash = "failed:checkout_absent"
         git_branch = "unknown"

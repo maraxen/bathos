@@ -91,6 +91,12 @@ def _by_tag(cat: Path, tag: str) -> list[Run]:
     return [r for r in list_runs(cat, limit=1000) if tag in (r.tags or [])]
 
 
+def _head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
 def test_a_grade_is_in_the_log(fx: dict[str, Any]) -> None:
     before = {r.id for r in read_runs(fx["cat"])}
     code, out = _grade(fx)
@@ -98,6 +104,7 @@ def test_a_grade_is_in_the_log(fx: dict[str, Any]) -> None:
 
     (run,) = _by_tag(fx["cat"], "parity_grade")
     assert (run.status, run.exit_code, run.project_slug) == ("completed", 0, "demo")
+    assert run.git_hash == _head(fx["repo"]) and run.git_branch != "unknown"
     assert {r.id for r in read_runs(fx["cat"])} == before, "no old-style file"
     code, out = _cli("show", run.id)
     assert code == 0 and run.id in out, out
@@ -146,6 +153,7 @@ def test_an_audit_is_in_the_log(fx: dict[str, Any]) -> None:
     )  # fmt: skip
     (run,) = _by_tag(fx["cat"], "parity_audit")
     assert run.outcome in ("pass", "fail")
+    assert run.git_hash == _head(fx["repo"]) and run.git_branch != "unknown"
     assert {r.id for r in read_runs(fx["cat"])} == before
     assert _findings(fx["cat"])[0] == 0
 
@@ -170,6 +178,7 @@ def test_an_extract_is_in_the_log_and_not_in_the_reference(
     assert code == 0, out
     (run,) = _by_tag(fx["cat"], "registry_extract")
     assert run.project_slug == "upstream"
+    assert run.git_hash == commit and run.git_branch != "unknown"
     assert {r.id for r in read_runs(fx["cat"])} == before
     assert not (upstream / ".bth").exists(), "nothing is written to the reference"
     assert _findings(fx["cat"])[0] == 0
