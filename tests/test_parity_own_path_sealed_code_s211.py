@@ -22,7 +22,12 @@ from bathos.parity.own_path import (
     judge_own_path,
     own_path_lines,
 )
-from bathos.parity.sealed_dump import SealedDumpError, declared_dump, load_sealed_dump_manifest
+from bathos.parity.sealed_dump import (
+    SealedDumpError,
+    declared_dump,
+    load_sealed_dump_arrays,
+    load_sealed_dump_manifest,
+)
 from bathos.parity.sealed_dump_writer import write_sealed_dump
 from bathos.parity.store import ParityStore
 from tests.test_parity_own_path_s211 import PORT_URL, REF_URL, _git, _repo
@@ -82,6 +87,12 @@ def _python(script: Path, path: list[Path], *args: str) -> str:
     return done.stdout.strip()
 
 
+def _values(store: Any, reference: dict[str, Any]) -> Any:
+    """What the grader passes as ``stored``."""
+    sha = reference["identity"]["dump_sha256"]
+    return lambda key: load_sealed_dump_arrays(store, sha)[key]
+
+
 def _judge(
     world: dict[str, Any], name: str, dump: str, *, paths: list[str] | None = None, **identity: str
 ) -> OwnPath:
@@ -94,6 +105,7 @@ def _judge(
         dump=declared_dump(world["store"], reference),
         run_commit=world["run_commit"],
         compared={"y"},  # the dumps hold the input x too
+        stored=_values(world["store"], reference),
     )
 
 

@@ -22,7 +22,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from types import CodeType, FunctionType, TracebackType
 from typing import Any
@@ -134,6 +134,28 @@ def _repository(root: str, _state: tuple[int, ...]) -> tuple[str, str | None, fr
     return commit, remote, frozenset(tracked.split("\0"))
 
 
+def _changed_files(root: str, paths: Collection[str]) -> set[str]:
+    """Those of *paths* whose content is not that of the commit at HEAD."""
+    stats = []
+    for path in sorted(paths):
+        try:
+            info = os.stat(os.path.join(root, path))
+        except OSError:
+            continue
+        stats.append((path, info.st_mtime_ns, info.st_size))
+    return set(_differing(root, _git_state(root), tuple(stats)))
+
+
+@functools.lru_cache(maxsize=1024)
+def _differing(
+    root: str, _state: tuple[int, ...], files: tuple[tuple[str, int, int], ...]
+) -> frozenset[str]:
+    out = _git(
+        root, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--relative", "-z", "HEAD"
+    )
+    return frozenset(path for path, *_ in files) & frozenset((out or "").split("\0"))
+
+
 @functools.lru_cache(maxsize=1024)
 def _packages_holding(site_dir: str, top: str) -> tuple[tuple[dict[str, Any], str], ...]:
     """The installed packages of *site_dir* with files under *top*, each with its file list."""
@@ -236,12 +258,13 @@ def _unwrapped(obj: Any) -> Any:
     return obj
 
 
-def compiled_file(func: Any) -> str | None:
-    """The file of a compiled function that has a ``__code__``, such as Cython's; None for any other.
+def _compiled_files(func: Any) -> tuple[str, str] | None:
+    """``(source, built file)`` of a compiled function that has a ``__code__``, such as Cython's.
 
-    Its ``co_filename`` is the source name given when it was built. That is nearly always relative and
-    says nothing about the current directory, so the function's module is asked. An extension that was
-    built in place belongs to its source, when git tracks that beside it. "" when nothing tells.
+    None for any other function, and "" for what is not known. The ``co_filename`` is the source name
+    given when it was built. That is nearly always relative and says nothing about the current
+    directory, so the function's module is asked, and the source is looked for from its folder
+    upwards. In a repository it counts when git tracks it, in a package when the package ships it.
     """
     code = getattr(func, "__code__", None)
     if type(func) is FunctionType or not isinstance(code, CodeType):
@@ -253,19 +276,31 @@ def compiled_file(func: Any) -> str | None:
         file = getattr(module, "__file__", None)
     named = code.co_filename
     if not isinstance(file, str):
-        return named if os.path.isabs(named) else ""
-    if _cached_origin(file)["kind"] in ("package", "stdlib"):
-        return file
+        return (named if os.path.isabs(named) else "", "")
+    origin = _cached_origin(file)
+    if origin["kind"] == "stdlib":
+        return "", file
+    of = ("package", origin.get("name")) if origin["kind"] == "package" else ("repository", None)
     folder = os.path.dirname(os.path.realpath(file))
     root = _repo_root(folder)
-    while root is not None:
-        source = os.path.join(folder, named)
-        if os.path.isfile(source) and _cached_origin(source)["kind"] == "repository":
-            return source
-        if folder == root:
+    for place in (folder, *map(str, Path(folder).parents)):
+        source = os.path.join(place, named)
+        if os.path.isfile(source):
+            found = _cached_origin(source)
+            if (found["kind"], found.get("name")) == of:
+                return source, file
+        if os.path.basename(place) in _PACKAGE_DIRS if of[0] == "package" else place == root:
             break
-        folder = os.path.dirname(folder)
-    return file
+    return "", file
+
+
+def compiled_file(func: Any) -> str | None:
+    """The file that names a compiled function: its source if that is known, else the built file.
+
+    None for a function that is not compiled, "" when nothing tells.
+    """
+    files = _compiled_files(func)
+    return None if files is None else files[0] or files[1]
 
 
 _THREAD_STARTS = {
@@ -305,7 +340,8 @@ class CodeWatch:
     the module it is from; what compiled code calls by itself is not seen.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, changes: bool = False) -> None:
+        self._changes = changes  # also list the files that differ from their commit
         self._tool: int | None = None
         self._problem: str | None = None
         self._codes: dict[int, CodeType] = {}
@@ -400,6 +436,7 @@ class CodeWatch:
         }
         seen: dict[tuple[str, str], None] = {}  # (file, dotted name)
         no_file: dict[str, None] = {}
+        built: dict[str, str] = {}  # the file named for compiled code: its built file, or ""
         for code in self._codes.values():
             base = os.path.basename(code.co_filename)
             if (base, code.co_qualname) in _THREAD_STARTS:
@@ -426,7 +463,9 @@ class CodeWatch:
             inner = _unwrapped(func)
             code = getattr(inner, "__code__", None)
             owner = inner
-            if (compiled := compiled_file(inner)) is not None:
+            if (files := _compiled_files(inner)) is not None:
+                compiled = files[0] or files[1]
+                built[compiled] = files[1] if files[0] else ""
                 module = getattr(inner, "__module__", None) or "<unknown>"
                 name = f"{module}.{getattr(inner, '__qualname__', type(inner).__name__)}"
                 seen[(compiled, name)] = None
@@ -446,6 +485,7 @@ class CodeWatch:
                 seen[(file, f"{module}.{getattr(inner, '__name__', type(inner).__name__)}")] = None
 
         sources: dict[tuple[Any, ...], dict[str, Any]] = {}
+        of_repo: dict[tuple[tuple[Any, ...], str], set[str]] = {}
         hashed: set[str] = set()
         truncated = False
         for file, name in seen:
@@ -469,9 +509,15 @@ class CodeWatch:
                 try:
                     digest = _file_sha256(file)
                     item.setdefault("files", {})[digest] = path or path_for_record(file)
+                    if file in built:
+                        other = [_file_sha256(built[file])] if built[file] else []
+                        item.setdefault("compiled", {})[digest] = other
                 except OSError:
                     if origin["kind"] == "repository":
                         limits[f"the file of {name} could not be read"] = None
+                if self._changes and path and origin["kind"] == "repository":
+                    root = _repo_root(os.path.dirname(os.path.realpath(file)))
+                    of_repo.setdefault((key, str(root)), set()).add(path)
             if unknown:
                 continue
             cap = MAX_FUNCTIONS if origin["kind"] == "repository" else 3
@@ -479,6 +525,9 @@ class CodeWatch:
                 item["truncated"] = True
                 continue
             item["functions"].append({"name": _shown(name), **({"path": path} if path else {})})
+        for (key, root), paths in of_repo.items():
+            if changed := _changed_files(root, paths):
+                sources[key]["changed"] = sorted({*sources[key].get("changed", ()), *changed})
         listed = list(limits)
         return {
             "schema": CODE_RUN_SCHEMA,

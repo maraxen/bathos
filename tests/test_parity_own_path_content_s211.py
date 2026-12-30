@@ -517,7 +517,11 @@ def test_the_declared_file_is_named_with_the_function_that_ran(ref_at: str) -> N
     # Paths cannot make the declared file the port's without a word.
     own = _live("inner", "reference_implementation", ref_at, ["portpkg", "refpkg"], **identity)
     assert own.status == NOT_SHOWN and "which has the declared executable_sha256" in own.detail
-    assert _live("own", "reference_implementation", ref_at, ["portpkg"], **identity) == OwnPath(SHOWN)
+    own = _live("own", "reference_implementation", ref_at, ["portpkg"], **identity)
+    if ref_at == "a" * 40:
+        assert own == OwnPath(SHOWN)
+    else:  # its util.py ran at another commit than the declared one, and only core.py is declared
+        assert own.status == SHOWN and f"the declared commit is {'a' * 40}" in own.detail
 
 
 def test_entering_the_references_own_checkout_without_an_entrypoint_is_disclosed() -> None:

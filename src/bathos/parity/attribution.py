@@ -246,7 +246,7 @@ def _verify_arm_manifest_anti_cheat(
         reference=reference,
         dump=declared_dump(store, reference),
         run_commit=str(getattr(run_obj, "git_hash", None) or ""),
-    )
+    )  # only its status is read, so the values for its lines are not loaded
     g24_ok, g24_flags, _ = evaluate_g24_witness(manifest, ref_kind=ref_kind, own_path=own_path)
     if not g24_ok:
         reasons.append(f"arm {arm_id!r} cell {cell_id!r} G24 failed: {g24_flags}")

@@ -8,12 +8,13 @@ it says.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from bathos.parity.own_path import stored_own_path_briefs
+from bathos.parity.own_path import NOTHING_TO_DO, own_path_briefs
 
 _BLOCK = "what_this_run_can_and_cannot_establish"
 
@@ -26,6 +27,16 @@ _STANDARD_STARTS = (
     "Internal library imports or in-process RNG/CUDA determinism ",
     "Third-party pre-registration ordering proof ",
 )
+#: The line that every distributional use with the built-in metric gets.
+_AVERAGES_ONLY = re.compile(r"`[^`]*`: (this result|the built-in metric) compares averages only\. ")
+
+
+def _is_news(line: str) -> bool:
+    return not (
+        line.startswith(_STANDARD_STARTS)
+        or _AVERAGES_ONLY.match(line)
+        or line.endswith(NOTHING_TO_DO)
+    )
 
 
 def _lines(record: Mapping[str, Any]) -> list[str]:
@@ -35,16 +46,20 @@ def _lines(record: Mapping[str, Any]) -> list[str]:
 
 
 def not_established(record: Mapping[str, Any]) -> list[str]:
-    """The "cannot establish" lines of a result or report that not every record carries."""
-    return [line for line in _lines(record) if not line.startswith(_STANDARD_STARTS)]
+    """The "cannot establish" lines of a result or report that are about this record.
+
+    Not among them: lines that every such record carries, and lines that end in "Nothing to do".
+    """
+    return [line for line in _lines(record) if _is_news(line)]
 
 
 def not_established_brief(record: Mapping[str, Any]) -> str:
     """``"1 thing not established (not shown that ...)"``, or ``""`` when there is none."""
-    count = len(not_established(record))
+    lines = not_established(record)
+    count = len(lines)
     if not count:
         return ""
-    briefs = stored_own_path_briefs(record)
+    briefs = own_path_briefs(lines)
     named = f" ({'; '.join(briefs)})" if briefs else ""
     return f"{count} thing{'' if count == 1 else 's'} not established{named}"
 

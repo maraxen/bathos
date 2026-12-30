@@ -22,11 +22,12 @@ from bathos.parity.own_path import (
     judge_own_path,
     own_path_lines,
 )
+from bathos.parity.recorded_outputs import is_blank
 from bathos.parity.sealed_dump import declared_dump
 from bathos.parity.sealed_dump_writer import write_sealed_dump
 from bathos.parity.store import ParityStore
 from tests.test_parity_own_path_s211 import PORT_URL, REF_URL, _repo
-from tests.test_parity_own_path_sealed_code_s211 import UNCHECKED, _python
+from tests.test_parity_own_path_sealed_code_s211 import UNCHECKED, _python, _values
 
 COMMIT = "3b7d1f9e5a2c8d4b6e0f1a3c5d7e9b2a4c6d8e0f"
 
@@ -165,7 +166,12 @@ def test_a_long_list_does_not_hide_the_arrays_beside_it() -> None:
 # --- the line ------------------------------------------------------------------------------------------
 
 A = """
+import dataclasses
 import numpy as np
+@dataclasses.dataclass
+class Hit:
+    index: int
+    score: float
 def score(x):
     return np.add(x, 1.0)
 def mask(x):
@@ -176,6 +182,33 @@ def table(x):
     return {"s": score(x), "m": mask(x)}
 def zeros(x):
     return np.zeros(np.shape(x))
+def numbers(x):
+    return [float(v) * 2.0 for v in x]
+def rows(x):
+    return [[1.5, 2.5], (3.5, 4.5)]
+def mixed(x):
+    return [1, 2.5]
+def small(x):
+    return [np.float32(2.5), np.asarray(7.5)]
+def ragged(x):
+    return [[1.5, 2.5], [3.5]]
+def pairs(x):
+    return [(1, 2.5), (2, np.float32(3.5))]
+def tables(x):
+    return [{"score": 2.5, "row": [4.5, 5.5]}, {"score": np.float64(3.5)}]
+def hits(x):
+    return [Hit(1, 2.5), Hit(2, 3.5)]
+def named(x):
+    return [("made up", 2.5, np.asarray(x) * 2.0)]
+def gives_back(x):
+    return x, np.zeros(2)
+def makes(x):
+    x += 1.0
+    return x, np.zeros(2)
+def many(x):
+    return {f"a{i}": np.asarray(x) + i for i in range(1100)}
+def fails(x):
+    raise ValueError("made up")
 """
 B = """
 import numpy as np
@@ -200,6 +233,15 @@ def by_hand(x):
     out = np.empty(2); out[:] = b.score2(x); return out
 refs = {f"{fn.__name__} {n}": record("reference", fn, v) for n, v in (("x", X), ("z", Z))
     for fn in (a.score, a.mask, a.both, a.table, a.zeros, b.score2, b.mask2, by_hand)}
+refs |= {fn.__name__: record("reference", fn, X.copy()) for fn in
+    (a.numbers, a.rows, a.mixed, a.small, a.ragged, a.pairs, a.tables, a.hits, a.named, a.gives_back, a.makes, a.many)}
+refs["lambda score"] = record("reference", lambda v: a.score(v), X)
+refs["lambda zeros"], refs["lambda both"] = (record("reference", f, X) for f in (lambda v: a.zeros(v), lambda v: (a.score(v), a.zeros(v))))
+with compared_call(side="reference", frameworks=["none"]) as failed:
+    try:
+        failed.call(a.fails, X)
+    except ValueError:
+        refs["fails"] = failed.records[0]
 refs["stacked"] = record("reference", stacked, X, Z)
 ours = {"own": record("ours", k.own, X), "copy": record("ours", copied.score2, X), "wrapped": record("ours", k.wrapped, X)}
 json.dump({"refs": refs, "ours": ours}, sys.stdout)
@@ -256,6 +298,7 @@ def _judge(
         dump=declared_dump(store, reference),
         run_commit=world["run_commit"],
         compared=compared,
+        stored=_values(store, reference),
     )
 
 
@@ -364,7 +407,7 @@ def test_an_older_record_matches_by_its_whole_digest(world: dict[str, Any]) -> N
     assert _judge(world, {"c": pair}, [table]) == OwnPath(SHOWN)
     for call, cases in ((both, {"c": pair}), (table, {"c": pair | {"x": X}})):
         own = _judge(world, cases, [call], "own", {"c/s"})
-        assert FEW in own.detail and "record that call again" in own.detail
+        assert FEW in own.detail and "record the other calls again" in own.detail
 
 
 def test_a_dump_that_does_not_hold_what_the_calls_returned_says_so(world: dict[str, Any]) -> None:
@@ -374,13 +417,158 @@ def test_a_dump_that_does_not_hold_what_the_calls_returned_says_so(world: dict[s
     found = [_judge(world, cases, [kept], "own", {f"{n}/y"}) for n in cases]
     assert found[0] == found[1] and UNCHECKED in found[0].detail
     assert "older bathos" in found[0].detail and "a/y" not in found[0].detail
-    assert "Write the dump again" in found[0].detail
+    assert "write a new dump with this version" in found[0].detail
     assert _judge(world, cases, [kept], "copy", {"a/y"}).status == REFERENCE  # as before
 
 
 def test_a_call_that_raised_returned_nothing(world: dict[str, Any]) -> None:
     raised = copy.deepcopy(world["refs"]["score2 x"]) | {"outcome": "raised"}
     assert FEW in _judge(world, {"c": {"y": Y}}, [raised]).detail
+
+
+def test_the_line_says_that_the_record_stays_valid_before_any_advice(world: dict[str, Any]) -> None:
+    """A new dump in the same record makes a claim refuse it, so the way out is a new record."""
+    kept = {k: world["refs"]["score2 x"][k] for k in ("side", "entry", "code_run")}
+    details = [
+        _judge(world, {"c": {"y": Y}}, [kept]).detail,
+        _judge(world, {"c": {"y": Y}}, ["score x"]).detail,
+        _judge(world, {"c": {"y": np.zeros(2)}}, ["zeros x"]).detail,
+        _judge(world, {"c": {"y": Y}}, []).detail,
+    ]
+    for detail in details:
+        stays, advice = (
+            detail.index("A record that passes, and its claims, stay valid with this line."),
+            detail.index("To have it checked"),
+        )
+        assert stays < advice
+        assert "Declare the new dump in a new record" in detail
+        assert "declare the new dump." not in detail
+
+
+def test_which_older_records_can_be_used_again(world: dict[str, Any]) -> None:
+    kept = {k: world["refs"]["score2 x"][k] for k in ("side", "entry", "code_run")}
+    detail = _judge(world, {"c": {"y": Y}}, [kept]).detail
+    assert "if each call returned one NumPy array of numbers, or a mapping of such arrays" in detail
+
+
+def test_older_forms_that_do_not_match_are_named_as_such(world: dict[str, Any]) -> None:
+    """The text must hold for them: record these calls again."""
+    call = _older(world["refs"]["numbers"])
+    own = _judge(world, {"c": {"y": X * 2.0}}, [call])
+    assert FEW in own.detail and "record the other calls again" in own.detail
+
+
+def test_a_call_that_raised_does_not_make_the_records_older(world: dict[str, Any]) -> None:
+    assert "output_arrays" not in world["refs"]["fails"]
+    own = _judge(world, {"c": {"y": Y}}, ["score x", "fails"])
+    assert FEW in own.detail and "older bathos" not in own.detail
+    assert _judge(world, {"c": {"y": Y}}, ["score2 x", "fails"]) == OwnPath(SHOWN)
+
+
+def test_too_many_arrays_in_one_output_has_its_own_way_out(world: dict[str, Any]) -> None:
+    own = _judge(world, {"c": {"y": X + 1090.0}}, ["many"])
+    assert "return fewer arrays in one call" in own.detail
+    assert "host arrays" not in own.detail
+    assert UNCHECKED not in _judge(world, {"c": {"y": X + 5.0}}, ["many"]).detail
+
+
+def test_an_input_is_not_named_because_another_cell_has_no_member_map(
+    world: dict[str, Any],
+) -> None:
+    plan = [{"reference_members": {"y": "c/y"}}, {"use_id": "made up"}]
+    own = _judge(world, {"c": {"x": X, "y": Y}}, ["score x"], "own", {"c/y"}, plan)
+    assert "1 stored array (c/y)" in own.detail
+
+
+# --- lists, blank arrays and functions without a name -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("call", "stored"),
+    [
+        ("numbers", 3.0),
+        ("rows", [1.5, 2.5]),
+        ("rows", [3.5, 4.5]),
+        ("rows", 4.5),
+        ("mixed", 2.5),
+        ("small", np.float32(2.5)),
+        ("small", 7.5),
+        ("ragged", [1.5, 2.5]),
+        ("pairs", 2.5),
+        ("pairs", np.float32(3.5)),
+        ("tables", 2.5),
+        ("tables", [4.5, 5.5]),
+        ("tables", 3.5),
+        ("hits", 2.5),
+        ("named", 2.5),
+    ],
+)
+def test_a_number_or_row_of_a_list_is_no_output(
+    world: dict[str, Any], call: str, stored: Any
+) -> None:
+    """Another function may return the largest item or the last row of that list."""
+    assert FEW in _judge(world, {"c": {"y": np.asarray(stored)}}, [call]).detail
+
+
+def test_arrays_and_text_below_a_list_count(world: dict[str, Any]) -> None:
+    for stored in (X * 2.0, np.asarray("made up")):
+        assert UNCHECKED not in _judge(world, {"c": {"y": stored}}, ["named"]).detail
+
+
+@pytest.mark.parametrize(
+    ("call", "stored"), [("numbers", X * 2.0), ("rows", [[1.5, 2.5], [3.5, 4.5]])]
+)
+def test_a_list_is_one_array(world: dict[str, Any], call: str, stored: Any) -> None:
+    assert UNCHECKED not in _judge(world, {"c": {"y": np.asarray(stored)}}, [call]).detail
+
+
+def test_blank_is_judged_by_value() -> None:
+    nan = float("nan")
+    signed = np.array([0xFFF8 << 48, 0x7FF8 << 48, (0x7FF8 << 48) + 5], dtype="<u8").view("<f8")
+    blank = [
+        np.zeros((0, 3)), np.zeros(3), -np.zeros(3), np.array([0.0, -0.0]), np.ones(3), signed,
+        np.full(3, -nan), np.array([nan, nan], dtype="<f2"), np.zeros(2, dtype=complex),
+        np.ones(2, dtype=complex), np.zeros(2, dtype=bool), np.ones(2, dtype="<i4"),
+        StringArray(shape=(0,), values=()), None,
+    ]  # fmt: skip
+    assert [is_blank(v) for v in blank] == [True] * len(blank)
+    full = [
+        np.array([0.0, 1.0]), np.array([nan, 0.0]), np.array([0.0, nan]), np.full(3, 2.0),
+        np.array([True, False]), StringArray(shape=(1,), values=("a",)),
+    ]  # fmt: skip
+    assert [is_blank(v) for v in full] == [False] * len(full)
+
+
+def test_another_nan_or_a_negative_zero_does_not_vouch(world: dict[str, Any]) -> None:
+    for value in (-np.zeros(2), np.full(2, -float("nan"))):
+        call = copy.deepcopy(world["refs"]["zeros x"])
+        with compared_call(side="reference", frameworks=["none"]) as cc:
+            cc.call(lambda v=value: v)
+        call["output_arrays"] = cc.records[0]["output_arrays"]
+        assert "this stays unknown" in _judge(world, {"c": {"y": value}}, [call]).detail
+
+
+def test_two_lambdas_are_two_functions(world: dict[str, Any]) -> None:
+    cases = {"c": {"s": X + 1.0, "y": np.zeros(2)}}
+    own = _judge(world, cases, ["lambda score", "lambda zeros"])
+    assert "c/y" in own.detail and "this stays unknown" in own.detail
+    assert _judge(world, cases, ["lambda both"]) == OwnPath(SHOWN)
+    # Two on one line, and records that do not say where the lambda is.
+    zeros, both = world["refs"]["lambda zeros"], world["refs"]["lambda both"]
+    assert zeros["entry"]["at"] != both["entry"]["at"]
+    bare = [copy.deepcopy(world["refs"][n]) for n in ("lambda score", "lambda zeros")]
+    for call in bare:
+        del call["entry"]["at"]
+    assert "this stays unknown" in _judge(world, cases, bare).detail
+
+
+def test_an_input_that_came_back_does_not_make_the_function_known(world: dict[str, Any]) -> None:
+    cases = {"c": {"x": X, "y": np.zeros(2)}}
+    own = _judge(world, cases, ["gives_back"], "own", {"c/y"})
+    assert "this stays unknown" in own.detail
+    # An argument that the call changed is its own work.
+    cases = {"c": {"x": X + 1.0, "y": np.zeros(2)}}
+    assert UNCHECKED not in _judge(world, cases, ["makes"], "own", {"c/y"}).detail
 
 
 # --- which arrays a cell compares ----------------------------------------------------------------------

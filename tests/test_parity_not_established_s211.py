@@ -47,7 +47,9 @@ def _standard_lines() -> list[str]:
 def test_the_brief() -> None:
     assert not_established_brief({}) == not_established_brief(_record()) == ""
     assert not_established_brief(_record(OWN)) == SHORT
-    both = not_established_brief(_record(OWN, COPY, "`u`: this result compares averages only."))
+    both = not_established_brief(
+        _record(OWN, COPY, "`u`: this result comes from the project's own")
+    )
     assert both == (
         "3 things not established (not shown that the port ran its own code; "
         "not shown that the port ran no code of the reference)"
@@ -60,6 +62,27 @@ def test_lines_that_every_parity_run_record_carries_are_no_news() -> None:
     assert not_established_brief(_record(*standard)) == ""
     assert not_established_brief(_record(*standard, OWN)) == SHORT
     assert not_established_brief(_record("Equivalence for 2 planned cell(s) whose ...")) != ""
+
+
+AVERAGES = [
+    f"`u-1`: {subject} averages only. It does not show that the port and the reference have the "
+    "same spread, shape or extremes. No values were compared."
+    for subject in ("this result compares", "the built-in metric compares")
+]
+NUMPY = COPY.removesuffix("not checked.") + (
+    "a function of the port's repository ran, and it also ran package numpy 2.0. "
+    "Nothing to do unless some of it is a copy of the reference."
+)
+
+
+def test_lines_with_nothing_to_do_are_no_news() -> None:
+    assert not_established_brief(_record(*AVERAGES, NUMPY)) == ""
+    assert not_established_note(_record(*AVERAGES, NUMPY), result_path="r.result.json") == ""
+    assert not_established_brief(_record(*AVERAGES, NUMPY, OWN)) == SHORT
+    more = (
+        NUMPY + " Also, whether an unmodified copy of the reference ran could not be checked: ..."
+    )
+    assert not_established_brief(_record(more)).startswith("1 thing not established (not shown")
 
 
 def test_a_report_with_other_lines_is_not_named(tmp_path: Path) -> None:
