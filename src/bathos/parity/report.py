@@ -3313,6 +3313,14 @@ def _undetermined_notes(report: Mapping[str, Any]) -> list[str]:
     return [undetermined_commit_note(_report_instrumentation(report))]
 
 
+#: What the comparison of the port's files with the reference's covers, said in every report.
+_COPIED_CODE_NOTE = (
+    "Copied code",
+    "only whole, unmodified files of the reference are recognised when the port runs them. A pass "
+    "does not show that the port holds no pasted function and no edited copy of the reference.",
+)
+
+
 def _retrospective_after_retiring_note(report: Mapping[str, Any]) -> str:
     """One sentence for a `retrospective` record that had a run superseded, else ""."""
     retired = any(c.get("superseded_run_ids") for c in report.get("cells") or ())
@@ -3406,6 +3414,7 @@ def render_report_markdown(
         f"- **Evidence level:** {report.get('evidence_level', 'self_reported')}",
         f"- **Implementation:** `{tool['name']}@{impl_rev_disp}` ({tool['licence']})",
         *(f"- {note}" for note in _undetermined_notes(report)),
+        f"- **{_COPIED_CODE_NOTE[0]}:** {_COPIED_CODE_NOTE[1]}",
         f"- **Coverage:** {counts['passing']}/{counts['required']} passing "
         f"(not_run={counts['not_run']}, not_covered={counts['not_covered']}, waived={counts['waived']})",
         f"- **Input classes ({ic_var_label}):** {ic_line}",
@@ -4297,6 +4306,7 @@ details {{ margin: 0.75rem 0; }}
   {_control_html(report, _e)}
   <li><strong>Implementation:</strong> <code>{_e(tool["name"])}@{_e(impl_rev_disp)}</code> repo {tool_repo_html}</li>
   {"".join(f"<li>{_e(note)}</li>" for note in _undetermined_notes(report))}
+  <li><strong>{_COPIED_CODE_NOTE[0]}:</strong> {_e(_COPIED_CODE_NOTE[1])}</li>
   <li><strong>Coverage:</strong> {_e(counts["passing"])}/{_e(counts["required"])} passing (not_run={_e(counts["not_run"])}, not_covered={_e(counts["not_covered"])}, waived={_e(counts["waived"])})</li>
   <li><strong>Input classes ({_e(ic_var_label)}):</strong> {_e(ic_line)}</li>
   <li><strong>Prior records on pair:</strong> {_e(_format_prior_records_summary(report["prior_records_on_pair"]))}</li>

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Rules that can change an earlier verdict
+- An output of the port with another shape than the reference's now fails its cell. Before, a project's own metric that broadcasts or flattens, the built-in correlations, `mean`-based distributional comparisons and decision functions could pass it.
+- A cell of several runs whose outputs differ from the reference only in number type can pass now, as a cell of one run could. Before, it was INCONCLUSIVE.
+
+### Added
+- **`shape_exceptions` in a `[[use]]`** names an output that may have another shape than the reference's, with a reason: `shape_exceptions = [{ output = "scores", reason = "..." }]`. The cell then passes if its metric does, and the result says so under "cannot establish". Adding one to a declared record is an amendment. Uses that compare element by element refuse it.
+
+### Changed
+- **An output with another shape than the reference's fails the cell** (`shape_mismatch`), and the result names both shapes. In a comparison of distributions the number of samples may differ.
+- **An output with another number type is named under "cannot establish"** when its cell passes, for example float32 in the port and float64 in the reference.
+- **A sealed dump that names another upstream commit than the declaration is named under "cannot establish"**, with both commits. Before, the headline showed the declared commit and nothing said that the dump differs. When you make a new record for a new dump, set `upstream_commit` in the reference's `identity` to that of the dump, beside `dump_sha256` and `producer_run_id`.
+- Every report says what the check for copied code covers: whole, unmodified files of the reference. A pasted function or an edited copy in the port's own repository is not recognised.
+
+### Fixed
+- A recorded output with a zero in a shape of two or more dimensions, such as `(0, 12)`, no longer makes `bth parity grade` stop with a traceback or `write_cell_evidence` refuse the output.
+
 ## [0.24.1rc3] - 2026-12-30
 
 ### Upgrading from 0.24.1rc2 or earlier

@@ -718,6 +718,24 @@ def declared_dump(store: ParityStore, reference: Mapping[str, Any]) -> dict[str,
         return {}
 
 
+def dump_commit_lines(store: ParityStore, reference: Mapping[str, Any]) -> list[str]:
+    """That the dump names another upstream commit than *reference*, as a "cannot establish" line."""
+    producer = declared_dump(store, reference).get("producer")
+    held = str((producer if isinstance(producer, Mapping) else {}).get("upstream_commit") or "")
+    declared = str((reference.get("identity") or {}).get("upstream_commit") or "")
+    held, declared = held.strip().lower(), declared.strip().lower()
+    if not all(re.fullmatch("[0-9a-f]{7,64}", c) for c in (held, declared)):
+        return []  # a tag cannot be compared with a commit
+    if held.startswith(declared) or declared.startswith(held):
+        return []
+    return [
+        f"that the reference is the declared commit: the declaration names {declared}, and the "
+        f"sealed dump says that it was written from {held}. The result is about the values in the "
+        "dump. If the declaration is wrong, make a new record that names the dump's commit; if the "
+        "dump is wrong, write a new one from the declared commit and make a new record for it."
+    ]
+
+
 def load_sealed_dump_arrays(
     store: ParityStore, dump_sha256: str
 ) -> dict[str, np.ndarray | StringArray]:

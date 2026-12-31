@@ -535,6 +535,7 @@ class ParityUsePayload(_Payload):
     tensor_dtypes: dict[str, Any] | None = Field(default=None)
     allow_higher_precision_cast: bool | None = Field(default=None)
     strict_tensor_keys: bool | None = Field(default=None)
+    shape_exceptions: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ParityTolerancePayload(_Payload):

@@ -758,6 +758,8 @@ def _render_use_lines(use: ParityUsePayload) -> list[str]:
         lines.append(_kv_any("tensor_dtypes", dict(use.tensor_dtypes)))
     if use.rejects_with:
         lines.append(_kv_any("rejects_with", list(use.rejects_with)))
+    if use.shape_exceptions:
+        lines.append(_kv_any("shape_exceptions", [dict(e) for e in use.shape_exceptions]))
     if use.precision_amplification:
         lines.append(_kv_any("precision_amplification", dict(use.precision_amplification)))
     return lines

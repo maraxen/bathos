@@ -52,6 +52,7 @@ from bathos.parity.judgement import (
 )
 from bathos.parity.ledger import KIND_DECLARATION, KIND_DISCREPANCY
 from bathos.parity.npy_stdlib import STRING_DTYPE, normalize_dtype_str
+from bathos.parity.output_form import shape_exceptions
 from bathos.parity.run_order import order_context, precedes_results, precedes_runs, started_after
 from bathos.parity.schema import (
     DATA_TIER_RANK,
@@ -806,6 +807,23 @@ def _extract_use_diff_entries(
             )
         )
 
+    old_se = shape_exceptions(old_u)
+    new_se = shape_exceptions(new_u)
+    if old_se != new_se:
+        entries.append(
+            AmendmentEntry(
+                entry_id=f"{prefix}:{use_id}.shape_exceptions",
+                kind="use_shape_exceptions",
+                route=None,
+                status="uncleared",
+                from_baseline_diff=True,
+                scope_cell_ids=scope_cells,
+                record_level=not scope_cells,
+                detail=f"use {use_id!r} shape_exceptions changed from {old_se!r} to {new_se!r}",
+                evidence={"use_id": use_id},
+            )
+        )
+
     # Any other numeric acceptance parameters on use
     handled_num = {"floor_multiple", "threshold", "delta", "alpha", "min_n"}
     for key in sorted(set(old_u) | set(new_u)):
@@ -831,6 +849,7 @@ def _extract_use_diff_entries(
                 "tensor_dtypes",
                 "allow_higher_precision_cast",
                 "strict_tensor_keys",
+                "shape_exceptions",
             )
         ):
             continue

@@ -133,6 +133,7 @@ from bathos.parity.grader_checks import (
     evaluate_g18_precedents,
     evaluate_manifest_checks,
     find_component_seam,
+    is_kind_mismatch_only_reason,
     run_reexecution,
 )
 from bathos.parity.grader_core import (
@@ -244,6 +245,11 @@ from bathos.parity.npy_stdlib import (
     StringArray,
     normalize_dtype_str,
 )
+from bathos.parity.output_form import (
+    SHAPE_MISMATCH_FLAG,
+    merge_output_forms,
+    output_form_lines,
+)
 from bathos.parity.own_path import (
     MIXED_READ_FLAG,
     OTHER_WEIGHTS_FLAG,
@@ -325,6 +331,7 @@ from bathos.parity.sealed_dump import (
     SealedDumpError,
     compute_sealed_dump_floor,
     declared_dump,
+    dump_commit_lines,
     load_sealed_dump_arrays,
     load_sealed_dump_manifest,
 )
@@ -3387,6 +3394,8 @@ def _evaluate_single_manifest(
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
             own_path=own_path,
+            ours_dtypes=ours_actual_dtypes,
+            ref_dtypes=ref_actual_dtypes,
         )
         return apply_manifest_checks_to_eval(out_non_exact, checks_ne)
 
@@ -3512,6 +3521,8 @@ def _evaluate_single_manifest(
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
             own_path=own_path,
+            ours_dtypes=ours_actual_dtypes,
+            ref_dtypes=ref_actual_dtypes,
         )
         return apply_manifest_checks_to_eval(out_beh, checks_beh)
 
@@ -4457,6 +4468,8 @@ def _evaluate_cell(
                     agg_upcast_keys.add(str(uk))
         if agg_upcast_keys:
             base_row["precision_evidence"] = {"upcast_keys": sorted(agg_upcast_keys)}
+        if form := merge_output_forms([ev.get("_output_form") for ev in per_run_evals]):
+            base_row["output_form"] = form
         base_row["run_verdicts"] = [
             {
                 "run_id": ev["run_id"],
@@ -4497,6 +4510,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                SHAPE_MISMATCH_FLAG,
                 OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
@@ -4618,6 +4632,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                SHAPE_MISMATCH_FLAG,
                 OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
@@ -4742,6 +4757,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                SHAPE_MISMATCH_FLAG,
                 OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
@@ -4820,11 +4836,12 @@ def _evaluate_cell(
                     "status": "degenerate",
                     "reasons": list(dict.fromkeys([*prev_reasons, *batch_nd["reasons"]])),
                 }
-                if "degenerate_capture" not in flags:
-                    flags.append("degenerate_capture")
-                if verdict == "pass":
-                    verdict = "inconclusive"
-                    achieved_kinds = []
+                if not all(is_kind_mismatch_only_reason(r) for r in batch_nd["reasons"]):
+                    if "degenerate_capture" not in flags:
+                        flags.append("degenerate_capture")
+                    if verdict == "pass":
+                        verdict = "inconclusive"
+                        achieved_kinds = []
 
         if (saw_unknown_run or saw_wrong_project) and verdict == "pass":
             verdict = "inconclusive"
@@ -7505,6 +7522,12 @@ def _build_result_payload(
     scope_lines = [
         *own_path_lines(own_paths),
         *dict.fromkeys(tier_notes),
+        *output_form_lines(evaluated_cells),
+        *(
+            dump_commit_lines(store, resolve_authoritative_reference(declaration))
+            if declaration.get("reference")
+            else ()
+        ),
         *_distributional_scope_lines(
             evaluated_cells, uses_by_id, effective_uses_by_cell_id, declaration
         ),

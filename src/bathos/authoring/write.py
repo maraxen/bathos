@@ -404,6 +404,7 @@ def _use_payload_dict(use: dict[str, Any]) -> dict[str, Any]:
         "tensor_dtypes",
         "allow_higher_precision_cast",
         "strict_tensor_keys",
+        "shape_exceptions",
     ):
         if key in use:
             payload[key] = use[key]
