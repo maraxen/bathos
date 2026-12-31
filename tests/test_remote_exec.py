@@ -312,3 +312,19 @@ def test_every_ssh_command_has_a_remote_limit():
             if not direct and ast.unparse(last) not in _WRAPPED_NAMES:
                 missing.append(f"{path.relative_to(src)}:{node.lineno} {ast.unparse(last)}")
     assert missing == []
+
+
+def test_only_a_missing_folder_counts_as_never_written(tmp_path):
+    from bathos.sync import _any_exists_on_remote
+
+    real_run = subprocess.run
+
+    def here(argv, **kwargs):
+        return real_run(["sh", "-c", argv[-1]], **kwargs)
+
+    (tmp_path / "there").mkdir()
+    with patch("bathos.sync.subprocess.run", side_effect=here):
+        assert _any_exists_on_remote("box", [f"{tmp_path}/no/", f"{tmp_path}/there/"])
+        assert not _any_exists_on_remote("box", [f"{tmp_path}/no/"])
+        # An error other than "no such file" must not read as missing.
+        assert _any_exists_on_remote("box", [f"{tmp_path}/{'x' * 300}/"])

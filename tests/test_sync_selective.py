@@ -286,20 +286,20 @@ def test_selective_pull_primary_single_and_multi_run_with_project_and_since(
     ssh_calls: list[list[str]] = []
     real_subprocess_run = subprocess.run
 
+    import shlex
+
     def fake_ssh_run(argv, **kwargs):
         if not argv or argv[0] != "ssh":
             return real_subprocess_run(argv, **kwargs)
         ssh_calls.append(list(argv))
         assert "-o" in argv and "BatchMode=yes" in argv
         remote_cmd = argv[-1]
-        if remote_cmd.startswith("rm -rf "):
+        if shlex.split(remote_cmd)[-1].startswith("rm -rf "):
             for d in remote_staged_store.glob("sync-*"):
                 shutil.rmtree(d, ignore_errors=True)
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
         # Extract JSON arg passed to _REMOTE_SELECTIVE_EXPORT_PY
-        import shlex
-
         # The helper is the last argument of the wrapper from `bathos.remote_exec`.
         cfg = json.loads(shlex.split(shlex.split(remote_cmd)[-1])[-1])
         runs = list(remote_meta.values())

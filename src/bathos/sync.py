@@ -971,7 +971,11 @@ def _collect_staged_causal_closure(
 
 def _any_exists_on_remote(host: str, paths: list[str]) -> bool:
     """Whether one of *paths* is on *host*. Raises when *host* does not answer the question."""
-    checks = "; ".join(f"[ -e {_quote_remote_dest(p)} ] && echo exists" for p in paths)
+    # `[ -e ]` is also false for a folder that cannot be read; only `ls` tells the two apart.
+    checks = "; ".join(
+        f"LC_ALL=C ls -d -- {_quote_remote_dest(p)} 2>&1 | grep -q 'No such file' || echo exists"
+        for p in paths
+    )
     proc = run_bounded(
         [
             *_SSH_BASE,

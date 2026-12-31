@@ -30,6 +30,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,12 @@ from bathos.config import default_catalog_dir, find_project_config, load_project
 from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError, UnpushedRunCodeError
 from bathos.git import capture_run_git_state
 from bathos.prereg import SidecarBundle, resolve_sidecar
-from bathos.remote_exec import LOGIN_NODE_EXIT, remote_command, run_bounded
+from bathos.remote_exec import (
+    LOGIN_NODE_EXIT,
+    REMOTE_TIMEOUT_EXIT,
+    remote_command,
+    run_bounded,
+)
 from bathos.run_bundle import import_run_bundle
 from bathos.runlog.emit import (
     RunNotLaunchedError,
@@ -59,6 +65,7 @@ from bathos.sidecar import Sidecar, SidecarError, parse_sidecar
 from bathos.workspace import resolve_workspace
 
 _RUN_TIMEOUT_S = 86400
+_RUN_LIMIT_S = _RUN_TIMEOUT_S - 10
 _SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 _REMOTE_PREFLIGHT_PY = r"""
@@ -713,9 +720,10 @@ def launch_remote_run(
         allow_unpushed_reason=allow_unpushed_reason,
         pushed_attestation=attestation,
     )
+    started = time.monotonic()
     try:
         run_proc = subprocess.run(
-            [*_SSH_BASE, host, remote_command(remote_shell, limit_s=_RUN_TIMEOUT_S - 10)],
+            [*_SSH_BASE, host, remote_command(remote_shell, limit_s=_RUN_LIMIT_S)],
             capture_output=True,
             text=True,
             timeout=_RUN_TIMEOUT_S,
@@ -736,6 +744,13 @@ def launch_remote_run(
         )
 
     remote_exit_code = int(run_proc.returncode)
+    # A script can exit 124 by itself, so the time decides too.
+    if remote_exit_code == REMOTE_TIMEOUT_EXIT and time.monotonic() - started >= _RUN_LIMIT_S:
+        print(
+            f"bathos: run {run_id} was stopped on {host} at the limit of "
+            f"{_RUN_TIMEOUT_S // 3600} h for --bth-on-remote.",
+            file=sys.stderr,
+        )
 
     # 6. Export bundle on remote, pull via pull_path, clean tmp, and import locally
     remote_bundle_rel = f"~/.bth/tmp/{run_id}.bthbundle"
