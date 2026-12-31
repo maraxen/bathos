@@ -741,8 +741,8 @@ def launch_remote_run(
             f"Recover via: {_recovery_hint(remote_name, run_id)}"
         ) from exc
 
-    # 255: a run that had to be killed takes `timeout` with it, and ssh reports that as a lost
-    # connection. A script can exit with any of these, so the time decides too.
+    # At the limit the connection can also be lost (255). A script can exit with any of these, so
+    # the time decides too.
     if (
         run_proc.returncode in (REMOTE_TIMEOUT_EXIT, 137, 255)
         and time.monotonic() - started >= _RUN_LIMIT_S

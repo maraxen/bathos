@@ -27,14 +27,34 @@ _LIMIT_SH = (
     f'if command -v timeout >/dev/null 2>&1; then exec timeout -k {_KILL_AFTER_S} "$1" sh -c "$2"; fi; '
     'exec sh -c "$2"'
 )
-# Same, but interrupts first and waits. The trap keeps this shell until the command has saved; then
-# it ends what is left, since background jobs ignore an interrupt and would hold the ssh open.
-_INTERRUPT_SH = (
-    "if command -v timeout >/dev/null 2>&1; then "
-    'exec timeout -s INT -k "$3" "$1" sh -c "stop=; trap stop=1 INT\n$2\n'
-    'e=\\$?; if [ -n \\"\\$stop\\" ]; then trap \\"\\" TERM; kill -TERM 0; fi; exit \\$e"; fi; '
-    'exec sh -c "$2"'
-)
+# Interrupts, waits for the command to save, then ends what is left: background jobs ignore an
+# interrupt and would hold the ssh open. Not with `timeout -s INT -k`: the uutils version (Ubuntu
+# 26.04) kills right after the interrupt. The trap keeps the shell until its command has ended.
+_INTERRUPT_PY = f"""
+import os, signal, subprocess, sys, time
+limit, save, command = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+p = subprocess.Popen(["sh", "-c", "trap : INT\\n" + command], start_new_session=True)
+def tell(sig):
+    try:
+        os.killpg(p.pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+try:
+    code = p.wait(limit)
+except subprocess.TimeoutExpired:
+    code = {REMOTE_TIMEOUT_EXIT}
+    tell(signal.SIGINT)
+    try:
+        p.wait(save)
+    except subprocess.TimeoutExpired:
+        pass
+    if tell(signal.SIGTERM):
+        time.sleep(2)
+        tell(signal.SIGKILL)
+sys.exit(code if code >= 0 else 128 - code)
+"""
+_INTERRUPT_SH = 'exec python3 -c "$4" "$1" "$3" "$2"'
 _REFUSE_SH = (
     "h=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]'); "
     'case "${h%%.*}" in '
@@ -84,10 +104,11 @@ def remote_command(
 
     Killing the local ssh does not end the remote command (debt 4701), so the limit has to be there.
     Exits `LOGIN_NODE_EXIT` without running *command* when *refuse_login_node* and the host is one.
-    With *save_s*, the limit is an interrupt (as from Ctrl-C) with that long to save before the kill.
+    With *save_s*, the limit is an interrupt (as from Ctrl-C) with that long to save before the kill;
+    this needs python3 there.
     """
     script = (_REFUSE_SH if refuse_login_node else "") + (_INTERRUPT_SH if save_s else _LIMIT_SH)
-    args = [str(limit_s), command, *([str(save_s)] if save_s else [])]
+    args = [str(limit_s), command, *([str(save_s), _INTERRUPT_PY] if save_s else [])]
     return shlex.join(["sh", "-c", script, "bth-remote", *args])
 
 

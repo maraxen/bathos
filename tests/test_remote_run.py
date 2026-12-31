@@ -774,7 +774,7 @@ def test_dropped_ssh_preserves_stub_and_recovers_via_sync_pull(
         )
     msg = str(exc_info.value)
     assert "at the limit of 24 h" in capsys.readouterr().err
-    assert "timeout -s INT" in sent[-1], "the run would be stopped without time to save"
+    assert "SIGINT" in sent[-1], "the run would be stopped without time to save"
     assert "bth sync --pull --remote-name titanix --run " in msg
     run_id = msg.split("--run ")[-1].strip().split()[0]
 
