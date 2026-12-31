@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.git import capture_git_state
 from bathos.registry.models import KnobEntry, ReferenceSurface
@@ -1324,6 +1324,7 @@ def extract_knobs_run(
     ast_cfg = config if isinstance(config, PythonAstConfig) else PythonAstConfig.from_dict(config)
     resolved_checkout = resolve_explicit_checkout(checkout, env_var=checkout_env_var)
     extractor = PythonAstExtractor()
+    git_state = capture_git_state(resolved_checkout)  # before *out_path* may write into it
     surface = extractor.extract(resolved_checkout, commit, config=ast_cfg.to_dict())
 
     written_outputs: list[str] = []
@@ -1338,7 +1339,6 @@ def extract_knobs_run(
 
     cat_dir = Path(catalog_dir).resolve() if catalog_dir is not None else default_catalog_dir()
     slug = project_slug or ast_cfg.repo
-    git_state = capture_git_state(resolved_checkout)
     run = Run(
         project_slug=slug,
         command=f"bth registry extract --repo {ast_cfg.repo} --commit {commit}",
@@ -1352,9 +1352,9 @@ def extract_knobs_run(
             "--commit",
             commit,
         ],
-        git_hash=str(getattr(git_state, "git_hash", commit)),
-        git_branch=str(getattr(git_state, "git_branch", "unknown")),
-        git_dirty=bool(getattr(git_state, "git_dirty", False)),
+        git_hash=str(git_state.hash or commit),
+        git_branch=str(git_state.branch or "unknown"),
+        git_dirty=bool(git_state.dirty),
         exit_code=0,
         status="completed",
         output_paths=written_outputs,
@@ -1375,5 +1375,5 @@ def extract_knobs_run(
             f"extractor:{extractor.name}",
         ],
     )
-    write_run(run, cat_dir)
+    record_run(run, cat_dir)  # in the project of the caller, not in the checkout
     return surface, run.id

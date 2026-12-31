@@ -4260,6 +4260,12 @@ def parity_grade_cmd(
         else:
             print(f"VERIFIED: {res.result_path}")
             print("result_verified: true")
+        from bathos.parity.not_established import not_established_note
+
+        if note := not_established_note(
+            res.stored_result or res.result, result_path=res.result_path
+        ):
+            print(note)
         print(graded_line(res.stored_result or res.result))
         if line := superseded_line(
             res.stored_result or res.result,
@@ -4693,6 +4699,7 @@ def parity_register_cmd(
         "environment_differences": list(res.environment_differences),
         **({"inputs_note": res.inputs_note} if res.inputs_note else {}),
         "headline": res.headline,
+        **({"not_established": res.not_established} if res.not_established else {}),
         "graded_by": res.graded_by,
         "claim_note": res.claim_note,
         **({"superseded_note": superseded} if superseded else {}),
@@ -4712,7 +4719,9 @@ def parity_register_cmd(
             f"registered {res.record_id}: decl={res.declaration_sha256[:12]} "
             f"result={res.result_sha256[:12]}{ledger_note}{run_note}{env_note}"
         )
-        print(f"headline: {res.headline}")
+        print(f"headline: {res.headline}{f' {res.counts}' if res.counts else ''}")
+        if res.not_established:
+            print(res.not_established)
         print(res.graded_by)
         if superseded:
             print(superseded)
@@ -4977,6 +4986,7 @@ def parity_report_build_cmd(
     from bathos.parity.gate_ladder import GateLadderConfigError
     from bathos.parity.graded_by import graded_line, run_by_lines
     from bathos.parity.grader import ParityGradeError, ParityVerifyError
+    from bathos.parity.not_established import not_established_note
     from bathos.parity.record_config import discover_record_results
     from bathos.parity.report import ParityReportVerifyError, build_parity_report
     from bathos.parity.schema import ParityValidationError
@@ -5056,6 +5066,8 @@ def parity_report_build_cmd(
         for line in display_badge(report):
             print(line)
         print(f"report: {out_p}")
+        if note := not_established_note(report, report_path=out_p):
+            print(note)
         for line in (graded_line(report), *run_by_lines(report)):
             print(line)
         _print_not_checked(unchecked)
@@ -5160,6 +5172,8 @@ def parity_report_verify_cmd(
             f"(bundle={info['bundle_sha256'][:12]}, present={info['present_members']}, "
             f"absent={info['absent_members']}{withheld_part}, result_verified={info['result_verified']})"
         )
+        if info.get("not_established"):
+            print(info["not_established"])
         if info.get("audit_note"):
             print(info["audit_note"])
         if info.get("skipped_cells"):
@@ -5552,6 +5566,8 @@ def parity_import_cmd(
             print(info["environment_note"])
         print(info["t0"])
         print(info["t1"])
+        if info.get("not_established"):
+            print(info["not_established"])
         print(info["graded_by"])
         for line in info.get("run_by", ()):
             print(line)
@@ -6509,6 +6525,8 @@ def parity_history_cmd(
             )
             # The reason comes from an imported bundle: keep it on one line.
             print(_one_line(line))
+    if res["evidence_note"]:
+        print(res["evidence_note"])
 
 
 @parity_history_app.command(name="diff")

@@ -166,6 +166,7 @@ def emit_event(
     cwd: Path | None = None,
     hard_fail: bool = False,
     worktree_root: Path | None = None,
+    log_root: LogRootResolution | None = None,
 ) -> AppendOutcome:
     """Append one event for a write site, resolving the log root and project
     id fresh on every call (only the MODE is cached per unit of work; the
@@ -183,8 +184,11 @@ def emit_event(
     live directory of `cwd`). It is for events about a run that happened elsewhere:
     an `outputs adopt` run from another checkout must stamp the RUN's recorded root,
     never the adopter's cwd (output-tiering spec 261023, section 3.3).
+
+    `log_root` is used in place of the one resolved from `cwd`.
     """
-    log_root = resolve_log_root(cwd)
+    if log_root is None:
+        log_root = resolve_log_root(cwd)
     if worktree_root is not None:
         log_root = dataclasses.replace(log_root, worktree_root=worktree_root)
     project = _project_slug_for(log_root)

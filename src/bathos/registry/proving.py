@@ -21,9 +21,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
-from bathos.git import capture_git_state
+from bathos.git import GitState, capture_git_state
 from bathos.parity.store import require_parity_store, resolve_start_dir
 from bathos.registry.alias_map import (
     SEMANTICS_TEST_PREFIX,
@@ -345,12 +345,12 @@ def _record_tracked_proving_run(
     catalog_dir: Path,
     project_slug: str,
     repo_root: Path | None,
+    git_state: GitState | None,
 ) -> None:
-    if repo_root is not None and repo_root.is_dir():
-        git_state = capture_git_state(repo_root)
-        git_hash = str(getattr(git_state, "git_hash", "unknown"))
-        git_branch = str(getattr(git_state, "git_branch", "unknown"))
-        git_dirty = bool(getattr(git_state, "git_dirty", False))
+    if git_state is not None:
+        git_hash = str(git_state.hash or "unknown")
+        git_branch = str(git_state.branch or "unknown")
+        git_dirty = bool(git_state.dirty)
     else:
         git_hash = "unknown"
         git_branch = "unknown"
@@ -394,7 +394,7 @@ def _record_tracked_proving_run(
             ),
         ],
     )
-    write_run(run, catalog_dir)
+    record_run(run, catalog_dir, cwd=repo_root if repo_root and repo_root.is_dir() else None)
 
 
 def run_proving_tests(
@@ -430,6 +430,11 @@ def run_proving_tests(
         e for e in entries if e.kind in {"inert", "refused"}
     )
 
+    git_state = (  # before the tests run and the record is written
+        capture_git_state(Path(repo_root).expanduser().resolve())
+        if repo_root is not None and Path(repo_root).expanduser().is_dir()
+        else None
+    )
     declared_nodeids = sorted(
         {nid for entry in target_rows for nid in entry.parity_test_ids}
     )
@@ -704,6 +709,7 @@ def run_proving_tests(
         catalog_dir=cat_dir,
         project_slug=slug,
         repo_root=resolved_repo_root,
+        git_state=git_state,
     )
     return ProvingResult(
         record=record,

@@ -57,6 +57,7 @@ from bathos.parity.ledger import (
     latest_per_record,
     read_entries,
 )
+from bathos.parity.not_established import not_established_brief
 from bathos.parity.portable import not_checked_in_store
 from bathos.parity.record_config import discover_record_reports
 from bathos.parity.report import (
@@ -127,6 +128,7 @@ class ParityRecordRow(TypedDict):
     conflict: str  # why two different reports claim this version; "" otherwise
     source: str  # "imported" (only reached under imported/) | "local" | ""
     overall: str  # the report's own result, e.g. "INCONCLUSIVE"
+    not_established: str  # short note on the report's own "cannot establish" lines; "" if none
     stale: str  # why the report is not of the newest local result
     other_store: str  # the report records a different parity store
     graded_by: str  # "graded by bathos X"; "" when no report was read
@@ -367,6 +369,7 @@ def _row(
     other_store: str = "",
     graded_by: str = "",
     run_by: Sequence[str] = (),
+    not_established: str = "",
 ) -> ParityRecordRow:
     return ParityRecordRow(
         status=status,
@@ -385,6 +388,7 @@ def _row(
         conflict=conflict,
         source=source,
         overall=overall,
+        not_established=not_established,
         stale=stale,
         other_store=other_store,
         graded_by=graded_by,
@@ -530,6 +534,7 @@ def _read_report(
         tool=tool_name,
         verdicts=_verdict_text(view),
         overall=_overall_text(view),
+        not_established=not_established_brief(view),
         verified=verified,
         verify_reason=verify_reason,
         graded_by=graded_line(view),

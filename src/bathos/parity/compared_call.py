@@ -16,10 +16,12 @@ through unchanged. A failure while recording becomes a ``failed:<reason>`` value
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import importlib.metadata
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -27,17 +29,20 @@ import re
 import sys
 import sysconfig
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from bathos.parity.code_origin import CodeWatch, FileWatch, source_origin
+from bathos.parity.code_origin import CodeWatch, FileWatch, compiled_file, source_origin
 from bathos.parity.npy_stdlib import (
+    DTYPE_SPECS,
     RawArray,
     StringArray,
     canonical_array_digest,
     coerce_to_raw_array,
+    coerce_to_stored_array,
 )
 from bathos.parity.pathdisplay import path_for_record
 
@@ -181,6 +186,145 @@ def _array_digest(value: Any) -> str:
     if not view.c_contiguous:
         view = memoryview(value.tobytes(order="C"))
     return canonical_array_digest(dtype_str, [int(d) for d in shape], view.cast("B"))
+
+
+#: Arrays of one returned value whose digests a record of the reference keeps.
+MAX_OUTPUT_ARRAYS = 1024
+#: Values looked at inside one returned value.
+_MAX_OUTPUT_VALUES = 16 * MAX_OUTPUT_ARRAYS
+#: Texts of one list that are also kept one by one.
+_MAX_LIST_TEXTS = 64
+#: A list of more scalars is not kept as one array.
+_MAX_LIST_ITEMS = 1 << 20
+_SCALARS = {float: "<f8", int: "<i8", bool: "|b1"}
+
+
+def _stored_digest(value: Any) -> str:
+    """The canonical digest that a sealed dump gives to the array *value*. Never moves a device array."""
+    device = getattr(value, "device", None)
+    if device is not None and "cpu" not in str(device).lower():
+        raise TypeError(NOT_HOST)
+    if str(getattr(value, "dtype", "")).startswith("torch.") and "bfloat16" not in str(value.dtype):
+        # The host array of a CPU tensor, which is what can be stored.
+        value = value.detach().numpy()
+    if str(getattr(getattr(value, "dtype", None), "str", "")) in DTYPE_SPECS:
+        try:
+            return _array_digest(value)  # makes no copy
+        except (TypeError, ValueError, BufferError):
+            pass
+    raw = coerce_to_stored_array(value)
+    if isinstance(raw, StringArray):
+        return raw.canonical_digest()
+    return canonical_array_digest(raw.dtype, raw.shape, raw.data)
+
+
+def _list_scalars(value: Any) -> tuple[Any, int]:
+    """``(type, count)`` of the scalars in a list or tuple that holds nothing else; else ``(None, 0)``."""
+    kinds: set[Any] = set()
+    count = 0
+    stack = [value]
+    while stack:
+        for item in stack.pop():
+            if isinstance(item, (list, tuple)):
+                if len(stack) > _MAX_OUTPUT_VALUES:
+                    return None, 0
+                stack.append(item)
+                continue
+            count += 1
+            kinds.add(next((k for k in (bool, int, float, str) if isinstance(item, k)), None))
+            if len(kinds) > 1 or None in kinds or count > _MAX_LIST_ITEMS:
+                return None, 0
+    return (kinds.pop() if kinds else float), count
+
+
+def _scalars_digest(value: Any, kind: Any) -> str:
+    """The digest of a scalar, or of a rectangular list of scalars, as ``numpy.asarray`` stores it."""
+    if kind is str:
+        return StringArray.from_sequence(value).canonical_digest()
+    raw = RawArray.from_sequence(value, _SCALARS[kind])
+    return canonical_array_digest(raw.dtype, raw.shape, raw.data)
+
+
+def _is_row(value: Any) -> bool:
+    """Whether an item of a list is a number or a row of numbers: a part of that list, no output."""
+    if isinstance(value, (list, tuple)):
+        return _list_scalars(value)[0] is not None
+    if isinstance(value, str):
+        return False
+    return isinstance(value, (bool, int, float)) or getattr(value, "shape", None) == ()
+
+
+def output_arrays(result: Any, inputs: Collection[str] = ()) -> dict[str, Any]:
+    """The digest of each array inside *result*, as a sealed dump would store that array.
+
+    ``output_sha256`` is one digest for the whole value, so it cannot tell whether an array of a
+    returned tuple, mapping or dataclass is the one that a dump holds. A list counts as one array.
+    Below a list only arrays and text count, not numbers and rows, whatever holds them. Outer values
+    come first. ``partial`` means that something was left out: an unknown type, a device array or a
+    long value; ``truncated`` that there were too many. ``inputs`` lists those of the digests in
+    *inputs*, which the call was given.
+    """
+    found: dict[str, None] = {}
+    whole = True
+    truncated = False
+    queue: deque[tuple[Any, bool]] = deque([(result, False)])  # with whether it is below a list
+    seen: set[int] = set()
+    left = _MAX_OUTPUT_VALUES
+    while queue:
+        value, listed = queue.popleft()
+        if len(found) >= MAX_OUTPUT_ARRAYS or left <= 0:
+            whole, truncated = False, True
+            break
+        left -= 1
+        inner: Any = ()
+        try:
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple, Mapping)) or dataclasses.is_dataclass(value):
+                if id(value) in seen:
+                    whole = False
+                    continue
+                seen.add(id(value))
+            if listed and _is_row(value):
+                whole = False
+            elif isinstance(value, (StringArray, RawArray)) or hasattr(value, "dtype"):
+                found[_stored_digest(value)] = None
+            elif isinstance(value, (bool, int, float, str)):
+                kind = next(k for k in (bool, int, float, str) if isinstance(value, k))
+                found[_scalars_digest(value, kind)] = None
+            elif isinstance(value, Mapping):
+                inner = value.values()
+            elif isinstance(value, (list, tuple)):
+                kind, count = _list_scalars(value)
+                inner = value
+                if isinstance(value, list):
+                    listed = True
+                    inner = [v for v in value if not _is_row(v)]
+                    whole = whole and (kind is not None or len(inner) == len(value))
+                if kind is not None:
+                    try:
+                        found[_scalars_digest(value, kind)] = None
+                    except ValueError:  # not rectangular
+                        whole = False
+                    if count > _MAX_LIST_TEXTS:
+                        inner, whole = (), whole and kind is not str
+            elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+                inner = [getattr(value, f.name) for f in dataclasses.fields(value)]
+            else:
+                whole = False
+            room = _MAX_OUTPUT_VALUES - len(queue)
+            if len(inner) > room:
+                whole, truncated = False, True
+            queue.extend((v, listed) for v in itertools.islice(inner, max(room, 0)))
+        except Exception:  # noqa: BLE001 - recording never fails the wrapped call
+            whole = False
+    given = [sha for sha in found if sha in inputs]
+    return {
+        "status": "measured" if whole else "partial",
+        "sha256s": list(found),
+        **({"truncated": True} if truncated else {}),
+        **({"inputs": given} if given else {}),
+    }
 
 
 def _extract_output_shape(value: Any) -> list[int] | dict[str, Any] | None:
@@ -515,6 +659,13 @@ def _runtime_complete(snapshot: Mapping[str, Any]) -> bool:
     return True
 
 
+def _position(code: Any) -> str:
+    """Line and column of a function's code: all lambdas of a file have one name."""
+    # The first instructions carry no column.
+    column = next((c for *_lines, c, _end in code.co_positions() if c), 0)
+    return f"{code.co_firstlineno}:{column}"
+
+
 def _entry_identity(entry: Any) -> dict[str, Any]:
     """Qualified name, stored defining path and its content hash. Never raises.
 
@@ -527,8 +678,10 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
             name = _scrub(f"{module}.{qualname}", "entry_name")
         except Exception as exc:  # noqa: BLE001
             name = f"failed:{type(exc).__name__}"
-        source: str | None = None
+        source = compiled_file(entry)
         candidates = (entry, type(entry)) if not isinstance(entry, type) else (entry,)
+        if source is not None:  # inspect does not know a compiled function
+            candidates = ()
         for target in candidates:
             try:
                 source = inspect.getsourcefile(target) or inspect.getfile(target)
@@ -539,8 +692,10 @@ def _entry_identity(entry: Any) -> dict[str, Any]:
         if not source:
             return {"qualname": name, "file": "failed:no_source_file", "file_sha256": "failed:no_source_file"}
         path = path_for_record(str(source))
+        code = getattr(entry, "__code__", None)
         return {
             "qualname": name,
+            **({"at": _position(code)} if code is not None and "<lambda>" in name else {}),
             "file": path,
             "file_sha256": _safe(lambda: _file_sha256(Path(source))),
             "origin": source_origin(str(source)),
@@ -1059,7 +1214,9 @@ class CompareCallSession:
         else:
             rng_cm = nullcontext(None)
 
-        watch = CodeWatch()
+        reference = self.side == "reference"
+        given = output_arrays((args, kwargs))["sha256s"] if reference else ()
+        watch = CodeWatch(changes=reference)
         files = FileWatch() if self.side == "ours" else None
         try:
             with rng_cm as rng_session, files or nullcontext(), watch:
@@ -1099,6 +1256,7 @@ class CompareCallSession:
                 output_sha256=_safe(lambda: digest_value(result)),
                 output_shape=out_shape,
                 rng_check=rng_payload,
+                arrays=output_arrays(result, given) if reference else None,
             )
         return result
 
@@ -1162,6 +1320,7 @@ class CompareCallSession:
         outcome: str,
         output_sha256: Any,
         output_shape: list[int] | dict[str, Any] | None = None,
+        arrays: dict[str, Any] | None = None,
         exc: BaseException | None = None,
         exit_status: int | None = None,
         rng_check: dict[str, Any] | None = None,
@@ -1173,6 +1332,8 @@ class CompareCallSession:
             record["output_sha256"] = output_sha256
             if output_shape is not None:
                 record["output_shape"] = output_shape
+            if arrays is not None:
+                record["output_arrays"] = arrays
             if exc is not None:
                 record["exception"] = _scrub(type(exc).__qualname__, "exception")
             if exit_status is not None:

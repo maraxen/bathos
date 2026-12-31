@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import tomllib
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -45,6 +46,7 @@ from bathos.parity.ledger import (
     ParityLedgerError,
     read_entries,
 )
+from bathos.parity.not_established import not_established_brief
 from bathos.parity.own_path import stored_own_path_lines
 from bathos.parity.pathdisplay import display_path
 from bathos.parity.record_config import (
@@ -1702,6 +1704,11 @@ def _collect_versions(
                         shown_with_base_gaps(rep_obj or res_obj or {}, store.root)
                     )
                     + control,
+                    **(
+                        {"not_established": brief}
+                        if (brief := not_established_brief(rep_obj or res_obj or {}))
+                        else {}
+                    ),
                     "rival": bool(rep_meta.get("rival")),
                     "clauses": list((rep_obj or res_obj or {}).get("clauses") or ()),
                     "withheld": withheld,
@@ -1746,6 +1753,19 @@ def _collect_versions(
         )
     )
     return records, skips, sorted(declared - ledgered)
+
+
+def evidence_note(parity_store: Path | str | None, catalog_dir: Path | str | None) -> str:
+    """What a listing does not show: whether the evidence of its records is still there."""
+    options = "".join(
+        f" --{flag} {shlex.quote(str(value))}"
+        for flag, value in (("parity-store", parity_store), ("catalog-dir", catalog_dir))
+        if value
+    )
+    return (
+        "This list does not check the stored evidence of a record: "
+        f"`bth parity grade <declaration> --verify{options}` does."
+    )
 
 
 def query_parity_history(
@@ -1822,6 +1842,7 @@ def query_parity_history(
         "ledger_note": ledger_gap_note(
             {rid for rid, _sha in unledgered if not want_rec or rid == want_rec}
         ),
+        "evidence_note": evidence_note(parity_store, catalog_dir) if filtered else "",
     }
 
 

@@ -17,7 +17,8 @@
       <dt class="mono">{{ k }}</dt>
       {% if rec.report_stale %}<dd class="mono">OUT OF DATE, do not rely on it (see report_note)</dd>
       {% elif rec.report_check or rec.rival %}<dd class="mono">do not rely on it (see report_note)</dd>
-      {% else %}<dd class="mono">{{ v }}</dd>{% endif %}
+      {% else %}<dd class="mono">{{ v }}{% if rec.not_established %} · {{ rec.not_established }}{% endif %}</dd>{% endif %}
+      {% elif k == "not_established" %}
       {% elif v is string or v is number or v is boolean or v is none %}
       <dt class="mono">{{ k }}</dt><dd class="mono">{{ "—" if v is none else v }}</dd>
       {% endif %}
@@ -41,7 +42,7 @@
   <h2>Imported reports that are not used</h2>
   <ul>
     {% for r in imported_rows %}
-    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if not r.verified %}; do not rely on it{% elif r.overall %}; {{ r.overall }}{% endif %}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
+    <li class="banner"><span class="state-tag">{{ row_state(r) }}</span> <span class="mono">{{ r.file }}</span> (version {{ r.version }}{% if not r.verified %}; do not rely on it{% elif r.overall %}; {{ r.overall }}{% if r.not_established %}; {{ r.not_established }}{% endif %}{% endif %}{% if r.verdicts %}; {{ r.verdicts }}{% endif %}): {{ row_note(r) }}</li>
     {% endfor %}
   </ul>
   {% endif %}
@@ -65,7 +66,7 @@
       <tr>
         <td><a href="{{ v.href }}">version {{ v.version }}</a></td>
         <td><span class="state-tag">{{ v.state }}</span>{% if v.note %}<br>{{ v.note }}{% endif %}</td>
-        <td>{% if v.state in ["LATEST", "NEWEST READABLE", "SUPERSEDED", "OLDER DECLARATION"] %}{{ v.overall or "—" }}{% else %}do not rely on it (see State){% endif %}</td>
+        <td>{% if v.state in ["LATEST", "NEWEST READABLE", "SUPERSEDED", "OLDER DECLARATION"] %}{{ v.overall or "—" }}{% if v.not_established %}<br>{{ v.not_established }}{% endif %}{% else %}do not rely on it (see State){% endif %}</td>
         <td>{{ v.verdicts or "—" }}</td>
         <td>{{ v.graded_by or "—" }}{% for line in v.run_by %}<br>{{ line }}{% endfor %}</td>
         <td class="mono">{{ v.file }}</td>

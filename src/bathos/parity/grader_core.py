@@ -60,6 +60,8 @@ class GradeContext:
     portable_context: Any = None
     validity_by_id: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     nc_run_ids_by_use: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
+    #: ``{file stem of a control: its run}`` where that is not the control recorded last.
+    nc_run_ids_by_control: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evaluation_cell_ids: tuple[str, ...] | None = None
     supplementary_results: dict[str, Any] = field(default_factory=dict, compare=False)
     checks_admissibility: list[dict[str, Any]] = field(default_factory=list, compare=False)
@@ -333,6 +335,7 @@ def build_grade_context(
     validity_by_id: Mapping[str, Any] | None = None,
     nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
     evaluation_cell_ids: Sequence[str] | None = None,
+    nc_run_ids_by_control: Mapping[str, str] | None = None,
 ) -> GradeContext:
     """Assemble the read-only context for one grade."""
     frozen_nc = (
@@ -350,5 +353,6 @@ def build_grade_context(
         portable_context=portable_context,
         validity_by_id=MappingProxyType(dict(validity_by_id)) if validity_by_id is not None else MappingProxyType({}),
         nc_run_ids_by_use=frozen_nc,
+        nc_run_ids_by_control=MappingProxyType(dict(nc_run_ids_by_control or {})),
         evaluation_cell_ids=tuple(str(c) for c in evaluation_cell_ids) if evaluation_cell_ids is not None else None,
     )

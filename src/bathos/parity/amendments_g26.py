@@ -35,6 +35,7 @@ from typing import Any, TypeIs
 import numpy as np
 
 from bathos.observations import get_observation
+from bathos.parity.control_choice import control_run_id
 from bathos.parity.exit_shim import ExitShimError, load_loaded_files
 from bathos.parity.grader_core import GradeContext, _aware
 from bathos.parity.grader_kinds import (
@@ -2248,6 +2249,7 @@ def _evaluate_route_p_entry(
     impl_output_shas: set[str],
     impl_run_ids: frozenset[str],
     evidence_run_ids: Sequence[str] | None,
+    nc_run_ids_by_control: Mapping[str, str],
     portable_context: Any = None,
     stored_result: Mapping[str, Any] | None = None,
     replay: bool = False,
@@ -2604,6 +2606,7 @@ def _evaluate_route_p_entry(
             entry_ts=entry_ts,
             record_id=str((declaration.get("parity") or {}).get("record_id", "")),
             amend_actor=None,
+            nc_run_ids_by_control=nc_run_ids_by_control,
         )
         if not nc_ok:
             return entry, obs_states, reexec_states, None
@@ -2860,6 +2863,7 @@ def _verify_nc_rerun_after_ts(
     entry_ts: datetime | None,
     record_id: str,
     amend_actor: Any | None,
+    nc_run_ids_by_control: Mapping[str, str],
 ) -> tuple[bool, list[str]]:
     use_id = _extract_use_id_from_nc_entry(entry)
     if not use_id or not record_id:
@@ -2897,6 +2901,10 @@ def _verify_nc_rerun_after_ts(
     for nc_id in nc_ids:
         try:
             json_p, _ = _nc_path(store, record_id, use_id, nc_id=nc_id)
+            # The one the grade uses, which need not be the one recorded last.
+            chosen = nc_run_ids_by_control.get(json_p.stem, "")
+            if chosen and control_run_id(json_p) != chosen:
+                json_p, _ = _nc_path(store, record_id, use_id, nc_id=nc_id, nc_run_id=chosen)
         except ValueError:
             return False, []
         if not json_p.is_file():
@@ -2940,6 +2948,7 @@ def _evaluate_route_nc_tighten_entry(
     catalog_dir: Path | None,
     judgement_mark: str | None,
     record_id: str,
+    nc_run_ids_by_control: Mapping[str, str],
 ) -> AmendmentEntry:
     if str((declaration.get("parity") or {}).get("mode", "")) != "confirmatory":
         return entry
@@ -2968,6 +2977,7 @@ def _evaluate_route_nc_tighten_entry(
         entry_ts=entry_ts,
         record_id=record_id,
         amend_actor=am_rec.actor,
+        nc_run_ids_by_control=nc_run_ids_by_control,
     )
     if not nc_ok:
         return entry
@@ -3436,6 +3446,7 @@ def evaluate_g26_record(
                 impl_output_shas=impl_output_shas,
                 impl_run_ids=impl_run_ids,
                 evidence_run_ids=evidence_run_ids,
+                nc_run_ids_by_control=grade_context.nc_run_ids_by_control,
                 portable_context=portable_context,
                 stored_result=stored_result,
                 replay=replay,
@@ -3464,6 +3475,7 @@ def evaluate_g26_record(
                 catalog_dir=catalog_dir,
                 judgement_mark=judgement_mark,
                 record_id=grade_context.record_id,
+                nc_run_ids_by_control=grade_context.nc_run_ids_by_control,
             )
         evaluated_entries.append(ent)
 

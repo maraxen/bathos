@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 
 from bathos.parity.compared_call import _array_digest, digest_value
+from bathos.parity.control_choice import control_stem
 from bathos.parity.grader_env import _FLOAT_EPS, _normalize_friendly_dtype
 from bathos.parity.judgement import (
     JudgementActor,
@@ -2717,15 +2718,28 @@ def _check_path_not_in_forbidden_roots(
     metric_bytes: bytes,
     *,
     forbidden: tuple[set[Path], set[Path], set[tuple[int, int]], set[str], set[str]],
+    evidence_script_paths: Sequence[Path] = (),
 ) -> None:
     f_dirs, f_files, f_inodes, f_shas, f_remotes = forbidden
     resolved = metric_path.resolve(strict=True)
-    if resolved in f_files or any(d == resolved or d in resolved.parents for d in f_dirs):
+    root = next((d for d in (resolved, *resolved.parents) if d in f_dirs), None)
+    if resolved in f_files or root is not None:
+        where = f"is {resolved}, a file" if resolved in f_files else f"lies under {root}, a folder"
+        named = [p for p in (Path(e).resolve() for e in evidence_script_paths) if root in p.parents]
+        cause = ""
+        if named and resolved not in f_files:
+            cause = (
+                f" That folder counts because it holds {named[0]}. A file named on the run's command "
+                "line is the usual cause: each one makes its folder count, also a declaration or a "
+                "data file. Keep the metric in a folder that holds none of them, or do not name the "
+                "file there, and run again."
+            )
         raise ParityValidationError(
             _issue(
                 "G12_PLUGIN_BOUNDARY_VIOLATION",
                 "use.metric.impl",
-                f"file_pinned metric {resolved} resides inside forbidden evidence/target/reference root",
+                f"file_pinned metric {resolved.name} {where} that belongs to the run's evidence, the "
+                f"port or the reference.{cause}",
             )
         )
     st = resolved.stat()
@@ -2851,7 +2865,9 @@ def resolve_file_pinned_metric_bytes(
             reference_repo_roots=reference_repo_roots,
             loaded_files=loaded_files,
         )
-        _check_path_not_in_forbidden_roots(resolved, metric_bytes, forbidden=forbidden)
+        _check_path_not_in_forbidden_roots(
+            resolved, metric_bytes, forbidden=forbidden, evidence_script_paths=evidence_script_paths
+        )
     elif store is not None and store.has(exp_sha):
         metric_bytes = store.get_bytes(exp_sha)
     else:
@@ -4965,12 +4981,18 @@ def collect_nc_run_ids(store: ParityStore, record_id: str) -> list[str]:
     return rids
 
 
-def collect_nc_run_ids_by_use(store: ParityStore, record_id: str) -> dict[str, list[str]]:
-    """Return active negative-control run_ids keyed by ``use_id``."""
+def collect_nc_run_ids_by_use(
+    store: ParityStore, record_id: str, instead: Mapping[str, str] | None = None
+) -> dict[str, list[str]]:
+    """Return active negative-control run_ids keyed by ``use_id``.
+
+    *instead* names, by file stem, the run whose control counts in place of the active one.
+    """
     by_use: dict[str, list[str]] = {}
     for _p, payload in _iter_active_nc_payloads(store, record_id):
         uid = str(payload.get("use_id") or "").strip()
         rid = str(payload.get("nc_run_id") or payload.get("run_id") or "").strip()
+        rid = (instead or {}).get(_p.stem) or rid
         if uid and rid:
             bucket = by_use.setdefault(uid, [])
             if rid not in bucket:
@@ -5450,8 +5472,14 @@ def _pinned_rid_for(
     use_id: str,
     nc_id: str | None,
     pinned: Sequence[str],
+    choice: Mapping[str, str] | None = None,
 ) -> str | None:
-    """The pinned run id of one control: by its snapshot, never by the order of the list."""
+    """The run id of one control: what *choice* names for it (by file stem), if it names one.
+
+    Without that, by its snapshot, never by the order of the list.
+    """
+    if chosen := (choice or {}).get(control_stem(use_id, nc_id)):
+        return chosen
     if not pinned:
         return None
     try:
@@ -5489,6 +5517,7 @@ def check_g23_use_discrimination(
     evidence_script_shas: Sequence[str] = (),
     parity_mode: str = "confirmatory",
     pinned_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
+    nc_run_ids_by_control: Mapping[str, str] | None = None,
     g23_diagnostics_out: dict[str, Any] | None = None,
     sealed_references: Any = None,
     problems_out: list[dict[str, str]] | None = None,
@@ -5574,7 +5603,9 @@ def check_g23_use_discrimination(
             pinned_rids = list((pinned_nc_run_ids_by_use or {}).get(uid) or ())
             if ok:
                 for nc_id, nc_spec in nc_specs:
-                    pinned_rid = _pinned_rid_for(store, record_id, uid, nc_id, pinned_rids)
+                    pinned_rid = _pinned_rid_for(
+                        store, record_id, uid, nc_id, pinned_rids, nc_run_ids_by_control
+                    )
                     one_ok = False
                     why: dict[str, str] | None = None
                     try:

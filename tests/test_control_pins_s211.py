@@ -160,13 +160,14 @@ def test_one_control_copy_changed(tmp_path, monkeypatch, edit) -> None:
     assert _nc_breaks(fx)
 
 
-def test_a_control_recorded_again_leaves_the_old_result_valid(tmp_path, monkeypatch) -> None:
+def test_a_control_recorded_again_is_no_damage(tmp_path, monkeypatch) -> None:
+    """The result is out of date (test_control_recorded_again_s211), its evidence is intact."""
     fx = claims._workspace(tmp_path, monkeypatch)
     seed_passing_nc(
         fx["store"], fx["cat"], fx["record_id"], nc_run_id="nc-second", decl_sha=fx["decl_sha"]
     )
     code, out = claims._verify(fx)
-    assert code == 0, out
+    assert code != 0 and "grade again" in out and "Restore" not in out, out
     assert _nc_breaks(fx) == []
 
 
@@ -180,7 +181,7 @@ def test_a_control_recorded_again_without_arrays(tmp_path, monkeypatch) -> None:
     assert json.loads(active.read_text(encoding="utf-8"))["has_npz"] is False
     assert not active.with_suffix(".arrays.npz").exists(), "only the snapshot keeps the arrays"
     code, out = claims._verify(fx)
-    assert code == 0, out
+    assert code != 0 and "grade again" in out and "Restore" not in out, out
     assert _nc_breaks(fx) == []
     code, out = _cli("parity", "grade", fx["decl_path"], *_args(fx))
     assert code == 0, out

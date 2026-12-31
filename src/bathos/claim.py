@@ -21,7 +21,9 @@ import duckdb
 from bathos.errors import (
     LaunderingTripwireError,
     ParityEvidenceChangedError,
+    ParityInputLostError,
     ParityRunsMissingError,
+    ParityVerifyError,
 )
 from bathos.schema import lookup_run_failed_reason, run_failed_reason
 from bathos.sidecar import EPISTEMIC_OUTCOME_LABELS
@@ -1150,9 +1152,13 @@ def _replay_refusal(
         why = str(exc) or type(exc).__name__
         # These say themselves what to do; a grade over missing or changed evidence would do harm.
         says_how = (
-            isinstance(exc, (ParityRunsMissingError, ParityEvidenceChangedError))
+            isinstance(
+                exc, (ParityRunsMissingError, ParityEvidenceChangedError, ParityInputLostError)
+            )
             or "`bth parity register" in why
         )
+        # Anything else that stops the replay stops a new grade over the same evidence too.
+        can_grade = isinstance(exc, ParityVerifyError)
         refused = not isinstance(exc, (OSError, duckdb.Error, ParityStoreUnavailableError))
     where = f"--parity-store {store.root}" + (f" --catalog-dir {catalog}" if catalog else "")
     elsewhere = other_store(bundle["result"], store.root)
@@ -1183,6 +1189,8 @@ def _replay_refusal(
             f"The claim pins declaration {decl_sha[:12]}, which {decl} no longer holds. Bind the "
             "claim to the record's current declaration"
         )
+    elif not can_grade:
+        advice = "Restore what this names"
     else:
         advice = (
             f"{f'It was graded in another store ({elsewhere}). ' if elsewhere else ''}"
@@ -1440,6 +1448,28 @@ def _chained_bases(
     return found, ""
 
 
+def unusable_base_note(
+    declaration: Mapping[str, Any], store: ParityStore, catalog: Path | None, start_dir: Path
+) -> str:
+    """Why no claim takes a record yet because of a base that this store lacks, or ``""``.
+
+    For ``bth parity register``, which registers such a record all the same. Only a base whose files
+    are not known here is replayed; a claim replays the others.
+    """
+    try:
+        bases, unread = _chained_bases(declaration, store, start_dir)
+        lacking = [b for b in bases if not b["decl_path"] and b["result_path"] is None]
+        why = unread or next((w for b in lacking if (w := _one_base_refusal(b, catalog, {}))), "")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        why = f"its chained base cannot be read: {exc}"
+    if not why:
+        return ""
+    if unread and not why.startswith("its chained base"):
+        root = shlex.quote(str(store.root))
+        why += f", or import its own bundle with `bth parity import <bundle> --parity-store {root}`"
+    return f"No claim takes this record yet: {why.rstrip('.')}."
+
+
 def _base_refusal(
     bundle: Mapping[str, Any], catalog: Path | None, replays: dict[tuple[str, ...], str]
 ) -> str:
@@ -1452,28 +1482,36 @@ def _base_refusal(
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return f"its chained base cannot be read: {exc}"
     for base in bases:
-        named = f"it is chained to '{base['ref']}'"
-        if (base["declaration"].get("parity") or {}).get("control") is True:
-            return f"{named}, which {CONTROL_RECORD_TEXT}. Chain it to a record that compares a port"
-        if not (why := _replay_refusal(base, catalog, replays)):
-            continue
-        if not base["decl_path"] and base["result_path"] is None:
-            # Without its files the replay ran in this project's folder: what it said is not so.
-            root = shlex.quote(str(base["store"].root))
-            return (
-                f"{named}, and this store does not know where that base's declaration and result "
-                "files are, so the base was not checked. If its own bundle is not imported yet, "
-                f"import it with `bth parity import <bundle> --parity-store {root}`. If it was "
-                "imported with `--out-dir`, register it with `bth parity register <declaration> "
-                f"--result-path <result> --parity-store {root}`, or import it again without "
-                "`--out-dir`"
-            )
-        return (
-            f"{named}, and of that base {why.rstrip('.')}. If this gives the base a new result, "
-            "declare this record again with the sha256 of that result as base_result_sha256, run and grade it, "
-            "register it, and bind the claim to it"
-        )
+        if why := _one_base_refusal(base, catalog, replays):
+            return why
     return unread
+
+
+def _one_base_refusal(
+    base: Mapping[str, Any], catalog: Path | None, replays: dict[tuple[str, ...], str]
+) -> str:
+    """Why one base from :func:`_chained_bases` gives no support, or ``""``."""
+    named = f"it is chained to '{base['ref']}'"
+    if (base["declaration"].get("parity") or {}).get("control") is True:
+        return f"{named}, which {CONTROL_RECORD_TEXT}. Chain it to a record that compares a port"
+    if not (why := _replay_refusal(base, catalog, replays)):
+        return ""
+    if not base["decl_path"] and base["result_path"] is None:
+        # Without its files the replay ran in this project's folder: what it said is not so.
+        root = shlex.quote(str(base["store"].root))
+        return (
+            f"{named}, and this store does not know where that base's declaration and result "
+            "files are, so the base was not checked. If its own bundle is not imported yet, "
+            f"import it with `bth parity import <bundle> --parity-store {root}`. If it was "
+            "imported with `--out-dir`, register it with `bth parity register <declaration> "
+            f"--result-path <result> --parity-store {root}`, or import it again without "
+            "`--out-dir`"
+        )
+    return (
+        f"{named}, and of that base {why.rstrip('.')}. If this gives the base a new result, "
+        "declare this record again with the sha256 of that result as base_result_sha256, run and grade it, "
+        "register it, and bind the claim to it"
+    )
 
 
 def _chained_base_not_run(

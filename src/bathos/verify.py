@@ -1495,10 +1495,17 @@ def verify_runlog(catalog_dir: Path) -> VerifyResult:
             "rewritten by a fragment schema upgrade after cut-over; no folded value changed "
             "(details in stats['findings'])"
         )
+    errors = [_format_finding(f) for f in blocking]
+    if stray := sum(f["type"] == "legacy_write_after_cutover" for f in blocking):
+        errors.append(
+            f"{stray} old-style record(s) were written after this catalog was switched to the run "
+            "log (an older bathos did that). `bth migrate --import-legacy` copies them into the "
+            "log and deletes nothing; add --dry-run to see what it would do"
+        )
     return VerifyResult(
         tier="runlog",
         ok=len(blocking) == 0,
-        errors=[_format_finding(f) for f in blocking],
+        errors=errors,
         warnings=warnings,
         stats={"findings": findings, "finding_count": len(findings)},
     )

@@ -11,11 +11,13 @@ as a library, is disclosed by name and never a failure.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import re
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from bathos.parity.code_origin import REFERENCE_CODE_SCHEMA, normalised_dist, repo_sha256
+from bathos.parity.recorded_outputs import KEEPS, NEW_DUMP, untied_outputs
 
 #: Stored in ``grade_inputs``. A result without it was graded before the port's calls were judged.
 OWN_PATH_RULE = "own_path/1"
@@ -69,6 +71,8 @@ def not_shown_blocks(_ref_kind: str, _manifest: Mapping[str, Any]) -> bool:
     return False
 
 
+_ON_BOTH_SIDES = "which ran on the reference's side too"
+
 #: What to do about a reason, by a part of its text. The first match counts.
 _STEPS = (
     ("cannot be told apart", "Check that identity commit is the commit that the reference ran from."),
@@ -108,7 +112,7 @@ _STEPS = (
         "List the port's files, and none of the reference's, in [implementation] paths.",
     ),
     (
-        "ran on the reference's side too",
+        _ON_BOTH_SIDES,
         "If it is a helper of neither side, move it to a package that both sides use installed. If "
         "one file holds both sides, split it. If the reference is an older version of the port, "
         "declare kind own_prior_version. Otherwise the port must not run it.",
@@ -155,6 +159,12 @@ _LINE_START = "That the port ran its own code in "
 _WEIGHTS_LINE_START = "That the port ran with the declared weights in "
 _OTHER_LINE_START = "That no code of the reference ran in the port's call of "
 _LINE_STARTS = (_LINE_START, _WEIGHTS_LINE_START, _OTHER_LINE_START)
+NOTHING_TO_DO = "Nothing to do unless some of it is a copy of the reference."
+_LINE_BRIEFS = (
+    "not shown that the port ran its own code",
+    "not shown that the port ran with the declared weights",
+    "not shown that the port ran no code of the reference",
+)
 
 
 @dataclass(frozen=True)
@@ -216,6 +226,8 @@ class _Sides:
         self.impl_repo = repo_sha256(impl.get("repo"))
         self.impl_paths = tuple(str(p).strip("/") for p in impl.get("paths") or ())
         self.run_commit = run_commit.strip().lower()
+        #: The repository of the port's calls, by address and folder.
+        self.port_places: set[Any] = set()
         #: Set where missing paths have a line of their own (:func:`_not_kept_apart`).
         self.told_by_paths = False
         #: The port and the reference live in one repository.
@@ -238,8 +250,23 @@ class _Sides:
                 commit == self.run_commit or self.impl_repo in places(source)
             ):
                 of_port |= places(source)
+        self.port_places = of_port
         if any(s.get("kind") == "repository" and places(s) & of_port for s in theirs):
             self.shared = True
+
+    def is_of_port(self, source: Mapping[str, Any]) -> bool:
+        """Whether *source* is the port's repository, at any commit, or a package that names it."""
+        places = {source.get("remote_sha256"), source.get("checkout_sha256")} - {None}
+        return self.place(source, "", "")[0] == "port" or bool(places & self.port_places)
+
+    def of_upstream(self, source: Mapping[str, Any], commit: str) -> bool:
+        """Whether *source* names the declared upstream, by *commit* or repository."""
+        places = {source.get("remote_sha256"), source.get("checkout_sha256")}
+        places |= set(source.get("repo_sha256s") or ())
+        at = str(source.get("commit") or "").lower()
+        return (bool(at) and at in self.commits | {commit}) or (
+            self.repo is not None and self.repo in places
+        )
 
     def is_entrypoint(self, name: str) -> bool:
         return bool(self.entrypoint) and name.replace(":", ".") == self.entrypoint
@@ -395,14 +422,21 @@ class _Reference:
         self.loaded: dict[str, str] = {}
         #: Files of the declared upstream that the dump lists as loaded.
         self.upstream: set[str] = set()
-        for source in loaded:
+        # A package that names the declared repository is the reference, loaded here or not.
+        packages = [
+            s
+            for c in self.calls
+            for s in _sources(c)
+            if kind == "sealed_dump" and s.get("kind") == "package"
+        ]
+        for source in [*loaded, *(packages if not sides.shared else ())]:
             urls = set(source.get("repo_sha256s") or ())
             for file_sha, where in _files(source).items():
                 if sides.shared:
                     self.loaded.setdefault(file_sha, where)
                     self.upstream.add(file_sha)
                 elif self._is_mine(source, "", where) or (
-                    sides.repo in urls and sides.impl_repo not in urls
+                    sides.repo is not None and sides.repo in urls and sides.impl_repo not in urls
                 ):
                     self.files.setdefault(file_sha, where)
                     self.upstream.add(file_sha)
@@ -632,9 +666,15 @@ def judge_own_path(
     reference: Mapping[str, Any],
     dump: Mapping[str, Any] | None = None,
     run_commit: str = "",
+    compared: Collection[str] | None = None,
+    stored: Callable[[str], Any] = lambda _key: None,
 ) -> OwnPath:
-    """Judge one evidence manifest. *dump* is the manifest of the declared sealed dump."""
-    own = _judge_code(manifest, declaration, reference, dump or {}, run_commit)
+    """Judge one evidence manifest. *dump* is the manifest of the declared sealed dump.
+
+    *compared* names the arrays of the dump that the cell compares; None stands for all of them.
+    *stored* gives the values of such an array, or None when they cannot be read.
+    """
+    own = _judge_code(manifest, declaration, reference, dump or {}, run_commit, compared, stored)
     weights = judge_weights(manifest, declaration)
     if own.status != REFERENCE and weights is not None and weights.status == OTHER_WEIGHTS:
         return weights
@@ -647,6 +687,8 @@ def _judge_code(
     reference: Mapping[str, Any],
     dump: Mapping[str, Any],
     run_commit: str,
+    compared: Collection[str] | None,
+    stored: Callable[[str], Any],
 ) -> OwnPath:
     ref_kind = str(reference.get("kind") or "")
     if ref_kind not in _CODE_KINDS:
@@ -655,14 +697,22 @@ def _judge_code(
     ref_repo = str(producer.get("upstream_repo") or "") if isinstance(producer, Mapping) else ""
     sides = _Sides(declaration, reference, ref_repo, run_commit)
     calls = [c for c in manifest.get("compared_calls") or () if isinstance(c, Mapping)]
-    ours = _ours(manifest)
     code = _dump_code(producer) if ref_kind == "sealed_dump" else None
     at_dump = _mappings(code.get("calls")) if code else []
     loaded = _mappings(code.get("loaded")) if code else []
+    if names := _names_of_compiled([*calls, *at_dump], sides.entry_sha):
+        calls, at_dump = ([_renamed_call(c, names) for c in some] for some in (calls, at_dump))
+        loaded = [_renamed_source(s, names) for s in loaded]
+        sides.entry_sha = names.get(sides.entry_sha, sides.entry_sha)
+        code = {**code, "calls": at_dump, "loaded": loaded} if code else None
+    ours = [c for c in calls if c.get("side") == "ours"]
     if code:
         # A recorded call may start in the port's script, so what was loaded from upstream decides.
+        # Nothing of it is loaded where the dump is written after the calls, from their records.
         upstream = [s for s in loaded if s.get("kind") == "repository" or s.get("commit")]
-        sides.join(ours, upstream or [s for c in at_dump for s in _sources(c)])
+        ran = [s for c in at_dump for s in _sources(c)]
+        commit = str((producer or {}).get("upstream_commit") or "").lower()
+        sides.join(ours, upstream or [s for s in ran if sides.of_upstream(s, commit)] or ran)
     ref = _Reference(
         sides, ref_kind, [*(c for c in calls if c.get("side") == "reference"), *at_dump], loaded
     )
@@ -753,15 +803,21 @@ def _judge_code(
 
     witness = g24_witness(manifest)
     limits = _why_not_shown(ref, ref_kind, ours) + unclear
-    seen = _not_kept_apart(sides, ref, ours) + entered
+    seen = _not_kept_apart(sides, ref, ours) + _helpers_of_the_port(sides, ref, ours) + entered
     if ref.one_repository or not _is_counter(witness):  # a counter stands in for a measurement only
         seen += [line for line in limits if line not in said]  # of the function that the call enters
     reasons = list(dict.fromkeys(seen))
-    note = ""
+    notes: list[str] = []
     if ref_kind == "sealed_dump":
-        note = _not_checked(code, ref)
+        notes = [
+            _not_checked(code, ref) or untied_outputs(at_dump, dump, declaration, compared, stored)
+        ]
     elif ref_kind != "own_prior_version" and not _from_parity_run(manifest):
-        note = _partly_seen(ref)
+        notes = [_partly_seen(ref)]
+    if ref_kind != "own_prior_version":
+        upstream = str((producer or {}).get("upstream_commit") or "").strip().lower()
+        notes += [_another_commit(ref, upstream), _only_built(sides, ref, ours)]
+    note = " Also, ".join(n for n in notes if n)
     after = f" Also, {note}" if note else ""
     also: list[str] = []
     if others:
@@ -789,7 +845,7 @@ def _judge_code(
                 else OwnPath(SHOWN)
             )
         if not equal:
-            also.append("Nothing to do unless some of it is a copy of the reference.")
+            also.append(NOTHING_TO_DO)
         return OwnPath(
             SHOWN,
             f"a function of the port's repository ran, and {_sentences(also)}{after}",
@@ -810,7 +866,13 @@ def _judge_code(
             + (" Both sides started the same file." if same else "")
             + after,
         )
-    return OwnPath(NOT_SHOWN, f"{_named(reasons)}.{beside} {_steps(reasons)}".strip() + after)
+    steps = _steps(reasons)
+    if ref_kind == "sealed_dump" and any(_ON_BOTH_SIDES in reason for reason in reasons):
+        steps += (
+            " The sealed dump holds the reference's recorded call, so after a change of what both "
+            f"sides run, record that call again too and write a new dump. {KEEPS} {NEW_DUMP}"
+        )
+    return OwnPath(NOT_SHOWN, f"{_named(reasons)}.{beside} {steps}".strip() + after)
 
 
 def _sentences(parts: Sequence[str], *, capital: bool = False) -> str:
@@ -844,6 +906,11 @@ def _lacks(call: Mapping[str, Any], ref: _Reference) -> str:
     found = [path for path in _reference_files(call, ref) if not ref.sides.is_port_path(path)]
     if not ref.one_repository:
         return "" if found else "ran no file of the declared upstream commit or repository"
+    if not found and ref.kind == "sealed_dump" and ref.sides.shared and not ref.upstream:
+        return (
+            "ran no file of the declared upstream that was loaded when the dump was written, as when "
+            "another process than that of the call writes it"
+        )
     if not found:
         return (
             "ran no file of the declared upstream commit or repository that lies outside "
@@ -879,7 +946,7 @@ def _reference_files(call: Mapping[str, Any], ref: _Reference) -> Iterator[str]:
 def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
     """What of a sealed dump's reference could not be looked for in the port's call, or ''.
 
-    Silent only when every recorded call of the reference covers it. Files that were merely loaded, a
+    Silent only when every recorded call shows its code; ``untied_outputs`` then asks what they returned. Files that were merely loaded, a
     wrapper that ran no file of the reference and a declared sha256 show a part at most.
     """
     calls = _mappings(code.get("calls")) if code else []
@@ -913,17 +980,16 @@ def _not_checked(code: Mapping[str, Any] | None, ref: _Reference) -> str:
         return (
             "whether an unmodified copy of the reference ran could not be checked: the recorded call "
             f"of the reference, {_entry(partly)[1]}, ran {package}, which names neither the declared "
-            f"upstream commit nor its repository, so whether it is that reference is not known.{only} "
-            "To have it checked, write the dump with the reference installed from the declared "
-            "repository or run from a checkout of it, at the declared commit, and declare the new "
-            "dump. If the package names another address of the same repository, declare that one as "
+            f"upstream commit nor its repository, so whether it is that reference is not known.{only} {KEEPS} "
+            "To have it checked, write a new dump with the reference installed from the declared "
+            f"repository or run from a checkout of it, at the declared commit. {NEW_DUMP} If the package names another address of the same repository, declare that one as "
             "upstream_repo. If neither can be done, this stays unknown."
         )
     return (
-        f"whether an unmodified copy of the reference ran could not be checked: {why}.{only} To have "
-        "it checked, write the dump with compared_calls=<the records of a "
+        f"whether an unmodified copy of the reference ran could not be checked: {why}.{only} {KEEPS} To have "
+        "it checked, write a new dump with compared_calls=<the records of a "
         'compared_call(side="reference") that calls a named function of the declared upstream '
-        "directly, in that process and thread> and declare the new dump."
+        f"directly, in that process and thread>. {NEW_DUMP}"
     )
 
 
@@ -1027,7 +1093,7 @@ def _not_kept_apart(
             lines.append(f"the recorded call of the reference, {name}, {_lacks(partly, ref)}")
     for found, why in (
         (declared, "which has the declared executable_sha256 of the reference"),
-        (both, "which ran on the reference's side too"),
+        (both, _ON_BOTH_SIDES),
         (outside, "which is outside [implementation] paths"),
         (third, "of a third repository, which the reference's call used too"),
         (unknown, "but the evidence does not say which code that is"),
@@ -1037,10 +1103,185 @@ def _not_kept_apart(
     return lines
 
 
+def _helpers_of_the_port(
+    sides: _Sides, ref: _Reference, ours: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """Code of the port's repository that ran in the reference's recorded call and in the port's.
+
+    It may be the reference itself, kept there. Only the file that the reference's call enters is
+    left out, as a script or module that calls it; other functions of that file are not. In one
+    repository :func:`_not_kept_apart` says this.
+    """
+    if ref.one_repository or ref.kind == "own_prior_version":
+        return []
+    shas: set[str] = set()
+    paths: set[str] = set()
+    beside: set[tuple[str, str]] = set()  # functions of the entered file, with its path and sha256
+    for call in ref.calls:
+        _origin, entry, entry_path, _sha = _entry(call)
+        for source in _sources(call):
+            if not sides.is_of_port(source):
+                continue
+            shas |= {sha for sha, path in _files(source).items() if path != entry_path}
+            paths |= {path for path in _files(source).values() if path != entry_path}
+            entered = [sha for sha, path in _files(source).items() if path == entry_path]
+            for _source, fn, path in _functions(call, source):
+                if path == entry_path and fn != entry:
+                    beside |= {(_tail(fn, path), where) for where in (path, *entered)}
+    found: dict[str, None] = {}
+    for call in ours:
+        for source in _sources(call):
+            files = {path: sha for sha, path in _files(source).items()}
+            in_port = sides.is_of_port(source)
+            for _source, fn, path in _functions(call, source):
+                if (
+                    files.get(path) in shas
+                    or (in_port and path in paths)
+                    or (in_port and (_tail(fn, path), path) in beside)
+                    or (_tail(fn, path), files.get(path)) in beside
+                ):
+                    found[f"{fn} in {path}"] = None
+    return [f"it ran {', '.join(_few(found))}, {_ON_BOTH_SIDES}"] if found else []
+
+
+def _another_commit(ref: _Reference, upstream_commit: str) -> str:
+    """That a recorded call ran the reference at another commit than the declared one, or ''.
+
+    An installed package without a commit says nothing here, and neither does a declared tag.
+    """
+    sides = ref.sides
+    declared = {c for c in sides.commits | {upstream_commit} if re.fullmatch("[0-9a-f]{7,64}", c)}
+    for call in ref.calls:
+        _origin, entry, entry_path, _sha = _entry(call)
+        for source in _sources(call):
+            commit = str(source.get("commit") or "").lower()
+            places = {source.get("remote_sha256"), source.get("checkout_sha256")}
+            places |= set(source.get("repo_sha256s") or ())
+            at_declared = any(commit.startswith(c) for c in declared)
+            if not commit or not (at_declared or (sides.repo and sides.repo in places)):
+                continue
+            # Where one repository holds both sides, the script that calls the reference is there too.
+            # A file with the declared sha256 is the declared one at any commit.
+            paths = {
+                path
+                for sha, path in _files(source).items()
+                if sha != sides.entry_sha and not sides.is_port_path(path)
+            }
+            if ref.one_repository and entry.startswith("__main__."):
+                paths -= {entry_path}
+            changed = sorted(paths & {str(p) for p in source.get("changed") or ()})
+            if declared and paths and not at_declared:
+                what = f"at commit {commit}, and the declared commit is {', '.join(sorted(declared))}"
+                what += f". {len(changed)} of its files had uncommitted changes" if changed else ""
+            elif changed:
+                what = f"at commit {commit} with uncommitted changes in {', '.join(_few(changed))}"
+            else:
+                continue
+            again = (
+                f"write a new dump with that record. {NEW_DUMP}"
+                if ref.kind == "sealed_dump"
+                else "run the cell again."
+            )
+            keeps = f" {KEEPS}" if ref.kind == "sealed_dump" else ""
+            return (
+                f"whether a copy of the declared reference ran could not be checked in full: the "
+                f"recorded call of the reference, {entry or 'without a name'}, ran it {what}. Only "
+                f"copies of the code that ran were looked for.{keeps} To have it checked, record the call "
+                f"from a clean checkout of the declared commit, and {again}"
+            )
+    return ""
+
+
+_BUILT = (".so", ".pyd", ".dylib")
+
+
+def _compiled(source: Mapping[str, Any]) -> dict[str, bool]:
+    """Compiled files of *source* by sha256, with whether source and built file are both known."""
+    held = source.get("compiled")
+    held = held if isinstance(held, Mapping) else {}
+    found = {str(sha): bool(others) for sha, others in held.items()}
+    return {sha: False for sha, path in _files(source).items() if path.endswith(_BUILT)} | found
+
+
+def _only_built(sides: _Sides, ref: _Reference, ours: Sequence[Mapping[str, Any]]) -> str:
+    """That compiled code of both sides cannot be compared, or ''.
+
+    Two builds of one source differ, so an unequal built file shows nothing. Equal ones are found
+    like any other file.
+    """
+
+    def compiled(calls: Iterable[Mapping[str, Any]], mine: Callable[..., bool]) -> dict[str, bool]:
+        return {
+            f"{fn} in {path}": kinds[sha]
+            for call in calls
+            for source in _sources(call)
+            for kinds in [_compiled(source)]
+            for shas in [{path: sha for sha, path in _files(source).items()}]
+            for _source, fn, path in _functions(call, source)
+            for sha in [shas.get(path, "")]
+            if sha in kinds and mine(source, fn, path, sha)
+        }
+
+    theirs = compiled(ref.calls, lambda _s, _fn, _path, sha: sha in ref.files)
+    port = compiled(
+        ours,
+        lambda s, fn, path, sha: sides.place(s, fn, path)[0] == "port" and sha not in ref.files,
+    )
+    if not theirs or not port or (all(theirs.values()) and all(port.values())):
+        return ""
+    keeps, new = (f" {KEEPS}", f" {NEW_DUMP}") if ref.kind == "sealed_dump" else ("", "")
+    return (
+        "whether an unmodified copy of the reference ran could not be checked: the port's call ran "
+        f"compiled code, {', '.join(_few(port))}, and so did the reference's, "
+        f"{', '.join(_few(theirs))}. The source of one of them is not known, and two builds of one "
+        f"source differ.{keeps} To have a Cython extension checked, build it in place in a checkout that "
+        f"tracks its source, on both sides, and record both calls again.{new} For an extension in "
+        "another language this stays unknown."
+    )
+
+
+def _names_of_compiled(calls: Iterable[Mapping[str, Any]], declared: str) -> dict[str, str]:
+    """One sha256 for each compiled file that is known by two, those of its source and built file."""
+    groups: list[set[str]] = []
+    for call in calls:
+        for source in _sources(call):
+            held = source.get("compiled")
+            for sha, others in held.items() if isinstance(held, Mapping) else ():
+                group = {str(sha), *(str(o) for o in others)}
+                apart = [g for g in groups if not g & group]
+                groups = [*apart, group.union(*(g for g in groups if g & group))]
+    return {
+        sha: declared if declared in group else min(group)
+        for group in groups
+        if len(group) > 1
+        for sha in group
+    }
+
+
+def _renamed_source(source: Mapping[str, Any], names: Mapping[str, str]) -> dict[str, Any]:
+    out = dict(source)
+    if isinstance(source.get("files"), Mapping):
+        out["files"] = {names.get(sha, sha): path for sha, path in source["files"].items()}
+    if isinstance(source.get("compiled"), Mapping):
+        out["compiled"] = {names.get(sha, sha): v for sha, v in source["compiled"].items()}
+    return out
+
+
+def _renamed_call(call: Mapping[str, Any], names: Mapping[str, str]) -> dict[str, Any]:
+    out = dict(call)
+    if isinstance(run := call.get("code_run"), Mapping):
+        out["code_run"] = {**run, "sources": [_renamed_source(s, names) for s in _sources(call)]}
+    entry = call.get("entry")
+    if isinstance(entry, Mapping) and entry.get("file_sha256") in names:
+        out["entry"] = {**entry, "file_sha256": names[entry["file_sha256"]]}
+    return out
+
+
 def _tail(name: str, path: str) -> str:
     """*name* without its module, which differs between a file and a copy of it elsewhere."""
-    parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
-    _module, found, tail = f".{name.replace(':', '.')}".partition(f".{parts[-1]}.")
+    # A compiled module's file has more after its name, such as ".cpython-313-x86_64-linux-gnu.so".
+    stem = path.removesuffix(".py").removesuffix("/__init__").rpartition("/")[2].partition(".")[0]
+    _module, found, tail = f".{name.replace(':', '.')}".partition(f".{stem}.")
     return tail if found else name
 
 
@@ -1257,3 +1498,12 @@ def _stored_lines(result: Mapping[str, Any]) -> list[str]:
 def stored_own_path_lines(result: Mapping[str, Any]) -> list[str]:
     """The lines of :func:`own_path_lines` that a stored result or report holds."""
     return [line for line in _stored_lines(result) if line.startswith(_LINE_STARTS)]
+
+
+def own_path_briefs(lines: Sequence[str]) -> list[str]:
+    """What the lines of :func:`own_path_lines` among *lines* say, in a few words, each once."""
+    return [
+        brief
+        for start, brief in zip(_LINE_STARTS, _LINE_BRIEFS, strict=True)
+        if any(line.startswith(start) for line in lines)
+    ]

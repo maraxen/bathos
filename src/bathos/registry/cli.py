@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 import cyclopts
 
-from bathos.catalog import write_run
+from bathos.catalog import record_run
 from bathos.config import default_catalog_dir
 from bathos.errors import EXCEPTION_TO_CODE, ParityStoreError
 from bathos.git import capture_git_state
@@ -164,6 +164,7 @@ def _extract_with_plugin(
     )
     extractor = load_extractor(extractor_name)
     cfg_dict = _load_generic_extractor_config(config, repo=repo)
+    git_state = capture_git_state(resolved_checkout)  # before --out may write into it
     surface = extractor.extract(resolved_checkout, commit, config=cfg_dict)
 
     written_outputs: list[str] = []
@@ -187,7 +188,6 @@ def _extract_with_plugin(
     )
     inferred_repo = repo or (next(iter(surface.commits), "") if surface.commits else "registry")
     slug = project_slug or inferred_repo
-    git_state = capture_git_state(resolved_checkout)
     run = Run(
         project_slug=slug,
         command=f"bth registry extract --extractor {extractor_name} --commit {commit}",
@@ -201,9 +201,9 @@ def _extract_with_plugin(
             "--commit",
             commit,
         ],
-        git_hash=str(getattr(git_state, "git_hash", commit)),
-        git_branch=str(getattr(git_state, "git_branch", "unknown")),
-        git_dirty=bool(getattr(git_state, "git_dirty", False)),
+        git_hash=str(git_state.hash or commit),
+        git_branch=str(git_state.branch or "unknown"),
+        git_dirty=bool(git_state.dirty),
         exit_code=0,
         status="completed",
         output_paths=written_outputs,
@@ -224,7 +224,7 @@ def _extract_with_plugin(
             f"extractor:{extractor.name}",
         ],
     )
-    write_run(run, cat_dir)
+    record_run(run, cat_dir)  # in the project of the caller, not in the checkout
     return surface, run.id
 
 

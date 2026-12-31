@@ -24,10 +24,15 @@ from bathos.errors import ParityRegradeError
 from bathos.parity.badge import display_badge
 from bathos.parity.declare import load_parsed_declaration
 from bathos.parity.graded_by import graded_line
-from bathos.parity.grader import find_stale_declaration_pooled_runs, grade_parity_record
+from bathos.parity.grader import (
+    find_stale_declaration_pooled_runs,
+    grade_parity_record,
+    repository_state,
+)
 from bathos.parity.headline import control_suffix, record_headline
 from bathos.parity.history import _synthesize_report_from_result, brought_by_import
 from bathos.parity.ledger import KIND_REGISTRATION, LEDGER_DIRNAME, read_entries
+from bathos.parity.not_established import not_established_note
 from bathos.parity.record_audit import audit_parity_record
 from bathos.parity.record_config import (
     ResolvedRecordOptions,
@@ -88,6 +93,7 @@ class RegradeResult:
             "headline": record_headline(self.report)
             + control_suffix(self.report.get("parity_metadata")),
             "graded_by": graded_line(self.report),
+            **({"not_established": note} if (note := self._not_established()) else {}),
             "badge": dict(
                 zip(("t0", "t1"), display_badge(self.report), strict=True),
                 t1_sha256=(self.report.get("badge") or {}).get("t1_sha256"),
@@ -107,6 +113,9 @@ class RegradeResult:
                 "superseded_runs_count": len(self.audit.get("superseded_runs") or ()),
             },
         }
+
+    def _not_established(self) -> str:
+        return not_established_note(self.report, report_path=self.report_path)
 
     def format_summary(self) -> str:
         t0 = display_badge(self.report)[0]
@@ -130,6 +139,7 @@ class RegradeResult:
             f"regraded {self.record_id}: result={self.result_path}, report={self.report_path}, "
             f"diff={diff_txt}, audit=ok (sha256={audit_sha}) | {t0}"
             f"\n{graded_line(self.report)}"
+            + (f"\n{note}" if (note := self._not_established()) else "")
         )
 
 
@@ -373,19 +383,29 @@ def regrade_parity_record(
         dir=dpath.parent, prefix=f".{eff_record_id}.regrade."
     ) as stage_dir_str:
         stage_dir = Path(stage_dir_str)
+        git_state = repository_state(dpath.parent)  # before anything is written
         staged_result_path = stage_dir / new_result_path.name
         staged_report_path = stage_dir / new_report_path.name
-        grade_res = grade_parity_record(
-            dpath,
-            parity_store=eff_store,
-            catalog_dir=eff_cat,
-            mode_state_dir=mode_state_dir,
-            as_of=as_of,
-            output_path=staged_result_path,
-            verify=False,
-            reexecute=False,
-            track_run=track_run,
-        )
+        try:
+            grade_res = grade_parity_record(
+                dpath,
+                parity_store=eff_store,
+                catalog_dir=eff_cat,
+                mode_state_dir=mode_state_dir,
+                as_of=as_of,
+                output_path=staged_result_path,
+                verify=False,
+                reexecute=False,
+                track_run=track_run,
+            )
+        except OSError as exc:
+            if not staged_result_path.is_file():
+                raise
+            # Graded, but its run was not recorded. The staged file is removed with its folder.
+            raise ParityRegradeError(
+                f"{exc.__cause__ or exc}. No new version was written. Make the log writable (the "
+                "reason is named above), then run the same command again"
+            ) from exc
 
         staged_built_path, report = build_parity_report(
             grade_res.result_path,
@@ -463,6 +483,7 @@ def regrade_parity_record(
             catalog_dir=eff_cat,
             start_dir=audit_start_dir,
             track_run=track_run,
+            git_state=git_state,
         )
         if not audit_res.get("ok"):
             breaks = (

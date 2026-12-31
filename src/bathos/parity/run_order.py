@@ -490,6 +490,12 @@ def run_order(earlier: Run, later: Run) -> tuple[str, str]:
     return _run_vs_run(earlier, later)
 
 
+def share_boot_clock(a: Run, b: Run) -> bool:
+    """Whether the boot clock of one machine orders the two, and not their stamps alone."""
+    boot = run_facts(a).get("boot_id")
+    return bool(boot) and boot == run_facts(b).get("boot_id")
+
+
 # The g21 and g26 checks hold a ledger stamp, not an order. Their entry points are wrapped in
 # order_context, and the functions below read the grade's ledger view from it. Outside a grade
 # they compare timestamps, as before.
@@ -648,6 +654,17 @@ def order_problems(
                     (run_id,),
                     rerun=True,
                 )
+
+
+def note_control_order(chosen: str, other: str, why: str) -> None:
+    """Hold the result: which of two controls ran last, and so counts, cannot be told."""
+    note(
+        f"order unknown: negative control runs {chosen} and {other}: {why}, "
+        f"so which of the two counts is not known. {_FIX_CLOCK}"
+        "record a new control with `bth parity nc record`, which replaces both",
+        (chosen, other),
+        rerun=True,
+    )
 
 
 def apply_order_problems(cells: Iterable[dict[str, Any]], problems: Sequence[str]) -> None:

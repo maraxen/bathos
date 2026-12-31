@@ -860,6 +860,7 @@ EXCEPTION_TO_CODE: dict[str, BathosErrorCode] = {
     "ParityVerifyError": BathosErrorCode.CATALOG_ERROR,
     "ParityRunsMissingError": BathosErrorCode.CATALOG_ERROR,
     "ParityEvidenceChangedError": BathosErrorCode.CATALOG_ERROR,
+    "ParityInputLostError": BathosErrorCode.CATALOG_ERROR,
     "ParityBackendVersionMismatchError": BathosErrorCode.PARITY_BACKEND_VERSION_MISMATCH,
     "ParityReportVerifyError": BathosErrorCode.DOCUMENT_INVALID,
     "ParityReportDiffError": BathosErrorCode.PARITY_REPORT_DIFF_ERROR,
@@ -1459,6 +1460,10 @@ class ParityRunsMissingError(ParityVerifyError):
 
 class ParityEvidenceChangedError(ParityVerifyError):
     """``--verify`` found an evidence file that is not the one the result was graded with."""
+
+
+class ParityInputLostError(ParityVerifyError):
+    """``--verify`` found an input gone from the store, or stored with other bytes."""
 
 
 class ParityBackendVersionMismatchError(ParityVerifyError):
