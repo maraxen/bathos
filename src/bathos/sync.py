@@ -1018,14 +1018,15 @@ def _log_copy_dir(host: str, sources: list[tuple[str, str]]) -> Iterator[Path]:
         copy_dir.mkdir(exist_ok=True)
         os.utime(copy_dir)
         for old in root.glob("log-copy-*"):
-            if not old.is_dir() or time.time() - old.stat().st_mtime <= _LOG_COPY_KEPT_S:
+            if not old.is_dir() or old == copy_dir:
                 continue
             with (
                 contextlib.suppress(OSError),  # locked: a pull has just taken it up again
                 open(root / f"{old.name}.lock", "w", encoding="utf-8") as old_lock,
             ):
                 fcntl.flock(old_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                shutil.rmtree(old, ignore_errors=True)
+                if time.time() - old.stat().st_mtime > _LOG_COPY_KEPT_S:
+                    shutil.rmtree(old, ignore_errors=True)
         try:
             yield copy_dir
         except RunImportConflictError:
@@ -1101,7 +1102,8 @@ def _copy_remote_log(
                     f"{damaged} damaged line(s) in {path.relative_to(copy_dir)} from {host} were "
                     "left out; a run recorded there may be incomplete"
                 )
-                logger.warning(warnings[-1])  # the pull may still fail, and then returns nothing
+                # The pull may still fail, and then returns nothing. `bth` logs only to a file.
+                print(f"bathos: {warnings[-1]}", file=sys.stderr)
     return events, digests, warnings
 
 

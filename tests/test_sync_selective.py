@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -29,7 +30,7 @@ from bathos.mcp import (
     sync_tool,
 )
 from bathos.mcp_auth import get_or_create_token
-from bathos.output_tiers.reference import PHASE_RUN_END, hash_file
+from bathos.output_tiers.reference import PHASE_RUN_END, OutputTierError, hash_file
 from bathos.query import get_run, latest_import_receipt, run_sql
 from bathos.remote_exec import LOGIN_NODE_EXIT
 from bathos.run_bundle import export_run_bundle
@@ -1227,3 +1228,26 @@ def test_a_conflicting_log_copy_is_not_kept(tmp_path: Path):
 
     twin.unlink()  # repaired on the remote
     assert remote.pull(since="2026-11-01")["matched_runs"] == [_RUN_A]
+
+
+def test_a_damaged_line_is_told_even_when_the_pull_fails(tmp_path: Path, capsys):
+    """The run that is not found may be the one on that line."""
+    remote = _LogOnlyRemote(tmp_path)
+    with remote.add_run(_RUN_A).open("a", encoding="utf-8") as fh:
+        fh.write("{damaged\n")
+    with pytest.raises(OutputTierError):
+        remote.pull(run_ids=[_RUN_B])
+    assert "1 damaged line(s)" in capsys.readouterr().err
+
+
+def test_only_old_unused_log_copies_are_removed(tmp_path: Path):
+    remote = _LogOnlyRemote(tmp_path)
+    remote.add_run(_RUN_A)
+    tmp_root = Path.home() / ".bth" / "tmp"
+    old, recent = tmp_root / "log-copy-old", tmp_root / "log-copy-recent"
+    for path in (old, recent):
+        path.mkdir(parents=True)
+    os.utime(old, (0, 0))
+    remote.pull(since="2026-11-01", dry_run=True)
+    assert not old.exists()
+    assert recent.exists()

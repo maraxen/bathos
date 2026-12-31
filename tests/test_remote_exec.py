@@ -161,9 +161,16 @@ def test_background_processes_end_with_an_interrupted_command():
     assert time.monotonic() - start < 20
 
 
-def test_the_exit_code_survives_the_wrapper():
-    command = remote_command("exit 44", limit_s=20, save_s=5)
-    assert subprocess.run(["sh", "-c", command], timeout=30, check=False).returncode == 44
+def test_a_command_that_ends_in_time_is_left_alone():
+    command = remote_command("(exit 44)", limit_s=20, save_s=5)
+    env = {**os.environ, "stop": "x"}  # must not read as "was interrupted"
+    proc = subprocess.run(["sh", "-c", f"trap 'exit 99' TERM; {command}"], env=env, timeout=30)
+    assert proc.returncode == 44
+    background = remote_command("(sleep 1; echo done) & true", limit_s=20, save_s=5)
+    out = subprocess.run(
+        ["sh", "-c", background], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert out.stdout == "done\n"
 
 
 def test_a_command_that_ignores_the_interrupt_is_killed():
