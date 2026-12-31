@@ -741,6 +741,17 @@ def launch_remote_run(
             f"Recover via: {_recovery_hint(remote_name, run_id)}"
         ) from exc
 
+    # 255: a run that had to be killed takes `timeout` with it, and ssh reports that as a lost
+    # connection. A script can exit with any of these, so the time decides too.
+    if (
+        run_proc.returncode in (REMOTE_TIMEOUT_EXIT, 137, 255)
+        and time.monotonic() - started >= _RUN_LIMIT_S
+    ):
+        print(
+            f"bathos: run {run_id} was stopped on {host} at the limit of "
+            f"{_RUN_TIMEOUT_S // 3600} h for --bth-on-remote.",
+            file=sys.stderr,
+        )
     if run_proc.returncode == 255:
         err = (run_proc.stderr or run_proc.stdout or "SSH connection dropped (exit 255)").strip()
         raise RemoteLaunchError(
@@ -749,13 +760,6 @@ def launch_remote_run(
         )
 
     remote_exit_code = int(run_proc.returncode)
-    # 137: killed because it did not end in time. A script can exit with either, so the time decides too.
-    if remote_exit_code in (REMOTE_TIMEOUT_EXIT, 137) and time.monotonic() - started >= _RUN_LIMIT_S:
-        print(
-            f"bathos: run {run_id} was stopped on {host} at the limit of "
-            f"{_RUN_TIMEOUT_S // 3600} h for --bth-on-remote.",
-            file=sys.stderr,
-        )
 
     # 6. Export bundle on remote, pull via pull_path, clean tmp, and import locally
     remote_bundle_rel = f"~/.bth/tmp/{run_id}.bthbundle"

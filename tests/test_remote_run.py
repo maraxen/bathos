@@ -728,7 +728,9 @@ def test_remote_run_push_bundle_and_remote_bth_and_remote_worktree(tmp_path: Pat
     assert fetched.git_hash == local_head
 
 
-def test_dropped_ssh_preserves_stub_and_recovers_via_sync_pull(tmp_path: Path, monkeypatch):
+def test_dropped_ssh_preserves_stub_and_recovers_via_sync_pull(
+    tmp_path: Path, monkeypatch, capsys
+):
     loc_home = tmp_path / "loc_home"
     rem_home = tmp_path / "rem_home"
     monkeypatch.setenv("HOME", str(loc_home))
@@ -751,8 +753,16 @@ def test_dropped_ssh_preserves_stub_and_recovers_via_sync_pull(tmp_path: Path, m
         remote_log_mode=True,
         simulate_drop_on_run=True,
     )
-    monkeypatch.setattr("bathos.remote_run.subprocess.run", fake_run_drop)
+    sent: list[str] = []
+
+    def recording_run(argv, **kwargs):
+        sent.append(argv[-1])
+        return fake_run_drop(argv, **kwargs)
+
+    monkeypatch.setattr("bathos.remote_run.subprocess.run", recording_run)
     monkeypatch.setattr("bathos.remote_run.pull_path", fake_pull)
+    # Every run is past its limit: a killed one looks like a lost connection.
+    monkeypatch.setattr("bathos.remote_run._RUN_LIMIT_S", 0)
 
     with pytest.raises(RemoteLaunchError) as exc_info:
         launch_remote_run(
@@ -763,6 +773,8 @@ def test_dropped_ssh_preserves_stub_and_recovers_via_sync_pull(tmp_path: Path, m
             cwd=loc_repo,
         )
     msg = str(exc_info.value)
+    assert "at the limit of 24 h" in capsys.readouterr().err
+    assert "timeout -s INT" in sent[-1], "the run would be stopped without time to save"
     assert "bth sync --pull --remote-name titanix --run " in msg
     run_id = msg.split("--run ")[-1].strip().split()[0]
 

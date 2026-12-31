@@ -27,10 +27,13 @@ _LIMIT_SH = (
     f'if command -v timeout >/dev/null 2>&1; then exec timeout -k {_KILL_AFTER_S} "$1" sh -c "$2"; fi; '
     'exec sh -c "$2"'
 )
-# Same, but interrupts first and waits. The trap keeps this shell until the command has saved.
+# Same, but interrupts first and waits. The trap keeps this shell until the command has saved; then
+# it ends what is left, since background jobs ignore an interrupt and would hold the ssh open.
 _INTERRUPT_SH = (
     "if command -v timeout >/dev/null 2>&1; then "
-    'exec timeout -s INT -k "$3" "$1" sh -c "trap : INT; $2"; fi; exec sh -c "$2"'
+    'exec timeout -s INT -k "$3" "$1" sh -c "trap stop=1 INT\n$2\n'
+    'e=\\$?; if [ -n \\"\\$stop\\" ]; then trap \\"\\" TERM; kill -TERM 0; fi; exit \\$e"; fi; '
+    'exec sh -c "$2"'
 )
 _REFUSE_SH = (
     "h=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]'); "

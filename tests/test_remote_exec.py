@@ -148,6 +148,24 @@ def test_an_interrupted_command_may_finish_saving(tmp_path):
     assert saved.exists(), "returned before the command had saved"
 
 
+def test_background_processes_end_with_an_interrupted_command():
+    """A shell starts `&` jobs with SIGINT ignored; one of them would hold the ssh open."""
+    start = time.monotonic()
+    proc = subprocess.run(
+        ["sh", "-c", remote_command("sh -c 'sleep 40 & sleep 41'", limit_s=1, save_s=30)],
+        capture_output=True,  # returns only when no process holds the pipe any more
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 124
+    assert time.monotonic() - start < 20
+
+
+def test_the_exit_code_survives_the_wrapper():
+    command = remote_command("exit 44", limit_s=20, save_s=5)
+    assert subprocess.run(["sh", "-c", command], timeout=30, check=False).returncode == 44
+
+
 def test_a_command_that_ignores_the_interrupt_is_killed():
     start = time.monotonic()
     proc = subprocess.run(

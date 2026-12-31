@@ -1214,3 +1214,16 @@ def test_a_retry_continues_an_interrupted_log_copy(tmp_path: Path):
     assert remote.copied == [f"{_RUN_A}.jsonl", f"{_RUN_B}.jsonl"], "copied a file twice"
     tmp_root = Path.home() / ".bth" / "tmp"
     assert [p for p in tmp_root.iterdir() if p.is_dir()] == [], "the copy was not removed"
+
+
+def test_a_conflicting_log_copy_is_not_kept(tmp_path: Path):
+    remote = _LogOnlyRemote(tmp_path)
+    seg = remote.add_run(_RUN_A)
+    changed = seg.read_text(encoding="utf-8").replace("probe_aaaa0001.py", "other.py")
+    twin = seg.with_name("twin.jsonl")
+    twin.write_text(changed, encoding="utf-8")
+    with pytest.raises(RunImportConflictError):
+        remote.pull(since="2026-11-01")
+
+    twin.unlink()  # repaired on the remote
+    assert remote.pull(since="2026-11-01")["matched_runs"] == [_RUN_A]

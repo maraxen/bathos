@@ -1004,6 +1004,8 @@ _LOG_COPY_KEPT_S = 7 * 86400
 @contextlib.contextmanager
 def _log_copy_dir(host: str, sources: list[tuple[str, str]]) -> Iterator[Path]:
     """Folder for the copied log. Kept when the block raises, so that a retry continues the copy."""
+    from bathos.errors import RunImportConflictError
+
     root = Path.home() / ".bth" / "tmp"
     root.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(json.dumps([host, sources]).encode()).hexdigest()[:16]
@@ -1016,9 +1018,19 @@ def _log_copy_dir(host: str, sources: list[tuple[str, str]]) -> Iterator[Path]:
         copy_dir.mkdir(exist_ok=True)
         os.utime(copy_dir)
         for old in root.glob("log-copy-*"):
-            if old.is_dir() and time.time() - old.stat().st_mtime > _LOG_COPY_KEPT_S:
+            if not old.is_dir() or time.time() - old.stat().st_mtime <= _LOG_COPY_KEPT_S:
+                continue
+            with (
+                contextlib.suppress(OSError),  # locked: a pull has just taken it up again
+                open(root / f"{old.name}.lock", "w", encoding="utf-8") as old_lock,
+            ):
+                fcntl.flock(old_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 shutil.rmtree(old, ignore_errors=True)
-        yield copy_dir
+        try:
+            yield copy_dir
+        except RunImportConflictError:
+            shutil.rmtree(copy_dir, ignore_errors=True)  # a retry must not meet the same files
+            raise
         shutil.rmtree(copy_dir, ignore_errors=True)
 
 
@@ -1089,6 +1101,7 @@ def _copy_remote_log(
                     f"{damaged} damaged line(s) in {path.relative_to(copy_dir)} from {host} were "
                     "left out; a run recorded there may be incomplete"
                 )
+                logger.warning(warnings[-1])  # the pull may still fail, and then returns nothing
     return events, digests, warnings
 
 
