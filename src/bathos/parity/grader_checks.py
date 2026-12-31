@@ -528,8 +528,8 @@ def evaluate_manifest_checks(
     tol: Mapping[str, Any] | None = None,
     allow_all_nonfinite_matching_masks: bool = False,
     own_path: OwnPath | None = None,
-    ours_dtypes: Mapping[str, str] | None = None,
-    ref_dtypes: Mapping[str, str] | None = None,
+    ours_dtypes: Sequence[Mapping[str, str]] = (),
+    ref_dtypes: Sequence[Mapping[str, str]] = (),
 ) -> dict[str, Any]:
     """Evaluate G13 (C-NP + nondegeneracy), G14 (RNG), and G24 (own code path) for a manifest."""
     has_tol = tol is not None or bool(plan_cell.get("tolerance_id"))

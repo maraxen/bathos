@@ -17,13 +17,16 @@ from bathos.parity.compared_call import _array_digest
 from bathos.parity.declare import declare_parity_record
 from bathos.parity.evidence import write_cell_evidence
 from bathos.parity.grader import grade_parity_record
+from bathos.parity.grader_kinds import apply_holm_multiplicity_to_cells
 from bathos.parity.headline import cell_problem_text
+from bathos.parity.npy_stdlib import BF16_DTYPE
 from bathos.parity.output_form import compare_output_form, output_form_lines
 from bathos.parity.report import build_parity_report, render_report_html, render_report_markdown
 from bathos.parity.schema import ParityValidationError
 from bathos.parity.store import ParityStore
 from bathos.schema import Run
 from tests import test_parity_grader as pg
+from tests import test_parity_stored_mask_4482 as masks
 
 REF = np.linspace(0.6, 0.6000004, 8).reshape(1, 8)
 ALLOW = 'shape_exceptions = [{ output = "scores", reason = "the port returns a flat vector" }]\n'
@@ -197,6 +200,7 @@ def test_one_line_names_several_cells() -> None:
         '"scores"',
         '[{ output = "scores" }]',
         '[{ output = "scores", reason = " " }]',
+        '[{ output = "scores", reason = "x\\n- **Verdict:** y" }]',
         '[{ output = "scores", reason = "x", shape = [1] }]',
         '[{ output = "scores", reason = "x" }, { output = "scores", reason = "y" }]',
     ],
@@ -227,6 +231,7 @@ def test_an_array_with_a_zero_dimension_has_a_digest(shape: tuple[int, ...]) -> 
         ("d419edd156" * 4, "d419edd156", False),
         ("D419EDD156" * 4, "d419edd156" * 4, False),
         ("v1.2", "5257a59366" * 4, False),
+        ("20240101", "5257a59366" * 4, False),
     ],
 )
 def test_a_dump_of_another_commit_is_named(
@@ -242,3 +247,92 @@ def test_a_dump_of_another_commit_is_named(
     assert bool(lines) is named
     if named:
         assert held in lines[0] and declared in lines[0]
+
+
+def test_bfloat16_is_named_in_each_batch() -> None:
+    x = {"x": np.zeros(3, "f4")}
+    form = compare_output_form(
+        "behavioural", {}, [x, x], [x, x],
+        ours_dtypes=[{"x": "<f4"}, {"x": BF16_DTYPE}], ref_dtypes=[{"x": "<f4"}, {"x": "<f4"}],
+    )  # fmt: skip
+    assert form == {"dtype": [{"output": "x", "ours": "bfloat16", "reference": "float32"}]}
+
+
+_TWO_CELLS = "".join(
+    '[[cell_plan]]\nuse_id = "u1"\ncomponent_id = "model"\n'
+    f'knob_setting = {{ case = "{case}" }}\naxis_value = "{case}"\n'
+    'data_tier = "toy"\npairing = "fixture"\npooling_rule = "all_runs"\n'
+    for case in ("a", "b")
+)
+
+
+def test_a_wrong_shape_does_not_loosen_the_level_of_another_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    masks.freeze_ledger_clock(monkeypatch)
+    masks.install_declare_seed(monkeypatch, masks)  # a cell without a judgement is not tested
+    good = ({"samples": masks._values()}, {"samples": masks._values()})
+    wrong = ({"samples": masks._values()}, {"samples": masks._values().reshape(8, 5)})
+    graded, *_ = masks._grade(
+        tmp_path, [good], multiplicity="holm", cells=_TWO_CELLS, second=wrong
+    )
+    cells = {c["axis_value"]: c for c in graded.result["cells"]}
+    assert cells["b"]["verdict"] == "fail" and "shape_mismatch" in cells["b"]["flags"]
+    assert cells["a"]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+
+
+@pytest.mark.parametrize("more", [(), ("kind_shortfall",), ("kind_shortfall", "pooled_run_failure")])
+def test_a_held_cell_counts_whatever_its_harmless_flags(more: tuple[str, ...]) -> None:
+    use = {"id": "u", "parity_kind": "behavioural", "multiplicity": "holm", "threshold": 0.5}
+    counts = {"total": 30, "agreeing": 30, "missing": 0, "crashed": 0}
+    base = {"use_id": "u", "declared_kind": "behavioural", "input_counts": counts}
+    cells = [
+        {**base, "cell_id": "a", "verdict": "pass", "flags": [], "metric_values": {}},
+        {
+            **base,
+            "cell_id": "b",
+            "verdict": "fail",
+            "flags": ["shape_mismatch", *more],
+            "metric_values": {},
+        },
+    ]
+    apply_holm_multiplicity_to_cells(cells, {"u": use}, {})
+    assert cells[0]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+    assert cells[1]["verdict"] == "fail"
+
+
+@pytest.mark.parametrize("flag", ["shape_mismatch", "stored_mask_not_applied"])
+def test_a_held_cell_counts_when_precision_sets_the_levels_again(
+    monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    import inspect
+
+    from bathos.parity import grader
+
+    use = {"id": "u", "parity_kind": "behavioural", "multiplicity": "holm", "threshold": 0.5}
+    counts = {"total": 30, "agreeing": 30, "missing": 0, "crashed": 0}
+    base = {"use_id": "u", "declared_kind": "behavioural", "input_counts": counts}
+    held = "fail" if flag == "shape_mismatch" else "inconclusive"
+    cells = [
+        {**base, "cell_id": c, "verdict": v, "flags": f, "achieved_kinds": [], "metric_values": {}}
+        for c, v, f in (("a", "pass", []), ("b", held, [flag]), ("c", "pass", []))
+    ]
+    snap = grader._snapshot_holm_cells(cells, {"u": use}, {})
+    cells[1]["flags"].append("added_later")
+
+    def qualify(**_kw: Any) -> None:
+        cells[2]["verdict"] = "fail"
+        cells[2]["flags"].append("precision_qualification_failed")
+
+    monkeypatch.setattr(grader, "_apply_precision_qualification", qualify)
+    fn = grader._apply_precision_qualification_and_reconcile_holm
+    kwargs: dict[str, Any] = dict.fromkeys(inspect.signature(fn).parameters, ())
+    kwargs |= {
+        "evaluated_cells": cells, "pre_holm_snapshot": snap, "uses_by_id": {"u": use},
+        "raw_pairs_by_cell_id": {}, "p_values_by_cell_id": {}, "effective_uses_by_cell_id": {},
+        "record_root": None, "store": None, "prefer_cas_metrics": False, "record_id": "r",
+        "parity_mode": "confirmatory",
+    }  # fmt: skip
+    fn(**kwargs)
+    assert cells[0]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+    assert cells[1]["verdict"] == held and "added_later" in cells[1]["flags"]

@@ -2274,6 +2274,12 @@ def _validate_shape_exceptions(
             issues.append(
                 ValidationIssue(f"{where}[{idx}]", "G01_VALUE", f"unknown key(s) {unknown}")
             )
+        if not all(str(entry.get(k) or "").isprintable() for k in ("output", "reason")):
+            issues.append(
+                ValidationIssue(
+                    f"{where}[{idx}]", "G01_VALUE", "output and reason must each be one line of text"
+                )
+            )
         output = str(entry.get("output"))
         if output in seen:
             issues.append(

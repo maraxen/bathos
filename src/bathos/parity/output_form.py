@@ -69,19 +69,24 @@ def compare_output_form(
     ours_batches: Sequence[Mapping[str, Any]],
     ref_batches: Sequence[Mapping[str, Any]],
     *,
-    ours_dtypes: Mapping[str, str] | None = None,
-    ref_dtypes: Mapping[str, str] | None = None,
+    ours_dtypes: Sequence[Mapping[str, str]] = (),
+    ref_dtypes: Sequence[Mapping[str, str]] = (),
 ) -> dict[str, list[dict[str, Any]]]:
-    """The outputs whose shape or number type differs, under ``shape`` and ``dtype``."""
+    """The outputs whose shape or number type differs, under ``shape`` and ``dtype``.
+
+    The stored number types of each batch are given beside it, as loading widens bfloat16.
+    """
     if kind not in FORM_KINDS:
         return {}
     allowed = shape_exceptions(use)
     shapes: list[dict[str, Any]] = []
     dtypes: list[dict[str, Any]] = []
-    for ours, ref in zip(ours_batches, ref_batches, strict=False):
+    for idx, (ours, ref) in enumerate(zip(ours_batches, ref_batches, strict=False)):
+        ours_dt = ours_dtypes[idx] if idx < len(ours_dtypes) else {}
+        ref_dt = ref_dtypes[idx] if idx < len(ref_dtypes) else {}
         for name in sorted(set(ours) & set(ref)):
-            o_shape, o_dtype = _form(ours[name], (ours_dtypes or {}).get(name))
-            r_shape, r_dtype = _form(ref[name], (ref_dtypes or {}).get(name))
+            o_shape, o_dtype = _form(ours[name], ours_dt.get(name))
+            r_shape, r_dtype = _form(ref[name], ref_dt.get(name))
             if not _same_shape(kind, o_shape, r_shape):
                 item: dict[str, Any] = {
                     "output": name,

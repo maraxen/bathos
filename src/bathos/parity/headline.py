@@ -357,7 +357,7 @@ _CELL_FLAG_TEXT = {
     "shape_mismatch": (
         "an output of the port has another shape than the reference's, whatever the metric says; "
         "correct the port, or if the shape differs on purpose, name the output and the reason in "
-        "the use's shape_exceptions"
+        "shape_exceptions of the use, or of its fallback_use if the cell was graded under that"
     ),
     "code_key_absent": _NO_CODE_KEY,
     "code_key_script_scope": _NO_CODE_KEY,

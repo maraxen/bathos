@@ -162,6 +162,7 @@ from bathos.parity.grader_env import (
 from bathos.parity.grader_env import check_cell as check_cell_env
 from bathos.parity.grader_env import select_tolerance as _select_tolerance
 from bathos.parity.grader_kinds import (
+    HOLM_HELD_FLAGS,
     STORED_MASK_FLAG,
     _is_custom_metric_use,
     _is_nc_snapshot_path,
@@ -2305,6 +2306,8 @@ def _evaluate_per_input_manifest(
     degenerate_reasons: list[str] = []
     ours_batches_nd: list[dict[str, Any]] = []
     ref_batches_nd: list[dict[str, Any]] = []
+    ours_dtypes_nd: list[Mapping[str, str]] = []
+    ref_dtypes_nd: list[Mapping[str, str]] = []
     input_keys_nd: list[str] = []
     last_tol_nd: Mapping[str, Any] | None = None
 
@@ -2542,6 +2545,8 @@ def _evaluate_per_input_manifest(
         )
         ours_batches_nd.append(dict(ours_entries))
         ref_batches_nd.append(dict(ref_entries))
+        ours_dtypes_nd.append(ours_actual_dtypes)
+        ref_dtypes_nd.append(ref_actual_dtypes)
         input_keys_nd.append(inp_sha)
 
         g25_inp = check_g25_manifest(
@@ -2849,6 +2854,8 @@ def _evaluate_per_input_manifest(
         ref_kind=ref_kind,
         ours_batches=ours_batches_nd,
         ref_batches=ref_batches_nd,
+        ours_dtypes=ours_dtypes_nd,
+        ref_dtypes=ref_dtypes_nd,
         input_keys=input_keys_nd or None,
         tol=last_tol_nd,
         allow_all_nonfinite_matching_masks=bug_compatible,
@@ -3394,8 +3401,8 @@ def _evaluate_single_manifest(
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
             own_path=own_path,
-            ours_dtypes=ours_actual_dtypes,
-            ref_dtypes=ref_actual_dtypes,
+            ours_dtypes=[ours_actual_dtypes],
+            ref_dtypes=[ref_actual_dtypes],
         )
         return apply_manifest_checks_to_eval(out_non_exact, checks_ne)
 
@@ -3521,8 +3528,8 @@ def _evaluate_single_manifest(
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
             own_path=own_path,
-            ours_dtypes=ours_actual_dtypes,
-            ref_dtypes=ref_actual_dtypes,
+            ours_dtypes=[ours_actual_dtypes],
+            ref_dtypes=[ref_actual_dtypes],
         )
         return apply_manifest_checks_to_eval(out_beh, checks_beh)
 
@@ -3802,6 +3809,8 @@ def _evaluate_single_manifest(
         ref_kind=ref_kind,
         ours_batches=[ours_arrays],
         ref_batches=[ref_arrays],
+        ours_dtypes=[ours_actual_dtypes],
+        ref_dtypes=[ref_actual_dtypes],
         tol=tol_for_cell,
         allow_all_nonfinite_matching_masks=bug_compatible,
         own_path=own_path,
@@ -5560,6 +5569,12 @@ def _apply_precision_qualification_and_reconcile_holm(
             cell["achieved_kinds"] = list(achieved)
             cell["metric_values"] = copy.deepcopy(mv)
             recompute_cells.append(cell)
+        elif cid in pre_holm_snapshot and not HOLM_HELD_FLAGS.isdisjoint(
+            pre_holm_snapshot[cid][1]
+        ):
+            # Still counts for the level of the others. A copy, as its own result stays.
+            verdict, flags, *_ = pre_holm_snapshot[cid]
+            recompute_cells.append({**cell, "verdict": verdict, "flags": list(flags)})
 
     if recompute_cells:
         apply_holm_multiplicity_to_cells(

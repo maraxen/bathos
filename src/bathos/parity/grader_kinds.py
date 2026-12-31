@@ -75,6 +75,7 @@ from bathos.parity.npy_stdlib import (
     decode_npz,
     encode_npz,
 )
+from bathos.parity.output_form import SHAPE_MISMATCH_FLAG
 from bathos.parity.own_path import MIXED_READ_FLAG
 from bathos.parity.raised_calls import is_listed_rejection, listed_rejections
 from bathos.parity.run_order import basis_started_first
@@ -1042,7 +1043,7 @@ def validate_arrays_for_kind(
 STORED_MASK_FLAG = "stored_mask_not_applied"
 #: Such a cell never passes, but counts in the Holm family: leaving it out would loosen the level
 #: for the other cells of the use.
-_HOLM_HELD_FLAGS = frozenset({STORED_MASK_FLAG, MIXED_READ_FLAG})
+HOLM_HELD_FLAGS = frozenset({STORED_MASK_FLAG, MIXED_READ_FLAG, SHAPE_MISMATCH_FLAG})
 # mask, masks, mask_1, x_mask, pad.mask; not masked_scores or mask_ratio.
 _MASK_NAME = re.compile(r"(^|[._-])masks?([._-]?\d+)?$", re.IGNORECASE)
 
@@ -4204,11 +4205,15 @@ def apply_holm_multiplicity_to_cells(
     for cell in cells:
         verdict = str(cell.get("verdict", ""))
         flags = list(cell.get("flags") or [])
-        held = not _HOLM_HELD_FLAGS.isdisjoint(flags)
+        held = not HOLM_HELD_FLAGS.isdisjoint(flags)
         if not held and any(f not in _HOLM_NON_BLOCKING_FLAGS for f in flags):
             continue
+        # A held cell counts whatever harmless flags it has beside the one that holds it.
+        counted = {"kind_shortfall"}
+        if held:
+            counted |= {"pooled_run_failure"} | _HOLM_NON_BLOCKING_FLAGS
         if verdict not in {"pass", "inconclusive"} and not (
-            verdict == "fail" and set(flags) - _HOLM_HELD_FLAGS <= {"kind_shortfall"}
+            verdict == "fail" and set(flags) - HOLM_HELD_FLAGS <= counted
         ):
             # A measured kind_shortfall failure belongs to the tested Holm family size m,
             # though _recompute_cell_at_alpha refuses to recompute or upgrade any fail cell.
@@ -4245,7 +4250,7 @@ def apply_holm_multiplicity_to_cells(
             continue
 
         def _sort_key(c: dict[str, Any]) -> float:
-            if not _HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
+            if not HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
                 return math.inf  # last, and never recomputed
             if str(c.get("verdict", "")) == "fail":
                 return 1.0
@@ -4271,7 +4276,7 @@ def apply_holm_multiplicity_to_cells(
         ordered = sorted(group, key=_sort_key)
         stop_idx = m
         for i, c in enumerate(ordered):
-            if not _HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
+            if not HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
                 break
             alpha_i = base_alpha / float(m - i)
             cid = str(c["cell_id"])
@@ -4300,7 +4305,7 @@ def apply_holm_multiplicity_to_cells(
         if stop_idx < m:
             alpha_stop = base_alpha / float(m - stop_idx)
             for c in ordered[stop_idx:]:
-                if not _HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
+                if not HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
                     continue
                 cid = str(c["cell_id"])
                 upd = _recompute_cell_at_alpha(

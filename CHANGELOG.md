@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **An output with another shape than the reference's fails the cell** (`shape_mismatch`), and the result names both shapes. In a comparison of distributions the number of samples may differ.
 - **An output with another number type is named under "cannot establish"** when its cell passes, for example float32 in the port and float64 in the reference.
-- **A sealed dump that names another upstream commit than the declaration is named under "cannot establish"**, with both commits. Before, the headline showed the declared commit and nothing said that the dump differs. When you make a new record for a new dump, set `upstream_commit` in the reference's `identity` to that of the dump, beside `dump_sha256` and `producer_run_id`.
+- **A sealed dump that names another upstream commit than the declaration is named under "cannot establish"**, with both commits. Before, the headline showed the declared commit and nothing said that the dump differs. A tag is not compared. When you make a new record for a new dump, set `upstream_commit` in the reference's `identity` to that of the dump, beside `dump_sha256` and `producer_run_id`.
 - Every report says what the check for copied code covers: whole, unmodified files of the reference. A pasted function or an edited copy in the port's own repository is not recognised.
 
 ### Fixed
+- With `multiplicity = "holm"`, a cell that holds a stored mask still counts in the family when a failed precision qualification makes the grader compute the levels again. Before, it was left out and the other cells were tested at a looser level.
 - A recorded output with a zero in a shape of two or more dimensions, such as `(0, 12)`, no longer makes `bth parity grade` stop with a traceback or `write_cell_evidence` refuse the output.
 
 ## [0.24.1rc3] - 2026-12-30
