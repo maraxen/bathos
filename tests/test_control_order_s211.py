@@ -322,6 +322,82 @@ def test_two_controls_that_a_clock_step_leaves_unordered(tmp_path, monkeypatch) 
     assert code == 0, out
 
 
+def _stamped(fx: dict[str, Any], facts: dict[str, dict[str, Any]], bad_after_s: float) -> None:
+    """Both control runs again, the bad one stamped *bad_after_s* after the first one."""
+    runs = {r.id: r for r in read_runs(fx["cat"])}
+    _lose(fx, "nc-bad", _first(fx))
+    start = runs[_first(fx)].timestamp
+    for run_id, later in ((_first(fx), 0.0), ("nc-bad", bad_after_s)):
+        run = runs[run_id]
+        run.timestamp = start + timedelta(seconds=later)
+        run.metadata = json.dumps({"run_order": facts[run_id]} if facts else {})
+        write_run(run, fx["cat"])
+
+
+@pytest.mark.parametrize("hosts", [True, False])
+def test_the_control_recorded_last_is_not_passed_over_on_stamps_alone(
+    tmp_path, monkeypatch, hosts
+) -> None:
+    """Two hosts, or runs without clock facts: an earlier stamp does not show an earlier run."""
+    fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
+    _control(fx, "nc-bad", good=False)
+    facts = {
+        rid: {"boot_id": rid, "start_boot_s": 9.0, "jump_s": 0, "stamp_jump_s": 0}
+        for rid in ("nc-bad", _first(fx))
+    }
+    _stamped(fx, facts if hosts else {}, -40.0)
+    code, out = claims._verify(fx)
+    assert code != 0 and "nc-bad" in out, out
+    code, out = choice._grade(fx)
+    assert code == 0 and choice._value(fx) == "INCONCLUSIVE", out
+    (why,) = json.loads(pins._result_path(fx).read_bytes())["order_unknown"]
+    assert "nc-bad" in why and _first(fx) in why and "recorded last" in why
+    code, out = claims._verify(fx)
+    assert code == 0, out
+    _control(fx, "nc-new", good=True)
+    assert choice._grade(fx)[0] == 0
+    assert choice._value(fx) == "PASSES"
+    assert claims._verify(fx)[0] == 0
+
+
+def test_a_grade_that_knew_of_the_control_verifies_beside_a_hold_that_stays(
+    tmp_path, monkeypatch
+) -> None:
+    """That hold hides the line on the controls: only the inputs say that the grade saw them."""
+    from bathos.parity import grader, run_order
+
+    real = grader.note_control_order
+
+    def with_another(chosen: str, other: str, recorded_last: bool = False) -> None:
+        real(chosen, other, recorded_last)
+        run_order.note("order unknown: something that stays", (chosen,), rerun=False)
+
+    monkeypatch.setattr(grader, "note_control_order", with_another)
+    fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
+    _control(fx, "nc-bad", good=False)
+    _stamped(fx, {}, -40.0)
+    assert choice._grade(fx)[0] == 0
+    result = json.loads(pins._result_path(fx).read_bytes())
+    assert result["order_unknown"] == ["order unknown: something that stays"]
+    assert result["grade_inputs"]["nc_runs_unordered"] == {"score-main": ["nc-bad"]}
+    code, out = claims._verify(fx)
+    assert code == 0, out
+
+
+def test_one_boot_clock_orders_two_controls_whatever_the_stamps_say(tmp_path, monkeypatch) -> None:
+    fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
+    _control(fx, "nc-bad", good=False)
+    facts = {
+        rid: {"boot_id": "one", "start_boot_s": at, "jump_s": 0, "stamp_jump_s": 0}
+        for rid, at in ((_first(fx), 5.0), ("nc-bad", 90.0))
+    }
+    _stamped(fx, facts, -40.0)
+    assert choice._grade(fx)[0] == 0
+    assert choice._value(fx) == "INCONCLUSIVE"
+    result = json.loads(pins._result_path(fx).read_bytes())
+    assert not result.get("order_unknown")
+
+
 def test_a_tightened_control_keeps_its_amendment_cleared(tmp_path, monkeypatch) -> None:
     """The amendment check reads the control that counts, not the one recorded last."""
     from bathos.parity.grader import grade_parity_record

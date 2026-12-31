@@ -10,7 +10,9 @@ declarations before it counts. A control whose run is lost cannot be placed. It 
 use has no control that holds, when it was recorded last, or when this declaration has no other
 and a later declaration's was recorded last. The control recorded last also counts when its run
 cannot be ordered against a declaration (the clock was set in between): the grade then holds the
-result and names it, which it could not do for a control that was passed over.
+result and names it, which it could not do for a control that was passed over. The grade also holds
+the result when the control recorded last is one of this declaration and only the time stamps say
+that another started after it: the clocks of two machines can differ.
 """
 
 from __future__ import annotations
@@ -22,12 +24,21 @@ from pathlib import Path
 from typing import Any
 
 from bathos.parity.ledger import KIND_DECLARATION, ParityLedgerEntry, readable_entries
-from bathos.parity.run_order import AFTER, BEFORE, UNKNOWN, run_order, run_vs_entry
+from bathos.parity.run_order import (
+    AFTER,
+    BEFORE,
+    UNKNOWN,
+    run_order,
+    run_vs_entry,
+    share_boot_clock,
+)
 from bathos.parity.store import validate_safe_store_segment
 from bathos.schema import Run
 
 _EARLIER, _OWN, _LATER = -1, 0, 1
 LoadRuns = Callable[[Sequence[str]], Mapping[str, Run]]
+#: ``(file stem, run chosen, other run, whether the other was recorded last)``.
+OnUnknown = Callable[[str, str, str, bool], None]
 
 
 def control_stem(use_id: str, nc_id: str | None = None) -> str:
@@ -75,7 +86,7 @@ def controls_instead_of_active(
     *,
     among: Mapping[str, Iterable[str]] | None = None,
     active_counts: bool = False,
-    on_unknown: Callable[[str, str], None] | None = None,
+    on_unknown: OnUnknown | None = None,
 ) -> dict[str, str]:
     """``{file stem of an active control: the run whose control counts instead}``.
 
@@ -86,8 +97,8 @@ def controls_instead_of_active(
     *among* gives the run ids that a result lists per use. Then the answer has every control, and
     is chosen from those runs only: what the result was graded with, whatever came later.
     *active_counts* is for a bundle that does not say which controls count (0.24.1rc3 and before).
-    *on_unknown* is told of ``(the run chosen, another of this declaration)`` when nothing orders
-    the two but timestamps that a clock step made uncertain.
+    *on_unknown* is told of the run chosen and another of this declaration when nothing orders the
+    two but timestamps that a clock step made uncertain, or that contradict the order of recording.
     """
     ledger = {e.entry_id: e for e in readable_entries(store_root)}
     declared = sorted(
@@ -108,11 +119,15 @@ def controls_instead_of_active(
             return _OWN
         return _LATER if position[owner] > position[decl_sha] else _EARLIER
 
-    def newest(runs: Sequence[Run]) -> str:
+    def newest(runs: Sequence[Run], stem: str = "", active: str = "") -> str:
         chosen = max(runs, key=functools.cmp_to_key(_by_start))
         for other in runs:
-            if on_unknown and other is not chosen and run_order(other, chosen)[0] == UNKNOWN:
-                on_unknown(chosen.id, other.id)
+            if on_unknown is None or other is chosen:
+                continue
+            if run_order(other, chosen)[0] == UNKNOWN:
+                on_unknown(stem, chosen.id, other.id, False)
+            elif other.id == active and not share_boot_clock(other, chosen):
+                on_unknown(stem, chosen.id, other.id, True)
         return chosen.id
 
     def unordered(run: Run) -> bool:
@@ -125,7 +140,7 @@ def controls_instead_of_active(
             run_vs_entry(run, entry, ledger, store_root).value == UNKNOWN for entry in declared
         )
 
-    def counts(active: str, ids: Sequence[str], runs: Mapping[str, Run]) -> str:
+    def counts(stem: str, active: str, ids: Sequence[str], runs: Mapping[str, Run]) -> str:
         last = place(runs[active]) if active in runs else None
         if active in ids and (last is None or (active_counts and last == _OWN)):
             return active
@@ -137,14 +152,14 @@ def controls_instead_of_active(
                 placed.setdefault(place(runs[run_id]), []).append(runs[run_id])
         lost = sorted(r for r in ids if r not in runs)
         if _OWN in placed:
-            return newest(placed[_OWN])
+            return newest(placed[_OWN], stem, active)
         if active_counts and active in ids and last == _EARLIER:
             return active
         if lost and not active_counts and last != _EARLIER:
             return lost[-1]
         if _EARLIER in placed:
-            return newest(placed[_EARLIER])
-        return newest(placed[_LATER]) if among is not None and _LATER in placed else ""
+            return newest(placed[_EARLIER], stem)
+        return newest(placed[_LATER], stem) if among is not None and _LATER in placed else ""
 
     out: dict[str, str] = {}
     listed = [(control_stem(use), {str(r) for r in ids}) for use, ids in (among or {}).items()]
@@ -155,7 +170,7 @@ def controls_instead_of_active(
             ids = [r for r in held if any(r in rids for rids in mine)]
         if not ids or (among is None and ids == [active] and len(position) < 2):
             continue
-        chosen = counts(active, ids, load_runs(list(dict.fromkeys([active, *ids]))))
+        chosen = counts(stem, active, ids, load_runs(list(dict.fromkeys([active, *ids]))))
         if chosen if among is not None else chosen != active:
             out[stem] = chosen
     return out

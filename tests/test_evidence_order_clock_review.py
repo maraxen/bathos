@@ -22,7 +22,7 @@ import bathos.parity.ledger as ledger_mod
 import bathos.parity.run_order as run_order_mod
 import bathos.run_clock as run_clock
 import tests.test_parity_record_audit as audit_tests
-from bathos.catalog import write_run
+from bathos.catalog import read_runs, write_run
 from bathos.cli_cyclopts import parity_grade_cmd
 from bathos.errors import ParityVerifyError
 from bathos.mcp import doctor_tool
@@ -92,6 +92,11 @@ def _nc(
 ) -> None:
     """A stored negative control for the scaffold's use, with this run row in the catalog."""
     stamp = facts.pop("stamp", None) or _Sim.now()
+    # The seeded control has the real clock's time, weeks after this one: it would look newer.
+    for seeded in read_runs(cat):
+        if seeded.id == f"nc-{record_id}-score-main" and seeded.timestamp > _Sim.base:
+            seeded.timestamp = _Sim.base
+            write_run(seeded, cat)
     row = _anchored(decl_path, run_id, timestamp=stamp)
     if facts:
         row.metadata = json.dumps({"run_order": facts})

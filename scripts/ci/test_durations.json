@@ -181,7 +181,7 @@
   "tests/test_config.py": 0.014,
   "tests/test_continuous_evalues.py": 1.543,
   "tests/test_control_choice_s211.py": 211.665,
-  "tests/test_control_order_s211.py": 150.0,
+  "tests/test_control_order_s211.py": 260.0,
   "tests/test_control_pins_s211.py": 229.108,
   "tests/test_control_recorded_again_s211.py": 178.146,
   "tests/test_cool_campaigns.py": 3.323,

@@ -50,7 +50,7 @@ def test_attestation_scaffold_creates_template(attestation_cli_env):
     _ = attestation_cli_env  # fixture sets BTH_CATALOG_DIR via monkeypatch as a side effect
     result = runner.invoke(app, ["attestation", "scaffold", "oracle_match"])
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["ok"] is True
     assert payload["kind"] == "oracle_match"
 
@@ -69,14 +69,14 @@ def test_attestation_register_then_query(attestation_cli_env, tmp_path):
 
     result = runner.invoke(app, ["attestation", "register", str(src)])
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)["anchor"]
+    payload = json.loads(result.stdout)["anchor"]
     assert payload["kind"] == "oracle_match"
     assert payload["content_hash"] == content_hash
     assert payload["label"] == "PASS"
 
     query_result = runner.invoke(app, ["query", "attestation", content_hash])
     assert query_result.exit_code == 0, query_result.output
-    attestation = json.loads(query_result.output)["attestation"]
+    attestation = json.loads(query_result.stdout)["attestation"]
     assert attestation["verdict"] == "PASS"
     assert attestation["kind"] == "oracle_match"
 
@@ -117,7 +117,7 @@ content_hash = "x"
     # key triggers exit 1) -- a documented, deliberately-preserved quirk from the
     # registry-driven grouped batch, not a bug. JSON still carries "ok": false.
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["ok"] is False
 
 
@@ -125,4 +125,4 @@ def test_query_attestation_returns_null_when_unregistered(attestation_cli_env):
     _ = attestation_cli_env
     result = runner.invoke(app, ["query", "attestation", "f" * 64])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["attestation"] is None
+    assert json.loads(result.stdout)["attestation"] is None

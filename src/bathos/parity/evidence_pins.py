@@ -223,11 +223,25 @@ def _declared_controls(use: Mapping[str, Any]) -> list[tuple[str, Mapping[str, A
     return [("", one if isinstance(one, Mapping) else {})]
 
 
+#: Runs whose control the grade could not order against the one that counts, by file stem.
+UNORDERED_FIELD = "nc_runs_unordered"
+
+
+def declared_control_stems(declaration: Mapping[str, Any]) -> set[str]:
+    """The file stems of the controls that *declaration* names."""
+    return {
+        control_stem(str(use.get("id") or ""), nc_id)
+        for use in declaration.get("use") or ()
+        for nc_id, _control in _declared_controls(use)
+    }
+
+
 def newer_controls(
     store_root: Path,
     declaration: Mapping[str, Any],
     result: Mapping[str, Any],
     instead: Mapping[str, str] | None = None,
+    unordered: Mapping[str, Collection[str]] | None = None,
 ) -> list[NewerControl]:
     """The current controls that *result* was not graded with, of the uses whose cells need one.
 
@@ -236,8 +250,11 @@ def newer_controls(
     snapshot and is not listed, nor is one that no counted cell of the declaration uses.
     *instead* (`control_choice.controls_instead_of_active`) names the control that counts where
     the active one belongs to another declaration; ``""`` when no control of this one is known.
+    *unordered* gives, by file stem, runs that may have to count in its place: a grade that knew of
+    such a run lists it in ``grade_inputs.nc_runs_unordered``.
     """
     inputs = result.get("grade_inputs") or {}
+    seen = inputs.get(UNORDERED_FIELD) or {}
     record_id = str(declaration["parity"]["record_id"])
     folder = store_root / CONTROLS / validate_safe_store_segment(record_id, "record_id")
     pinned = (inputs.get(PINS_FIELD) or {}).get(CONTROLS) or {}
@@ -279,6 +296,9 @@ def newer_controls(
                 if f"{stem}.json" in pinned and len(controls) == 1:
                     before = graded
                 out.append(NewerControl(use_id, nc_id, run_id, tuple(before)))
+                continue
+            maybe = [r for r in (unordered or {}).get(stem, ()) if r not in (seen.get(stem) or ())]
+            out += [NewerControl(use_id, nc_id, r, (run_id,)) for r in maybe if r != run_id]
     return out
 
 

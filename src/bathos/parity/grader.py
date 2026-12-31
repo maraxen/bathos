@@ -58,6 +58,7 @@ from bathos.parity.axes import (
 )
 from bathos.parity.base_gaps import with_base_gaps
 from bathos.parity.control_choice import (
+    OnUnknown,
     controls_instead_of_active,
     controls_instead_of_active_in_import,
     stored_controls,
@@ -100,8 +101,10 @@ from bathos.parity.evidence_pins import (
     IMPORT_ADVICE,
     PINS_FIELD,
     RECEIPT_ADVICE,
+    UNORDERED_FIELD,
     NewerControl,
     control_problems,
+    declared_control_stems,
     evidence_file_pins,
     newer_controls,
     not_pinned_lines,
@@ -5824,6 +5827,12 @@ def _build_result_payload(
             store, record_id, sha, catalog_dir, portable_context, among=by_use
         )
 
+    unordered_controls: list[tuple[str, str, str, bool]] = []
+
+    def hold_for_order(stem: str, chosen: str, other: str, recorded_last: bool) -> None:
+        if stem in declared_control_stems(declaration):
+            unordered_controls.append((stem, chosen, other, recorded_last))
+
     if replay and recorded_nc_run_ids_by_use is not None:
         nc_run_ids_by_use = {
             str(k): [str(r) for r in v] for k, v in sorted(recorded_nc_run_ids_by_use.items())
@@ -5850,7 +5859,7 @@ def _build_result_payload(
                     nc_run_ids.append(rid)
     else:
         instead = controls_that_count_instead(
-            store, record_id, decl_sha, catalog_dir, portable_context, on_unknown=note_control_order
+            store, record_id, decl_sha, catalog_dir, portable_context, on_unknown=hold_for_order
         )
         nc_run_ids_by_use = collect_nc_run_ids_by_use(store, record_id, instead)
         pinned_nc_for_main = None
@@ -6660,7 +6669,10 @@ def _build_result_payload(
         stored_result=stored_result,
         replay=replay,
     )
-    # Orders the checks above could not establish (debt 4439).
+    # Orders the checks above could not establish (debt 4439). Those of the controls are noted here,
+    # where a replay adds the stored ones, so that both write the flags of a cell in one order.
+    for _stem, chosen, other, recorded_last in unordered_controls:
+        note_control_order(chosen, other, recorded_last)
     add_stored_notes()
     if mode_str == "confirmatory":
         apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
@@ -7339,6 +7351,16 @@ def _build_result_payload(
             stem: nc_by_control.get(stem) or active
             for stem, (active, _held) in sorted(stored_controls(store.root, record_id).items())
         }
+    unordered = (
+        ((stored_result or {}).get("grade_inputs") or {}).get(UNORDERED_FIELD)
+        if replay
+        else {
+            stem: sorted({other for s, _run, other, _last in unordered_controls if s == stem})
+            for stem in sorted({row[0] for row in unordered_controls})
+        }
+    )
+    if unordered:
+        grade_inputs[UNORDERED_FIELD] = unordered
     if first_nc_run_ids_by_use:
         grade_inputs["first_nc_run_ids_by_use"] = {
             str(k): list(v) for k, v in sorted(first_nc_run_ids_by_use.items())
@@ -8088,7 +8110,7 @@ def controls_that_count_instead(
     catalog_dir: Path | None,
     portable_context: PortableReplayContext | None,
     among: Mapping[str, Sequence[str]] | None = None,
-    on_unknown: Callable[[str, str], None] | None = None,
+    on_unknown: OnUnknown | None = None,
 ) -> dict[str, str]:
     """`controls_instead_of_active`, with the runs of the catalog and of ingested bundles."""
     stated = portable_context.controls if portable_context is not None else None
@@ -8786,9 +8808,18 @@ def grade_parity_record(
             stored_bytes=existing_bytes,
             stored_path=out_p,
         )
-        instead = controls_that_count_instead(store, record_id, decl_sha, cat_dir, portable_context)
+        unordered: dict[str, list[str]] = {}
+        instead = controls_that_count_instead(
+            store,
+            record_id,
+            decl_sha,
+            cat_dir,
+            portable_context,
+            on_unknown=lambda stem, _run, other, _last: unordered.setdefault(stem, []).append(other),
+        )
         if newer := (
-            newer_controls(store.root, declaration, existing_obj, instead) or replaced_controls
+            newer_controls(store.root, declaration, existing_obj, instead, unordered)
+            or replaced_controls
         ):
             advice = f"grade again. {regrade_how()}"
             graded_since = _newer_version_with_the_control(
