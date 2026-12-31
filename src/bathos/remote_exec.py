@@ -30,6 +30,7 @@ _LIMIT_SH = (
 # Interrupts, waits for the command to save, then ends what is left: background jobs ignore an
 # interrupt and would hold the ssh open. Not with `timeout -s INT -k`: the uutils version (Ubuntu
 # 26.04) kills right after the interrupt. The trap keeps the shell until its command has ended.
+# Being stopped itself counts as the limit, as the command would go on without one.
 _INTERRUPT_PY = f"""
 import os, signal, subprocess, sys, time
 limit, save, command = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
@@ -40,10 +41,19 @@ def tell(sig):
         return True
     except ProcessLookupError:
         return False
+class Stopped(Exception):
+    pass
+def stopped(sig, frame):
+    raise Stopped(sig)
+ends = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 try:
+    for sig in ends:
+        signal.signal(sig, stopped)
     code = p.wait(limit)
-except subprocess.TimeoutExpired:
-    code = {REMOTE_TIMEOUT_EXIT}
+except (subprocess.TimeoutExpired, Stopped) as exc:
+    for sig in ends:
+        signal.signal(sig, signal.SIG_IGN)
+    code = 128 + exc.args[0] if isinstance(exc, Stopped) else {REMOTE_TIMEOUT_EXIT}
     tell(signal.SIGINT)
     try:
         p.wait(save)
@@ -54,7 +64,7 @@ except subprocess.TimeoutExpired:
         tell(signal.SIGKILL)
 sys.exit(code if code >= 0 else 128 - code)
 """
-_INTERRUPT_SH = 'exec python3 -c "$4" "$1" "$3" "$2"'
+_INTERRUPT_SH = 'exec python3 -I -c "$4" "$1" "$3" "$2"'
 _REFUSE_SH = (
     "h=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]'); "
     'case "${h%%.*}" in '

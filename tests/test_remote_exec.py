@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -160,6 +161,23 @@ def test_background_processes_end_with_an_interrupted_command(ignore):
     )
     assert proc.returncode == 124
     assert time.monotonic() - start < 20
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_stopping_the_wrapper_stops_the_command(tmp_path, sig):
+    """Otherwise the command would go on with nothing left to limit it."""
+    (tmp_path / "subprocess.py").write_text("raise SystemExit('imported from the login folder')")
+    command = remote_command("echo up; sleep 40", limit_s=50, save_s=5)
+    with subprocess.Popen(
+        shlex.split(f"exec {command}")[1:], cwd=tmp_path, stdout=subprocess.PIPE, text=True
+    ) as proc:
+        assert proc.stdout is not None
+        assert proc.stdout.readline() == "up\n"
+        start = time.monotonic()
+        proc.send_signal(sig)
+        proc.stdout.read()  # returns when no process holds the pipe any more
+    assert proc.returncode == 128 + sig
+    assert time.monotonic() - start < 15
 
 
 def test_a_command_that_ends_in_time_is_left_alone():
