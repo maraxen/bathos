@@ -27,7 +27,7 @@ def score(x):
 """
 KERNEL = """
 import numpy as np
-from . import vendored, a_copy
+from . import vendored, a_copy, both_copy
 import refpkg.a
 def own(x):
     return np.subtract(x, -1.0)
@@ -37,6 +37,10 @@ def delegates(x):
     return refpkg.a.score(x)
 def copies(x):
     return a_copy.score(x)
+def copies_shared(x):
+    return both_copy.shared(x)
+def copies_unshared(x):
+    return both_copy.port_side(x)
 """
 BOTH = """
 import numpy as np
@@ -74,7 +78,7 @@ for fn in (with_core, script_only, a.score, both.ref_side, both.ref_alone):
     refs[fn.__name__], outs[fn.__name__] = call, out.tolist()
     dumps[fn.__name__] = write_sealed_dump(store=store, upstream_repo=sys.argv[3], upstream_commit=commit,
         producer_script=__file__, producer_run_id="run-made-up-1", arrays={"y": out}, compared_calls=[call]).dump_sha256
-ours = {fn.__name__: record("ours", fn)[0] for fn in (k.own, k.shares, k.delegates, k.copies, both.port_side, both.port_shares)}
+ours = {fn.__name__: record("ours", fn)[0] for fn in (k.own, k.shares, k.delegates, k.copies, k.copies_shared, k.copies_unshared, both.port_side, both.port_shares)}
 json.dump({"refs": refs, "ours": ours, "dumps": dumps, "outs": outs}, sys.stdout)
 """
 
@@ -99,6 +103,7 @@ def _world(top: Path, *, edit: str = "", newer: str = "") -> dict[str, Any]:
             "portpkg/vendored.py": "import numpy as np\ndef core(x):\n    return np.multiply(x, 3.0)\n",
             "portpkg/kernel.py": KERNEL,
             "portpkg/both.py": BOTH,
+            "portpkg/both_copy.py": BOTH,
             "record.py": RECORD,
         },
         PORT_URL,
@@ -170,6 +175,48 @@ def test_a_shared_function_in_the_file_that_the_call_enters_is_named(
 ) -> None:
     own = _judge(world, "ref_side", "port_shares", processes)
     assert f"it ran portpkg.both.shared in portpkg/both.py, {SIDE}" in own.detail
+
+
+def test_a_copy_of_the_file_that_the_call_enters_is_looked_for(world: dict[str, Any]) -> None:
+    own = _judge(world, "ref_side", "copies_shared", 2)
+    assert own.status == NOT_SHOWN
+    assert "portpkg.both_copy.shared in portpkg/both_copy.py, which ran on the reference's side too" in own.detail
+    assert _judge(world, "ref_side", "copies_unshared", 2) == OwnPath(SHOWN)
+
+
+def test_a_shared_helper_under_a_sealed_dump_needs_a_new_dump(world: dict[str, Any]) -> None:
+    own = _judge(world, "with_core", "shares", 2)
+    assert "The sealed dump holds the reference's recorded call" in own.detail
+    assert "Declare the new dump in a new record" in own.detail
+
+
+def test_one_repository_and_a_dump_of_another_process_says_what_is_missing(
+    world: dict[str, Any],
+) -> None:
+    store = ParityStore(world["top"] / "store")
+    sha = write_sealed_dump(
+        store=store,
+        upstream_repo=PORT_URL,
+        upstream_commit=world["run_commit"],
+        producer_script=world["top"] / "port/record.py",
+        producer_run_id="run-made-up-1",
+        arrays={"y": np.array(world["outs"]["ref_side"])},
+        compared_calls=[world["refs"]["ref_side"]],
+    ).dump_sha256
+    reference = {
+        "kind": "sealed_dump",
+        "identity": {"dump_sha256": sha, "upstream_commit": world["run_commit"]},
+    }
+    own = judge_own_path(
+        {"compared_calls": [world["ours"]["own"]]},
+        declaration={"implementation": {"repo": PORT_URL, "paths": ["portpkg/kernel.py"]}},
+        reference=reference,
+        dump=declared_dump(store, reference),
+        run_commit=world["run_commit"],
+        stored=_values(store, reference),
+    )
+    assert "was loaded when the dump was written" in own.detail
+    assert "lies outside [implementation] paths" not in own.detail
 
 
 @both_ways

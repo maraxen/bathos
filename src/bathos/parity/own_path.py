@@ -71,6 +71,8 @@ def not_shown_blocks(_ref_kind: str, _manifest: Mapping[str, Any]) -> bool:
     return False
 
 
+_ON_BOTH_SIDES = "which ran on the reference's side too"
+
 #: What to do about a reason, by a part of its text. The first match counts.
 _STEPS = (
     ("cannot be told apart", "Check that identity commit is the commit that the reference ran from."),
@@ -110,7 +112,7 @@ _STEPS = (
         "List the port's files, and none of the reference's, in [implementation] paths.",
     ),
     (
-        "ran on the reference's side too",
+        _ON_BOTH_SIDES,
         "If it is a helper of neither side, move it to a package that both sides use installed. If "
         "one file holds both sides, split it. If the reference is an older version of the port, "
         "declare kind own_prior_version. Otherwise the port must not run it.",
@@ -864,7 +866,13 @@ def _judge_code(
             + (" Both sides started the same file." if same else "")
             + after,
         )
-    return OwnPath(NOT_SHOWN, f"{_named(reasons)}.{beside} {_steps(reasons)}".strip() + after)
+    steps = _steps(reasons)
+    if ref_kind == "sealed_dump" and any(_ON_BOTH_SIDES in reason for reason in reasons):
+        steps += (
+            " The sealed dump holds the reference's recorded call, so after a change of what both "
+            f"sides run, record that call again too and write a new dump. {KEEPS} {NEW_DUMP}"
+        )
+    return OwnPath(NOT_SHOWN, f"{_named(reasons)}.{beside} {steps}".strip() + after)
 
 
 def _sentences(parts: Sequence[str], *, capital: bool = False) -> str:
@@ -898,6 +906,11 @@ def _lacks(call: Mapping[str, Any], ref: _Reference) -> str:
     found = [path for path in _reference_files(call, ref) if not ref.sides.is_port_path(path)]
     if not ref.one_repository:
         return "" if found else "ran no file of the declared upstream commit or repository"
+    if not found and ref.kind == "sealed_dump" and ref.sides.shared and not ref.upstream:
+        return (
+            "ran no file of the declared upstream that was loaded when the dump was written, as when "
+            "another process than that of the call writes it"
+        )
     if not found:
         return (
             "ran no file of the declared upstream commit or repository that lies outside "
@@ -1080,7 +1093,7 @@ def _not_kept_apart(
             lines.append(f"the recorded call of the reference, {name}, {_lacks(partly, ref)}")
     for found, why in (
         (declared, "which has the declared executable_sha256 of the reference"),
-        (both, "which ran on the reference's side too"),
+        (both, _ON_BOTH_SIDES),
         (outside, "which is outside [implementation] paths"),
         (third, "of a third repository, which the reference's call used too"),
         (unknown, "but the evidence does not say which code that is"),
@@ -1103,7 +1116,7 @@ def _helpers_of_the_port(
         return []
     shas: set[str] = set()
     paths: set[str] = set()
-    beside: set[tuple[str, str]] = set()  # functions of the entered file
+    beside: set[tuple[str, str]] = set()  # functions of the entered file, with its path and sha256
     for call in ref.calls:
         _origin, entry, entry_path, _sha = _entry(call)
         for source in _sources(call):
@@ -1111,9 +1124,10 @@ def _helpers_of_the_port(
                 continue
             shas |= {sha for sha, path in _files(source).items() if path != entry_path}
             paths |= {path for path in _files(source).values() if path != entry_path}
+            entered = [sha for sha, path in _files(source).items() if path == entry_path]
             for _source, fn, path in _functions(call, source):
                 if path == entry_path and fn != entry:
-                    beside.add((_tail(fn, path), path))
+                    beside |= {(_tail(fn, path), where) for where in (path, *entered)}
     found: dict[str, None] = {}
     for call in ours:
         for source in _sources(call):
@@ -1124,9 +1138,10 @@ def _helpers_of_the_port(
                     files.get(path) in shas
                     or (in_port and path in paths)
                     or (in_port and (_tail(fn, path), path) in beside)
+                    or (_tail(fn, path), files.get(path)) in beside
                 ):
                     found[f"{fn} in {path}"] = None
-    return [f"it ran {', '.join(_few(found))}, which ran on the reference's side too"] if found else []
+    return [f"it ran {', '.join(_few(found))}, {_ON_BOTH_SIDES}"] if found else []
 
 
 def _another_commit(ref: _Reference, upstream_commit: str) -> str:
