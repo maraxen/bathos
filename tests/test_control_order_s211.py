@@ -368,8 +368,8 @@ def test_a_grade_that_knew_of_the_control_verifies_beside_a_hold_that_stays(
 
     real = grader.note_control_order
 
-    def with_another(chosen: str, other: str, recorded_last: bool = False) -> None:
-        real(chosen, other, recorded_last)
+    def with_another(chosen: str, other: str, why: str) -> None:
+        real(chosen, other, why)
         run_order.note("order unknown: something that stays", (chosen,), rerun=False)
 
     monkeypatch.setattr(grader, "note_control_order", with_another)
@@ -382,6 +382,39 @@ def test_a_grade_that_knew_of_the_control_verifies_beside_a_hold_that_stays(
     assert result["grade_inputs"]["nc_runs_unordered"] == {"score-main": ["nc-bad"]}
     code, out = claims._verify(fx)
     assert code == 0, out
+
+
+def test_three_controls_that_two_clocks_order_in_a_circle(tmp_path, monkeypatch) -> None:
+    """One boot clock says bad after good; the stamps put a third run between them."""
+    from bathos.parity import control_choice
+
+    fx = claims._workspace(tmp_path, monkeypatch, do_register=False)
+    _control(fx, "nc-bad", good=False)
+    _control(fx, "nc-mid", good=True)
+    boots = {
+        rid: {"boot_id": "one", "start_boot_s": at, "jump_s": 0, "stamp_jump_s": 0}
+        for rid, at in ((_first(fx), 5.0), ("nc-bad", 90.0))
+    }
+    _stamped(fx, boots, -40.0)
+    runs = {r.id: r for r in read_runs(fx["cat"])}
+    runs["nc-mid"].timestamp = runs[_first(fx)].timestamp - timedelta(seconds=20)
+    runs["nc-mid"].metadata = "{}"
+    seen: list[tuple[str, ...]] = []
+    chosen = control_choice.controls_instead_of_active(
+        fx["store"], fx["record_id"], fx["decl_sha"],
+        lambda ids: {i: runs[i] for i in ids if i in runs},
+        on_unknown=lambda *row: seen.append(row),
+    )  # fmt: skip
+    chosen_run = chosen.get("score-main", "nc-mid")
+    later = {_first(fx): "nc-bad", "nc-bad": "nc-mid", "nc-mid": _first(fx)}[chosen_run]
+    assert any(row[1:3] == (chosen_run, later) for row in seen), (chosen, seen)
+
+
+def test_an_unordered_control_of_a_use_without_cells_holds_nothing() -> None:
+    from bathos.parity.evidence_pins import declared_control_stems
+
+    uses = {"use": [{"id": "a", "negative_control": {}}, {"id": "b", "negative_control": {}}]}
+    assert declared_control_stems(uses, {"a"}) == {"a"}
 
 
 def test_one_boot_clock_orders_two_controls_whatever_the_stamps_say(tmp_path, monkeypatch) -> None:

@@ -227,11 +227,12 @@ def _declared_controls(use: Mapping[str, Any]) -> list[tuple[str, Mapping[str, A
 UNORDERED_FIELD = "nc_runs_unordered"
 
 
-def declared_control_stems(declaration: Mapping[str, Any]) -> set[str]:
-    """The file stems of the controls that *declaration* names."""
+def declared_control_stems(declaration: Mapping[str, Any], use_ids: Collection[str]) -> set[str]:
+    """The file stems of the controls that *declaration* names for the uses *use_ids*."""
     return {
         control_stem(str(use.get("id") or ""), nc_id)
         for use in declaration.get("use") or ()
+        if str(use.get("id") or "") in use_ids
         for nc_id, _control in _declared_controls(use)
     }
 

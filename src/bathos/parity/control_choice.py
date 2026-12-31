@@ -37,8 +37,8 @@ from bathos.schema import Run
 
 _EARLIER, _OWN, _LATER = -1, 0, 1
 LoadRuns = Callable[[Sequence[str]], Mapping[str, Run]]
-#: ``(file stem, run chosen, other run, whether the other was recorded last)``.
-OnUnknown = Callable[[str, str, str, bool], None]
+#: ``(file stem, run chosen, other run, why nothing orders the two)``.
+OnUnknown = Callable[[str, str, str, str], None]
 
 
 def control_stem(use_id: str, nc_id: str | None = None) -> str:
@@ -124,10 +124,16 @@ def controls_instead_of_active(
         for other in runs:
             if on_unknown is None or other is chosen:
                 continue
-            if run_order(other, chosen)[0] == UNKNOWN:
-                on_unknown(stem, chosen.id, other.id, False)
-            elif other.id == active and not share_boot_clock(other, chosen):
-                on_unknown(stem, chosen.id, other.id, True)
+            order, why = run_order(other, chosen)
+            if order == BEFORE:  # three runs can go round in a circle: two clocks order them
+                why = "the boot clock and the time stamps of the runs do not agree"
+            elif order == AFTER and other.id == active and not share_boot_clock(other, chosen):
+                why = (
+                    f"{other.id} was recorded last but is stamped earlier, and they share no boot "
+                    "clock (another machine, a restart or an older bathos)"
+                )
+            if why:
+                on_unknown(stem, chosen.id, other.id, why)
         return chosen.id
 
     def unordered(run: Run) -> bool:

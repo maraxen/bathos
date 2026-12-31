@@ -5827,11 +5827,10 @@ def _build_result_payload(
             store, record_id, sha, catalog_dir, portable_context, among=by_use
         )
 
-    unordered_controls: list[tuple[str, str, str, bool]] = []
+    unordered_controls: list[tuple[str, str, str, str]] = []
 
-    def hold_for_order(stem: str, chosen: str, other: str, recorded_last: bool) -> None:
-        if stem in declared_control_stems(declaration):
-            unordered_controls.append((stem, chosen, other, recorded_last))
+    def hold_for_order(stem: str, chosen: str, other: str, why: str) -> None:
+        unordered_controls.append((stem, chosen, other, why))
 
     if replay and recorded_nc_run_ids_by_use is not None:
         nc_run_ids_by_use = {
@@ -6671,8 +6670,10 @@ def _build_result_payload(
     )
     # Orders the checks above could not establish (debt 4439). Those of the controls are noted here,
     # where a replay adds the stored ones, so that both write the flags of a cell in one order.
-    for _stem, chosen, other, recorded_last in unordered_controls:
-        note_control_order(chosen, other, recorded_last)
+    used = declared_control_stems(declaration, {str(c.get("use_id")) for c in evaluated_cells})
+    unordered_controls = [row for row in unordered_controls if row[0] in used]
+    for _stem, chosen, other, why in unordered_controls:
+        note_control_order(chosen, other, why)
     add_stored_notes()
     if mode_str == "confirmatory":
         apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
@@ -7355,7 +7356,7 @@ def _build_result_payload(
         ((stored_result or {}).get("grade_inputs") or {}).get(UNORDERED_FIELD)
         if replay
         else {
-            stem: sorted({other for s, _run, other, _last in unordered_controls if s == stem})
+            stem: sorted({other for s, _run, other, _why in unordered_controls if s == stem})
             for stem in sorted({row[0] for row in unordered_controls})
         }
     )
@@ -8815,7 +8816,7 @@ def grade_parity_record(
             decl_sha,
             cat_dir,
             portable_context,
-            on_unknown=lambda stem, _run, other, _last: unordered.setdefault(stem, []).append(other),
+            on_unknown=lambda stem, _run, other, _why: unordered.setdefault(stem, []).append(other),
         )
         if newer := (
             newer_controls(store.root, declaration, existing_obj, instead, unordered)

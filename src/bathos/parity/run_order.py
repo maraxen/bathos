@@ -656,14 +656,8 @@ def order_problems(
                 )
 
 
-def note_control_order(chosen: str, other: str, recorded_last: bool = False) -> None:
+def note_control_order(chosen: str, other: str, why: str) -> None:
     """Hold the result: which of two controls ran last, and so counts, cannot be told."""
-    why = (
-        f"{other} was recorded last but is stamped earlier, and they share no boot clock (another "
-        "machine, a restart or an older bathos)"
-        if recorded_last
-        else "a run saw its wall clock step and they share no boot clock"
-    )
     note(
         f"order unknown: negative control runs {chosen} and {other}: {why}, "
         f"so which of the two counts is not known. {_FIX_CLOCK}"
