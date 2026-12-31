@@ -300,7 +300,8 @@ def test_selective_pull_primary_single_and_multi_run_with_project_and_since(
         # Extract JSON arg passed to _REMOTE_SELECTIVE_EXPORT_PY
         import shlex
 
-        cfg = json.loads(shlex.split(remote_cmd)[-1])
+        # The helper is the last argument of the wrapper from `bathos.remote_exec`.
+        cfg = json.loads(shlex.split(shlex.split(remote_cmd)[-1])[-1])
         runs = list(remote_meta.values())
         if cfg["project"]:
             runs = [r for r in runs if r["project_slug"] == cfg["project"]]

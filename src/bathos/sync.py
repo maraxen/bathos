@@ -21,11 +21,16 @@ from typing import Any
 from bathos.catalog import iter_run_fragments
 from bathos.cluster_catalog import ensure_remote_catalog_dir, remote_catalog_path
 from bathos.config import ProjectConfig
+from bathos.remote_exec import LOGIN_NODE_EXIT, remote_command, run_bounded
 from bathos.telemetry import event
 
 logger = logging.getLogger(__name__)
 
-_SYNC_TIMEOUT_S = 120  # rsync kill switch: fail if no completion within 2 minutes
+_SYNC_TIMEOUT_S = 900  # rsync kill switch for the whole copy, as for `cluster.pull_path`
+_RSYNC_IO_TIMEOUT_S = 60
+# rsync ends itself, on both hosts, when no data moves for this long.
+RSYNC_IO_TIMEOUT = f"--timeout={_RSYNC_IO_TIMEOUT_S}"
+_RSYNC_TERM_GRACE_S = 5.0
 _RSYNC_STALL_SECONDS = 30  # Stall detection: no progress for N seconds
 _PROGRESS_EVENT_INTERVAL_S = 1.0  # rsync reports per file; telemetry does not need every line
 _PIPE_CLOSE_GRACE_S = 5.0
@@ -50,7 +55,11 @@ def _popen_rsync_watchdog(cmd: list[str]) -> tuple[subprocess.Popen, threading.E
             proc.wait(timeout=_SYNC_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             fired.set()
-            proc.kill()
+            proc.terminate()  # lets rsync remove its unfinished file and stop the other side
+            try:
+                proc.wait(timeout=_RSYNC_TERM_GRACE_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         except Exception as exc:
             logger.debug("rsync watchdog wait failed: %s", exc)
 
@@ -154,7 +163,19 @@ def _communicate_rsync(
         )
 
 
+def rsync_timeout_message() -> str:
+    return (
+        f"rsync timed out after {_SYNC_TIMEOUT_S}s and was stopped. "
+        "Files already copied are kept; run the command again to continue."
+    )
+
+
 def _rsync_failure(output: RsyncOutput) -> str:
+    if output.exit_code == 30:  # rsync's own --timeout
+        return (
+            f"rsync timed out: no data moved for {_RSYNC_IO_TIMEOUT_S}s. "
+            "Files already copied are kept; run the command again to continue."
+        )
     detail = output.stderr.strip()
     return f"rsync failed with exit code {output.exit_code}" + (f": {detail}" if detail else "")
 
@@ -196,6 +217,7 @@ def _sync_shadow_dir(
         f"-e{ssh_opts}",
         "--update",
         "--ignore-missing-args",
+        RSYNC_IO_TIMEOUT,
         "--info=progress2",
         src,
         dst,
@@ -292,6 +314,7 @@ def sync_catalog(
         "-az",
         f"-e{ssh_opts}",
         "--ignore-existing",
+        RSYNC_IO_TIMEOUT,
         "--info=progress2",
         "--stats",
         src,
@@ -368,7 +391,7 @@ def sync_catalog(
                 bytes_transferred=total_bytes,
                 files_transferred=total_files,
             )
-            raise RuntimeError(f"rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
+            raise RuntimeError(rsync_timeout_message())
     except subprocess.TimeoutExpired:
         # Main thread's wait() timed out
         duration_s = time.time() - start_time
@@ -379,7 +402,7 @@ def sync_catalog(
             bytes_transferred=total_bytes,
             files_transferred=total_files,
         )
-        raise RuntimeError(f"rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
+        raise RuntimeError(rsync_timeout_message())
     except Exception:
         duration_s = time.time() - start_time
         event(
@@ -420,6 +443,7 @@ def sync_catalog(
         "--update",
         "--exclude",
         "*.tmp",
+        RSYNC_IO_TIMEOUT,
         "--info=progress2",
         c_src,
         c_dst,
@@ -437,7 +461,7 @@ def sync_catalog(
     camp_output = _communicate_rsync(camp_proc)
     camp_exit = camp_output.exit_code
     if camp_watchdog_fired.is_set() or camp_exit == -9:
-        raise RuntimeError(f"rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
+        raise RuntimeError(rsync_timeout_message())
     event(
         "sync.rsync_end",
         exit_code=camp_exit,
@@ -619,8 +643,10 @@ def pull_cluster_log(
 
 _SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
+_SELECTIVE_TIMEOUT_S = 300
+
 _REMOTE_SELECTIVE_EXPORT_PY = r"""
-import json, os, re, shutil, subprocess, sys, uuid
+import json, os, re, shutil, subprocess, sys, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -731,8 +757,17 @@ if not matched:
     print(json.dumps({"mode": "bundle", "dry_run": False, "matched_runs": [], "staged_dir": None, "staged_files": [], "exports": []}))
     sys.exit(0)
 
+# Left behind when a pull was cut off before it could remove its own folder.
+tmp_root = Path.home() / ".bth" / "tmp"
+for old in tmp_root.glob("sync-*"):
+    try:
+        if time.time() - old.stat().st_mtime > 86400:
+            shutil.rmtree(str(old), ignore_errors=True)
+    except OSError:
+        pass
+
 batch_name = "sync-" + uuid.uuid4().hex[:12]
-staged_abs = Path.home() / ".bth" / "tmp" / batch_name
+staged_abs = tmp_root / batch_name
 staged_abs.mkdir(parents=True, exist_ok=True)
 staged_rel = f"~/.bth/tmp/{batch_name}"
 
@@ -1310,7 +1345,7 @@ def selective_pull_runs(
     allow_missing_outputs: bool = False,
 ) -> dict[str, Any]:
     """Selectively pull matching runs from ``remote_name`` via remote ``bth bundle export`` + ``pull_path``,
-    falling back to ``sync_pull_mirror_unverified`` when the remote lacks ``bth bundle``."""
+    falling back to ``sync_pull_mirror_unverified`` when the remote lacks ``bth bundle`` or is a login node."""
     if remote_name not in config.remotes:
         raise ValueError(f"Remote '{remote_name}' not in config")
 
@@ -1330,17 +1365,27 @@ def selective_pull_runs(
         "allow_missing_outputs": allow_missing_outputs,
         "dry_run": dry_run,
     }
-    remote_cmd = (
+    remote_cmd = remote_command(
         f"python3 -c {shlex.quote(_REMOTE_SELECTIVE_EXPORT_PY)} "
-        f"{shlex.quote(json.dumps(payload_cfg))}"
+        f"{shlex.quote(json.dumps(payload_cfg))}",
+        limit_s=_SELECTIVE_TIMEOUT_S - 10,
     )
-    proc = subprocess.run(
+    proc = run_bounded(
         [*_SSH_BASE, host, remote_cmd],
-        capture_output=True,
-        text=True,
-        timeout=300,
+        timeout=_SELECTIVE_TIMEOUT_S,
+        what=f"selecting runs on {host}",
+        hint="Nothing was imported. Ask for fewer runs with --run or a later --since.",
     )
-    if proc.returncode != 0:
+    if proc.returncode == LOGIN_NODE_EXIT:
+        # Owner decision 2026-12-30: copy the log and select here, never bth on a login node.
+        if include_outputs:
+            raise RuntimeError(
+                f"{host} is a login node, where bth must not run, so output files cannot be "
+                "bundled there. Pull the runs without --with-outputs, and copy the files with "
+                f"`myxcel pull-path {host} <path> --dest <folder>` or `myxcel pull`."
+            )
+        meta = {"mode": "no_bundle_cmd"}
+    elif proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or f"ssh exit {proc.returncode}").strip()
         # Check if remote lacked bth/python or bundle command
         low = err_msg.lower()

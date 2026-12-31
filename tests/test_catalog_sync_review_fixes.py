@@ -253,7 +253,7 @@ def test_sync_runs_dest_uses_remote_catalog_path(tmp_path: Path):
 
 def test_ensure_remote_catalog_dir_quotes_and_timeout(monkeypatch):
     mock_run = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
-    monkeypatch.setattr("bathos.cluster_catalog.subprocess.run", mock_run)
+    monkeypatch.setattr("bathos.remote_exec.subprocess.run", mock_run)
     ensure_remote_catalog_dir("engaging", "~/projects/prolix")
     argv = mock_run.call_args[0][0]
     assert "ConnectTimeout=10" in argv

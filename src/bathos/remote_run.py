@@ -39,6 +39,7 @@ from bathos.config import default_catalog_dir, find_project_config, load_project
 from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError, UnpushedRunCodeError
 from bathos.git import capture_run_git_state
 from bathos.prereg import SidecarBundle, resolve_sidecar
+from bathos.remote_exec import LOGIN_NODE_EXIT, remote_command, run_bounded
 from bathos.run_bundle import import_run_bundle
 from bathos.runlog.emit import (
     RunNotLaunchedError,
@@ -57,6 +58,7 @@ from bathos.schema import Run
 from bathos.sidecar import Sidecar, SidecarError, parse_sidecar
 from bathos.workspace import resolve_workspace
 
+_RUN_TIMEOUT_S = 86400
 _SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 _REMOTE_PREFLIGHT_PY = r"""
@@ -245,6 +247,25 @@ def _emit_remote_dispatched_stub(
         raise RemoteLaunchError(f"Failed to record local remote_dispatched stub: {exc}") from exc
 
 
+def _refuse_login_node(host: str, remote_name: str) -> None:
+    """Before the local stub is written, so a refusal leaves no run behind."""
+    try:
+        proc = run_bounded(
+            [*_SSH_BASE, host, remote_command("true", limit_s=20)],
+            timeout=30,
+            what=f"connecting to {host}",
+            hint="No run was started.",
+            error=RemoteLaunchError,
+        )
+    except OSError as exc:
+        raise RemoteLaunchError(f"cannot start ssh for {host}: {exc}. No run was started.") from exc
+    if proc.returncode == LOGIN_NODE_EXIT:
+        raise RemoteLaunchError(
+            f"{host} is a login node, where bth must not run. No run was started. "
+            f"Use `bth submit` with remote {remote_name!r} to run it as a job."
+        )
+
+
 def _run_remote_preflight(
     *,
     host: str,
@@ -259,9 +280,10 @@ def _run_remote_preflight(
         "remote_worktree": target_worktree,
         "push_bundle": push_bundle,
     }
-    cmd = (
+    cmd = remote_command(
         f"python3 -c {shlex.quote(_REMOTE_PREFLIGHT_PY)} "
-        f"{shlex.quote(json.dumps(cfg))}"
+        f"{shlex.quote(json.dumps(cfg))}",
+        limit_s=50,
     )
     try:
         proc = subprocess.run(
@@ -365,7 +387,7 @@ def _push_head_git_bundle(
             )
         try:
             applied = subprocess.run(
-                [*_SSH_BASE, host, apply_cmd],
+                [*_SSH_BASE, host, remote_command(apply_cmd, limit_s=110)],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -570,6 +592,8 @@ def launch_remote_run(
         raise UnpushedRunCodeError(payload["error"], payload=payload)
     attestation = encode_attestation(gate.attested, gate.files) if gate.attested else ""
 
+    _refuse_login_node(host, remote_name)
+
     # 3. Mint run_id locally and emit run.remote_dispatched stub
     run_id = str(uuid7())
     portable_script = _portable_script_token(script_path, effective_cwd)
@@ -685,10 +709,10 @@ def launch_remote_run(
     )
     try:
         run_proc = subprocess.run(
-            [*_SSH_BASE, host, remote_shell],
+            [*_SSH_BASE, host, remote_command(remote_shell, limit_s=_RUN_TIMEOUT_S - 10)],
             capture_output=True,
             text=True,
-            timeout=86400,
+            timeout=_RUN_TIMEOUT_S,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RemoteLaunchError(
@@ -714,7 +738,7 @@ def launch_remote_run(
     )
     try:
         exp_proc = subprocess.run(
-            [*_SSH_BASE, host, export_cmd],
+            [*_SSH_BASE, host, remote_command(export_cmd, limit_s=290)],
             capture_output=True,
             text=True,
             timeout=300,

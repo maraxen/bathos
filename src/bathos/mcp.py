@@ -16230,7 +16230,7 @@ _WIRED = wire(
 def mcp_server():
     """Entry point for MCP server (stdio transport).
 
-    Called by pyproject.toml entry point: bth-mcp
+    Called by the bth-mcp entry point (`bathos.entry:mcp_main`).
     """
     global _MCP_SERVER_PROCESS
     prev = _MCP_SERVER_PROCESS

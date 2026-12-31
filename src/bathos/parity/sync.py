@@ -14,7 +14,6 @@ import json
 import os
 import posixpath
 import stat
-import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -42,7 +41,14 @@ from bathos.parity.store import (
     resolve_start_dir,
     validate_safe_store_segment,
 )
-from bathos.sync import _SSH_BASE, _SYNC_TIMEOUT_S, _communicate_rsync, _popen_rsync_watchdog
+from bathos.remote_exec import LOGIN_NODE_EXIT, remote_command, run_bounded
+from bathos.sync import (
+    _SSH_BASE,
+    RSYNC_IO_TIMEOUT,
+    _communicate_rsync,
+    _popen_rsync_watchdog,
+    rsync_timeout_message,
+)
 from bathos.telemetry import event
 
 PUSH_SUBDIRS: tuple[str, ...] = ("declarations", "ledger", "judgements")
@@ -59,6 +65,9 @@ _OPTIONAL_EVIDENCE_SHA_KEYS: tuple[str, ...] = (
     "ref_env_blob_sha256",
     "corpus_sha256",
 )
+
+
+_PROBE_TIMEOUT_S = 60
 
 
 @dataclass(frozen=True)
@@ -158,13 +167,22 @@ def _probe_remote_parity_store(
         f'BTH_BIN=$(command -v bth || echo "$HOME/.local/bin/bth") && '
         f'"$BTH_BIN" parity where --json{allow_flag}'
     )
-    proc = subprocess.run(
-        [*_SSH_BASE, host, "--", script],
-        capture_output=True,
-        text=True,
-        timeout=30,
+    set_it = (
+        "Pass --remote-store, or set [remotes.<name>].parity_store in .bth.toml, so that nothing "
+        "has to run there."
+    )
+    proc = run_bounded(
+        [*_SSH_BASE, host, "--", remote_command(script, limit_s=_PROBE_TIMEOUT_S - 10)],
+        timeout=_PROBE_TIMEOUT_S,
+        what=f"asking {host} for its parity store",
+        hint=set_it,
+        error=ParityStoreError,
         check=False,
     )
+    if proc.returncode == LOGIN_NODE_EXIT:
+        raise ParityStoreError(
+            f"{host} is a login node, where bth must not run to find the parity store. {set_it}"
+        )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"ssh exit {proc.returncode}").strip()
         raise ParityStoreError(f"Failed to resolve remote parity store on {host}: {err}")
@@ -222,11 +240,11 @@ def _ensure_remote_dirs(host: str, dirs: Sequence[str]) -> None:
     if not dirs:
         return
     quoted = " ".join(_quote_remote_dest(d) for d in dirs)
-    proc = subprocess.run(
+    proc = run_bounded(
         [*_SSH_BASE, host, "--", f"mkdir -p -- {quoted}"],
-        capture_output=True,
-        text=True,
         timeout=30,
+        what=f"creating the parity store folders on {host}",
+        hint="Nothing was copied; try again later.",
         check=False,
     )
     if proc.returncode != 0:
@@ -261,7 +279,7 @@ def _run_rsync_cmd(
         files_transferred=output.files_transferred,
     )
     if timed_out:
-        raise RuntimeError(f"parity sync rsync timed out after {_SYNC_TIMEOUT_S}s and was killed")
+        raise RuntimeError(f"parity sync {rsync_timeout_message()}")
     if output.exit_code != 0:
         raise RuntimeError(
             f"parity sync rsync failed (exit {output.exit_code}) for {src} -> {dst}: "
@@ -428,6 +446,7 @@ def _build_rsync_cmd(
         "--no-links",
         f"-e{_RSYNC_SSH_OPTS}",
         "--ignore-existing",
+        RSYNC_IO_TIMEOUT,
         "--info=progress2",
         "--stats",
         *extra_flags,

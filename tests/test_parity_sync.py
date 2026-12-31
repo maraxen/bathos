@@ -213,7 +213,7 @@ def test_sync_parity_store_probes_remote_store_over_ssh_when_unspecified(tmp_pat
     popen_fn, _ = _mock_popen_from_remote()
 
     with (
-        patch("bathos.parity.sync.subprocess.run") as mock_ssh,
+        patch("bathos.remote_exec.subprocess.run") as mock_ssh,
         patch("bathos.parity.sync._popen_rsync_watchdog", side_effect=lambda c: (popen_fn(c), MagicMock(is_set=lambda: False))),
     ):
         mock_ssh.side_effect = [

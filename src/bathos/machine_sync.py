@@ -12,7 +12,6 @@ import fcntl
 import json
 import os
 import re
-import subprocess
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -21,6 +20,7 @@ from typing import Any
 import duckdb
 
 from bathos.errors import MachineSyncError
+from bathos.remote_exec import remote_command, run_bounded
 from bathos.telemetry import event
 
 RECEIPT_FILENAME = "receipt.json"
@@ -61,15 +61,15 @@ def _list_remote_segments(machine: str) -> dict[str, int]:
     from bathos.runlog.ingest import is_telemetry_log_filename
     from bathos.sync import _SSH_BASE
 
-    try:
-        proc = subprocess.run(
-            [*_SSH_BASE, machine, _LIST_COMMAND],
-            capture_output=True,
-            text=True,
-            timeout=_LIST_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise MachineSyncError(f"listing the log on {machine} timed out") from exc
+    # Only `find` runs there, which a login node allows.
+    command = remote_command(_LIST_COMMAND, limit_s=_LIST_TIMEOUT_S - 10, refuse_login_node=False)
+    proc = run_bounded(
+        [*_SSH_BASE, machine, command],
+        timeout=_LIST_TIMEOUT_S,
+        what=f"listing the log on {machine}",
+        hint="Nothing was changed; try again later.",
+        error=MachineSyncError,
+    )
     if proc.returncode == _NO_LOG_EXIT:
         raise MachineSyncError(f"no log found on {machine} (no {_REMOTE_MIRROR} directory)")
     if proc.returncode != 0:

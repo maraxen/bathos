@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from bathos.remote_exec import run_bounded
 from bathos.runtime_info import PARITY_CAPABILITIES, PARITY_RING, get_bathos_identity
 
 if TYPE_CHECKING:
@@ -330,6 +331,11 @@ def _parse_myxcel_json(result, what: str, *, hint: str = "") -> dict:
     raise RuntimeError(msg)
 
 
+_TRANSFER_TIMEOUT_S = 900  # as for `pull_path`
+_SUBMIT_TIMEOUT_S = 120
+_RESUME_HINT = "Files already copied are kept; run the command again to continue."
+
+
 def push_project(remote: str, project: str) -> None:
     """Run `myxcel push <remote> <project> --apply --yes`.
 
@@ -338,11 +344,11 @@ def push_project(remote: str, project: str) -> None:
     and `--yes` auto-confirms the interactive preflight prompt that would
     otherwise block forever on this subprocess's closed stdin.
     """
-    result = subprocess.run(
+    result = run_bounded(
         ["myxcel", "push", remote, project, "--apply", "--yes"],
-        capture_output=True,
-        text=True,
-        timeout=120,
+        timeout=_TRANSFER_TIMEOUT_S,
+        what=f"myxcel push {remote} {project}",
+        hint=_RESUME_HINT,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr)
@@ -391,11 +397,13 @@ def submit_job(
     if sbatch_args:
         argv.extend(sbatch_args)
 
-    result = subprocess.run(
+    result = run_bounded(
         argv,
-        capture_output=True,
-        text=True,
-        timeout=30,
+        timeout=_SUBMIT_TIMEOUT_S,
+        what=f"myxcel submit-job {remote} {project}",
+        hint=(
+            "The job may already be submitted: look at `squeue` there before you submit again."
+        ),
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr)
@@ -406,11 +414,11 @@ def submit_job(
 def job_wait(remote: str, slurm_job_id: str, timeout: int = 3600) -> dict:
     """Run `myxcel job-wait --json <remote> <slurm_job_id> --timeout <timeout>`
     Returns parsed JSON dict. Raises RuntimeError on subprocess failure."""
-    result = subprocess.run(
+    result = run_bounded(
         ["myxcel", "job-wait", "--json", remote, slurm_job_id, "--timeout", str(timeout)],
-        capture_output=True,
-        text=True,
-        timeout=7200,
+        timeout=max(7200, timeout + 60),
+        what=f"myxcel job-wait for job {slurm_job_id}",
+        hint=f"The job may still be running: check `myxcel job-status {remote} {slurm_job_id}`.",
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr)
@@ -433,11 +441,11 @@ def pull_project(remote: str, project: str) -> None:
     `--apply` gate) and never prompts interactively, so no extra flags are
     needed here.
     """
-    result = subprocess.run(
+    result = run_bounded(
         ["myxcel", "pull", remote, project],
-        capture_output=True,
-        text=True,
-        timeout=120,
+        timeout=_TRANSFER_TIMEOUT_S,
+        what=f"myxcel pull {remote} {project}",
+        hint=_RESUME_HINT,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr)

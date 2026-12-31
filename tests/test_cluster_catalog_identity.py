@@ -102,7 +102,7 @@ def test_env_sh_without_catalog_export_names_remediation(tmp_path: Path):
 
 def test_ensure_remote_catalog_dir_sshes_mkdir(monkeypatch):
     mock_run = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
-    monkeypatch.setattr("bathos.cluster_catalog.subprocess.run", mock_run)
+    monkeypatch.setattr("bathos.remote_exec.subprocess.run", mock_run)
     ensure_remote_catalog_dir("engaging", "~/projects/prolix")
     argv = mock_run.call_args[0][0]
     assert argv[:6] == [
