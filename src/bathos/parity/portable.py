@@ -37,6 +37,7 @@ from typing import Any
 import bathos
 from bathos.config import default_catalog_dir
 from bathos.parity.badge import display_badge
+from bathos.parity.control_choice import controls_statement, stated_controls
 from bathos.parity.declare import _load_declaration_blob_by_prefix, load_parsed_declaration
 from bathos.parity.discrepancy import collect_discrepancy_run_ids, parse_discrepancies_toml
 from bathos.parity.evidence import load_cell_evidence_for_record
@@ -54,6 +55,7 @@ from bathos.parity.grader import (
     _load_runs_by_id,
     _resolve_record_project_slug,
     _resolve_weights_artifact_path,
+    controls_that_count_instead,
 )
 from bathos.parity.history import (
     IMPORT_MARKER_SUFFIX,
@@ -556,6 +558,10 @@ def portable_replay_context_from_manifest(
     }
     raw_weights = manifest.get("weights")
     weights_obj: Mapping[str, Any] = raw_weights if isinstance(raw_weights, Mapping) else {}
+    try:
+        controls = stated_controls(manifest.get("negative_controls"))
+    except ValueError as exc:
+        raise PortableRecordError(f"portable_manifest.json: {exc}") from exc
     included = bool(weights_obj.get("included")) if weights_included is None else bool(weights_included)
     return PortableReplayContext(
         project_slug=project_slug,
@@ -569,6 +575,7 @@ def portable_replay_context_from_manifest(
         weights_metadata=weights_obj.get("metadata")
         if isinstance(weights_obj.get("metadata"), Mapping)
         else None,
+        controls=controls,
     )
 
 
@@ -1533,6 +1540,13 @@ def export_portable_record(
         # Optional keys, so importers that do not know them still read the manifest.
         "exported_by_bathos": current_stamp(str(bathos.__version__)),
         "graded_by_bathos": stamp_of(json.loads(res_bytes.decode("utf-8"))),
+        "negative_controls": controls_statement(
+            store.root,
+            record_id,
+            controls_that_count_instead(
+                store, record_id, decl_sha, cat_dir, imported_replay_context(res_p, store.root)
+            ),
+        ),
         "exporter_parity_store": dict(report_obj.get("parity_store", {})),
         "ledger_high_water_mark": ledger_mark,
         "judgement_high_water_mark": judgement_mark,

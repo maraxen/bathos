@@ -115,15 +115,6 @@ def test_the_same_control_again_changes_nothing(tmp_path, monkeypatch) -> None:
         assert code == 0, out
 
 
-def test_the_first_control_put_back_is_the_graded_one(tmp_path, monkeypatch) -> None:
-    fx = claims._workspace(tmp_path, monkeypatch)
-    _does_not_fail(fx)
-    assert claims._verify(fx)[0] != 0
-    _record(fx, f"nc-{fx['record_id']}-score-main")
-    code, out = claims._verify(fx)
-    assert code == 0, out
-
-
 def test_a_control_that_no_cell_uses(tmp_path, monkeypatch) -> None:
     """Of a use the record does not declare, or under a name its use does not declare."""
     from bathos.parity.grader_kinds import write_negative_control_evidence

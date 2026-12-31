@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bathos.parity.control_choice import control_stem
 from bathos.parity.receipts import receipt_files_by_run
 from bathos.parity.store import validate_safe_store_segment
 
@@ -241,6 +242,8 @@ def newer_controls(
     folder = store_root / CONTROLS / validate_safe_store_segment(record_id, "record_id")
     pinned = (inputs.get(PINS_FIELD) or {}).get(CONTROLS) or {}
     graded_by_use = inputs.get("nc_run_ids_by_use") or {}
+    # Named controls of one use can come from different runs: then the result says which is whose.
+    graded_by_control = inputs.get("nc_run_ids_by_control")
     verdicts: dict[str, set[str]] = {}
     for cell in result.get("cells") or ():
         if isinstance(cell, Mapping):
@@ -258,7 +261,7 @@ def newer_controls(
             continue
         graded = [str(r) for r in graded_by_use.get(use_id) or ()]
         for nc_id, _control in controls:
-            stem = use_id.replace("/", "_") + (f"__{nc_id.replace('/', '_')}" if nc_id else "")
+            stem = control_stem(use_id, nc_id)
             active = _json(folder / f"{stem}.json")
             run_id = str(active.get("nc_run_id") or active.get("run_id") or "").strip()
             if instead and stem in instead:
@@ -267,8 +270,12 @@ def newer_controls(
                 continue
             # A control stored before snapshots were kept is pinned by its active file.
             known = f"{stem}.{run_id}.json" in pinned or f"{stem}.json" in pinned
+            if isinstance(graded_by_control, Mapping):
+                known = known and graded_by_control.get(stem) == run_id
             if not (known and run_id in graded):
                 before = [r for r in graded if f"{stem}.{r}.json" in pinned]
+                if isinstance(graded_by_control, Mapping):
+                    before = [r for r in before if r == graded_by_control.get(stem)]
                 if f"{stem}.json" in pinned and len(controls) == 1:
                     before = graded
                 out.append(NewerControl(use_id, nc_id, run_id, tuple(before)))

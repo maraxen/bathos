@@ -3,13 +3,21 @@
 The versions of a record share one folder of controls, and its active copy is the control that was
 recorded last, for whichever version. So the control of an amendment would hide a bad one of the
 declaration before it, and the other way round.
+
+The rule, for each named control of a use: of the controls of this declaration, the one whose run
+started last counts; the order of recording is not stored. Without one, the newest of the
+declarations before it counts. A control whose run is lost cannot be placed. It counts, and so the
+use has no control that holds, when it was recorded last, or when this declaration has no other
+and a later declaration's was recorded last. The control recorded last also counts when its run
+cannot be ordered against a declaration (the clock was set in between): the grade then holds the
+result and names it, which it could not do for a control that was passed over.
 """
 
 from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +27,12 @@ from bathos.parity.store import validate_safe_store_segment
 from bathos.schema import Run
 
 _EARLIER, _OWN, _LATER = -1, 0, 1
+LoadRuns = Callable[[Sequence[str]], Mapping[str, Run]]
+
+
+def control_stem(use_id: str, nc_id: str | None = None) -> str:
+    """The file stem of one control's active copy."""
+    return use_id.replace("/", "_") + (f"__{nc_id.replace('/', '_')}" if nc_id else "")
 
 
 def control_run_id(path: Path) -> str:
@@ -39,23 +53,42 @@ def _by_start(a: Run, b: Run) -> int:
     return -1 if value == AFTER else 1
 
 
+def stored_controls(store_root: Path, record_id: str) -> dict[str, tuple[str, list[str]]]:
+    """``{file stem: (run of the active copy, every run with a stored copy)}`` of a record."""
+    folder = store_root / "negative_controls" / validate_safe_store_segment(record_id, "record_id")
+    active: dict[str, str] = {}
+    held: dict[str, list[str]] = {}
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else ():
+        run_id = control_run_id(path)
+        if run_id and path.name.endswith(f".{run_id}.json"):
+            held.setdefault(path.name.removesuffix(f".{run_id}.json"), []).append(run_id)
+        elif run_id:
+            active[path.stem] = run_id
+    return {s: (rid, list(dict.fromkeys([rid, *held.get(s, ())]))) for s, rid in active.items()}
+
+
 def controls_instead_of_active(
     store_root: Path,
     record_id: str,
     decl_sha: str,
-    load_runs: Callable[[Sequence[str]], Mapping[str, Run]],
+    load_runs: LoadRuns,
+    *,
+    among: Mapping[str, Iterable[str]] | None = None,
+    active_counts: bool = False,
+    on_unknown: Callable[[str, str], None] | None = None,
 ) -> dict[str, str]:
     """``{file stem of an active control: the run whose control counts instead}``.
 
-    Only for an active control that belongs to another declaration. Then the newest control of
-    *decl_sha* counts, or without one the newest of the declarations before it; ``""`` when there
-    is neither, and then a grade still uses the active one. A control belongs to the declaration
-    its run names, or else to the last one that was declared before the run started. What cannot
-    be placed counts for *decl_sha*.
+    ``""`` when only a later declaration has a control: a grade then still uses the active one. A
+    control belongs to the declaration its run names, or else to the last one that was declared
+    before the run started. What cannot be placed so counts for *decl_sha*.
+
+    *among* gives the run ids that a result lists per use. Then the answer has every control, and
+    is chosen from those runs only: what the result was graded with, whatever came later.
+    *active_counts* is for a bundle that does not say which controls count (0.24.1rc3 and before).
+    *on_unknown* is told of ``(the run chosen, another of this declaration)`` when nothing orders
+    the two but timestamps that a clock step made uncertain.
     """
-    folder = store_root / "negative_controls" / validate_safe_store_segment(record_id, "record_id")
-    if not folder.is_dir():
-        return {}
     ledger = {e.entry_id: e for e in readable_entries(store_root)}
     declared = sorted(
         (e for e in ledger.values() if e.record_id == record_id and e.kind == KIND_DECLARATION),
@@ -63,12 +96,11 @@ def controls_instead_of_active(
     )
     position = {str(e.declaration_sha256).lower(): i for i, e in enumerate(declared)}
     decl_sha = decl_sha.lower()
-    if decl_sha not in position or len(position) < 2:
+    if active_counts and among is None and (decl_sha not in position or len(position) < 2):
         return {}
+    position.setdefault(decl_sha, len(declared))
 
-    def place(run: Run | None) -> int:
-        if run is None:
-            return _OWN
+    def place(run: Run) -> int:
         owner = str(run.declaration_blob_sha256 or "").lower()
         if owner not in position:
             owner = _declared_before(run, declared, ledger, store_root)
@@ -76,27 +108,102 @@ def controls_instead_of_active(
             return _OWN
         return _LATER if position[owner] > position[decl_sha] else _EARLIER
 
-    snapshots: dict[str, dict[str, Path]] = {}
-    active: dict[str, str] = {}
-    for path in sorted(folder.glob("*.json")):
-        run_id = control_run_id(path)
-        if run_id and path.name.endswith(f".{run_id}.json"):
-            snapshots.setdefault(path.name.removesuffix(f".{run_id}.json"), {})[run_id] = path
-        elif run_id:
-            active[path.stem] = run_id
+    def newest(runs: Sequence[Run]) -> str:
+        chosen = max(runs, key=functools.cmp_to_key(_by_start))
+        for other in runs:
+            if on_unknown and other is not chosen and run_order(other, chosen)[0] == UNKNOWN:
+                on_unknown(chosen.id, other.id)
+        return chosen.id
+
+    def unordered(run: Run) -> bool:
+        # A run that names a later declaration came after it, whatever the clock says. One that
+        # names an earlier one may still have run after this one was declared.
+        owner = str(run.declaration_blob_sha256 or "").lower()
+        if position.get(owner, -1) > position[decl_sha]:
+            return False
+        return any(
+            run_vs_entry(run, entry, ledger, store_root).value == UNKNOWN for entry in declared
+        )
+
+    def counts(active: str, ids: Sequence[str], runs: Mapping[str, Run]) -> str:
+        last = place(runs[active]) if active in runs else None
+        if active in ids and (last is None or (active_counts and last == _OWN)):
+            return active
+        if active in ids and active in runs and unordered(runs[active]):
+            return active
+        placed: dict[int, list[Run]] = {}
+        for run_id in ids:
+            if run_id in runs:
+                placed.setdefault(place(runs[run_id]), []).append(runs[run_id])
+        lost = sorted(r for r in ids if r not in runs)
+        if _OWN in placed:
+            return newest(placed[_OWN])
+        if active_counts and active in ids and last == _EARLIER:
+            return active
+        if lost and not active_counts and last != _EARLIER:
+            return lost[-1]
+        if _EARLIER in placed:
+            return newest(placed[_EARLIER])
+        return newest(placed[_LATER]) if among is not None and _LATER in placed else ""
+
     out: dict[str, str] = {}
-    for stem, active_id in active.items():
-        ids = [active_id, *(r for r in snapshots.get(stem, {}) if r != active_id)]
-        runs = load_runs(ids)
-        now = place(runs.get(active_id))
-        if now == _OWN:
+    listed = [(control_stem(use), {str(r) for r in ids}) for use, ids in (among or {}).items()]
+    for stem, (active, held) in stored_controls(store_root, record_id).items():
+        ids = held
+        if among is not None:
+            mine = [rids for use, rids in listed if stem == use or stem.startswith(f"{use}__")]
+            ids = [r for r in held if any(r in rids for rids in mine)]
+        if not ids or (among is None and ids == [active] and len(position) < 2):
             continue
-        held = [runs[r] for r in snapshots.get(stem, {}) if r in runs]
-        pool = [r for r in held if place(r) == _OWN]
-        if not pool and now == _EARLIER:
-            continue
-        pool = pool or [r for r in held if place(r) == _EARLIER]
-        out[stem] = max(pool, key=functools.cmp_to_key(_by_start)).id if pool else ""
+        chosen = counts(active, ids, load_runs(list(dict.fromkeys([active, *ids]))))
+        if chosen if among is not None else chosen != active:
+            out[stem] = chosen
+    return out
+
+
+def controls_statement(
+    store_root: Path, record_id: str, instead: Mapping[str, str]
+) -> dict[str, dict[str, Any]]:
+    """What a bundle says about its controls: which one counts, and which it holds.
+
+    The importer cannot work it out: the bundle's ledger ends at the grade, so a declaration made
+    later is not in it, and a control of that declaration would look like one of this.
+    """
+    return {
+        stem: {"counts": instead.get(stem, active), "holds": sorted(held)}
+        for stem, (active, held) in stored_controls(store_root, record_id).items()
+    }
+
+
+def stated_controls(value: Any) -> dict[str, tuple[str, frozenset[str]]] | None:
+    """A bundle's statement, read; ``None`` when it has none. ``ValueError`` when it is not one."""
+    if value is None:
+        return None
+    if isinstance(value, Mapping) and all(
+        isinstance(c, Mapping)
+        and isinstance(c.get("counts"), str)
+        and isinstance(c.get("holds"), list)
+        and all(isinstance(r, str) for r in c["holds"])
+        for c in value.values()
+    ):
+        return {str(s): (c["counts"], frozenset(c["holds"])) for s, c in value.items()}
+    raise ValueError("negative_controls does not say which control counts and which it holds")
+
+
+def controls_instead_of_active_in_import(
+    store_root: Path, record_id: str, stated: Mapping[str, tuple[str, frozenset[str]]]
+) -> dict[str, str]:
+    """`controls_instead_of_active` as the exporter answered it.
+
+    A control that the bundle did not hold was recorded in this store, and it counts.
+    """
+    out: dict[str, str] = {}
+    for stem, (active, held) in stored_controls(store_root, record_id).items():
+        chosen, holds = stated.get(stem, (active, frozenset[str]()))
+        local = [r for r in held if r not in holds]
+        chosen = (active if active in local else local[-1]) if local else chosen
+        if chosen != active:
+            out[stem] = chosen
     return out
 
 

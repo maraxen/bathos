@@ -57,7 +57,11 @@ from bathos.parity.axes import (
     extract_chained_base_axes,
 )
 from bathos.parity.base_gaps import with_base_gaps
-from bathos.parity.control_choice import controls_instead_of_active
+from bathos.parity.control_choice import (
+    controls_instead_of_active,
+    controls_instead_of_active_in_import,
+    stored_controls,
+)
 from bathos.parity.corpus import (
     CorpusError,
     check_corpus_disjointness,
@@ -275,6 +279,7 @@ from bathos.parity.run_order import (
     basis_run_ids,
     collecting_order_notes,
     entry_registered_before,
+    note_control_order,
     note_stays,
     order_check,
     order_notes,
@@ -490,6 +495,8 @@ class PortableReplayContext:
     weights_included: bool = False
     weights_local_path: Path | None = None
     weights_metadata: Mapping[str, Any] | None = None
+    #: Which control counts, per control, as the exporter states it; ``None``: it does not say.
+    controls: Mapping[str, tuple[str, frozenset[str]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -5583,6 +5590,7 @@ def _build_result_payload(
     withheld_shas: frozenset[str] = frozenset(),
     stored_result: Mapping[str, Any] | None = None,
     named_inputs_out: set[str] | None = None,
+    control_notes_out: list[str] | None = None,
     skipped_cells_out: list[str] | None = None,
     recorded_drift_run_id: str | None = None,
     recorded_drift_sha256: str | None = None,
@@ -5810,6 +5818,12 @@ def _build_result_payload(
             if _run_script_fingerprints(cand) & arm_script_fps:
                 aux_runs_by_id.setdefault(cand.id, cand)
     nc_run_ids = collect_nc_run_ids(store, record_id)
+
+    def controls_among(sha: str, by_use: Mapping[str, Sequence[str]]) -> dict[str, str]:
+        return controls_that_count_instead(
+            store, record_id, sha, catalog_dir, portable_context, among=by_use
+        )
+
     if replay and recorded_nc_run_ids_by_use is not None:
         nc_run_ids_by_use = {
             str(k): [str(r) for r in v] for k, v in sorted(recorded_nc_run_ids_by_use.items())
@@ -5824,14 +5838,25 @@ def _build_result_payload(
                 "`bth parity grade <declaration>`"
             )
         pinned_nc_for_main: dict[str, list[str]] | None = nc_run_ids_by_use
+        by_control = ((stored_result or {}).get("grade_inputs") or {}).get("nc_run_ids_by_control")
+        nc_by_control = (
+            {str(k): str(v) for k, v in by_control.items()}
+            if isinstance(by_control, Mapping)
+            else controls_among(decl_sha, nc_run_ids_by_use)
+        )
         for rids in nc_run_ids_by_use.values():
             for rid in rids:
                 if rid not in nc_run_ids:
                     nc_run_ids.append(rid)
     else:
-        instead = _controls_instead(store, record_id, decl_sha, catalog_dir, portable_context)
+        instead = controls_that_count_instead(
+            store, record_id, decl_sha, catalog_dir, portable_context, on_unknown=note_control_order
+        )
         nc_run_ids_by_use = collect_nc_run_ids_by_use(store, record_id, instead)
-        pinned_nc_for_main = nc_run_ids_by_use if any(instead.values()) else None
+        pinned_nc_for_main = None
+        nc_by_control = {stem: rid for stem, rid in instead.items() if rid}
+        if control_notes_out is not None:
+            control_notes_out += _control_notes(store, record_id, instead)
         nc_run_ids += [rid for rid in instead.values() if rid and rid not in nc_run_ids]
     if replay and recorded_first_nc_run_ids_by_use is not None:
         for rids in recorded_first_nc_run_ids_by_use.values():
@@ -5929,6 +5954,7 @@ def _build_result_payload(
         validity_by_id=validity_by_id,
         nc_run_ids_by_use=nc_run_ids_by_use,
         evaluation_cell_ids=evaluation_cell_ids,
+        nc_run_ids_by_control=nc_by_control,
     )
     # The mark must name an entry the ledger still holds, and (on a replay) with the hash recorded beside
     # it. A string compare in read_entries would otherwise accept a truncated ledger or another store.
@@ -6569,6 +6595,7 @@ def _build_result_payload(
         evidence_script_shas=all_ev_shas,
         parity_mode=parity_mode_str,
         pinned_nc_run_ids_by_use=pinned_nc_for_main,
+        nc_run_ids_by_control=nc_by_control,
         sealed_references=load_sealed_reference(store, declaration),
         problems_out=nc_problems,
         port_arrays_by_cell=raw_pairs_by_cell_id,
@@ -7090,6 +7117,9 @@ def _build_result_payload(
                 evidence_script_shas=first_ev_shas,
                 parity_mode=dual_mode_eff,
                 pinned_nc_run_ids_by_use=first_nc_run_ids_by_use or None,
+                nc_run_ids_by_control=controls_among(
+                    str(effective_baseline_sha), first_nc_run_ids_by_use
+                ),
                 sealed_references=load_sealed_reference(store, dual_decl),
                 port_arrays_by_cell=first_raw_pairs,
             )
@@ -7299,6 +7329,15 @@ def _build_result_payload(
     if nc_run_ids_by_use:
         grade_inputs["nc_run_ids_by_use"] = {
             str(k): list(v) for k, v in sorted(nc_run_ids_by_use.items())
+        }
+    if replay:
+        if "nc_run_ids_by_control" in ((stored_result or {}).get("grade_inputs") or {}):
+            grade_inputs["nc_run_ids_by_control"] = dict(sorted(nc_by_control.items()))
+    elif any(len(rids) > 1 for rids in nc_run_ids_by_use.values()):
+        # The named controls of one use come from different runs: say which is whose.
+        grade_inputs["nc_run_ids_by_control"] = {
+            stem: nc_by_control.get(stem) or active
+            for stem, (active, _held) in sorted(stored_controls(store.root, record_id).items())
         }
     if first_nc_run_ids_by_use:
         grade_inputs["first_nc_run_ids_by_use"] = {
@@ -8042,21 +8081,48 @@ def _holds(path: Path, sha: str) -> bool:
         return False
 
 
-def _controls_instead(
+def controls_that_count_instead(
     store: ParityStore,
     record_id: str,
     decl_sha: str,
     catalog_dir: Path | None,
     portable_context: PortableReplayContext | None,
+    among: Mapping[str, Sequence[str]] | None = None,
+    on_unknown: Callable[[str, str], None] | None = None,
 ) -> dict[str, str]:
     """`controls_instead_of_active`, with the runs of the catalog and of ingested bundles."""
+    stated = portable_context.controls if portable_context is not None else None
+    if stated is not None and among is None:
+        return controls_instead_of_active_in_import(store.root, record_id, stated)
 
     def load_runs(ids: Sequence[str]) -> dict[str, Run]:
         ingested, _ = _load_standalone_runs(store, record_id=record_id)
         found = _load_runs_by_id(catalog_dir, ids, portable_context=portable_context)
         return {**{rid: ingested[rid] for rid in ids if rid in ingested}, **found}
 
-    return controls_instead_of_active(store.root, record_id, decl_sha, load_runs)
+    return controls_instead_of_active(
+        store.root,
+        record_id,
+        decl_sha,
+        load_runs,
+        among=among,
+        active_counts=portable_context is not None and stated is None,
+        on_unknown=on_unknown,
+    )
+
+
+def _control_notes(store: ParityStore, record_id: str, instead: Mapping[str, str]) -> list[str]:
+    """One line for each control that counts although another was recorded last."""
+    held = stored_controls(store.root, record_id)
+    return [
+        f"negative control {stem!r}: the one of run {rid} counts here, not the one recorded last "
+        f"(run {held[stem][0]}). Of the controls of this declaration, or else of those before it, "
+        "the run that started last counts, and so does one whose run is no longer in the catalog "
+        "if this declaration has no other. To replace it, record the control from a new finished "
+        "run of this declaration"
+        for stem, rid in sorted(instead.items())
+        if rid
+    ]
 
 
 def _newer_version_with_the_control(
@@ -8720,7 +8786,7 @@ def grade_parity_record(
             stored_bytes=existing_bytes,
             stored_path=out_p,
         )
-        instead = _controls_instead(store, record_id, decl_sha, cat_dir, portable_context)
+        instead = controls_that_count_instead(store, record_id, decl_sha, cat_dir, portable_context)
         if newer := (
             newer_controls(store.root, declaration, existing_obj, instead) or replaced_controls
         ):
@@ -8897,6 +8963,7 @@ def grade_parity_record(
     fresh_stages = current_stages()
     stage_folder = local_mode_state_dir(mode_state_dir, start_dir=dpath.parent)
     named_now = set()
+    control_notes: list[str] = []
     git_hash, git_branch, git_dirty = repository_state(dpath.parent)  # before anything is written
     payload = _build_result_payload(
         declaration=declaration,
@@ -8921,15 +8988,20 @@ def grade_parity_record(
         portable_context=portable_context,
         stored_result=baseline_stored_result,
         named_inputs_out=named_now,
+        control_notes_out=control_notes,
     )
     # A regrade writes a new version, and what an earlier one held stays held.
     earlier = _held_before(store, dpath, record_id, out_p) if named_now else set()
     payload["grade_inputs"].update(input_record(store, named_now, earlier))
     # A grade does not need an input's bytes for its numbers: it says so and does not fail.
     excused = set(imported_withheld_reasons(out_p, store.root))
-    notes = tuple(n for n in (not_held_note(payload),) if n) + tuple(
-        f"{line} (--verify and register refuse this result until then)"
-        for line in lost_inputs(store, named_now, held_in(payload), excused)
+    notes = (
+        *(n for n in (not_held_note(payload),) if n),
+        *(
+            f"{line} (--verify and register refuse this result until then)"
+            for line in lost_inputs(store, named_now, held_in(payload), excused)
+        ),
+        *control_notes,
     )
     out_bytes = serialize_result(payload)
     atomic_write_bytes(out_p, out_bytes)

@@ -172,7 +172,7 @@ def test_the_control_runs_of_ingested_bundles_are_placed_too(tmp_path, monkeypat
     runs = {r.id: r for r in read_runs(fx["cat"])}
     monkeypatch.setattr(grader, "_load_standalone_runs", lambda *_a, **_kw: (runs, []))
     args = (ParityStore(fx["store"]), fx["record_id"], fx["decl_sha"], tmp_path / "empty", None)
-    assert grader._controls_instead(*args) == {"score-main": "nc-bad-a"}
+    assert grader.controls_that_count_instead(*args) == {"score-main": "nc-bad-a"}
 
 
 # --- what to do next ----------------------------------------------------------------------

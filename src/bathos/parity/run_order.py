@@ -650,6 +650,17 @@ def order_problems(
                 )
 
 
+def note_control_order(chosen: str, other: str) -> None:
+    """Hold the result: which of two controls ran last, and so counts, cannot be told."""
+    note(
+        f"order unknown: negative control runs {chosen} and {other}: a run saw its wall clock step "
+        f"and they share no boot clock, so which of the two counts is not known. {_FIX_CLOCK}"
+        "record a new control with `bth parity nc record`, which replaces both",
+        (chosen, other),
+        rerun=True,
+    )
+
+
 def apply_order_problems(cells: Iterable[dict[str, Any]], problems: Sequence[str]) -> None:
     """A cell cannot pass while a result has an unresolved order."""
     if not problems:

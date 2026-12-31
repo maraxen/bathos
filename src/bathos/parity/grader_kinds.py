@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 
 from bathos.parity.compared_call import _array_digest, digest_value
+from bathos.parity.control_choice import control_stem
 from bathos.parity.grader_env import _FLOAT_EPS, _normalize_friendly_dtype
 from bathos.parity.judgement import (
     JudgementActor,
@@ -5471,8 +5472,14 @@ def _pinned_rid_for(
     use_id: str,
     nc_id: str | None,
     pinned: Sequence[str],
+    choice: Mapping[str, str] | None = None,
 ) -> str | None:
-    """The pinned run id of one control: by its snapshot, never by the order of the list."""
+    """The run id of one control: what *choice* names for it (by file stem), if it names one.
+
+    Without that, by its snapshot, never by the order of the list.
+    """
+    if chosen := (choice or {}).get(control_stem(use_id, nc_id)):
+        return chosen
     if not pinned:
         return None
     try:
@@ -5510,6 +5517,7 @@ def check_g23_use_discrimination(
     evidence_script_shas: Sequence[str] = (),
     parity_mode: str = "confirmatory",
     pinned_nc_run_ids_by_use: Mapping[str, Sequence[str]] | None = None,
+    nc_run_ids_by_control: Mapping[str, str] | None = None,
     g23_diagnostics_out: dict[str, Any] | None = None,
     sealed_references: Any = None,
     problems_out: list[dict[str, str]] | None = None,
@@ -5595,7 +5603,9 @@ def check_g23_use_discrimination(
             pinned_rids = list((pinned_nc_run_ids_by_use or {}).get(uid) or ())
             if ok:
                 for nc_id, nc_spec in nc_specs:
-                    pinned_rid = _pinned_rid_for(store, record_id, uid, nc_id, pinned_rids)
+                    pinned_rid = _pinned_rid_for(
+                        store, record_id, uid, nc_id, pinned_rids, nc_run_ids_by_control
+                    )
                     one_ok = False
                     why: dict[str, str] | None = None
                     try:
