@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import shlex
 import stat
@@ -23,6 +24,11 @@ from bathos.remote_exec import (
     run_bounded,
 )
 
+# Variables assigned from `remote_command`; the other two are the ssh options and `echo ok`.
+_WRAPPED_NAMES = {"bounded", "make_dirs", "command", "cmd", "remote_cmd"} | {
+    "'ConnectTimeout=10'",
+    "'ok'",
+}
 LOGIN = ["login008", "orcd-login001", "orcd-login001.mit.edu", "login", "eofe-login-2", "LOGIN1"]
 OTHER = ["node4007", "titanix", "mylogin", "loginova-laptop", "node1.login.cluster", ""]
 
@@ -180,6 +186,9 @@ def _config(tmp_path: Path) -> ProjectConfig:
 
 
 def _login_ssh(argv, **_kwargs):
+    """A login node, which only the wrapper from `remote_command` notices."""
+    assert argv[0] == "ssh"
+    assert f"exit {LOGIN_NODE_EXIT}" in argv[-1], "sent without the login-node check"
     return subprocess.CompletedProcess(argv, LOGIN_NODE_EXIT, stdout="", stderr="")
 
 
@@ -246,3 +255,60 @@ def test_submit_timeout_warns_that_the_job_may_exist():
         pytest.raises(RuntimeError, match="may already be submitted"),
     ):
         submit_job("engaging", "p", "quicktest", "true")
+
+
+def _log_pull(tmp_path, *, exists: str, rc: int = 0):
+    """A selected pull from a login node where the log copy fails and the mirror copy works."""
+    from bathos.sync import selective_pull_runs
+
+    def ssh(argv, **_kwargs):
+        if f"exit {LOGIN_NODE_EXIT}" in argv[-1]:
+            return subprocess.CompletedProcess(argv, LOGIN_NODE_EXIT, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, rc, stdout=exists, stderr="")
+
+    def copy(_host, src, _dest):
+        if "log-mirror" not in src:
+            raise RuntimeError("timed out")
+
+    with (
+        patch("bathos.sync.subprocess.run", side_effect=ssh),
+        patch("bathos.cluster.pull_path", side_effect=copy),
+    ):
+        return selective_pull_runs("engaging", _config(tmp_path), tmp_path, since="1d", dry_run=True)
+
+
+def test_a_partly_copied_log_is_not_reported_as_success(tmp_path):
+    with pytest.raises(RuntimeError, match="Only part of the run log"):
+        _log_pull(tmp_path, exists="exists\n")
+    with pytest.raises(RuntimeError, match="Could not check"):
+        _log_pull(tmp_path, exists="", rc=255)
+
+
+def test_a_log_folder_that_was_never_written_is_fine(tmp_path):
+    assert _log_pull(tmp_path, exists="")["matched_runs"] == []
+
+
+def test_rsync_stops_when_no_data_moves():
+    from bathos.sync import RSYNC_IO_TIMEOUT, RsyncOutput, _rsync_failure
+
+    assert RSYNC_IO_TIMEOUT == "--timeout=60"
+    assert "no data moved" in _rsync_failure(RsyncOutput(30, "", "", 0, 0))
+
+
+def test_every_ssh_command_has_a_remote_limit():
+    """A new `ssh` call must go through `remote_command` (debt 4701)."""
+    src = Path(__file__).parents[1] / "src" / "bathos"
+    missing = []
+    for path in src.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.List) or not node.elts:
+                continue
+            first = ast.unparse(node.elts[0])
+            if first not in ("*_SSH_BASE", "'ssh'") or len(node.elts) < 3:
+                continue
+            last = node.elts[-1]
+            direct = isinstance(last, ast.Call) and ast.unparse(last.func) == "remote_command"
+            if not direct and ast.unparse(last) not in _WRAPPED_NAMES:
+                missing.append(f"{path.relative_to(src)}:{node.lineno} {ast.unparse(last)}")
+    assert missing == []

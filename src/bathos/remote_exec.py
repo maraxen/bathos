@@ -85,12 +85,13 @@ def run_bounded(
     what: str,
     hint: str = "",
     error: type[Exception] = RuntimeError,
+    text: bool = True,
     **kwargs: Any,
-) -> subprocess.CompletedProcess[str]:
-    """`subprocess.run` with captured text, raising *error* with a readable message on a timeout."""
+) -> subprocess.CompletedProcess[Any]:
+    """`subprocess.run` with captured output, raising *error* with a readable message on a timeout."""
     message = f"{what} timed out after {timeout:g} s." + (f" {hint}" if hint else "")
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kwargs)
+        proc = subprocess.run(argv, capture_output=True, text=text, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired as exc:
         raise error(message) from exc
     if proc.returncode == REMOTE_TIMEOUT_EXIT and argv[0] == "ssh":

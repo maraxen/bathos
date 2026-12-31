@@ -451,6 +451,35 @@ def test_option_e_refusal_fires_before_any_ssh_call(tmp_path: Path, monkeypatch)
     assert ssh_calls == []
 
 
+def test_a_login_node_is_refused_before_a_run_is_recorded(tmp_path: Path, monkeypatch):
+    from bathos.remote_exec import LOGIN_NODE_EXIT
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cat = tmp_path / "cat"
+    _init_log_catalog(cat)
+    repo, _, script = _setup_project(tmp_path / "repo")
+    real_run = subprocess.run
+    sent: list[str] = []
+
+    def login_node(cmd, *args, **kwargs):
+        if cmd[0] != "ssh":
+            return real_run(cmd, *args, **kwargs)
+        sent.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, LOGIN_NODE_EXIT, stdout="", stderr="")
+
+    monkeypatch.setattr("bathos.remote_run.subprocess.run", login_node)
+    with pytest.raises(RemoteLaunchError, match="bth submit"):
+        launch_remote_run(
+            script_path=str(script.relative_to(repo)),
+            remote_name="titanix",
+            project_slug="proj",
+            catalog_dir=cat,
+            cwd=repo,
+        )
+    assert len(sent) == 1
+    assert not [p for p in repo.rglob("*.jsonl") if "remote_dispatched" in p.read_text()]
+
+
 def test_unknown_remote_raises_remote_launch_error(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     cat = tmp_path / "cat"

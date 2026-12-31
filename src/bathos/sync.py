@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from bathos.catalog import iter_run_fragments
-from bathos.cluster_catalog import ensure_remote_catalog_dir, remote_catalog_path
+from bathos.cluster_catalog import (
+    _quote_remote_dest,
+    ensure_remote_catalog_dir,
+    remote_catalog_path,
+)
 from bathos.config import ProjectConfig
 from bathos.remote_exec import LOGIN_NODE_EXIT, remote_command, run_bounded
 from bathos.telemetry import event
@@ -965,6 +969,27 @@ def _collect_staged_causal_closure(
     return sorted(selected.values(), key=lambda e: (e.get("ts", ""), e.get("eid", "")))
 
 
+def _any_exists_on_remote(host: str, paths: list[str]) -> bool:
+    """Whether one of *paths* is on *host*. Raises when *host* does not answer the question."""
+    checks = "; ".join(f"[ -e {_quote_remote_dest(p)} ] && echo exists" for p in paths)
+    proc = run_bounded(
+        [
+            *_SSH_BASE,
+            host,
+            remote_command(f"{checks}; true", limit_s=25, refuse_login_node=False),
+        ],
+        timeout=30,
+        what=f"checking the run log folders on {host}",
+        hint="Nothing was imported; try again.",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Could not check the run log folders on {host}, so nothing was imported: "
+            f"{(proc.stderr or f'ssh exit {proc.returncode}').strip()}"
+        )
+    return "exists" in proc.stdout.split()
+
+
 def _mirror_fallback_selective_pull(
     *,
     remote_name: str,
@@ -1038,16 +1063,25 @@ def _mirror_fallback_selective_pull(
 
         pulled_any = False
         pull_errors: list[str] = []
+        failed_sources: list[str] = []
         for src, dst in sources:
             try:
                 pull_path(host, src, str(dst) + "/")
                 pulled_any = True
             except Exception as exc:  # noqa: BLE001 - best-effort per subpath
                 pull_errors.append(f"{src}: {exc}")
+                failed_sources.append(src)
 
         if not pulled_any and not any(tmp_dir.rglob("*.jsonl")):
             raise RuntimeError(
                 "Mirror fallback could not pull any remote logs: " + "; ".join(pull_errors)
+            )
+        # A folder that was never written is normal. One that is there but was not copied would
+        # silently leave out runs.
+        if failed_sources and _any_exists_on_remote(host, failed_sources):
+            raise RuntimeError(
+                f"Only part of the run log could be copied from {host}, so nothing was imported. "
+                "Try again. " + "; ".join(pull_errors)
             )
 
         events_by_eid: dict[str, dict[str, Any]] = {}
@@ -1474,11 +1508,15 @@ def selective_pull_runs(
         finally:
             if batch_name and re.fullmatch(r"[A-Za-z0-9._-]+", batch_name):
                 with contextlib.suppress(Exception):
-                    subprocess.run(
-                        [*_SSH_BASE, host, f'rm -rf "$HOME/.bth/tmp/{batch_name}"'],
-                        capture_output=True,
-                        text=True,
+                    cleanup = f'rm -rf "$HOME/.bth/tmp/{batch_name}"'
+                    run_bounded(
+                        [
+                            *_SSH_BASE,
+                            host,
+                            remote_command(cleanup, limit_s=25, refuse_login_node=False),
+                        ],
                         timeout=30,
+                        what=f"removing the staging folder on {host}",
                     )
 
     result: dict[str, Any] = {

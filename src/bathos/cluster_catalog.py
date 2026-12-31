@@ -12,7 +12,7 @@ import re
 import shlex
 from pathlib import Path
 
-from bathos.remote_exec import run_bounded
+from bathos.remote_exec import remote_command, run_bounded
 
 
 class CatalogIdentityError(ValueError):
@@ -171,8 +171,9 @@ def ensure_remote_catalog_dir(host: str, remote_root: str) -> None:
     base = remote_catalog_path(remote_root)
     dests = [f"{base}/campaigns", f"{base}/runs", f"{base}/shadow"]
     remote_cmd = "mkdir -p -- " + " ".join(_quote_remote_dest(d) for d in dests)
+    bounded = remote_command(remote_cmd, limit_s=25, refuse_login_node=False)
     result = run_bounded(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "--", remote_cmd],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "--", bounded],
         timeout=30,
         what=f"creating the catalog folders on {host}",
         hint="Nothing was copied. The host may be overloaded: try again in a few minutes.",

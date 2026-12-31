@@ -453,6 +453,7 @@ def rsync_full_mirror(src: str, dst: str) -> None:
             "rsync",
             "-az",
             "--checksum",
+            "--timeout=60",
             "-e",
             "ssh -o ConnectTimeout=10 -o BatchMode=yes",
             src,

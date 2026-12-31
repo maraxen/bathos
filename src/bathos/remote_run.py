@@ -286,13 +286,14 @@ def _run_remote_preflight(
         limit_s=50,
     )
     try:
-        proc = subprocess.run(
+        proc = run_bounded(
             [*_SSH_BASE, host, cmd],
-            capture_output=True,
-            text=True,
             timeout=60,
+            what=f"checking {host} before the run",
+            hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+            error=RemoteLaunchError,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise RemoteLaunchError(
             f"Remote preflight SSH failed on {host}: {exc}. Recover via: {_recovery_hint(remote_name, run_id)}"
         ) from exc
@@ -351,13 +352,17 @@ def _push_head_git_bundle(
 
         bundle_bytes = bundle_path.read_bytes()
         try:
-            upload = subprocess.run(
-                [*_SSH_BASE, host, f"mkdir -p \"$HOME/.bth/tmp\" && cat > \"{remote_bundle}\""],
+            store = f"mkdir -p \"$HOME/.bth/tmp\" && cat > \"{remote_bundle}\""
+            upload = run_bounded(
+                [*_SSH_BASE, host, remote_command(store, limit_s=170)],
                 input=bundle_bytes,
-                capture_output=True,
+                text=False,
                 timeout=180,
+                what=f"copying the code to {host}",
+                hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+                error=RemoteLaunchError,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             raise RemoteLaunchError(
                 f"Failed to transfer git bundle to {host}: {exc}. "
                 f"Recover via: {_recovery_hint(remote_name, run_id)}"
@@ -386,13 +391,14 @@ def _push_head_git_bundle(
                 f"rm -f \"{remote_bundle}\""
             )
         try:
-            applied = subprocess.run(
+            applied = run_bounded(
                 [*_SSH_BASE, host, remote_command(apply_cmd, limit_s=110)],
-                capture_output=True,
-                text=True,
                 timeout=120,
+                what=f"checking out the code on {host}:{remote_worktree}",
+                hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+                error=RemoteLaunchError,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             raise RemoteLaunchError(
                 f"Failed to apply git bundle on {host}:{remote_worktree}: {exc}"
             ) from exc
@@ -715,8 +721,10 @@ def launch_remote_run(
             timeout=_RUN_TIMEOUT_S,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        # `TimeoutExpired` prints the whole remote command.
+        why = exc if isinstance(exc, OSError) else f"timed out after {_RUN_TIMEOUT_S // 3600} h"
         raise RemoteLaunchError(
-            f"SSH execution failed for run {run_id} on {host}: {exc}. "
+            f"SSH execution failed for run {run_id} on {host}: {why}. "
             f"Recover via: {_recovery_hint(remote_name, run_id)}"
         ) from exc
 
@@ -737,13 +745,14 @@ def launch_remote_run(
         f"\"$HOME/.bth/tmp/{run_id}.bthbundle\""
     )
     try:
-        exp_proc = subprocess.run(
+        exp_proc = run_bounded(
             [*_SSH_BASE, host, remote_command(export_cmd, limit_s=290)],
-            capture_output=True,
-            text=True,
             timeout=300,
+            what=f"bundling run {run_id} on {host}",
+            hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+            error=RemoteLaunchError,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise RemoteLaunchError(
             f"Remote bundle export SSH failed for {run_id} on {host}: {exc}. "
             f"Recover via: {_recovery_hint(remote_name, run_id)}"
@@ -768,11 +777,11 @@ def launch_remote_run(
             ) from exc
         finally:
             with contextlib.suppress(Exception):
-                subprocess.run(
-                    [*_SSH_BASE, host, f"rm -f \"$HOME/.bth/tmp/{run_id}.bthbundle\""],
-                    capture_output=True,
-                    text=True,
+                cleanup = f"rm -f \"$HOME/.bth/tmp/{run_id}.bthbundle\""
+                run_bounded(
+                    [*_SSH_BASE, host, remote_command(cleanup, limit_s=25)],
                     timeout=30,
+                    what=f"removing the bundle on {host}",
                 )
 
         local_bundle = local_tmp / f"{run_id}.bthbundle"

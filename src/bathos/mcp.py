@@ -14641,6 +14641,9 @@ async def mcp_closing_dry_run_tool(
 
 
 if __name__ == "__main__":
+    from bathos.remote_exec import refuse_on_login_node
+
+    refuse_on_login_node(["mcp"])
     init_server_telemetry()
     app.run()
 

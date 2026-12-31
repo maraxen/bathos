@@ -240,8 +240,9 @@ def _ensure_remote_dirs(host: str, dirs: Sequence[str]) -> None:
     if not dirs:
         return
     quoted = " ".join(_quote_remote_dest(d) for d in dirs)
+    make_dirs = remote_command(f"mkdir -p -- {quoted}", limit_s=25, refuse_login_node=False)
     proc = run_bounded(
-        [*_SSH_BASE, host, "--", f"mkdir -p -- {quoted}"],
+        [*_SSH_BASE, host, "--", make_dirs],
         timeout=30,
         what=f"creating the parity store folders on {host}",
         hint="Nothing was copied; try again later.",
