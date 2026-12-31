@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`bth` and `bth-mcp` do not run on a cluster login node.** On a host named like `login008` or `orcd-login001` every command except `--help` and `--version` stops at once with exit code 77, before bathos is loaded, and names what to use instead. There is no override. Commands inside a job on a compute node are not affected. The Claude hook that checks a job before submission also needs `bth`, so on a login node it checks nothing and lets the job through.
+- **bathos no longer starts `bth` on a login node over ssh.** `bth sync --pull` with `--run`, `--project` or `--since` copies the remote run log and selects the runs on your machine; `--with-outputs` is refused there, because output files would have to be bundled on that host. Runs recorded before that host's catalog used the run log are not found this way; plain `bth sync --pull` brings them. Without `--project` it covers every project on that host. If only part of the log can be copied, the pull fails and imports nothing, and running it again continues the copy. A damaged log line is left out with a warning; before, it stopped the whole pull. `bth run --bth-on-remote` is refused before a run is recorded: use `bth submit`. `bth parity sync` needs `--remote-store` or `[remotes.<name>].parity_store`.
+- `bth sync` and `bth parity sync` stop when no data has moved for 60 seconds, and after 15 minutes in all (before: after 2 minutes, even while data was moving). `myxcel push` and `myxcel pull` get 15 minutes, `myxcel submit-job` 2 minutes.
+
+### Fixed
+- **A command that bathos starts on a remote ends there too when its time is up**, together with everything it started. Before, a timed-out `bth sync --pull` could leave its helpers running on the remote for hours (#4701). `bth run --bth-on-remote` is interrupted just before its limit of 24 hours, so the run is recorded as killed.
+- Timeouts of sync, submit and wait commands print what timed out, what was kept and what to do next, instead of a traceback. After a `bth submit` timeout the message says that the job may already be submitted.
+- A selected pull removes the `~/.bth/tmp/sync-*` folders that earlier interrupted pulls left on the remote more than a day ago.
+
 ## [0.24.1rc3] - 2026-12-30
 
 ### Upgrading from 0.24.1rc2 or earlier

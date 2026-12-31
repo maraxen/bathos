@@ -30,6 +30,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,12 @@ from bathos.config import default_catalog_dir, find_project_config, load_project
 from bathos.errors import RemoteLaunchError, RemoteOutputsUndeclaredError, UnpushedRunCodeError
 from bathos.git import capture_run_git_state
 from bathos.prereg import SidecarBundle, resolve_sidecar
+from bathos.remote_exec import (
+    LOGIN_NODE_EXIT,
+    REMOTE_TIMEOUT_EXIT,
+    remote_command,
+    run_bounded,
+)
 from bathos.run_bundle import import_run_bundle
 from bathos.runlog.emit import (
     RunNotLaunchedError,
@@ -57,6 +64,9 @@ from bathos.schema import Run
 from bathos.sidecar import Sidecar, SidecarError, parse_sidecar
 from bathos.workspace import resolve_workspace
 
+_RUN_TIMEOUT_S = 86400
+_RUN_SAVE_S = 120  # `bth run` records the run as killed in this time
+_RUN_LIMIT_S = _RUN_TIMEOUT_S - _RUN_SAVE_S - 30
 _SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 _REMOTE_PREFLIGHT_PY = r"""
@@ -245,6 +255,25 @@ def _emit_remote_dispatched_stub(
         raise RemoteLaunchError(f"Failed to record local remote_dispatched stub: {exc}") from exc
 
 
+def _refuse_login_node(host: str, remote_name: str) -> None:
+    """Before the local stub is written, so a refusal leaves no run behind."""
+    try:
+        proc = run_bounded(
+            [*_SSH_BASE, host, remote_command("true", limit_s=20)],
+            timeout=30,
+            what=f"connecting to {host}",
+            hint="No run was started.",
+            error=RemoteLaunchError,
+        )
+    except OSError as exc:
+        raise RemoteLaunchError(f"cannot start ssh for {host}: {exc}. No run was started.") from exc
+    if proc.returncode == LOGIN_NODE_EXIT:
+        raise RemoteLaunchError(
+            f"{host} is a login node, where bth must not run. No run was started. "
+            f"Use `bth submit` with remote {remote_name!r} to run it as a job."
+        )
+
+
 def _run_remote_preflight(
     *,
     host: str,
@@ -259,18 +288,20 @@ def _run_remote_preflight(
         "remote_worktree": target_worktree,
         "push_bundle": push_bundle,
     }
-    cmd = (
+    cmd = remote_command(
         f"python3 -c {shlex.quote(_REMOTE_PREFLIGHT_PY)} "
-        f"{shlex.quote(json.dumps(cfg))}"
+        f"{shlex.quote(json.dumps(cfg))}",
+        limit_s=50,
     )
     try:
-        proc = subprocess.run(
+        proc = run_bounded(
             [*_SSH_BASE, host, cmd],
-            capture_output=True,
-            text=True,
             timeout=60,
+            what=f"checking {host} before the run",
+            hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+            error=RemoteLaunchError,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise RemoteLaunchError(
             f"Remote preflight SSH failed on {host}: {exc}. Recover via: {_recovery_hint(remote_name, run_id)}"
         ) from exc
@@ -329,13 +360,17 @@ def _push_head_git_bundle(
 
         bundle_bytes = bundle_path.read_bytes()
         try:
-            upload = subprocess.run(
-                [*_SSH_BASE, host, f"mkdir -p \"$HOME/.bth/tmp\" && cat > \"{remote_bundle}\""],
+            store = f"mkdir -p \"$HOME/.bth/tmp\" && cat > \"{remote_bundle}\""
+            upload = run_bounded(
+                [*_SSH_BASE, host, remote_command(store, limit_s=170)],
                 input=bundle_bytes,
-                capture_output=True,
+                text=False,
                 timeout=180,
+                what=f"copying the code to {host}",
+                hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+                error=RemoteLaunchError,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             raise RemoteLaunchError(
                 f"Failed to transfer git bundle to {host}: {exc}. "
                 f"Recover via: {_recovery_hint(remote_name, run_id)}"
@@ -364,13 +399,14 @@ def _push_head_git_bundle(
                 f"rm -f \"{remote_bundle}\""
             )
         try:
-            applied = subprocess.run(
-                [*_SSH_BASE, host, apply_cmd],
-                capture_output=True,
-                text=True,
+            applied = run_bounded(
+                [*_SSH_BASE, host, remote_command(apply_cmd, limit_s=110)],
                 timeout=120,
+                what=f"checking out the code on {host}:{remote_worktree}",
+                hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+                error=RemoteLaunchError,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             raise RemoteLaunchError(
                 f"Failed to apply git bundle on {host}:{remote_worktree}: {exc}"
             ) from exc
@@ -570,6 +606,8 @@ def launch_remote_run(
         raise UnpushedRunCodeError(payload["error"], payload=payload)
     attestation = encode_attestation(gate.attested, gate.files) if gate.attested else ""
 
+    _refuse_login_node(host, remote_name)
+
     # 3. Mint run_id locally and emit run.remote_dispatched stub
     run_id = str(uuid7())
     portable_script = _portable_script_token(script_path, effective_cwd)
@@ -683,19 +721,37 @@ def launch_remote_run(
         allow_unpushed_reason=allow_unpushed_reason,
         pushed_attestation=attestation,
     )
+    started = time.monotonic()
     try:
         run_proc = subprocess.run(
-            [*_SSH_BASE, host, remote_shell],
+            [
+                *_SSH_BASE,
+                host,
+                remote_command(remote_shell, limit_s=_RUN_LIMIT_S, save_s=_RUN_SAVE_S),
+            ],
             capture_output=True,
             text=True,
-            timeout=86400,
+            timeout=_RUN_TIMEOUT_S,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        # `TimeoutExpired` prints the whole remote command.
+        why = exc if isinstance(exc, OSError) else f"timed out after {_RUN_TIMEOUT_S // 3600} h"
         raise RemoteLaunchError(
-            f"SSH execution failed for run {run_id} on {host}: {exc}. "
+            f"SSH execution failed for run {run_id} on {host}: {why}. "
             f"Recover via: {_recovery_hint(remote_name, run_id)}"
         ) from exc
 
+    # At the limit the connection can also be lost (255). A script can exit with any of these, so
+    # the time decides too.
+    if (
+        run_proc.returncode in (REMOTE_TIMEOUT_EXIT, 137, 255)
+        and time.monotonic() - started >= _RUN_LIMIT_S
+    ):
+        print(
+            f"bathos: run {run_id} was stopped on {host} at the limit of "
+            f"{_RUN_TIMEOUT_S // 3600} h for --bth-on-remote.",
+            file=sys.stderr,
+        )
     if run_proc.returncode == 255:
         err = (run_proc.stderr or run_proc.stdout or "SSH connection dropped (exit 255)").strip()
         raise RemoteLaunchError(
@@ -713,13 +769,14 @@ def launch_remote_run(
         f"\"$HOME/.bth/tmp/{run_id}.bthbundle\""
     )
     try:
-        exp_proc = subprocess.run(
-            [*_SSH_BASE, host, export_cmd],
-            capture_output=True,
-            text=True,
+        exp_proc = run_bounded(
+            [*_SSH_BASE, host, remote_command(export_cmd, limit_s=290)],
             timeout=300,
+            what=f"bundling run {run_id} on {host}",
+            hint=f"Recover via: {_recovery_hint(remote_name, run_id)}",
+            error=RemoteLaunchError,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise RemoteLaunchError(
             f"Remote bundle export SSH failed for {run_id} on {host}: {exc}. "
             f"Recover via: {_recovery_hint(remote_name, run_id)}"
@@ -744,11 +801,11 @@ def launch_remote_run(
             ) from exc
         finally:
             with contextlib.suppress(Exception):
-                subprocess.run(
-                    [*_SSH_BASE, host, f"rm -f \"$HOME/.bth/tmp/{run_id}.bthbundle\""],
-                    capture_output=True,
-                    text=True,
+                cleanup = f"rm -f \"$HOME/.bth/tmp/{run_id}.bthbundle\""
+                run_bounded(
+                    [*_SSH_BASE, host, remote_command(cleanup, limit_s=25)],
                     timeout=30,
+                    what=f"removing the bundle on {host}",
                 )
 
         local_bundle = local_tmp / f"{run_id}.bthbundle"

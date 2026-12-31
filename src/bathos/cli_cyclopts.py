@@ -1,7 +1,6 @@
 """The `bth` cyclopts CLI, driven by cisternal's `wire()` — backlog #4702.
 
-This IS the shipped `bth` binary (`[project.scripts]`'s `bth = "bathos.
-cli_cyclopts:app"`, cut over from the old Typer app in `bathos.cli` once
+This IS the app behind the shipped `bth` binary (`bathos.entry:main`, cut over from the old Typer app in `bathos.cli` once
 every one of the 78 original Typer commands had a cyclopts equivalent here —
 see the Milestone 2 scope doc in `.praxia/docs/plans/` for the full
 migration history). It started life as a preview entry point (`bth-preview`,
@@ -6611,4 +6610,7 @@ def parity_history_diff_cmd(
 
 
 if __name__ == "__main__":
+    from bathos.remote_exec import refuse_on_login_node
+
+    refuse_on_login_node(sys.argv[1:])
     app()

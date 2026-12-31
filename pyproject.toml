@@ -113,8 +113,8 @@ Repository = "https://github.com/mariellerossi/bathos.git"
 "Bug Tracker" = "https://github.com/mariellerossi/bathos/issues"
 
 [project.scripts]
-bth = "bathos.cli_cyclopts:app"
-bth-mcp = "bathos.mcp:mcp_server"
+bth = "bathos.entry:main"
+bth-mcp = "bathos.entry:mcp_main"
 # PreToolUse backstop (`.praxia/manifest.toml` hook_specs): stdlib-only, so it skips bathos startup.
 bth-preflight-hook = "bathos.hooks.preflight_hook:main"
 bth-session-start-hook = "bathos.hooks.session_start_hook:main"
