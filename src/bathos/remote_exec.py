@@ -27,6 +27,11 @@ _LIMIT_SH = (
     f'if command -v timeout >/dev/null 2>&1; then exec timeout -k {_KILL_AFTER_S} "$1" sh -c "$2"; fi; '
     'exec sh -c "$2"'
 )
+# Same, but interrupts first and waits. The trap keeps this shell until the command has saved.
+_INTERRUPT_SH = (
+    "if command -v timeout >/dev/null 2>&1; then "
+    'exec timeout -s INT -k "$3" "$1" sh -c "trap : INT; $2"; fi; exec sh -c "$2"'
+)
 _REFUSE_SH = (
     "h=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]'); "
     'case "${h%%.*}" in '
@@ -62,20 +67,25 @@ def refuse_on_login_node(argv: Sequence[str]) -> None:
         f"bth does not run on a cluster login node ({host}).\n"
         "  Look up runs: `bth sync --machine <cluster>` on your own machine, then `bth find` there.\n"
         "  Run something here: `bth submit` from your own machine, or\n"
-        '    myxcel submit-job <cluster> <project> --preset quicktest --command "bth ..."',
+        '    myxcel submit-job <cluster> <project> --preset quicktest --command "bth run ..."\n'
+        "  But do not look up runs in a job: jobs never refresh the run index, so newer runs are missing.",
         file=sys.stderr,
     )
     raise SystemExit(LOGIN_NODE_EXIT)
 
 
-def remote_command(command: str, *, limit_s: int, refuse_login_node: bool = True) -> str:
+def remote_command(
+    command: str, *, limit_s: int, refuse_login_node: bool = True, save_s: int = 0
+) -> str:
     """*command* for `ssh <host>`, ended with all its children after *limit_s* seconds.
 
     Killing the local ssh does not end the remote command (debt 4701), so the limit has to be there.
     Exits `LOGIN_NODE_EXIT` without running *command* when *refuse_login_node* and the host is one.
+    With *save_s*, the limit is an interrupt (as from Ctrl-C) with that long to save before the kill.
     """
-    script = (_REFUSE_SH if refuse_login_node else "") + _LIMIT_SH
-    return shlex.join(["sh", "-c", script, "bth-remote", str(limit_s), command])
+    script = (_REFUSE_SH if refuse_login_node else "") + (_INTERRUPT_SH if save_s else _LIMIT_SH)
+    args = [str(limit_s), command, *([str(save_s)] if save_s else [])]
+    return shlex.join(["sh", "-c", script, "bth-remote", *args])
 
 
 def run_bounded(

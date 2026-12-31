@@ -130,6 +130,42 @@ def test_remote_limit_ends_the_children_too(tmp_path):
     pytest.fail("the child is still running")
 
 
+def test_an_interrupted_command_may_finish_saving(tmp_path):
+    """`bth run` records a run as killed on SIGINT only, and needs a moment for it."""
+    saved = tmp_path / "saved"
+    prog = (
+        "import pathlib, time\n"
+        "try: time.sleep(30)\n"
+        "except KeyboardInterrupt:\n"
+        "    time.sleep(1)\n"
+        f"    pathlib.Path({str(saved)!r}).touch()\n"
+    )
+    command = f"cd / && A=1 {shlex.join([sys.executable, '-c', prog])}"
+    proc = subprocess.run(
+        ["sh", "-c", remote_command(command, limit_s=2, save_s=20)], timeout=60, check=False
+    )
+    assert proc.returncode == 124
+    assert saved.exists(), "returned before the command had saved"
+
+
+def test_a_command_that_ignores_the_interrupt_is_killed():
+    start = time.monotonic()
+    proc = subprocess.run(
+        ["sh", "-c", remote_command("trap '' INT; sleep 60", limit_s=1, save_s=1)],
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert time.monotonic() - start < 15
+
+
+def test_the_remote_run_gets_time_to_save_before_ssh_gives_up():
+    from bathos import remote_run
+
+    assert remote_run._RUN_SAVE_S >= 60
+    assert remote_run._RUN_LIMIT_S + remote_run._RUN_SAVE_S < remote_run._RUN_TIMEOUT_S
+
+
 def test_run_bounded_turns_a_timeout_into_a_message():
     with pytest.raises(RuntimeError, match=r"listing runs timed out after 1 s\. Try again\."):
         run_bounded(["sleep", "30"], timeout=1, what="listing runs", hint="Try again.")
@@ -160,6 +196,7 @@ def test_bth_refuses_before_loading_bathos(tmp_path):
     assert proc.returncode == LOGIN_NODE_EXIT
     assert "login node" in proc.stderr
     assert "myxcel submit-job" in proc.stderr
+    assert "do not look up runs in a job" in proc.stderr
     assert proc.stdout.strip() == "light"
     assert not (tmp_path / ".bth").exists()
 

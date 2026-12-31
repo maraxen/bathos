@@ -31,6 +31,7 @@ from bathos.mcp import (
 from bathos.mcp_auth import get_or_create_token
 from bathos.output_tiers.reference import PHASE_RUN_END, hash_file
 from bathos.query import get_run, latest_import_receipt, run_sql
+from bathos.remote_exec import LOGIN_NODE_EXIT
 from bathos.run_bundle import export_run_bundle
 from bathos.runlog.envelope import build_envelope
 from bathos.runlog.ingest import run_ingest
@@ -1088,3 +1089,128 @@ def test_mirror_fallback_goes_on_past_a_run_that_cannot_be_pulled(tmp_path: Path
     assert [f["run_id"] for f in res["failed"]] == [bad]
     assert bad in res["error"] and "missing locally" in res["error"]
     assert get_run(good, local_cat) is not None and get_run(bad, local_cat) is None
+
+
+# ---------------------------------------------------------------------------
+# The copied log is the normal route for a login node (PR 306 review)
+# ---------------------------------------------------------------------------
+
+_TS = "2026-11-25T10:00:00.000000Z"
+
+
+class _LogOnlyRemote:
+    """A cluster whose login node refuses bth. ``home`` stands for its ``~/.bth``."""
+
+    def __init__(self, tmp_path: Path):
+        self.home = tmp_path / "remote_dot_bth"
+        self.fail_after: int | None = None  # files copied before a copy breaks off
+        self.copied: list[str] = []
+        self.local_repo = make_git_repo(tmp_path / "local_repo")
+        self.catalog = tmp_path / "local_cat"
+        _init_log_catalog(self.catalog)
+        self.pid = "11111111-0000-4000-8000-00000000000a"
+        (self.local_repo / ".bth.toml").write_text(
+            f'[project]\nslug = "mine"\nid = "{self.pid}"\n', encoding="utf-8"
+        )
+        register_main_root(self.local_repo)
+        self.source = make_git_repo(tmp_path / "source_repo")
+
+    def add_run(self, run_id: str, *, slug: str = "mine", pid: str = "") -> Path:
+        pid = pid or self.pid
+        _write_run_seg(
+            repo=self.source, slug=slug, pid=pid, run_id=run_id, ts_start=_TS, ts_end=_TS
+        )
+        dest = self.home / "log-mirror" / pid / f"{run_id}.jsonl"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        (seg,) = (self.source / ".bth" / "log").glob("*.jsonl")
+        return Path(shutil.move(seg, dest))
+
+    def ssh(self, argv, **_kwargs):
+        if f"exit {LOGIN_NODE_EXIT}" in argv[-1]:
+            return subprocess.CompletedProcess(argv, LOGIN_NODE_EXIT, stdout="", stderr="")
+        found = "exists\n" if "log-mirror" in argv[-1] else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=found, stderr="")
+
+    def copy(self, _host, src, dest):
+        """Like ``rsync -aP``: skips files that are already there."""
+        root = self.home / src.removeprefix("~/.bth/")
+        if not src.startswith("~/.bth/") or not root.is_dir():
+            raise RuntimeError("No such file or directory")
+        done = 0
+        for path in sorted(root.rglob("*.jsonl")):
+            target = Path(dest) / path.relative_to(root)
+            if target.exists():
+                continue
+            if self.fail_after is not None and done >= self.fail_after:
+                raise RuntimeError("timed out after 900s")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            self.copied.append(path.name)
+            done += 1
+
+    def pull(self, **kwargs):
+        config = ProjectConfig(
+            slug="mine",
+            root=self.local_repo,
+            remotes={"engaging": {"host": "engaging", "remote_root": "~/projects/mine"}},
+        )
+        with (
+            patch("bathos.sync.subprocess.run", side_effect=self.ssh),
+            patch("bathos.cluster.pull_path", side_effect=self.copy),
+        ):
+            return selective_pull_runs(
+                "engaging",
+                config,
+                self.catalog,
+                project_root=self.local_repo,
+                allow_missing_sidecar=True,
+                **kwargs,
+            )
+
+
+_RUN_A = "aaaa0001-0000-4000-8000-000000000001"
+_RUN_B = "bbbb0002-0000-4000-8000-000000000002"
+
+
+@pytest.mark.parametrize("newline", ["", "\n"], ids=["being-written", "damaged"])
+def test_a_bad_line_in_the_copied_log_does_not_block_other_runs(tmp_path: Path, newline: str):
+    remote = _LogOnlyRemote(tmp_path)
+    seg = remote.add_run(_RUN_A)
+    remote.add_run(_RUN_B)
+    with seg.open("a", encoding="utf-8") as fh:
+        fh.write('{"v": 1, "kind": "run.fini' + newline)
+
+    res = remote.pull(since="2026-11-01")
+
+    assert res["ok"] is True
+    assert sorted(res["matched_runs"]) == [_RUN_A, _RUN_B]
+    told = [w for w in res["warnings"] if seg.name in w]
+    # A line still being written is normal; a finished line that cannot be read is not.
+    assert len(told) == (1 if newline else 0)
+
+
+def test_without_a_project_the_copied_log_covers_every_project(tmp_path: Path):
+    remote = _LogOnlyRemote(tmp_path)
+    remote.add_run(_RUN_A)
+    remote.add_run(_RUN_B, slug="other", pid="22222222-0000-4000-8000-00000000000b")
+
+    assert remote.pull(run_ids=[_RUN_B[:8]], dry_run=True)["matched_runs"] == [_RUN_B]
+    assert remote.pull(since="2026-11-01", dry_run=True)["matched_runs"] == [_RUN_A, _RUN_B]
+    only = remote.pull(since="2026-11-01", project="mine", dry_run=True)
+    assert only["matched_runs"] == [_RUN_A]
+
+
+def test_a_retry_continues_an_interrupted_log_copy(tmp_path: Path):
+    remote = _LogOnlyRemote(tmp_path)
+    remote.add_run(_RUN_A)
+    remote.add_run(_RUN_B)
+    remote.fail_after = 1
+    with pytest.raises(RuntimeError, match="continues"):
+        remote.pull(since="2026-11-01")
+
+    res = remote.pull(since="2026-11-01")
+
+    assert sorted(res["matched_runs"]) == [_RUN_A, _RUN_B]
+    assert remote.copied == [f"{_RUN_A}.jsonl", f"{_RUN_B}.jsonl"], "copied a file twice"
+    tmp_root = Path.home() / ".bth" / "tmp"
+    assert [p for p in tmp_root.iterdir() if p.is_dir()] == [], "the copy was not removed"

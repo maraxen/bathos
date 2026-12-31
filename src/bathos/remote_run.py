@@ -65,7 +65,8 @@ from bathos.sidecar import Sidecar, SidecarError, parse_sidecar
 from bathos.workspace import resolve_workspace
 
 _RUN_TIMEOUT_S = 86400
-_RUN_LIMIT_S = _RUN_TIMEOUT_S - 10
+_RUN_SAVE_S = 120  # `bth run` records the run as killed in this time
+_RUN_LIMIT_S = _RUN_TIMEOUT_S - _RUN_SAVE_S - 30
 _SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 _REMOTE_PREFLIGHT_PY = r"""
@@ -723,7 +724,11 @@ def launch_remote_run(
     started = time.monotonic()
     try:
         run_proc = subprocess.run(
-            [*_SSH_BASE, host, remote_command(remote_shell, limit_s=_RUN_LIMIT_S)],
+            [
+                *_SSH_BASE,
+                host,
+                remote_command(remote_shell, limit_s=_RUN_LIMIT_S, save_s=_RUN_SAVE_S),
+            ],
             capture_output=True,
             text=True,
             timeout=_RUN_TIMEOUT_S,
@@ -744,8 +749,8 @@ def launch_remote_run(
         )
 
     remote_exit_code = int(run_proc.returncode)
-    # A script can exit 124 by itself, so the time decides too.
-    if remote_exit_code == REMOTE_TIMEOUT_EXIT and time.monotonic() - started >= _RUN_LIMIT_S:
+    # 137: killed because it did not end in time. A script can exit with either, so the time decides too.
+    if remote_exit_code in (REMOTE_TIMEOUT_EXIT, 137) and time.monotonic() - started >= _RUN_LIMIT_S:
         print(
             f"bathos: run {run_id} was stopped on {host} at the limit of "
             f"{_RUN_TIMEOUT_S // 3600} h for --bth-on-remote.",
