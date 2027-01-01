@@ -334,5 +334,77 @@ def test_a_held_cell_counts_when_precision_sets_the_levels_again(
         "parity_mode": "confirmatory",
     }  # fmt: skip
     fn(**kwargs)
-    assert cells[0]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+    # Both the held cell and the one that failed its qualification count.
+    assert cells[0]["metric_values"]["alpha_adjusted"] == pytest.approx(0.05 / 3)
     assert cells[1]["verdict"] == held and "added_later" in cells[1]["flags"]
+
+
+def _holm_cells(*rest: tuple[str, list[str], dict[str, int]]) -> list[dict[str, Any]]:
+    """Cell a, 30 of 30, and one cell per (verdict, flags, counts)."""
+    counts = {"total": 30, "agreeing": 30, "missing": 0, "crashed": 0}
+    base = {"use_id": "u", "declared_kind": "behavioural", "metric_values": {}}
+    return [
+        {**base, "cell_id": f"c{i}", "verdict": v, "flags": f, "input_counts": {**counts, **n}}
+        for i, (v, f, n) in enumerate([("pass", [], {}), *rest])
+    ]
+
+
+_HOLM_USE = {"id": "u", "parity_kind": "behavioural", "multiplicity": "holm", "threshold": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("other", "level"),
+    [
+        (("pass", ["ordering_other_version"], {}), 0.025),
+        (("inconclusive", ["statistic_undefined"], {}), 0.025),
+        (("fail", ["kind_shortfall", "pooled_run_failure"], {"agreeing": 2}), 0.025),
+        (("inconclusive", ["judgement_missing"], {}), 0.025),
+        (("inconclusive", [], {"crashed": 1}), 0.025),
+        (("contested", [], {}), 0.025),
+        (("inconclusive", ["run_failed"], {"total": 0, "agreeing": 0}), 0.025),
+        (("not_run", [], {"total": 0, "agreeing": 0}), None),
+        (("waived", [], {}), None),
+    ],
+)
+def test_every_graded_cell_counts_in_the_holm_family(other: Any, level: float | None) -> None:
+    cells = _holm_cells(other)
+    apply_holm_multiplicity_to_cells(cells, {"u": _HOLM_USE}, {})
+    assert cells[0]["metric_values"].get("alpha_adjusted") == (level and pytest.approx(level))
+    assert cells[1]["verdict"] == other[0] and set(other[1]) <= {*cells[1]["flags"], "kind_shortfall"}
+
+
+def test_flags_of_an_amended_record_do_not_switch_holm_off() -> None:
+    # 17 of 20 agree: enough against 0.6 at level 0.05, not at 0.025.
+    use = {**_HOLM_USE, "threshold": 0.62}
+    near = ("pass", ["ordering_other_version"], {"total": 20, "agreeing": 17})
+    cells = _holm_cells(near, near)[1:]
+    apply_holm_multiplicity_to_cells(cells, {"u": use}, {})
+    assert [c["verdict"] for c in cells] == ["inconclusive"] * 2
+    assert all(c["flags"] == ["ordering_other_version"] for c in cells)
+
+
+def test_a_kept_cell_keeps_its_row_and_its_place() -> None:
+    cells = _holm_cells(("pass", [], {}), ("pass", [], {}))
+    apply_holm_multiplicity_to_cells(cells, {"u": _HOLM_USE}, {})
+    want = [c["metric_values"]["alpha_adjusted"] for c in cells]
+    again = _holm_cells(("pass", [], {}), ("pass", [], {}))
+    for kept in range(3):
+        again = _holm_cells(("pass", [], {}), ("pass", [], {}))
+        again[kept] = before = dict(cells[kept])
+        apply_holm_multiplicity_to_cells(
+            again, {"u": _HOLM_USE}, {}, kept_cell_ids={before["cell_id"]}
+        )
+        assert again[kept] == cells[kept]
+        assert sorted(c["metric_values"]["alpha_adjusted"] for c in again) == sorted(want)
+
+
+def test_planned_cells_that_do_not_count_and_failed_are_named() -> None:
+    from bathos.parity.grader import _uncounted_cell_lines
+
+    row = {"cell_id": "a" * 16, "data_tier": "toy", "verdict": "fail", "counted": False}
+    decl = {"parity": {"badge_min_tier": "production_shape"}}
+    (line,) = _uncounted_cell_lines([row, {**row, "verdict": "pass"}], decl)
+    assert "1 failed (`aaaaaaaaaaaa`)" in line and "below `badge_min_tier`" in line
+    (line,) = _uncounted_cell_lines([{**row, "data_tier": "production_shape"}] * 2, decl)
+    assert "are not counted" in line and "registered as exploratory" in line
+    assert not _uncounted_cell_lines([{**row, "counted": True}, {**row, "verdict": "not_run"}], decl)

@@ -75,8 +75,6 @@ from bathos.parity.npy_stdlib import (
     decode_npz,
     encode_npz,
 )
-from bathos.parity.output_form import SHAPE_MISMATCH_FLAG
-from bathos.parity.own_path import MIXED_READ_FLAG
 from bathos.parity.raised_calls import is_listed_rejection, listed_rejections
 from bathos.parity.run_order import basis_started_first
 from bathos.parity.schema import (
@@ -127,7 +125,6 @@ _CORRELATION_METRIC_ALIASES = frozenset(CORRELATION_RANK_METRICS) | frozenset(
     {"compare_pearson", "compare_spearman", "compare_kendall", "compare_association"}
 )
 _DEFAULT_FLOOR_MULTIPLE = 4.0
-_HOLM_NON_BLOCKING_FLAGS = frozenset({"kind_shortfall"})
 _PLUGIN_ENV_ALLOWLIST = (
     "PATH",
     "HOME",
@@ -1041,9 +1038,6 @@ def validate_arrays_for_kind(
 
 
 STORED_MASK_FLAG = "stored_mask_not_applied"
-#: Such a cell never passes, but counts in the Holm family: leaving it out would loosen the level
-#: for the other cells of the use.
-HOLM_HELD_FLAGS = frozenset({STORED_MASK_FLAG, MIXED_READ_FLAG, SHAPE_MISMATCH_FLAG})
 # mask, masks, mask_1, x_mask, pad.mask; not masked_scores or mask_ratio.
 _MASK_NAME = re.compile(r"(^|[._-])masks?([._-]?\d+)?$", re.IGNORECASE)
 
@@ -1815,6 +1809,11 @@ def _sealed_dump_has_f64_arm(manifest: Mapping[str, Any], arrays: Mapping[str, A
     return False
 
 
+def _without_arrays(measured: Mapping[str, Any]) -> dict[str, Any]:
+    """What the floor cache keeps: a decoded dump per cell filled the memory (debt 4777)."""
+    return {key: value for key, value in measured.items() if key != "arrays"}
+
+
 def _measure_ref_arm_floor_from_dump(
     store: ParityStore,
     *,
@@ -2299,7 +2298,7 @@ def evaluate_g11_cell_tolerances(
             # Neither basis_evidence/<run_id>.json nor sealed_dump.v1 exists -> fail closed!
             return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
         if floor_cache is not None:
-            floor_cache[cache_key] = measured
+            floor_cache[cache_key] = _without_arrays(measured)
 
     if not measured.get("has_f64_arm"):
         return {"verdict": "fail", "flags": ["basis_insufficient"], "floor": None}
@@ -2413,7 +2412,7 @@ def resolve_precision_amplification(
                 "error": err_s,
             }
         if floor_cache is not None:
-            floor_cache[cache_key] = measured
+            floor_cache[cache_key] = _without_arrays(measured)
 
     if not measured.get("has_f64_arm"):
         return {
@@ -4181,6 +4180,32 @@ def _recompute_cell_at_alpha(
     }
 
 
+#: Cells that nobody measured, or that a person took out: no test, so not in the family.
+_HOLM_NOT_TESTED = frozenset({"not_run", "not_covered", "waived"})
+
+
+def _holm_fixed(cell: Mapping[str, Any]) -> bool:
+    """Whether *cell* counts in the family but no level can make it pass.
+
+    A flag holds a cell back, and never makes the level of the others easier (owner, 2026-12-31).
+    """
+    verdict = str(cell.get("verdict", ""))
+    counts = cell.get("input_counts") or {}
+    if verdict == "pass":
+        return False
+    if verdict != "inconclusive" or int(counts.get("crashed", 0)) or int(counts.get("missing", 0)):
+        return True
+    return not set(cell.get("flags") or ()) <= {"kind_shortfall"}
+
+
+def _holm_index(cell: Mapping[str, Any], base_alpha: float, m: int) -> int:
+    """The place in the order that the stored level of a kept cell stands for."""
+    level = (cell.get("metric_values") or {}).get("alpha_adjusted")
+    if not isinstance(level, (int, float)) or not 0 < level <= base_alpha:
+        return m
+    return max(0, m - round(base_alpha / level))
+
+
 def apply_holm_multiplicity_to_cells(
     cells: list[dict[str, Any]],
     uses_by_id: Mapping[str, Mapping[str, Any]],
@@ -4198,28 +4223,17 @@ def apply_holm_multiplicity_to_cells(
     loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
     record_id: str = "",
     parity_mode: str = "confirmatory",
+    kept_cell_ids: Collection[str] = (),
 ) -> None:
-    """Apply step-down Holm adjustment in-place per use_id where multiplicity == 'holm'."""
+    """Apply step-down Holm adjustment in-place per use_id where multiplicity == 'holm'.
+
+    Every graded cell of the use counts, whatever its flags. *kept_cell_ids* are cells whose
+    evidence was withheld: they keep their stored row and its place in the order.
+    """
     groups: dict[str, list[dict[str, Any]]] = {}
     group_uses: dict[str, Mapping[str, Any]] = {}
     for cell in cells:
-        verdict = str(cell.get("verdict", ""))
-        flags = list(cell.get("flags") or [])
-        held = not HOLM_HELD_FLAGS.isdisjoint(flags)
-        if not held and any(f not in _HOLM_NON_BLOCKING_FLAGS for f in flags):
-            continue
-        # A held cell counts whatever harmless flags it has beside the one that holds it.
-        counted = {"kind_shortfall"}
-        if held:
-            counted |= {"pooled_run_failure"} | _HOLM_NON_BLOCKING_FLAGS
-        if verdict not in {"pass", "inconclusive"} and not (
-            verdict == "fail" and set(flags) - HOLM_HELD_FLAGS <= counted
-        ):
-            # A measured kind_shortfall failure belongs to the tested Holm family size m,
-            # though _recompute_cell_at_alpha refuses to recompute or upgrade any fail cell.
-            continue
-        counts = cell.get("input_counts") or {}
-        if int(counts.get("crashed", 0)) != 0 or int(counts.get("missing", 0)) != 0:
+        if str(cell.get("verdict", "")) in _HOLM_NOT_TESTED:
             continue
         cid = str(cell.get("cell_id", ""))
         uid = str(cell.get("use_id", ""))
@@ -4229,15 +4243,8 @@ def apply_holm_multiplicity_to_cells(
         kind = str(cell.get("declared_kind", ""))
         if kind not in {"behavioural", "association", "distributional"}:
             continue
-        if kind == "behavioural":
-            if (_threshold_scalar(use) or 1.0) >= 1.0:
-                continue
-            if int(counts.get("total", 0)) < 1:
-                continue
-        elif not held:
-            raw_pair = raw_pairs_by_cell_id.get(cid)
-            if not raw_pair or not raw_pair[0] or not raw_pair[1]:
-                continue
+        if kind == "behavioural" and (_threshold_scalar(use) or 1.0) >= 1.0:
+            continue  # every input must agree: no level is involved
         eff_uid = str(use.get("id") or uid)
         group_uses[eff_uid] = use
         groups.setdefault(eff_uid, []).append(cell)
@@ -4250,15 +4257,15 @@ def apply_holm_multiplicity_to_cells(
             continue
 
         def _sort_key(c: dict[str, Any]) -> float:
-            if not HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
-                return math.inf  # last, and never recomputed
-            if str(c.get("verdict", "")) == "fail":
-                return 1.0
+            if _holm_fixed(c):
+                return math.inf
             cid = str(c["cell_id"])
             if p_values_by_cell_id and cid in p_values_by_cell_id:
                 return float(p_values_by_cell_id[cid])
             if c.get("declared_kind") == "behavioural":
                 cnt = c.get("input_counts") or {}
+                if int(cnt.get("total", 0)) < 1:
+                    return 1.0
                 thr = float(_threshold_scalar(use) or 1.0)
                 return (
                     clopper_pearson_p_value(
@@ -4273,18 +4280,13 @@ def apply_holm_multiplicity_to_cells(
             p_raw = mv.get("p_value")
             return float(p_raw) if p_raw is not None else 1.0
 
-        ordered = sorted(group, key=_sort_key)
-        stop_idx = m
-        for i, c in enumerate(ordered):
-            if not HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
-                break
-            alpha_i = base_alpha / float(m - i)
-            cid = str(c["cell_id"])
+        def _at_level(c: dict[str, Any], alpha: float) -> bool:
+            """Judge *c* at *alpha* in place; whether it passes."""
             upd = _recompute_cell_at_alpha(
                 c,
                 use,
-                alpha_i,
-                raw_pairs_by_cell_id.get(cid),
+                alpha,
+                raw_pairs_by_cell_id.get(str(c["cell_id"])),
                 evidence_script_paths=evidence_script_paths,
                 evidence_script_shas=evidence_script_shas,
                 record_root=record_root,
@@ -4296,36 +4298,34 @@ def apply_holm_multiplicity_to_cells(
                 record_id=record_id,
                 parity_mode=parity_mode,
             )
-            if upd.get("verdict") == "pass":
-                c.update(upd)
-            else:
-                stop_idx = i
-                break
+            if not upd and c.get("verdict") == "pass":
+                # A pass at the unadjusted level that cannot be judged at the adjusted one.
+                upd = {
+                    "verdict": "inconclusive",
+                    "flags": sorted({*(c.get("flags") or ()), "statistic_undefined"}),
+                    "achieved_kinds": [],
+                }
+            c.update(upd)
+            return c.get("verdict") == "pass"
 
-        if stop_idx < m:
-            alpha_stop = base_alpha / float(m - stop_idx)
-            for c in ordered[stop_idx:]:
-                if not HOLM_HELD_FLAGS.isdisjoint(c.get("flags") or ()):
-                    continue
-                cid = str(c["cell_id"])
-                upd = _recompute_cell_at_alpha(
-                    c,
-                    use,
-                    alpha_stop,
-                    raw_pairs_by_cell_id.get(cid),
-                    evidence_script_paths=evidence_script_paths,
-                    evidence_script_shas=evidence_script_shas,
-                    record_root=record_root,
-                    store=store,
-                    prefer_cas_metrics=prefer_cas_metrics,
-                    target_repo_roots=target_repo_roots,
-                    reference_repo_roots=reference_repo_roots,
-                    loaded_files=loaded_files,
-                    record_id=record_id,
-                    parity_mode=parity_mode,
-                )
-                if upd:
-                    c.update(upd)
+        kept = [c for c in group if str(c.get("cell_id", "")) in kept_cell_ids]
+        ordered = sorted((c for c in group if c not in kept), key=_sort_key)
+        for c in sorted(kept, key=lambda c: _holm_index(c, base_alpha, m)):
+            ordered.insert(_holm_index(c, base_alpha, m), c)
+
+        alpha = base_alpha / float(m)
+        stopped = False
+        for i, c in enumerate(ordered):
+            if not stopped:
+                alpha = base_alpha / float(m - i)
+            if c in kept:
+                passed = c.get("verdict") == "pass"
+            elif _holm_fixed(c):
+                passed = False
+            else:
+                passed = _at_level(c, alpha)
+            # After the first cell that does not pass, the level stays.
+            stopped = stopped or not passed
 
 
 # ---------------------------------------------------------------------------

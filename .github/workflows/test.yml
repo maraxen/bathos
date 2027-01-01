@@ -85,7 +85,7 @@ jobs:
     needs: preflight
     if: ${{ !cancelled() && needs.preflight.outputs.already_tested != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:

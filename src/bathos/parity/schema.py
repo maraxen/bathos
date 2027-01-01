@@ -2274,10 +2274,15 @@ def _validate_shape_exceptions(
             issues.append(
                 ValidationIssue(f"{where}[{idx}]", "G01_VALUE", f"unknown key(s) {unknown}")
             )
-        if not all(str(entry.get(k) or "").isprintable() for k in ("output", "reason")):
+        if not all(
+            re.sub(r"\s", " ", str(entry.get(k) or "")).isprintable()
+            and len(str(entry.get(k) or "").splitlines()) <= 1
+            and "\t" not in str(entry.get(k) or "")
+            for k in ("output", "reason")
+        ):
             issues.append(
                 ValidationIssue(
-                    f"{where}[{idx}]", "G01_VALUE", "output and reason must each be one line of text"
+                    f"{where}[{idx}]", "G01_VALUE", "output and reason must each be one line of text without tabs or control characters"
                 )
             )
         output = str(entry.get("output"))

@@ -2353,7 +2353,7 @@ class TestPrecisionQualificationAndG26:
         by_cid = {c["cell_id"]: c for c in g.result["cells"]}
         assert by_cid[cid_gated]["verdict"] == "fail"
         assert "precision_qualification_failed" in by_cid[cid_gated]["flags"]
-        # Gated cell is excluded from Holm family -> non-gated sibling runs at alpha=0.05 (m=1) and passes!
-        assert by_cid[cid_sibling]["verdict"] == "pass"
+        # The failed cell still counts in the family, so the sibling is judged at 0.025.
+        assert by_cid[cid_sibling]["verdict"] == "inconclusive"
         assert by_cid[cid_sibling]["flags"] == []
-        assert by_cid[cid_sibling]["metric_values"]["alpha_adjusted"] == pytest.approx(0.05)
+        assert by_cid[cid_sibling]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)

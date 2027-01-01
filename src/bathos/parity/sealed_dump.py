@@ -724,8 +724,11 @@ def dump_commit_lines(store: ParityStore, reference: Mapping[str, Any]) -> list[
     held = str((producer if isinstance(producer, Mapping) else {}).get("upstream_commit") or "")
     declared = str((reference.get("identity") or {}).get("upstream_commit") or "")
     held, declared = held.strip().lower(), declared.strip().lower()
-    # A tag cannot be compared with a commit, and a date such as 20240101 is a tag.
-    if not all(re.fullmatch(r"(?!(19|20)\d{6}$)[0-9a-f]{7,64}", c) for c in (held, declared)):
+    # A tag cannot be compared with a commit. A short name that starts like a date, such as
+    # 20240101, is a tag.
+    if not all(
+        re.fullmatch(r"(?!(19|20)\d{5,12}[a-f]{0,3}$)[0-9a-f]{7,64}", c) for c in (held, declared)
+    ):
         return []
     if held.startswith(declared) or declared.startswith(held):
         return []
