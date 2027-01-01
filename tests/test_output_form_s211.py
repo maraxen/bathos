@@ -412,6 +412,18 @@ def test_stored_levels_that_holm_cannot_give_are_not_used(claimed: dict[str, Any
     assert cells[1]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
 
 
+def test_no_stored_level_gets_looser_after_a_cell_that_does_not_pass() -> None:
+    use = {**_HOLM_USE, "threshold": 0.62}
+    near = ("pass", [], {"total": 20, "agreeing": 17})
+    cells = _holm_cells(near, near)
+    claimed = {"c0": 0.05 / 3, "c1": 0.025, "c2": 0.05}
+    apply_holm_multiplicity_to_cells(
+        cells, {"u": use}, {}, stored_levels=claimed, kept_cell_ids={"c0"}
+    )
+    assert [c["verdict"] for c in cells[1:]] == ["inconclusive"] * 2
+    assert cells[2]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+
+
 def test_a_cell_that_only_holm_holds_back_says_so() -> None:
     from bathos.parity.headline import cell_problem_text
 

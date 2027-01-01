@@ -7560,7 +7560,7 @@ def _build_result_payload(
         *output_form_lines(evaluated_cells),
         *_uncounted_cell_lines(evaluated_cells, declaration),
         *(
-            f"that cell `{str(c['cell_id'])[:12]}` passes: it {why}."
+            f"that cell `{str(c['cell_id'])[:12]}` passes: {why}."
             for c, why in held_back_by_holm(evaluated_cells)
         ),
         *(

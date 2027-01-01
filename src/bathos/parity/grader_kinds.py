@@ -4344,7 +4344,7 @@ def apply_holm_multiplicity_to_cells(
                 c["metric_values"] = {
                     **(c.get("metric_values") or {}),
                     "reason": (
-                        f"passes at alpha {base_alpha:.3g} alone, but not at {alpha:.3g}, "
+                        f"its metric passes at alpha {base_alpha:.3g} alone, but not at {alpha:.3g}, "
                         f"{_HOLM_REASON} among the {m} graded cells of use {uid}"
                     ),
                 }
@@ -4352,10 +4352,16 @@ def apply_holm_multiplicity_to_cells(
 
         if any(str(c.get("cell_id", "")) in kept_cell_ids for c in group):
             levels = _stored_holm_levels(group, stored_levels or {}, base_alpha)
-            for c in group:
+            cap = base_alpha
+            strictest = base_alpha / float(m)
+            for c in sorted(group, key=lambda c: levels.get(str(c.get("cell_id", "")), strictest)):
                 cid = str(c.get("cell_id", ""))
-                if cid not in kept_cell_ids and not _holm_fixed(c):
-                    _at_level(c, levels.get(cid, base_alpha / float(m)))
+                if cid in kept_cell_ids or _holm_fixed(c):
+                    continue
+                level = min(cap, levels.get(cid, strictest))
+                # After a cell that does not pass, the level stays, whatever the result claims.
+                if not _at_level(c, level):
+                    cap = level
             continue
 
         ordered = sorted(group, key=_sort_key)
