@@ -968,10 +968,10 @@ ranges = [{ type = "ECOSYSTEM", events = [{ introduced = "0.2.0" }, { fixed = "0
     init_catalog(cat_dir)
 
     r1_id = "dddddddd-0000-0000-0000-000000000001"
-    _create_sample_run(cat_dir, r1_id, metadata={"aminx_version": "0.1.0"}, timestamp=datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC))
+    _create_sample_run(cat_dir, r1_id, metadata={"aminx_version": "0.1.0"}, timestamp=datetime(2099, 1, 1, 0, 0, 0, tzinfo=UTC))
 
     r2_id = "dddddddd-0000-0000-0000-000000000002"
-    _create_sample_run(cat_dir, r2_id, metadata={"aminx_version": "0.2.5"}, timestamp=datetime(2027, 1, 1, 1, 0, 0, tzinfo=UTC))
+    _create_sample_run(cat_dir, r2_id, metadata={"aminx_version": "0.2.5"}, timestamp=datetime(2099, 1, 1, 1, 0, 0, tzinfo=UTC))
     compact(cat_dir)
 
     db = duckdb.connect(str(cat_dir / "bathos.db"))

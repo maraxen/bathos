@@ -383,19 +383,44 @@ def test_flags_of_an_amended_record_do_not_switch_holm_off() -> None:
     assert all(c["flags"] == ["ordering_other_version"] for c in cells)
 
 
-def test_a_kept_cell_keeps_its_row_and_its_place() -> None:
-    cells = _holm_cells(("pass", [], {}), ("pass", [], {}))
-    apply_holm_multiplicity_to_cells(cells, {"u": _HOLM_USE}, {})
-    want = [c["metric_values"]["alpha_adjusted"] for c in cells]
-    again = _holm_cells(("pass", [], {}), ("pass", [], {}))
+def test_a_kept_cell_keeps_its_row_and_the_others_their_level() -> None:
+    use = {**_HOLM_USE, "threshold": 0.62}
+    near = ("pass", [], {"total": 20, "agreeing": 17})
+    first = _holm_cells(("pass", [], {}), near)
+    apply_holm_multiplicity_to_cells(first, {"u": use}, {})
+    levels = {c["cell_id"]: c["metric_values"]["alpha_adjusted"] for c in first}
     for kept in range(3):
-        again = _holm_cells(("pass", [], {}), ("pass", [], {}))
-        again[kept] = before = dict(cells[kept])
+        again = _holm_cells(("pass", [], {}), near)
+        # A later rule changed the stored row. That says nothing about its place.
+        again[kept] = {**first[kept], "verdict": "inconclusive"}
+        before = dict(again[kept])
         apply_holm_multiplicity_to_cells(
-            again, {"u": _HOLM_USE}, {}, kept_cell_ids={before["cell_id"]}
+            again, {"u": use}, {}, stored_levels=levels, kept_cell_ids={before["cell_id"]}
         )
-        assert again[kept] == cells[kept]
-        assert sorted(c["metric_values"]["alpha_adjusted"] for c in again) == sorted(want)
+        assert again[kept] == before
+        assert [c for i, c in enumerate(again) if i != kept] == [
+            c for i, c in enumerate(first) if i != kept
+        ]
+
+
+@pytest.mark.parametrize("claimed", [{"c0": 0.05, "c1": 0.05}, {"c1": 0.9}, {"c1": True}, {}])
+def test_stored_levels_that_holm_cannot_give_are_not_used(claimed: dict[str, Any]) -> None:
+    cells = _holm_cells(("pass", [], {}))
+    apply_holm_multiplicity_to_cells(
+        cells, {"u": _HOLM_USE}, {}, stored_levels=claimed, kept_cell_ids={"c0"}
+    )
+    assert cells[1]["metric_values"]["alpha_adjusted"] == pytest.approx(0.025)
+
+
+def test_a_cell_that_only_holm_holds_back_says_so() -> None:
+    from bathos.parity.headline import cell_problem_text
+
+    near = ("pass", [], {"total": 20, "agreeing": 17})
+    cells = _holm_cells(near, near)[1:]
+    apply_holm_multiplicity_to_cells(cells, {"u": {**_HOLM_USE, "threshold": 0.62}}, {})
+    for cell in cells:
+        assert "alone, but not at 0.025" in cell["metric_values"]["reason"]
+        assert "holm" in cell_problem_text(cell)
 
 
 def test_planned_cells_that_do_not_count_and_failed_are_named() -> None:
@@ -407,4 +432,6 @@ def test_planned_cells_that_do_not_count_and_failed_are_named() -> None:
     assert "1 failed (`aaaaaaaaaaaa`)" in line and "below `badge_min_tier`" in line
     (line,) = _uncounted_cell_lines([{**row, "data_tier": "production_shape"}] * 2, decl)
     assert "are not counted" in line and "registered as exploratory" in line
-    assert not _uncounted_cell_lines([{**row, "counted": True}, {**row, "verdict": "not_run"}], decl)
+    assert not _uncounted_cell_lines([{**row, "counted": True}, {**row, "verdict": "pass"}], decl)
+    (line,) = _uncounted_cell_lines([{**row, "verdict": "not_run"}], decl)
+    assert "1 not run" in line

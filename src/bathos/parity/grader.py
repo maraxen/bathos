@@ -180,6 +180,7 @@ from bathos.parity.grader_kinds import (
     evaluate_g11_cell_tolerances,
     evaluate_non_exact_kind,
     has_valid_input_transform,
+    held_back_by_holm,
     is_agreement_approximate_use,
     pool_arrays_for_use,
     resolve_decision_fn,
@@ -5518,6 +5519,7 @@ def _apply_precision_qualification_and_reconcile_holm(
     reference_repo_roots: Sequence[str | Path],
     loaded_files: Sequence[Mapping[str, Any]],
     record_id: str,
+    stored_levels: Mapping[str, Any] | None = None,
 ) -> None:
     """Run precision qualification after G06/G07/G21/G23/G26 and recompute Holm siblings if needed."""
     pre_qual_flags = {
@@ -5594,6 +5596,7 @@ def _apply_precision_qualification_and_reconcile_holm(
             loaded_files=loaded_files,
             record_id=record_id,
             parity_mode=parity_mode,
+            stored_levels=stored_levels,
             kept_cell_ids=skipped_cids,
         )
 
@@ -6383,6 +6386,10 @@ def _build_result_payload(
         uses_by_id,
         effective_uses_by_cell_id,
     )
+    stored_levels = {
+        cid: (c.get("metric_values") or {}).get("alpha_adjusted")
+        for cid, c in stored_cells_by_id.items()
+    }
     apply_holm_multiplicity_to_cells(
         evaluated_cells,
         uses_by_id,
@@ -6399,6 +6406,7 @@ def _build_result_payload(
         loaded_files=all_loaded_files,
         record_id=record_id,
         parity_mode=parity_mode_str,
+        stored_levels=stored_levels,
         kept_cell_ids=skipped_cids_local,
     )
     nc_loaded_files_by_run: dict[str, Mapping[str, Any]] = {}
@@ -6741,6 +6749,7 @@ def _build_result_payload(
         reference_repo_roots=reference_repo_roots,
         loaded_files=all_loaded_files,
         record_id=record_id,
+        stored_levels=stored_levels,
     )
 
     effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
@@ -7515,7 +7524,8 @@ def _build_result_payload(
     if nc_problems:
         payload["negative_control_problems"] = nc_problems
     if nc_untied:
-        payload["negative_controls_untied"] = nc_untied
+        # Sorted: with withheld evidence the cells are replayed in another order.
+        payload["negative_controls_untied"] = sorted(nc_untied, key=lambda p: sorted(p.items()))
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:
@@ -7546,6 +7556,10 @@ def _build_result_payload(
         *dict.fromkeys(tier_notes),
         *output_form_lines(evaluated_cells),
         *_uncounted_cell_lines(evaluated_cells, declaration),
+        *(
+            f"that cell `{str(c['cell_id'])[:12]}` passes: it {why}."
+            for c, why in held_back_by_holm(evaluated_cells)
+        ),
         *(
             dump_commit_lines(store, resolve_authoritative_reference(declaration))
             if declaration.get("reference")
@@ -7590,15 +7604,20 @@ def _uncounted_cell_lines(
     cells: Sequence[Mapping[str, Any]], declaration: Mapping[str, Any]
 ) -> list[str]:
     """That planned cells which the headline leaves out did not pass, one line per data tier."""
+    said = {
+        "fail": "failed",
+        "inconclusive": "came out inconclusive",
+        "contested": "contested",
+        "not_run": "not run",
+    }
     found: dict[tuple[str, str], list[str]] = {}
     for cell in cells:
         verdict = str(cell.get("verdict"))
-        if cell.get("counted") is False and verdict in ("fail", "inconclusive", "contested"):
+        if cell.get("counted") is False and verdict in said:
             found.setdefault((str(cell.get("data_tier")), verdict), []).append(
                 str(cell.get("cell_id"))[:12]
             )
     least = str((declaration.get("parity") or {}).get("badge_min_tier", "production_shape"))
-    said = {"fail": "failed", "inconclusive": "came out inconclusive", "contested": "is contested"}
     lines = []
     for (tier, verdict), ids in sorted(found.items()):
         named = ", ".join(f"`{i}`" for i in ids[:3]) + (

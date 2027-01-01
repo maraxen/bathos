@@ -4198,12 +4198,43 @@ def _holm_fixed(cell: Mapping[str, Any]) -> bool:
     return not set(cell.get("flags") or ()) <= {"kind_shortfall"}
 
 
-def _holm_index(cell: Mapping[str, Any], base_alpha: float, m: int) -> int:
-    """The place in the order that the stored level of a kept cell stands for."""
-    level = (cell.get("metric_values") or {}).get("alpha_adjusted")
-    if not isinstance(level, (int, float)) or not 0 < level <= base_alpha:
-        return m
-    return max(0, m - round(base_alpha / level))
+_HOLM_REASON = 'the level that multiplicity = "holm" gives it'
+
+
+def held_back_by_holm(
+    cells: Sequence[Mapping[str, Any]],
+) -> list[tuple[Mapping[str, Any], str]]:
+    """Each cell that passes alone but not at its Holm level, with the reason."""
+    return [
+        (cell, reason)
+        for cell in cells
+        if cell.get("verdict") == "inconclusive"
+        and _HOLM_REASON in (reason := str((cell.get("metric_values") or {}).get("reason")))
+    ]
+
+
+def _stored_holm_levels(
+    group: Sequence[Mapping[str, Any]], stored: Mapping[str, Any], base_alpha: float
+) -> dict[str, float]:
+    """The stored level per cell of *group*, for a family in which evidence was withheld.
+
+    The order cannot be worked out again without that evidence. A level that the correction cannot
+    give is replaced by the strictest one: the second level needs a cell at the first, and so on.
+    """
+    m = len(group)
+    steps: dict[str, int] = {}
+    for c in group:
+        level = stored.get(str(c.get("cell_id", "")))
+        if isinstance(level, (int, float)) and not isinstance(level, bool) and level > 0:
+            step = m - round(base_alpha / level)
+            if 0 <= step < m and math.isclose(level, base_alpha / (m - step)):
+                steps[str(c.get("cell_id", ""))] = step
+    used = set(steps.values())
+    return {
+        cid: base_alpha / (m - step)
+        for cid, step in steps.items()
+        if all(earlier in used for earlier in range(step))
+    }
 
 
 def apply_holm_multiplicity_to_cells(
@@ -4223,12 +4254,14 @@ def apply_holm_multiplicity_to_cells(
     loaded_files: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
     record_id: str = "",
     parity_mode: str = "confirmatory",
+    stored_levels: Mapping[str, Any] | None = None,
     kept_cell_ids: Collection[str] = (),
 ) -> None:
     """Apply step-down Holm adjustment in-place per use_id where multiplicity == 'holm'.
 
     Every graded cell of the use counts, whatever its flags. *kept_cell_ids* are cells whose
-    evidence was withheld: they keep their stored row and its place in the order.
+    evidence was withheld: they keep their stored row, and the other cells of their family are
+    judged at their level in *stored_levels*.
     """
     groups: dict[str, list[dict[str, Any]]] = {}
     group_uses: dict[str, Mapping[str, Any]] = {}
@@ -4298,7 +4331,8 @@ def apply_holm_multiplicity_to_cells(
                 record_id=record_id,
                 parity_mode=parity_mode,
             )
-            if not upd and c.get("verdict") == "pass":
+            held_back = c.get("verdict") == "pass"
+            if not upd and held_back:
                 # A pass at the unadjusted level that cannot be judged at the adjusted one.
                 upd = {
                     "verdict": "inconclusive",
@@ -4306,24 +4340,31 @@ def apply_holm_multiplicity_to_cells(
                     "achieved_kinds": [],
                 }
             c.update(upd)
+            if held_back and c.get("verdict") != "pass":
+                c["metric_values"] = {
+                    **(c.get("metric_values") or {}),
+                    "reason": (
+                        f"passes at alpha {base_alpha:.3g} alone, but not at {alpha:.3g}, "
+                        f"{_HOLM_REASON} among the {m} graded cells of use {uid}"
+                    ),
+                }
             return c.get("verdict") == "pass"
 
-        kept = [c for c in group if str(c.get("cell_id", "")) in kept_cell_ids]
-        ordered = sorted((c for c in group if c not in kept), key=_sort_key)
-        for c in sorted(kept, key=lambda c: _holm_index(c, base_alpha, m)):
-            ordered.insert(_holm_index(c, base_alpha, m), c)
+        if any(str(c.get("cell_id", "")) in kept_cell_ids for c in group):
+            levels = _stored_holm_levels(group, stored_levels or {}, base_alpha)
+            for c in group:
+                cid = str(c.get("cell_id", ""))
+                if cid not in kept_cell_ids and not _holm_fixed(c):
+                    _at_level(c, levels.get(cid, base_alpha / float(m)))
+            continue
 
+        ordered = sorted(group, key=_sort_key)
         alpha = base_alpha / float(m)
         stopped = False
         for i, c in enumerate(ordered):
             if not stopped:
                 alpha = base_alpha / float(m - i)
-            if c in kept:
-                passed = c.get("verdict") == "pass"
-            elif _holm_fixed(c):
-                passed = False
-            else:
-                passed = _at_level(c, alpha)
+            passed = not _holm_fixed(c) and _at_level(c, alpha)
             # After the first cell that does not pass, the level stays.
             stopped = stopped or not passed
 
