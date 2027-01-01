@@ -2053,7 +2053,7 @@ def import_legacy_post_cutover(
         )
     lines.extend(f"not mirrored: {failure}" for failure in dict.fromkeys(not_mirrored))
     return MigrateToLogResult(
-        status="dry_run" if dry_run else "imported",
+        status="dry_run" if dry_run else "mirror_incomplete" if not_mirrored else "imported",
         unresolved_routing_count=unresolved_routing,
         detail="\n".join(lines),
     )

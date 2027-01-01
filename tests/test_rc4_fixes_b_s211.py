@@ -75,7 +75,7 @@ def test_the_line_stays_for_a_control_with_a_known_order(tmp_path, monkeypatch) 
     assert code == 0, out
     flat = choice._flat(out)
     assert "'score-main__c1': the one of run nc-shared counts here" in flat, out
-    assert "'score-main__c2': while the order of the two is not known" in flat, out
+    assert "and nc-of-b started last is not known" in flat, out
 
 
 # --- old runs imported on another machine -----------------------------------------------------
@@ -302,3 +302,50 @@ def test_a_result_of_a_declaration_never_declared_says_so(tmp_path, monkeypatch)
     flat = choice._flat(out)
     assert code != 0 and "never declared" in flat and "Grade it again" in flat, out
     assert "does not list the inputs" not in flat, out
+
+
+def test_a_result_of_another_record_is_named_and_not_overwritten(tmp_path, monkeypatch) -> None:
+    fx = _built(tmp_path, monkeypatch)
+    result = pins._result_path(fx)
+    before = result.read_bytes()
+    other = json.loads(before) | {"record_id": "other-v1"}
+    result.chmod(0o644)
+    result.write_text(json.dumps(other), encoding="utf-8")
+    kept = result.read_bytes()
+    code, out = claims._verify(fx)
+    flat = choice._flat(out)
+    assert code != 0 and "is a result of record other-v1" in flat, out
+    assert "Grade it again" not in flat and "Restore" not in flat, out
+    code, out = choice._grade(fx)
+    assert code != 0 and "would replace that result" in choice._flat(out), out
+    assert result.read_bytes() == kept
+
+
+def test_an_import_without_the_sealed_dump_names_it(tmp_path, monkeypatch) -> None:
+    from bathos.parity.portable import export_portable_record
+
+    fx = _sealed_without_cells(tmp_path, monkeypatch)
+    reference = json.loads(pins._result_path(fx).read_bytes())["cells"][0]["pin_set"]["reference"]
+    pins._build(fx)
+    tar = fx["repo"] / "w.tar"
+    export_portable_record(
+        pins._report(fx), result_path=pins._result_path(fx), decl_path=fx["decl_path"],
+        out_path=tar, parity_store=fx["store"], catalog_dir=fx["cat"],
+        withheld_members={reference["dump_sha256"]: "licence"},
+    )  # fmt: skip
+    code, out = order._import(tar, tmp_path / "s", tmp_path / "o")
+    flat = choice._flat(out).replace(" ", "")
+    assert code != 0 and f"leavesoutthesealeddump{reference['dump_sha256']}" in flat, out
+
+
+def test_the_line_on_an_unordered_control_names_both_runs() -> None:
+    from types import SimpleNamespace
+
+    from bathos.parity import grader
+
+    held = {"u--nc": ("run-c", ("run-a", "run-b", "run-c"))}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(grader, "stored_controls", lambda *_a: held)
+        (line,) = grader._control_notes(SimpleNamespace(root=None), "r", {"u--nc": "run-a"}, {"u--nc": "run-b"})
+    assert "runs run-a and run-b started last is not known" in line
+    assert "the one recorded last (run run-c)" in line and "warning" not in line

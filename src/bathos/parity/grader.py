@@ -6719,7 +6719,10 @@ def _build_result_payload(
         note_control_order(chosen, other, why)
     if control_notes_out is not None and counted_instead:
         control_notes_out += _control_notes(
-            store, record_id, counted_instead, unordered={row[0] for row in unordered_controls}
+            store,
+            record_id,
+            counted_instead,
+            unordered={stem: other for stem, _run, other, _why in unordered_controls},
         )
     add_stored_notes()
     if mode_str == "confirmatory":
@@ -8229,6 +8232,38 @@ def controls_that_count_instead(
     )
 
 
+def _result_of_declaration(dpath: Path, record_id: str, decl_sha: str) -> Path | None:
+    """The newest result file beside *dpath* that was graded from *decl_sha*."""
+    for _version, path in reversed(discover_record_results(dpath, record_id)):
+        if _stated(path, "record_sha256") == decl_sha:
+            return path
+    return None
+
+
+def _stated(path: Path, key: str) -> str:
+    """The text field *key* of the JSON file at *path*; ``""`` if it cannot be read."""
+    try:
+        obj = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return ""
+    return str(obj.get(key) or "") if isinstance(obj, Mapping) else ""
+
+
+def _other_record_problem(
+    out_p: Path, stated_id: str, dpath: Path, record_id: str, *, writes: bool
+) -> str:
+    """That the result at *out_p* belongs to another record than *dpath*, or ``""``."""
+    if not stated_id or stated_id == record_id:
+        return ""
+    fix = (
+        "Grading to this file would replace that result: pass another --out"
+        if writes
+        else f"Pass the declaration of {stated_id}, or the result of {record_id}. Do not grade to "
+        "this file: that would replace the result"
+    )
+    return f"{out_p} is a result of record {stated_id}, and {dpath} declares {record_id}. {fix}"
+
+
 def _other_declaration_problem(
     store: ParityStore,
     record_id: str,
@@ -8237,6 +8272,7 @@ def _other_declaration_problem(
     result: Mapping[str, Any],
     out_p: Path,
     store_args: str,
+    confirmatory: bool,
 ) -> str:
     """Why *result* cannot verify against a declaration it was not graded from, or ``""``.
 
@@ -8259,12 +8295,16 @@ def _other_declaration_problem(
     if graded_from not in declared:
         return ""
     decl_arg = shlex.quote(str(dpath))
-    kept = f" (its bytes are at {store.blob_path(graded_from)})" if store.has(graded_from) else ""
+    kept = f" (its bytes are at {store.blob_path(graded_from)})" if store.blob_path(graded_from).is_file() else ""
     new_result, new_report = (shlex.quote(str(p)) for p in next_versioned_paths(dpath, record_id))
-    run_again = (
+    run_cells = (
         "run every cell again under it and supersede each old run (`bth parity supersede "
-        f"--record {record_id} --decl-path {decl_arg}{store_args}` lists them), then grade to a "
-        f"new file with `bth parity grade {decl_arg} --out {new_result}{store_args}`, build the "
+        f"--record {record_id} --decl-path {decl_arg}{store_args}` lists them), then "
+        if confirmatory
+        else ""
+    )
+    run_again = (
+        f"{run_cells}grade to a new file with `bth parity grade {decl_arg} --out {new_result}{store_args}`, build the "
         f"report with `bth parity report build {new_result} --decl-path {decl_arg} --out "
         f"{new_report}{store_args}` and register with `bth parity register {decl_arg} "
         f"--result-path {new_result}{store_args}`"
@@ -8276,9 +8316,16 @@ def _other_declaration_problem(
     if decl_sha in declared:
         message += (
             "Both are declared versions of this record. To check this result, put back the "
-            f"declaration that it was graded from{kept}. For a result of the present one, "
-            f"{run_again}. "
+            f"declaration that it was graded from{kept}; it does not verify any more once newer "
+            "runs of the record exist. "
         )
+        if present := _result_of_declaration(dpath, record_id, decl_sha):
+            arg = shlex.quote(str(present))
+            return message + (
+                f"The present declaration has a result of its own, {present}: check it with "
+                f"`bth parity grade {decl_arg} --verify --out {arg}{store_args}`"
+            )
+        message += f"For a result of the present one, {run_again}. "
     else:
         message += (
             "If the change is not meant, put back the declaration that the result was graded "
@@ -8286,6 +8333,8 @@ def _other_declaration_problem(
             f"{decl_arg} --reason <why>{store_args}` (a confirmatory record with results also "
             f"needs --judgement-id), {run_again}. "
         )
+    if not confirmatory:
+        return message + "Do not grade to the old file: that would replace the result"
     return message + (
         "Do not only grade again: runs made under another declaration do not count, so a pass "
         "would give way to NO RESULT"
@@ -8296,12 +8345,12 @@ def _control_notes(
     store: ParityStore,
     record_id: str,
     instead: Mapping[str, str],
-    unordered: Collection[str] = (),
+    unordered: Mapping[str, str] | None = None,
 ) -> list[str]:
     """One line for each control that counts although another was recorded last.
 
-    For a control in *unordered* the line says that it counts for now: a warning beside it says
-    that which of the two counts is not known.
+    *unordered* names, per control, a run whose order with the one that counts is not known. Then
+    the line says that it counts for now.
     """
     held = stored_controls(store.root, record_id)
     lines: list[str] = []
@@ -8310,9 +8359,9 @@ def _control_notes(
             continue
         other = f"not the one recorded last (run {held[stem][0]})"
         how = (
-            f"while the order of the two is not known (see the warning), the one of run {rid} "
-            f"counts for now, {other}."
-            if stem in unordered
+            f"the one of run {rid} counts for now, {other}. Which of the runs {rid} and "
+            f"{unordered[stem]} started last is not known."
+            if unordered and stem in unordered
             else f"the one of run {rid} counts here, {other}. Of the controls of this declaration, "
             "or else of those before it, the run that started last counts, and so does one whose "
             "run is no longer in the catalog if this declaration has no other."
@@ -8587,6 +8636,13 @@ def grade_parity_record(
         else:
             cat_dir = default_catalog_dir()
 
+    if not verify and (
+        problem := _other_record_problem(
+            out_p, _stated(out_p, "record_id"), dpath, record_id, writes=True
+        )
+    ):
+        raise ParityGradeError(problem)
+
     first_meta, first_decl = load_declaration_baseline(store, record_id)
     if first_meta is None:
         raise ParityDeclareError(
@@ -8615,6 +8671,10 @@ def grade_parity_record(
             raise ParityVerifyError(f"Malformed result JSON at {out_p}: {exc}") from exc
         if not isinstance(existing_obj, Mapping):
             raise ParityVerifyError(f"Result JSON at {out_p} must be an object")
+        if problem := _other_record_problem(
+            out_p, str(existing_obj.get("record_id") or ""), dpath, record_id, writes=False
+        ):
+            raise ParityVerifyError(f"Result verification failed: {problem}")
         # Before any advice to grade again: after a change of the declaration that loses the result.
         if portable_context is None and not _came_from_an_import(out_p, store):
             store_args = ""
@@ -8623,7 +8683,15 @@ def grade_parity_record(
             if catalog_dir is not None:
                 store_args += f" --catalog-dir {shlex.quote(str(catalog_dir))}"
             if problem := _other_declaration_problem(
-                store, record_id, dpath, decl_sha, existing_obj, out_p, store_args
+                store,
+                record_id,
+                dpath,
+                decl_sha,
+                existing_obj,
+                out_p,
+                store_args,
+                confirmatory=str(declaration["parity"].get("mode") or "confirmatory").strip()
+                == "confirmatory",
             ):
                 raise ParityVerifyError(problem)
         rec_std_ver = existing_obj.get("standard_version")
@@ -8644,6 +8712,14 @@ def grade_parity_record(
 
         def regrade_how() -> str:
             if portable_context is not None:
+                identity = resolve_authoritative_reference(declaration).get("identity") or {}
+                dump = str(identity.get("dump_sha256") or "").lower()
+                if dump and dump in portable_context.withheld_shas:
+                    return (
+                        f"The bundle leaves out the sealed dump {dump} of the reference, and the "
+                        "result cannot be checked without it: ask its exporter to export the "
+                        "record again with the dump."
+                    )
                 return (
                     "An imported bundle cannot be regraded here: ask its exporter to grade and "
                     "export it again."
