@@ -185,7 +185,9 @@ def _array_digest(value: Any) -> str:
         raise TypeError(NOT_HOST) from exc
     if not view.c_contiguous:
         view = memoryview(value.tobytes(order="C"))
-    return canonical_array_digest(dtype_str, [int(d) for d in shape], view.cast("B"))
+    # memoryview cannot cast a view with a zero in its shape.
+    data = view.cast("B") if view.nbytes else b""
+    return canonical_array_digest(dtype_str, [int(d) for d in shape], data)
 
 
 #: Arrays of one returned value whose digests a record of the reference keeps.

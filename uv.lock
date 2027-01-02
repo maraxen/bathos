@@ -99,7 +99,7 @@ wheels = [
 
 [[package]]
 name = "bathos"
-version = "0.24.1rc3"
+version = "0.24.1rc4"
 source = { editable = "." }
 dependencies = [
     { name = "cisternal" },

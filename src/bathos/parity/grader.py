@@ -133,6 +133,7 @@ from bathos.parity.grader_checks import (
     evaluate_g18_precedents,
     evaluate_manifest_checks,
     find_component_seam,
+    is_kind_mismatch_only_reason,
     run_reexecution,
 )
 from bathos.parity.grader_core import (
@@ -179,6 +180,7 @@ from bathos.parity.grader_kinds import (
     evaluate_g11_cell_tolerances,
     evaluate_non_exact_kind,
     has_valid_input_transform,
+    held_back_by_holm,
     is_agreement_approximate_use,
     pool_arrays_for_use,
     resolve_decision_fn,
@@ -243,6 +245,11 @@ from bathos.parity.npy_stdlib import (
     RawArray,
     StringArray,
     normalize_dtype_str,
+)
+from bathos.parity.output_form import (
+    SHAPE_MISMATCH_FLAG,
+    merge_output_forms,
+    output_form_lines,
 )
 from bathos.parity.own_path import (
     MIXED_READ_FLAG,
@@ -325,6 +332,7 @@ from bathos.parity.sealed_dump import (
     SealedDumpError,
     compute_sealed_dump_floor,
     declared_dump,
+    dump_commit_lines,
     load_sealed_dump_arrays,
     load_sealed_dump_manifest,
 )
@@ -2298,6 +2306,8 @@ def _evaluate_per_input_manifest(
     degenerate_reasons: list[str] = []
     ours_batches_nd: list[dict[str, Any]] = []
     ref_batches_nd: list[dict[str, Any]] = []
+    ours_dtypes_nd: list[Mapping[str, str]] = []
+    ref_dtypes_nd: list[Mapping[str, str]] = []
     input_keys_nd: list[str] = []
     last_tol_nd: Mapping[str, Any] | None = None
 
@@ -2535,6 +2545,8 @@ def _evaluate_per_input_manifest(
         )
         ours_batches_nd.append(dict(ours_entries))
         ref_batches_nd.append(dict(ref_entries))
+        ours_dtypes_nd.append(ours_actual_dtypes)
+        ref_dtypes_nd.append(ref_actual_dtypes)
         input_keys_nd.append(inp_sha)
 
         g25_inp = check_g25_manifest(
@@ -2842,6 +2854,8 @@ def _evaluate_per_input_manifest(
         ref_kind=ref_kind,
         ours_batches=ours_batches_nd,
         ref_batches=ref_batches_nd,
+        ours_dtypes=ours_dtypes_nd,
+        ref_dtypes=ref_dtypes_nd,
         input_keys=input_keys_nd or None,
         tol=last_tol_nd,
         allow_all_nonfinite_matching_masks=bug_compatible,
@@ -3387,6 +3401,8 @@ def _evaluate_single_manifest(
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
             own_path=own_path,
+            ours_dtypes=[ours_actual_dtypes],
+            ref_dtypes=[ref_actual_dtypes],
         )
         return apply_manifest_checks_to_eval(out_non_exact, checks_ne)
 
@@ -3512,6 +3528,8 @@ def _evaluate_single_manifest(
             tol=tol_for_cell,
             allow_all_nonfinite_matching_masks=bug_compatible,
             own_path=own_path,
+            ours_dtypes=[ours_actual_dtypes],
+            ref_dtypes=[ref_actual_dtypes],
         )
         return apply_manifest_checks_to_eval(out_beh, checks_beh)
 
@@ -3791,6 +3809,8 @@ def _evaluate_single_manifest(
         ref_kind=ref_kind,
         ours_batches=[ours_arrays],
         ref_batches=[ref_arrays],
+        ours_dtypes=[ours_actual_dtypes],
+        ref_dtypes=[ref_actual_dtypes],
         tol=tol_for_cell,
         allow_all_nonfinite_matching_masks=bug_compatible,
         own_path=own_path,
@@ -4457,6 +4477,8 @@ def _evaluate_cell(
                     agg_upcast_keys.add(str(uk))
         if agg_upcast_keys:
             base_row["precision_evidence"] = {"upcast_keys": sorted(agg_upcast_keys)}
+        if form := merge_output_forms([ev.get("_output_form") for ev in per_run_evals]):
+            base_row["output_form"] = form
         base_row["run_verdicts"] = [
             {
                 "run_id": ev["run_id"],
@@ -4497,6 +4519,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                SHAPE_MISMATCH_FLAG,
                 OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
@@ -4618,6 +4641,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                SHAPE_MISMATCH_FLAG,
                 OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
@@ -4742,6 +4766,7 @@ def _evaluate_cell(
                 "c_np_failed",
                 "rng_check_failed",
                 "own_path_not_shown",
+                SHAPE_MISMATCH_FLAG,
                 OTHER_WEIGHTS_FLAG,
                 *PRECISION_BLOCKING_FLAGS,
             }
@@ -4820,11 +4845,12 @@ def _evaluate_cell(
                     "status": "degenerate",
                     "reasons": list(dict.fromkeys([*prev_reasons, *batch_nd["reasons"]])),
                 }
-                if "degenerate_capture" not in flags:
-                    flags.append("degenerate_capture")
-                if verdict == "pass":
-                    verdict = "inconclusive"
-                    achieved_kinds = []
+                if not all(is_kind_mismatch_only_reason(r) for r in batch_nd["reasons"]):
+                    if "degenerate_capture" not in flags:
+                        flags.append("degenerate_capture")
+                    if verdict == "pass":
+                        verdict = "inconclusive"
+                        achieved_kinds = []
 
         if (saw_unknown_run or saw_wrong_project) and verdict == "pass":
             verdict = "inconclusive"
@@ -5493,6 +5519,7 @@ def _apply_precision_qualification_and_reconcile_holm(
     reference_repo_roots: Sequence[str | Path],
     loaded_files: Sequence[Mapping[str, Any]],
     record_id: str,
+    stored_levels: Mapping[str, Any] | None = None,
 ) -> None:
     """Run precision qualification after G06/G07/G21/G23/G26 and recompute Holm siblings if needed."""
     pre_qual_flags = {
@@ -5535,14 +5562,22 @@ def _apply_precision_qualification_and_reconcile_holm(
         if _effective_uid(cell) not in affected_holm_uids:
             continue
         cid = str(cell.get("cell_id", ""))
-        cur_flags = set(cell.get("flags") or [])
-        if cid in pre_holm_snapshot and cur_flags <= {"kind_shortfall"}:
-            verdict, flags, achieved, mv = pre_holm_snapshot[cid]
+        if cid not in pre_holm_snapshot:
+            continue
+        verdict, flags, achieved, mv = pre_holm_snapshot[cid]
+        if set(cell.get("flags") or ()) - {"kind_shortfall"} == set(flags) - {"kind_shortfall"}:
             cell["verdict"] = verdict
             cell["flags"] = list(flags)
             cell["achieved_kinds"] = list(achieved)
             cell["metric_values"] = copy.deepcopy(mv)
             recompute_cells.append(cell)
+        elif cell.get("verdict") == "pass":
+            # A later rule only flagged it: its level is set again too.
+            recompute_cells.append(cell)
+        else:
+            # A later rule changed it. It still counts for the level of the others, and a copy
+            # does, as its own result stays.
+            recompute_cells.append({**cell, "metric_values": copy.deepcopy(mv)})
 
     if recompute_cells:
         apply_holm_multiplicity_to_cells(
@@ -5561,6 +5596,8 @@ def _apply_precision_qualification_and_reconcile_holm(
             loaded_files=loaded_files,
             record_id=record_id,
             parity_mode=parity_mode,
+            stored_levels=stored_levels,
+            kept_cell_ids=skipped_cids,
         )
 
 
@@ -5828,6 +5865,7 @@ def _build_result_payload(
         )
 
     unordered_controls: list[tuple[str, str, str, str]] = []
+    counted_instead: Mapping[str, str] = {}
 
     def hold_for_order(stem: str, chosen: str, other: str, why: str) -> None:
         unordered_controls.append((stem, chosen, other, why))
@@ -5863,8 +5901,7 @@ def _build_result_payload(
         nc_run_ids_by_use = collect_nc_run_ids_by_use(store, record_id, instead)
         pinned_nc_for_main = None
         nc_by_control = {stem: rid for stem, rid in instead.items() if rid}
-        if control_notes_out is not None:
-            control_notes_out += _control_notes(store, record_id, instead)
+        counted_instead = instead
         nc_run_ids += [rid for rid in instead.values() if rid and rid not in nc_run_ids]
     if replay and recorded_first_nc_run_ids_by_use is not None:
         for rids in recorded_first_nc_run_ids_by_use.values():
@@ -6349,6 +6386,10 @@ def _build_result_payload(
         uses_by_id,
         effective_uses_by_cell_id,
     )
+    stored_levels = {
+        cid: (c.get("metric_values") or {}).get("alpha_adjusted")
+        for cid, c in stored_cells_by_id.items()
+    }
     apply_holm_multiplicity_to_cells(
         evaluated_cells,
         uses_by_id,
@@ -6365,6 +6406,8 @@ def _build_result_payload(
         loaded_files=all_loaded_files,
         record_id=record_id,
         parity_mode=parity_mode_str,
+        stored_levels=stored_levels,
+        kept_cell_ids=skipped_cids_local,
     )
     nc_loaded_files_by_run: dict[str, Mapping[str, Any]] = {}
     for nc_rid in nc_run_ids:
@@ -6674,6 +6717,13 @@ def _build_result_payload(
     unordered_controls = [row for row in unordered_controls if row[0] in used]
     for _stem, chosen, other, why in unordered_controls:
         note_control_order(chosen, other, why)
+    if control_notes_out is not None and counted_instead:
+        control_notes_out += _control_notes(
+            store,
+            record_id,
+            counted_instead,
+            unordered={stem: other for stem, _run, other, _why in unordered_controls},
+        )
     add_stored_notes()
     if mode_str == "confirmatory":
         apply_order_problems(evaluated_cells, order_notes(cleared_run_ids, scope="current"))
@@ -6702,6 +6752,7 @@ def _build_result_payload(
         reference_repo_roots=reference_repo_roots,
         loaded_files=all_loaded_files,
         record_id=record_id,
+        stored_levels=stored_levels,
     )
 
     effective_baseline_sha = registered_sha if registered_sha is not None else baseline_sha
@@ -7476,7 +7527,8 @@ def _build_result_payload(
     if nc_problems:
         payload["negative_control_problems"] = nc_problems
     if nc_untied:
-        payload["negative_controls_untied"] = nc_untied
+        # Sorted: with withheld evidence the cells are replayed in another order.
+        payload["negative_controls_untied"] = sorted(nc_untied, key=lambda p: sorted(p.items()))
     if all_superseded_runs:
         payload["superseded_run_ids"] = all_superseded_runs
     if record_pin_sets:
@@ -7505,6 +7557,17 @@ def _build_result_payload(
     scope_lines = [
         *own_path_lines(own_paths),
         *dict.fromkeys(tier_notes),
+        *output_form_lines(evaluated_cells),
+        *_uncounted_cell_lines(evaluated_cells, declaration),
+        *(
+            f"that cell `{str(c['cell_id'])[:12]}` passes: {why}."
+            for c, why in held_back_by_holm(evaluated_cells)
+        ),
+        *(
+            dump_commit_lines(store, resolve_authoritative_reference(declaration))
+            if declaration.get("reference")
+            else ()
+        ),
         *_distributional_scope_lines(
             evaluated_cells, uses_by_id, effective_uses_by_cell_id, declaration
         ),
@@ -7538,6 +7601,41 @@ def _effective_use_of_row(
         if isinstance(holder, Mapping) and isinstance(holder.get("fallback_use"), Mapping):
             return holder["fallback_use"]
     return use
+
+
+def _uncounted_cell_lines(
+    cells: Sequence[Mapping[str, Any]], declaration: Mapping[str, Any]
+) -> list[str]:
+    """That planned cells which the headline leaves out did not pass, one line per data tier."""
+    said = {
+        "fail": "failed",
+        "inconclusive": "came out inconclusive",
+        "contested": "contested",
+        "not_run": "not run",
+    }
+    found: dict[tuple[str, str], list[str]] = {}
+    for cell in cells:
+        verdict = str(cell.get("verdict"))
+        if cell.get("counted") is False and verdict in said:
+            found.setdefault((str(cell.get("data_tier")), verdict), []).append(
+                str(cell.get("cell_id"))[:12]
+            )
+    least = str((declaration.get("parity") or {}).get("badge_min_tier", "production_shape"))
+    lines = []
+    for (tier, verdict), ids in sorted(found.items()):
+        named = ", ".join(f"`{i}`" for i in ids[:3]) + (
+            f" and {len(ids) - 3} more" if ids[3:] else ""
+        )
+        why = (
+            f"the data tier `{tier}` is below `badge_min_tier` (`{least}`)"
+            if DATA_TIER_RANK.get(tier, 0) < DATA_TIER_RANK.get(least, 2)
+            else "registered as exploratory"
+        )
+        lines.append(
+            f"that every planned cell passes: {len(ids)} {said[verdict]} ({named}) and "
+            f"{'is' if len(ids) == 1 else 'are'} not counted in the result: {why}."
+        )
+    return lines
 
 
 def _distributional_scope_lines(
@@ -8134,18 +8232,145 @@ def controls_that_count_instead(
     )
 
 
-def _control_notes(store: ParityStore, record_id: str, instead: Mapping[str, str]) -> list[str]:
-    """One line for each control that counts although another was recorded last."""
+def _result_of_declaration(dpath: Path, record_id: str, decl_sha: str) -> Path | None:
+    """The newest result file beside *dpath* that was graded from *decl_sha*."""
+    for _version, path in reversed(discover_record_results(dpath, record_id)):
+        if _stated(path, "record_sha256") == decl_sha:
+            return path
+    return None
+
+
+def _stated(path: Path, key: str) -> str:
+    """The text field *key* of the JSON file at *path*; ``""`` if it cannot be read."""
+    try:
+        obj = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return ""
+    return str(obj.get(key) or "") if isinstance(obj, Mapping) else ""
+
+
+def _other_record_problem(
+    out_p: Path, stated_id: str, dpath: Path, record_id: str, *, writes: bool
+) -> str:
+    """That the result at *out_p* belongs to another record than *dpath*, or ``""``."""
+    if not stated_id or stated_id == record_id:
+        return ""
+    fix = (
+        "Grading to this file would replace that result: pass another --out"
+        if writes
+        else f"Pass the declaration of {stated_id}, or the result of {record_id}. Do not grade to "
+        "this file: that would replace the result"
+    )
+    return f"{out_p} is a result of record {stated_id}, and {dpath} declares {record_id}. {fix}"
+
+
+def _other_declaration_problem(
+    store: ParityStore,
+    record_id: str,
+    dpath: Path,
+    decl_sha: str,
+    result: Mapping[str, Any],
+    out_p: Path,
+    store_args: str,
+    confirmatory: bool,
+) -> str:
+    """Why *result* cannot verify against a declaration it was not graded from, or ``""``.
+
+    Only for a declared version of the record: a result that names no such version was edited,
+    and the byte comparison says so.
+    """
+    graded_from = str(result.get("record_sha256") or "")
+    if graded_from == decl_sha or not is_sha256_hex(graded_from):
+        return ""
+    declared = {
+        e.declaration_sha256
+        for e in read_entries(store.root)
+        if e.record_id == record_id and e.kind == KIND_DECLARATION
+    }
+    declared |= {
+        sha
+        for sha in (graded_from, decl_sha)
+        if load_declaration_version_meta(store, record_id, sha) is not None
+    }
+    if graded_from not in declared:
+        return ""
+    decl_arg = shlex.quote(str(dpath))
+    kept = f" (its bytes are at {store.blob_path(graded_from)})" if store.blob_path(graded_from).is_file() else ""
+    new_result, new_report = (shlex.quote(str(p)) for p in next_versioned_paths(dpath, record_id))
+    run_cells = (
+        "run every cell again under it and supersede each old run (`bth parity supersede "
+        f"--record {record_id} --decl-path {decl_arg}{store_args}` lists them), then "
+        if confirmatory
+        else ""
+    )
+    run_again = (
+        f"{run_cells}grade to a new file with `bth parity grade {decl_arg} --out {new_result}{store_args}`, build the "
+        f"report with `bth parity report build {new_result} --decl-path {decl_arg} --out "
+        f"{new_report}{store_args}` and register with `bth parity register {decl_arg} "
+        f"--result-path {new_result}{store_args}`"
+    )
+    message = (
+        f"Result verification failed: {out_p} was graded from declaration {graded_from[:12]}, "
+        f"and {dpath} is now {decl_sha[:12]}. "
+    )
+    if decl_sha in declared:
+        message += (
+            "Both are declared versions of this record. To check this result, put back the "
+            f"declaration that it was graded from{kept}; it does not verify any more once newer "
+            "runs of the record exist. "
+        )
+        if present := _result_of_declaration(dpath, record_id, decl_sha):
+            arg = shlex.quote(str(present))
+            return message + (
+                f"The present declaration has a result of its own, {present}: check it with "
+                f"`bth parity grade {decl_arg} --verify --out {arg}{store_args}`"
+            )
+        message += f"For a result of the present one, {run_again}. "
+    else:
+        message += (
+            "If the change is not meant, put back the declaration that the result was graded "
+            f"from{kept} to keep the result. If it is meant, record it with `bth parity amend "
+            f"{decl_arg} --reason <why>{store_args}` (a confirmatory record with results also "
+            f"needs --judgement-id), {run_again}. "
+        )
+    if not confirmatory:
+        return message + "Do not grade to the old file: that would replace the result"
+    return message + (
+        "Do not only grade again: runs made under another declaration do not count, so a pass "
+        "would give way to NO RESULT"
+    )
+
+
+def _control_notes(
+    store: ParityStore,
+    record_id: str,
+    instead: Mapping[str, str],
+    unordered: Mapping[str, str] | None = None,
+) -> list[str]:
+    """One line for each control that counts although another was recorded last.
+
+    *unordered* names, per control, a run whose order with the one that counts is not known. Then
+    the line says that it counts for now.
+    """
     held = stored_controls(store.root, record_id)
-    return [
-        f"negative control {stem!r}: the one of run {rid} counts here, not the one recorded last "
-        f"(run {held[stem][0]}). Of the controls of this declaration, or else of those before it, "
-        "the run that started last counts, and so does one whose run is no longer in the catalog "
-        "if this declaration has no other. To replace it, record the control from a new finished "
-        "run of this declaration"
-        for stem, rid in sorted(instead.items())
-        if rid
-    ]
+    lines: list[str] = []
+    for stem, rid in sorted(instead.items()):
+        if not rid:
+            continue
+        other = f"not the one recorded last (run {held[stem][0]})"
+        how = (
+            f"the one of run {rid} counts for now, {other}. Which of the runs {rid} and "
+            f"{unordered[stem]} started last is not known."
+            if unordered and stem in unordered
+            else f"the one of run {rid} counts here, {other}. Of the controls of this declaration, "
+            "or else of those before it, the run that started last counts, and so does one whose "
+            "run is no longer in the catalog if this declaration has no other."
+        )
+        lines.append(
+            f"negative control {stem!r}: {how} To replace it, record the control from a new "
+            "finished run of this declaration"
+        )
+    return lines
 
 
 def _newer_version_with_the_control(
@@ -8411,6 +8636,13 @@ def grade_parity_record(
         else:
             cat_dir = default_catalog_dir()
 
+    if not verify and (
+        problem := _other_record_problem(
+            out_p, _stated(out_p, "record_id"), dpath, record_id, writes=True
+        )
+    ):
+        raise ParityGradeError(problem)
+
     first_meta, first_decl = load_declaration_baseline(store, record_id)
     if first_meta is None:
         raise ParityDeclareError(
@@ -8439,6 +8671,29 @@ def grade_parity_record(
             raise ParityVerifyError(f"Malformed result JSON at {out_p}: {exc}") from exc
         if not isinstance(existing_obj, Mapping):
             raise ParityVerifyError(f"Result JSON at {out_p} must be an object")
+        if problem := _other_record_problem(
+            out_p, str(existing_obj.get("record_id") or ""), dpath, record_id, writes=False
+        ):
+            raise ParityVerifyError(f"Result verification failed: {problem}")
+        # Before any advice to grade again: after a change of the declaration that loses the result.
+        if portable_context is None and not _came_from_an_import(out_p, store):
+            store_args = ""
+            if parity_store is not None:
+                store_args += f" --parity-store {shlex.quote(str(parity_store))}"
+            if catalog_dir is not None:
+                store_args += f" --catalog-dir {shlex.quote(str(catalog_dir))}"
+            if problem := _other_declaration_problem(
+                store,
+                record_id,
+                dpath,
+                decl_sha,
+                existing_obj,
+                out_p,
+                store_args,
+                confirmatory=str(declaration["parity"].get("mode") or "confirmatory").strip()
+                == "confirmatory",
+            ):
+                raise ParityVerifyError(problem)
         rec_std_ver = existing_obj.get("standard_version")
         if isinstance(rec_std_ver, str):
             try:
@@ -8457,6 +8712,14 @@ def grade_parity_record(
 
         def regrade_how() -> str:
             if portable_context is not None:
+                identity = resolve_authoritative_reference(declaration).get("identity") or {}
+                dump = str(identity.get("dump_sha256") or "").lower()
+                if dump and dump in portable_context.withheld_shas:
+                    return (
+                        f"The bundle leaves out the sealed dump {dump} of the reference, and the "
+                        "result cannot be checked without it: ask its exporter to export the "
+                        "record again with the dump."
+                    )
                 return (
                     "An imported bundle cannot be regraded here: ask its exporter to grade and "
                     "export it again."
@@ -8706,7 +8969,14 @@ def grade_parity_record(
             )
         # What the store held is a fact of the grading time: carried over, then checked.
         inputs_problem = presence_problem(recorded_inputs, named_now)
-        if inputs_problem:
+        graded_from = str(existing_obj.get("record_sha256") or "")
+        if inputs_problem and graded_from != decl_sha and portable_context is None:
+            # No version of the record, or it was named above: the file graded was never declared.
+            inputs_problem = (
+                f"Result JSON at {out_p} names declaration {graded_from[:12]}, which this record "
+                f"never declared; {dpath} is {decl_sha[:12]}. {regrade_how()}"
+            )
+        elif inputs_problem:
             # Raised below, after the causes that make a replay read other evidence.
             inputs_problem = f"Result JSON at {out_p} {inputs_problem}. {regrade_how()}"
         else:

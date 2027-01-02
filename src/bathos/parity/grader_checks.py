@@ -40,6 +40,11 @@ from bathos.parity.grader_core import GradeContext
 from bathos.parity.headline import headline_counts
 from bathos.parity.metric_ledger import lookup_g18_precedent_data
 from bathos.parity.npy_stdlib import StringArray
+from bathos.parity.output_form import (
+    SHAPE_MISMATCH_FLAG,
+    compare_output_form,
+    has_undeclared_shape,
+)
 from bathos.parity.own_path import (
     CONTROL,
     MIXED_READ,
@@ -523,6 +528,8 @@ def evaluate_manifest_checks(
     tol: Mapping[str, Any] | None = None,
     allow_all_nonfinite_matching_masks: bool = False,
     own_path: OwnPath | None = None,
+    ours_dtypes: Sequence[Mapping[str, str]] = (),
+    ref_dtypes: Sequence[Mapping[str, str]] = (),
 ) -> dict[str, Any]:
     """Evaluate G13 (C-NP + nondegeneracy), G14 (RNG), and G24 (own code path) for a manifest."""
     has_tol = tol is not None or bool(plan_cell.get("tolerance_id"))
@@ -556,10 +563,18 @@ def evaluate_manifest_checks(
         "g24_flags": g24_flags,
         "g24_detail": g24_detail,
         "nondegeneracy": nondeg,
+        "output_form": compare_output_form(
+            str(use_obj.get("parity_kind") or ""),
+            use_obj,
+            ours_batches,
+            ref_batches,
+            ours_dtypes=ours_dtypes,
+            ref_dtypes=ref_dtypes,
+        ),
     }
 
 
-def _is_kind_mismatch_only_reason(reason: str) -> bool:
+def is_kind_mismatch_only_reason(reason: str) -> bool:
     return (
         ":dtype_mismatch:" in reason
         or ":shape_mismatch:" in reason
@@ -589,10 +604,10 @@ def apply_manifest_checks_to_eval(
                 )
             )
             eval_out["nondegeneracy"] = {"status": "degenerate", "reasons": merged_reasons}
-            # Shape/dtype mismatches are already S3 `kind_shortfall` failures; only flag `degenerate_capture`
-            # when an actual nondegeneracy violation (all-zero, constant, all-nonfinite, empty, etc.) occurs.
+            # Shapes and dtypes are judged by `output_form`; only flag `degenerate_capture` when an
+            # actual nondegeneracy violation (all-zero, constant, all-nonfinite, empty, etc.) occurs.
             has_true_degeneracy = any(
-                not _is_kind_mismatch_only_reason(str(r)) for r in merged_reasons
+                not is_kind_mismatch_only_reason(str(r)) for r in merged_reasons
             )
             if has_true_degeneracy:
                 if "degenerate_capture" not in flags:
@@ -631,6 +646,14 @@ def apply_manifest_checks_to_eval(
             achieved = []
         elif verdict == "pass":  # what differs from the reference still fails
             verdict = "inconclusive"
+            achieved = []
+
+    if form := checks_res.get("output_form"):
+        eval_out["_output_form"] = form
+        if has_undeclared_shape(form):
+            if SHAPE_MISMATCH_FLAG not in flags:
+                flags.append(SHAPE_MISMATCH_FLAG)
+            verdict = "fail"
             achieved = []
 
     eval_out["verdict"] = verdict

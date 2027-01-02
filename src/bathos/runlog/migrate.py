@@ -942,6 +942,46 @@ def _import_candidates(
 # --------------------------------------------------------------------------
 
 
+def _mirror_import_segments(*, apply: bool, project: str | None = None) -> tuple[int, list[str]]:
+    """Copy each `--import-legacy` segment of a log to that log's mirror, which is all that
+    `bth sync --machine` pulls. Returns `(events, failures)`; with `apply=False` nothing is
+    written. An earlier 0.24.1 release candidate wrote the log only, so every destination is
+    looked at, not only those this import appends to. The copy is the whole segment under the
+    same name (D7), and one the mirror already holds is left alone, so a repeat adds nothing."""
+    events = 0
+    failures: list[str] = []
+    for root in [*(r for r, _cfg in _registered_roots_with_config()), None]:
+        slug, pid = _root_project_info(root)
+        if project is not None and slug != project:
+            continue
+        mirror = mirror_dir_for(pid, slug)
+        for segment in sorted(_dest_for_root(root, staging_root=None).glob("import_*.jsonl")):
+            target = mirror / segment.name
+            try:
+                data = segment.read_bytes()
+                held = target.read_bytes() if target.is_file() else b""
+                # Segments only grow: anything but a longer copy is not written over the mirror.
+                if data == held:
+                    continue
+                if not data.startswith(held):
+                    failures.append(f"{segment}: {target} differs from it and was left as it is")
+                    continue
+                if apply:
+                    mirror.mkdir(parents=True, exist_ok=True)
+                    tmp = target.with_name(target.name + ".tmp")
+                    with open(tmp, "wb") as fh:
+                        fh.write(data)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    tmp.replace(target)
+            except OSError as exc:
+                logger.warning("import-legacy: %s was not copied to the mirror: %s", segment, exc)
+                failures.append(f"{segment}: {exc}")
+                continue
+            events += data[len(held) :].count(b"\n")
+    return events, failures
+
+
 def _jsonify_value(v: Any) -> Any:
     if hasattr(v, "isoformat"):
         return v.isoformat()
@@ -1964,7 +2004,8 @@ def import_legacy_post_cutover(
     """`bth migrate --import-legacy` (spec Migration step 2 / step 5 / AC-23):
     refuses before cut-over; after it, imports every legacy source directly
     into the owning project's real `.bth/log/` (unresolvable ones to
-    `unaffiliated/`).
+    `unaffiliated/`) and that log's mirror. An event an earlier import left out
+    of the mirror is copied there.
 
     `dry_run=True` writes nothing anywhere and returns status `dry_run` with the
     per-destination counts a real run would append (#6527: the flag used to be
@@ -1981,16 +2022,20 @@ def import_legacy_post_cutover(
         )
     # A dry run only reads, so a shared lock is enough.
     with writers_lock(cd, exclusive=not dry_run):
+        # First what an earlier import left out, so that the count is of that alone.
+        mirrored, not_mirrored = _mirror_import_segments(apply=not dry_run, project=project)
         report, unresolved_routing, _unresolved_ids = _import_candidates(
             cd, staging_root=None, apply=not dry_run, project=project
         )
+        if not dry_run:
+            not_mirrored += _mirror_import_segments(apply=True, project=project)[1]
     if report.locked:
         return MigrateToLogResult(
             status="legacy_db_locked",
             locked_source=report.locked[0],
             detail="a legacy source is locked by another process; retry once it is free",
         )
-    if not dry_run and report.appended:
+    if not dry_run and (report.appended or mirrored):
         # Readers do not ingest: fold now, or what was restored stays unseen until the next write.
         ingest_after_write(cd)
     verb = "would_append" if dry_run else "appended"
@@ -2001,8 +2046,14 @@ def import_legacy_post_cutover(
                 f"  {d['project'] or 'unaffiliated'}: {verb}={d['appended']} "
                 f"unchanged={d['unchanged']} -> {d['dest']}"
             )
+    if mirrored:
+        lines.append(
+            f"{'would_mirror' if dry_run else 'mirrored'}={mirrored} (events of an earlier import "
+            "that its mirror, which `bth sync --machine` reads, lacks)"
+        )
+    lines.extend(f"not mirrored: {failure}" for failure in dict.fromkeys(not_mirrored))
     return MigrateToLogResult(
-        status="dry_run" if dry_run else "imported",
+        status="dry_run" if dry_run else "mirror_incomplete" if not_mirrored else "imported",
         unresolved_routing_count=unresolved_routing,
         detail="\n".join(lines),
     )

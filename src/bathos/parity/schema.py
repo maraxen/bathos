@@ -2228,6 +2228,8 @@ def _validate_use_entry(
                     )
                 )
 
+    if use.get("shape_exceptions") is not None:
+        _validate_shape_exceptions(use, prefix, issues)
     if "tensor_dtypes" in use and use["tensor_dtypes"] is not None:
         _validate_tensor_dtype_map(use["tensor_dtypes"], f"{prefix}.tensor_dtypes", issues)
     for bkey in ("allow_higher_precision_cast", "strict_tensor_keys"):
@@ -2235,6 +2237,60 @@ def _validate_use_entry(
             issues.append(
                 ValidationIssue(f"{prefix}.{bkey}", "G01_TYPE", f"{bkey} must be a boolean")
             )
+
+
+def _validate_shape_exceptions(
+    use: Mapping[str, Any], prefix: str, issues: list[ValidationIssue]
+) -> None:
+    where = f"{prefix}.shape_exceptions"
+    entries = use["shape_exceptions"]
+    if not isinstance(entries, list) or not all(isinstance(e, Mapping) for e in entries):
+        issues.append(
+            ValidationIssue(
+                where, "G01_TYPE", "shape_exceptions must be a list of {output, reason} tables"
+            )
+        )
+        return
+    kind = use.get("parity_kind")
+    metric = use.get("metric")
+    impl = str(metric.get("impl") or "") if isinstance(metric, Mapping) else ""
+    if entries and (
+        kind in ("bitwise", "within_tolerance")
+        or (kind == "approximate" and impl.startswith("bathos.parity.metrics:"))
+    ):
+        issues.append(
+            ValidationIssue(
+                where,
+                "G01_VALUE",
+                f"this {kind} use compares element by element, so its outputs need the "
+                "reference's shape; bring them into that shape inside the recorded call",
+            )
+        )
+    seen: set[str] = set()
+    for idx, entry in enumerate(entries):
+        _require_fields(entry, f"{where}[{idx}]", ("output", "reason"), issues)
+        _require_nonempty_str_fields(entry, f"{where}[{idx}]", ("output", "reason"), issues)
+        if unknown := sorted(set(entry) - {"output", "reason"}):
+            issues.append(
+                ValidationIssue(f"{where}[{idx}]", "G01_VALUE", f"unknown key(s) {unknown}")
+            )
+        if not all(
+            re.sub(r"\s", " ", str(entry.get(k) or "")).isprintable()
+            and len(str(entry.get(k) or "").splitlines()) <= 1
+            and "\t" not in str(entry.get(k) or "")
+            for k in ("output", "reason")
+        ):
+            issues.append(
+                ValidationIssue(
+                    f"{where}[{idx}]", "G01_VALUE", "output and reason must each be one line of text without tabs or control characters"
+                )
+            )
+        output = str(entry.get("output"))
+        if output in seen:
+            issues.append(
+                ValidationIssue(f"{where}[{idx}]", "G01_VALUE", f"output {output!r} is named twice")
+            )
+        seen.add(output)
 
 
 def _norm_dtype_or_none(raw: Any) -> str | None:

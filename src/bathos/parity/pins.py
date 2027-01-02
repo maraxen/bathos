@@ -244,11 +244,14 @@ def _load_sealed_dump_meta(store: ParityStore, dump_sha256: str) -> dict[str, An
     if norm is None:
         return None
     manifest_path = store.root / "sealed_dumps" / f"{norm}.json"
-    if not manifest_path.is_file():
-        return None
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if manifest_path.is_file():
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        else:
+            # A store filled by an import holds the dump and not this copy, which is otherwise
+            # written when a cell loads the dump. A sealed_dump.v1 dump is its own manifest.
+            raw = json.loads(store.get_bytes(norm))
+    except (OSError, RuntimeError, ValueError):
         return None
     if not isinstance(raw, Mapping):
         return None

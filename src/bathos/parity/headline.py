@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from bathos.parity.output_form import form_problem_texts
 from bathos.parity.result_keys import missing_keys, name_some
 from bathos.parity.schema import DATA_TIER_RANK
 
@@ -353,6 +354,11 @@ _NO_CODE_KEY = (
     "script imports, commit it, and run the cell again"
 )
 _CELL_FLAG_TEXT = {
+    "shape_mismatch": (
+        "an output of the port has another shape than the reference's, whatever the metric says; "
+        "correct the port, or if the shape differs on purpose, name the output and the reason in "
+        "shape_exceptions of the use, or of its fallback_use if the cell was graded under that"
+    ),
     "code_key_absent": _NO_CODE_KEY,
     "code_key_script_scope": _NO_CODE_KEY,
     "tier_shortfall": (
@@ -391,7 +397,7 @@ def cell_problem_text(cell: Mapping[str, Any]) -> str:
     ]
     if detail := (cell.get("metric_values") or {}).get("reason"):
         why.append(str(detail))
-    return "; ".join(why)
+    return "; ".join([*why, *form_problem_texts(cell)])
 
 
 def undetermined_commit_note(instrumentation: str) -> str:

@@ -1,4 +1,4 @@
-__version__ = "0.24.1rc3"
+__version__ = "0.24.1rc4"
 
 __all__ = ["experiment", "CorruptDatabaseError", "CompactionLockedError"]
 
